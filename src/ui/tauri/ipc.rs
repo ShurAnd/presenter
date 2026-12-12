@@ -10,11 +10,12 @@ use presentator_api::{
 };
 use tauri::State;
 
-use super::composition::{ControllerState, FrontendReadyReport};
+use super::composition::{FrontendReadyReport, VideoSurfaceRequest};
 use super::events::SubscriptionStart;
+use super::lifecycle::ShellState;
 use super::resources;
 
-type ManagedState<'a> = State<'a, Arc<ControllerState>>;
+type ManagedState<'a> = State<'a, Arc<ShellState>>;
 
 #[tauri::command]
 pub fn api_version() -> u32 {
@@ -36,22 +37,22 @@ pub fn frontend_ready(
     state: ManagedState<'_>,
     report: FrontendReadyReport,
 ) -> Result<(), ApiError> {
-    state.mark_frontend_ready(report)
+    state.mark_controller_ready(report)
 }
 
 #[tauri::command]
-pub fn lifecycle_status(state: ManagedState<'_>) -> LifecycleStatusDto {
-    state.api.lifecycle_status()
+pub fn lifecycle_status(state: ManagedState<'_>) -> ApiResult<LifecycleStatusDto> {
+    Ok(state.controller()?.api.lifecycle_status())
 }
 
 #[tauri::command]
-pub fn initial_snapshot(state: ManagedState<'_>) -> ApplicationSnapshotDto {
-    state.api.snapshot()
+pub fn initial_snapshot(state: ManagedState<'_>) -> ApiResult<ApplicationSnapshotDto> {
+    Ok(state.controller()?.api.snapshot())
 }
 
 #[tauri::command]
-pub fn snapshot(state: ManagedState<'_>) -> ApplicationSnapshotDto {
-    state.api.snapshot()
+pub fn snapshot(state: ManagedState<'_>) -> ApiResult<ApplicationSnapshotDto> {
+    Ok(state.controller()?.api.snapshot())
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -59,6 +60,7 @@ pub fn snapshot_and_subscribe(
     state: ManagedState<'_>,
     capacity: usize,
 ) -> ApiResult<SubscriptionStart> {
+    let state = state.controller()?;
     state.events.subscribe(&state.api, capacity)
 }
 
@@ -68,12 +70,12 @@ pub fn poll_events(
     subscription_id: String,
     limit: usize,
 ) -> ApiResult<presentator_api::EventBatch> {
-    state.events.poll(&subscription_id, limit)
+    state.controller()?.events.poll(&subscription_id, limit)
 }
 
 #[tauri::command(rename_all = "camelCase")]
-pub fn unsubscribe_events(state: ManagedState<'_>, subscription_id: String) -> bool {
-    state.events.unsubscribe(&subscription_id)
+pub fn unsubscribe_events(state: ManagedState<'_>, subscription_id: String) -> ApiResult<bool> {
+    Ok(state.controller()?.events.unsubscribe(&subscription_id))
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -81,7 +83,7 @@ pub async fn submit_command(
     state: ManagedState<'_>,
     request: CommandRequest,
 ) -> Result<CommandReceipt, ApiError> {
-    let api = state.api.clone();
+    let api = state.controller()?.api.clone();
     tauri::async_runtime::spawn_blocking(move || api.submit(request))
         .await
         .map_err(join_error)?
@@ -92,7 +94,7 @@ pub async fn submit_secret_command(
     state: ManagedState<'_>,
     request: SecretCommandRequest,
 ) -> Result<CommandReceipt, ApiError> {
-    let api = state.api.clone();
+    let api = state.controller()?.api.clone();
     tauri::async_runtime::spawn_blocking(move || api.submit_secret(request))
         .await
         .map_err(join_error)?
@@ -103,7 +105,7 @@ pub fn command_result(
     state: ManagedState<'_>,
     request: CommandResultRequest,
 ) -> ApiResult<CommandReceipt> {
-    state.api.command_result(request)
+    state.controller()?.api.command_result(request)
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -111,7 +113,7 @@ pub fn cancel_command(
     state: ManagedState<'_>,
     request: CancelCommandRequest,
 ) -> ApiResult<CancellationReceipt> {
-    state.api.cancel(request)
+    state.controller()?.api.cancel(request)
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -119,10 +121,18 @@ pub async fn preview_resource_bytes(
     state: ManagedState<'_>,
     request: PreviewResourceRequest,
 ) -> Result<tauri::ipc::Response, ApiError> {
-    let api = state.api.clone();
+    let api = state.controller()?.api.clone();
     tauri::async_runtime::spawn_blocking(move || resources::preview_bytes(&api, request))
         .await
         .map_err(join_error)?
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn preview_resource_presented(
+    state: ManagedState<'_>,
+    request: PreviewResourceRequest,
+) -> ApiResult<()> {
+    state.controller()?.api.present_preview_resource(request)
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -130,10 +140,18 @@ pub async fn thumbnail_resource_bytes(
     state: ManagedState<'_>,
     request: ThumbnailResourceRequest,
 ) -> Result<tauri::ipc::Response, ApiError> {
-    let api = state.api.clone();
+    let api = state.controller()?.api.clone();
     tauri::async_runtime::spawn_blocking(move || resources::thumbnail_bytes(&api, request))
         .await
         .map_err(join_error)?
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn update_video_surface(
+    state: ManagedState<'_>,
+    request: VideoSurfaceRequest,
+) -> ApiResult<()> {
+    state.controller()?.update_video_surface(request)
 }
 
 #[tauri::command]
@@ -182,10 +200,11 @@ pub async fn pick_save_path(default_name: String) -> Result<Option<String>, ApiE
 pub fn request_shutdown(
     state: ManagedState<'_>,
     app: tauri::AppHandle,
-) -> LifecycleStatusDto {
-    state.request_shutdown();
+) -> ApiResult<LifecycleStatusDto> {
+    let controller = state.controller()?;
+    let status = controller.api.request_shutdown();
     state.begin_exit(app);
-    state.api.lifecycle_status()
+    Ok(status)
 }
 
 fn join_error(error: impl std::fmt::Display) -> ApiError {

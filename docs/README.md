@@ -1,11 +1,11 @@
 # Документация Presentator
 
-## Пакет №11 · 12 декабря 2026
+## Пакет №11.4 · 12 декабря 2026
 
-[Операторский React GUI](architecture-v2/33_REACT_OPERATOR_GUI.md) доступен через
-`--mode controller --ui tauri`. Презентации, плеер и ВКС работают через один
-ApplicationClient и SnapshotStore. До приёмки Windows сохраняются прежний
-запуск по умолчанию, Legacy Controller и Agent. Проверки Windows PENDING.
+[Controller получил единый встроенный проигрыватель](architecture-v2/36_EMBEDDED_OPERATOR_PLAYER.md)
+PDF/Image/Video без локального режима и отдельных media windows. Видео использует libmpv/
+MFPlay на дочерней native surface; standalone→group сохраняет generation. Native PPTX
+сохранён до №12; физическая приёмка нескольких Agent и DPI PENDING.
 
 ## С чего начать
 
@@ -110,6 +110,15 @@ ApplicationClient и SnapshotStore. До приёмки Windows сохраняю
   пакет №10.1.2, production custom protocol без Vite, React readiness probe,
   поздний видео Closed, preview resource lifecycle, PowerPoint HWND Close probe и
   SnapshotStore recovery.
+- [`34_TAURI_AGENT_GUI.md`](architecture-v2/34_TAURI_AGENT_GUI.md) — пакет №11.2,
+  Agent Runtime/API, нативный показ, React GUI, lifecycle, производительность,
+  проверки и handoff №11.3.
+- [`35_TAURI_ROLE_SWITCH.md`](architecture-v2/35_TAURI_ROLE_SWITCH.md) — пакет №11.3,
+  единый ShellState, подтверждённая смена роли, Agent shutdown/correlation, Role Switch
+  API 1, Release GUI diagnostics, screenshots и handoff №11.4.
+- [`36_EMBEDDED_OPERATOR_PLAYER.md`](architecture-v2/36_EMBEDDED_OPERATOR_PLAYER.md) —
+  пакет №11.4, единый встроенный PDF/Image/Video player, native libmpv surface,
+  playback/resource identity, standalone→group handoff, проверки и handoff №12.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —
   воспроизводимая сборка изолированного прототипа.
 

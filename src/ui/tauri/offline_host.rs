@@ -61,11 +61,11 @@ impl OfflineHost {
         })
     }
 
-    pub fn stop(&mut self) {
+    pub fn stop(&mut self) -> bool {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        self.join
+            .take()
+            .is_none_or(|join| join.join().is_ok())
     }
 }
 

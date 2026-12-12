@@ -136,6 +136,7 @@ export interface ActiveShow {
 
 export interface PlaybackDto {
   group_id: JsId;
+  material_id?: JsId;
   local_playback_enabled: boolean;
   material_sha256: string;
   engine: string;
@@ -202,6 +203,7 @@ export interface PreviewDto {
   page?: number;
   cache_ready: boolean;
   ready: boolean;
+  presented: boolean;
   error?: string;
   resource?: PreviewRef;
   thumbnails: ThumbnailMetadata[];

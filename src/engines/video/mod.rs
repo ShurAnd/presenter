@@ -59,6 +59,7 @@ enum VCmd {
     Restart,
     SetMuted(bool),
     SetVisible(bool),
+    SetRect(i32, i32, i32, i32),
     Seek(f64),
     SeekTo(f64),
     Quit,
@@ -79,13 +80,13 @@ impl Video {
     /// `repeat` — по окончании начинать заново; иначе оставить окно над сценой
     /// и подготовить начало для повторного «старт».
     pub fn start(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>, repeat: bool, on_event: impl Fn(VideoEvent) + Send + 'static) -> Video {
-        Self::start_inner(src, windowed, rect, false, repeat, false, on_event)
+        Self::start_inner(src, windowed, rect, false, repeat, false, None, on_event)
     }
 
     /// Подготовить видео без запуска. `muted` применяется до первого кадра и
     /// подтверждается событием `Mute`; сама подготовка не начинает playback.
     pub fn start_prepared(src: &Path, windowed: bool, rect: Option<(i32, i32, i32, i32)>, muted: bool, on_event: impl Fn(VideoEvent) + Send + 'static) -> Video {
-        Self::start_inner(src, windowed, rect, false, false, muted, on_event)
+        Self::start_inner(src, windowed, rect, false, false, muted, None, on_event)
     }
 
     /// Независимое окно операторского видео: обычное оконное приложение,
@@ -96,7 +97,18 @@ impl Video {
         muted: bool,
         on_event: impl Fn(VideoEvent) + Send + 'static
     ) -> Video {
-        Self::start_inner(src, true, rect, true, false, muted, on_event)
+        Self::start_inner(src, true, rect, true, false, muted, None, on_event)
+    }
+
+    /// Дочерняя native surface главного Tauri HWND. Тот же worker и тот же
+    /// libmpv/MFPlay engine; кадры и аудио не проходят через WebView IPC.
+    pub fn start_embedded(
+        src: &Path,
+        parent: isize,
+        muted: bool,
+        on_event: impl Fn(VideoEvent) + Send + 'static
+    ) -> Video {
+        Self::start_inner(src, true, None, true, false, muted, Some(parent), on_event)
     }
 
     fn start_inner(
@@ -106,6 +118,7 @@ impl Video {
         operator: bool,
         repeat: bool,
         muted: bool,
+        embedded_parent: Option<isize>,
         on_event: impl Fn(VideoEvent) + Send + 'static
     ) -> Video {
         let (tx, rx) = channel();
@@ -119,7 +132,7 @@ impl Video {
             let src = src.to_path_buf();
             let worker_cancel = cancel.clone();
             std::thread::spawn(move || {
-                win::run(&src, windowed, operator, rect, rx, id_tx, worker_cancel, muted, on_event);
+                win::run(&src, windowed, operator, rect, embedded_parent, rx, id_tx, worker_cancel, muted, on_event);
                 let _ = done_tx.send(());
             });
             let thread = id_rx.recv().unwrap_or(0);
@@ -128,7 +141,7 @@ impl Video {
         }
         #[cfg(not(windows))]
         {
-            let _ = (src, windowed, operator, rect, rx, muted);
+            let _ = (src, windowed, operator, rect, embedded_parent, rx, muted);
             on_event(VideoEvent::Error("видео поддерживается только в Windows".into()));
             on_event(VideoEvent::Closed);
             Video { tx, cancel, done: None }
@@ -224,6 +237,11 @@ impl Video {
     /// воспроизведения и без перезапуска движка.
     pub fn set_visible(&self, visible: bool) {
         let _ = self.send(VCmd::SetVisible(visible));
+    }
+
+    /// Физические координаты дочерней поверхности в client area главного HWND.
+    pub fn set_rect(&self, x: i32, y: i32, width: i32, height: i32) {
+        let _ = self.send(VCmd::SetRect(x, y, width, height));
     }
 
     /// Запросить закрытие и подтверждение `Closed` от worker.
@@ -801,9 +819,9 @@ mod win {
                 Some("I_UNDERSTAND"));
             unsafe {
                 let rect = Some((-3500, -3500, 160, 90));
-                let stage = TestWindow(create_window(false, false, rect).unwrap());
-                let first = TestWindow(create_window(false, false, rect).unwrap());
-                let spare = TestWindow(create_window(false, false, rect).unwrap());
+                let stage = TestWindow(create_window(false, false, rect, None).unwrap());
+                let first = TestWindow(create_window(false, false, rect, None).unwrap());
+                let spare = TestWindow(create_window(false, false, rect, None).unwrap());
                 let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
                 SetWindowPos(first.0, HWND_TOP, 0, 0, 0, 0, flags).unwrap();
                 SetWindowPos(stage.0, HWND_TOPMOST, 0, 0, 0, 0, flags).unwrap();
@@ -931,7 +949,7 @@ mod win {
         len > 0 && String::from_utf16_lossy(&class[..len as usize]) == "PresentatorVideo"
     }
 
-    unsafe fn create_window(operator: bool, windowed: bool, rect: Option<(i32, i32, i32, i32)>) -> windows::core::Result<HWND> {
+    unsafe fn create_window(operator: bool, windowed: bool, rect: Option<(i32, i32, i32, i32)>, embedded_parent: Option<isize>) -> windows::core::Result<HWND> {
         let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = w!("PresentatorVideo");
         let wc = WNDCLASSW {
@@ -943,6 +961,25 @@ mod win {
             ..Default::default()
         };
         RegisterClassW(&wc); // повторная регистрация вернёт ошибку — это нормально
+        if let Some(parent) = embedded_parent.filter(|parent| *parent != 0) {
+            let (x, y, cx, cy) = rect.unwrap_or((0, 0, 1, 1));
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                class,
+                w!(""),
+                WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                x,
+                y,
+                cx.max(1),
+                cy.max(1),
+                HWND(parent as *mut _),
+                None,
+                hinst,
+                None,
+            )?;
+            OPERATOR_VIDEO_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+            return Ok(hwnd);
+        }
         if operator {
             let (x, y, cx, cy) = rect.unwrap_or((120, 120, 960, 540));
             let hwnd = CreateWindowExW(
@@ -1007,11 +1044,11 @@ mod win {
     const OPEN_CANCELLED: &str = "video open cancelled";
 
     /// Окно (видно, но под сценой) и движок: libmpv, если не вышло — MFPlay.
-    unsafe fn open_player(src: &Path, operator: bool, windowed: bool, rect: Option<(i32, i32, i32, i32)>, cancel: &AtomicBool, muted: bool) -> Result<Player, String> {
+    unsafe fn open_player(src: &Path, operator: bool, windowed: bool, rect: Option<(i32, i32, i32, i32)>, embedded_parent: Option<isize>, cancel: &AtomicBool, muted: bool) -> Result<Player, String> {
         if cancel.load(Ordering::SeqCst) {
             return Err(OPEN_CANCELLED.into());
         }
-        let hwnd = create_window(operator, windowed, rect).map_err(|e| e.message().to_string())?;
+        let hwnd = create_window(operator, windowed, rect, embedded_parent).map_err(|e| e.message().to_string())?;
         if cancel.load(Ordering::SeqCst) {
             let _ = DestroyWindow(hwnd);
             return Err(OPEN_CANCELLED.into());
@@ -1054,7 +1091,7 @@ mod win {
 
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
-    pub fn run(src: &Path, windowed: bool, operator: bool, rect: Option<(i32, i32, i32, i32)>, rx: Receiver<VCmd>, id_tx: Sender<u32>, cancel: Arc<AtomicBool>, muted: bool, on_event: impl Fn(VideoEvent)) {
+    pub fn run(src: &Path, windowed: bool, operator: bool, rect: Option<(i32, i32, i32, i32)>, embedded_parent: Option<isize>, rx: Receiver<VCmd>, id_tx: Sender<u32>, cancel: Arc<AtomicBool>, muted: bool, on_event: impl Fn(VideoEvent)) {
         unsafe {
             // Очередь сообщений потока должна существовать до того, как в неё начнут писать.
             let mut msg = MSG::default();
@@ -1064,7 +1101,7 @@ mod win {
             let opened = if cancel.load(Ordering::SeqCst) {
                 Err(OPEN_CANCELLED.into())
             } else {
-                open_player(src, operator, windowed, rect, &cancel, muted)
+                open_player(src, operator, windowed, rect, embedded_parent, &cancel, muted)
             };
             match opened {
                 Ok(main) if !cancel.load(Ordering::SeqCst) => {
@@ -1072,8 +1109,9 @@ mod win {
                     event_loop(
                         main,
                         operator,
+                        embedded_parent.is_some(),
                         muted,
-                        &|| open_player(src, operator, windowed, rect, &cancel, muted),
+                        &|| open_player(src, operator, windowed, rect, embedded_parent, &cancel, muted),
                         &rx,
                         &on_event,
                     )
@@ -1093,11 +1131,11 @@ mod win {
     /// включён повтор, рядом держится второй проигрыватель того же файла: загружен, в начале, на
     /// паузе, окно под сценой. Доиграл первый (его последний кадр ещё на экране) — второй выходит
     /// наверх и сразу играет, а первый уходит вниз и перематывается: к следующему кругу роли меняются.
-    unsafe fn event_loop(mut main: Player, operator: bool, initial_muted: bool, open_spare: &dyn Fn() -> Result<Player, String>, rx: &Receiver<VCmd>, on_event: &impl Fn(VideoEvent)) {
+    unsafe fn event_loop(mut main: Player, operator: bool, embedded: bool, initial_muted: bool, open_spare: &dyn Fn() -> Result<Player, String>, rx: &Receiver<VCmd>, on_event: &impl Fn(VideoEvent)) {
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         let timer = SetTimer(None, 0, TICK_MS, None);
         let mut stage_hwnd = HWND::default();
-        let mut visible = true;
+        let mut visible = !embedded;
         let (mut started, mut repeat) = (false, false);
         let mut muted = initial_muted;
         // Явно подтверждаем стартовое состояние звука до первого кадра.
@@ -1218,6 +1256,17 @@ mod win {
                                     let _ = ShowWindow(main.hwnd, SW_HIDE);
                                 }
                             }
+                        }
+                        VCmd::SetRect(x, y, width, height) if embedded => {
+                            let _ = SetWindowPos(
+                                main.hwnd,
+                                HWND_TOP,
+                                x,
+                                y,
+                                width.max(1),
+                                height.max(1),
+                                SWP_NOACTIVATE,
+                            );
                         }
                         VCmd::Toggle if started => main.engine.toggle(),
                         VCmd::Seek(d) if main.ready => main.engine.seek(d, true),

@@ -76,6 +76,8 @@ pub struct PreviewSnapshot {
     pub target_slide: Option<u32>,
     pub cache_ready: bool,
     pub ready: bool,
+    /// WebView подтвердил onLoad именно текущего resource, а не получение URL.
+    pub presented: bool,
     pub error: Option<String>,
     /// Прикладной план подготовки миниатюр: активный материал первым,
     /// выбранный следующим, остальные — в порядке списка.
@@ -100,6 +102,12 @@ pub enum PreviewCommand {
         engine_generation: u64,
         slide: u32,
     },
+    /// Trusted frontend adapter подтвердил фактически декодированный ресурс.
+    ObservePresented {
+        generation: u64,
+        sha256: String,
+        slide: Option<u32>,
+    },
     /// Ошибка платформенного preview для конкретного поколения.
     ReportError {
         generation: u64,
@@ -111,6 +119,7 @@ pub struct PreviewService {
     selected: Option<u64>,
     cache: BTreeMap<u64, (String, u32)>,
     local_slide: Option<(u64, String, u64, u32)>,
+    presented: Option<(u64, String, Option<u32>)>,
     error: Option<String>,
     generation: u64,
     snapshot: PreviewSnapshot,
@@ -126,6 +135,7 @@ impl Default for PreviewService {
             selected: None,
             cache: BTreeMap::new(),
             local_slide: None,
+            presented: None,
             error: None,
             generation: 0,
             snapshot: PreviewSnapshot::default(),
@@ -153,6 +163,7 @@ impl PreviewService {
             + usize::from(!self.snapshot.sha256.is_empty());
         self.selected = None;
         self.local_slide = None;
+        self.presented = None;
         self.cache.clear();
         self.snapshot = PreviewSnapshot::default();
         self.dirty = true;
@@ -197,6 +208,14 @@ impl PreviewService {
                     self.dirty = true;
                 }
             }
+            PreviewCommand::ObservePresented {
+                generation,
+                sha256,
+                slide,
+            } => {
+                self.presented = Some((generation, sha256.to_ascii_lowercase(), slide));
+                self.dirty = true;
+            }
             PreviewCommand::ReportError {
                 generation,
                 message,
@@ -234,6 +253,16 @@ impl PreviewService {
         }
         self.cache
             .retain(|id, _| materials.get(*id).is_some());
+        if playback.standalone && playback.phase == super::playback::PlaybackPhase::Active {
+            if let (Some(item_id), Some(slide)) = (playback.material_id, playback.position.slide) {
+                self.local_slide = Some((
+                    item_id,
+                    playback.material_sha256.to_ascii_lowercase(),
+                    playback.generation.0,
+                    slide,
+                ));
+            }
+        }
 
         let active = show.active().filter(|active| !active.material.sha256.is_empty());
         if let Some(active) = active {
@@ -270,7 +299,15 @@ impl PreviewService {
                 } else if active.kind == Some(MaterialKind::Image) {
                     Some(1)
                 } else {
-                    active.target_slide.index()
+                    show.playback
+                        .operator_observed
+                        .and_then(|position| position.slide)
+                        .or_else(|| {
+                            self.local_slide.as_ref().and_then(|(_, sha, _, slide)| {
+                                sha.eq_ignore_ascii_case(&active.material.sha256).then_some(*slide)
+                            })
+                        })
+                        .or(Some(1))
                 };
                 next.ready = material.is_some() && next.path.as_ref().is_some_and(|path| path.is_file());
             }
@@ -302,6 +339,9 @@ impl PreviewService {
                 Some(MaterialKind::Video | MaterialKind::Audio)
             ) {
                 None
+            } else if playback.kind == Some(MaterialKind::Pdf) {
+                // The standalone PDF stage confirms renders through the playback lease.
+                playback.position.slide.or(Some(1))
             } else if playback.kind == Some(MaterialKind::Image) {
                 Some(1)
             } else {
@@ -363,6 +403,12 @@ impl PreviewService {
             }
         }
 
+        next.generation = self.generation;
+        next.presented = self.presented.as_ref().is_some_and(|(generation, sha, slide)| {
+            *generation == next.generation
+                && sha.eq_ignore_ascii_case(&next.sha256)
+                && *slide == next.target_slide
+        });
         next.thumbnails = thumbnail_plan(materials, next.mode, next.material_id, self.selected);
         next.revision = self.snapshot.revision.saturating_add(1);
         let changed = next.mode != self.snapshot.mode
@@ -387,6 +433,11 @@ impl PreviewService {
             self.dirty = true;
         }
         next.generation = self.generation;
+        if next.presented != self.snapshot.presented {
+            // Presentation observation не меняет resource identity и не
+            // запускает повторную загрузку того же изображения.
+            self.dirty = true;
+        }
         self.snapshot = next;
     }
 }
@@ -443,4 +494,25 @@ fn thumbnail_plan(
         (rank, need.item_id)
     });
     plan
+}
+
+#[test]
+fn standalone_pdf_tracks_confirmed_page() {
+    let mut preview = PreviewService::default();
+    let mut playback = PlaybackLifecycleSnapshot {
+        standalone: true,
+        phase: super::playback::PlaybackPhase::Active,
+        kind: Some(MaterialKind::Pdf),
+        material_sha256: "a".repeat(64),
+        ..Default::default()
+    };
+    let mut generation = 0;
+    for page in [1, 2, 3, 2, 1] {
+        playback.position.slide = Some(page);
+        preview.update(&MaterialSnapshot::default(), &ShowSnapshot::default(), &playback);
+        let snapshot = preview.snapshot();
+        assert_eq!(snapshot.target_slide, Some(page));
+        assert!(snapshot.generation > generation);
+        generation = snapshot.generation;
+    }
 }

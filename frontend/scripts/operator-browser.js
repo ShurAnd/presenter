@@ -130,6 +130,11 @@
     });
     Object.assign(s.playback, {
       phase: live ? 'active' : 'idle',
+      engine: i === 2 ? 'video' : i === 1 ? 'pdf' : i === 3 ? 'image' : 'native',
+      engine_generation: live ? String(i + 1) : '0',
+      group_id: String(i + 1),
+      material_id: m.id,
+      material_sha256: m.sha256,
       observed: { slide: page },
       video:
         i === 2
@@ -227,6 +232,9 @@
             });
           return { status: 'accepted' };
         }
+        case 'preview_resource_presented':
+        case 'update_video_surface':
+          return;
         case 'preview_resource_bytes':
           return bitmap(args.request.resource.page, false);
         case 'thumbnail_resource_bytes':
@@ -234,7 +242,12 @@
           log.peak = Math.max(log.peak, ++log.inflight);
           await new Promise((r) => setTimeout(r, 20));
           log.inflight--;
-          return bitmap(args.request.page, true);
+          if (args.request.full_pdf) log.fullPage = args.request.page;
+          if (args.request.material_id === s.materials.items[2].id && log.frameMisses > 0) {
+            log.frameMisses--;
+            throw Error('frame pending');
+          }
+          return bitmap(args.request.page, !args.request.full_pdf);
         default:
           throw Error(cmd);
       }

@@ -116,6 +116,9 @@ pub struct PlaybackRuntime {
     enabled: bool,
     retired: usize,
     pending_effects: BTreeMap<EffectId, PendingPlaybackEffect>,
+    /// Rebind меняет только Fleet identity уже открытого встроенного ресурса.
+    /// До terminal Completed текущий lease сохраняет прежнюю group identity.
+    pending_rebind: Option<(EffectId, u64)>,
     /// Момент, с которого pending open ожидает доставки adapter'у. Собственный
     /// предел не продлевается каждым tick: иначе переполненный канал держал бы
     /// намерение вечно.
@@ -145,6 +148,7 @@ impl PlaybackRuntime {
             enabled: true,
             retired: 0,
             pending_effects: BTreeMap::new(),
+            pending_rebind: None,
             pending_open_since: None,
             close_deferred_since: None,
             last_error: None,
@@ -158,7 +162,7 @@ impl PlaybackRuntime {
     }
 
     pub fn snapshot(&self) -> PlaybackLifecycleSnapshot {
-        let (generation, phase, group_id, sha, kind, standalone, position, video) =
+        let (generation, phase, group_id, sha, kind, standalone, position, video, material_id) =
             if let Some(closing) = self.closing.as_ref() {
                 (
                     closing.generation,
@@ -173,6 +177,7 @@ impl PlaybackRuntime {
                     closing.identity.standalone,
                     PlaybackPosition::default(),
                     None,
+                    closing.identity.material_id,
                 )
             } else if let Some(current) = self.current.as_ref() {
                 (
@@ -184,6 +189,7 @@ impl PlaybackRuntime {
                     current.identity.standalone,
                     current.target,
                     current.video,
+                    current.identity.material_id,
                 )
             } else if let Some(pending) = self.pending_open.as_ref() {
                 (
@@ -195,6 +201,7 @@ impl PlaybackRuntime {
                     pending.identity.standalone,
                     pending.target,
                     None,
+                    pending.identity.material_id,
                 )
             } else {
                 (
@@ -206,10 +213,12 @@ impl PlaybackRuntime {
                     false,
                     PlaybackPosition::default(),
                     None,
+                    None,
                 )
             };
         PlaybackLifecycleSnapshot {
             generation,
+            material_id,
             enabled: self.enabled,
             phase,
             group_id,
@@ -240,9 +249,9 @@ impl PlaybackRuntime {
     ) -> Result<(), String> {
         match command {
             PlaybackCommand::OpenStandalone { item_id } => {
-                if !self.enabled {
-                    return Err("локальный показ оператора отключён".into());
-                }
+                // Явный StartShow всегда разрешает встроенный проигрыватель.
+                // SetEnabled остаётся только для совместимости Legacy.
+                self.enabled = true;
                 if show.active().is_some() {
                     return Err("во время группового показа самостоятельный показ недоступен".into());
                 }
@@ -403,6 +412,22 @@ impl PlaybackRuntime {
             }
             match self.active_intent(active, materials) {
                 Ok(Some(intent)) => {
+                    let preserve_embedded = self.current.as_ref().is_some_and(|current| {
+                        current.identity.standalone
+                            && !intent.identity.standalone
+                            && current.identity.kind == intent.identity.kind
+                            && current.identity.file.sha256.eq_ignore_ascii_case(
+                                &intent.identity.file.sha256,
+                            )
+                    });
+                    if preserve_embedded {
+                        self.standalone = None;
+                        if let Err(error) = self.rebind_to_group(intent.identity.group_id) {
+                            self.last_error = Some(error);
+                        }
+                        self.dirty = true;
+                        return;
+                    }
                     self.standalone = None;
                     if self.suppression_matches(&intent.identity) {
                         if self.current.is_some() && self.closing.is_none() {
@@ -516,6 +541,22 @@ impl PlaybackRuntime {
             return;
         }
         self.pending_effects.remove(&result.id);
+        if pending.kind == "local_rebind" {
+            let target = self
+                .pending_rebind
+                .take_if(|(id, _)| *id == result.id)
+                .map(|(_, group_id)| group_id);
+            if result.status == EffectStatus::Completed {
+                if let (Some(group_id), Some(current)) = (target, self.current.as_mut()) {
+                    if current.generation == pending.generation {
+                        current.identity.group_id = group_id;
+                        current.identity.standalone = false;
+                        self.last_error = None;
+                        self.last_effect_status = Some("local_rebind: completed".into());
+                    }
+                }
+            }
+        }
         match result.status {
             EffectStatus::Failed | EffectStatus::Cancelled | EffectStatus::Unconfirmed => {
                 self.last_error = result
@@ -602,6 +643,7 @@ impl PlaybackRuntime {
 
     pub fn shutdown(&mut self) -> crate::playback::PlaybackShutdownReport {
         let pending_open_cancelled = self.clear_pending_open().is_some();
+        self.pending_rebind = None;
         self.standalone = None;
         let open_ids: Vec<EffectId> = self
             .pending_effects
@@ -654,6 +696,36 @@ impl PlaybackRuntime {
             unconfirmed: unconfirmed_retired > 0,
             last_error: self.last_error.clone(),
         }
+    }
+
+    fn rebind_to_group(&mut self, group_id: u64) -> Result<(), String> {
+        if self.pending_rebind.is_some() {
+            return Ok(());
+        }
+        let Some(current) = self.current.as_ref() else {
+            return Err("встроенный движок не открыт".into());
+        };
+        if !current.identity.standalone || current.identity.group_id == group_id {
+            return Ok(());
+        }
+        let generation = current.generation;
+        let id = next_effect_id();
+        let effect = PlatformEffect::LocalRebind {
+            id,
+            generation: generation.0,
+            from_group_id: current.identity.group_id,
+            group_id,
+            material_sha256: current.identity.file.sha256.clone(),
+            standalone: false,
+            expires_at: Instant::now() + CONTROL_DEADLINE,
+        };
+        self.push_local_control_effect(id, generation, "local_rebind", effect)?;
+        self.pending_rebind = Some((id, group_id));
+        presentator_diagnostics::jlog!(
+            "[Playback] EMBEDDED_REBIND generation={} group={group_id}",
+            generation.0
+        );
+        Ok(())
     }
 
     fn active_intent(
@@ -964,6 +1036,7 @@ impl PlaybackRuntime {
     }
 
     fn request_close(&mut self, reason: &str, now: Instant) {
+        self.pending_rebind = None;
         let Some(current) = self.current.take() else {
             return;
         };

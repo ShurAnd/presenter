@@ -839,6 +839,9 @@ struct RuntimeState {
     show: ShowRuntime,
     participation: super::participation::ParticipationService,
     playback: super::playback_runtime::PlaybackRuntime,
+    /// Явный StartShow без готовых Agent ждёт только закрытие прежней Fleet
+    /// группы; встроенный проигрыватель затем открывается без сетевого флага.
+    pending_local_start: Option<u64>,
     audio: super::audio::AudioService,
     preview: super::preview::PreviewService,
     raster: super::raster::RasterService,
@@ -973,6 +976,7 @@ fn run_runtime(
             playback_effects,
             cancelled_effects,
         ),
+        pending_local_start: None,
         audio,
         preview: super::preview::PreviewService::default(),
         raster: super::raster::RasterService::default(),
@@ -1143,10 +1147,17 @@ fn run_runtime(
                     runtime
                         .show
                         .pump_recovery(now, &registry, &materials, &sync);
+                    if runtime.show.snapshot().active().is_none() {
+                        if let Some(material_id) = runtime.pending_local_start.take() {
+                            let _ = start_local_standalone(&mut runtime, material_id);
+                        }
+                    }
                     reconcile_auto_participants(
                         &mut runtime,
                         &registry,
                         now,
+                        &events,
+                        &wake,
                     );
                     scheduler.schedule_after(SHOW_TICK, ScheduledTask::ShowTick);
                 }
@@ -1596,22 +1607,23 @@ fn plan_auto_start(
         .map(|agent| agent.agent_id.clone())
         .collect();
     if targets.is_empty() {
-        if runtime.playback.local_enabled() {
-            return Ok(AutoStartPlan::Local { material_id });
-        }
-        return Err(
-            "нет подключённых Agent с разрешённым показом; включите экран, локальный показ оператора или проверьте подключение"
-                .into(),
-        );
+        return Ok(AutoStartPlan::Local { material_id });
     }
-    plan_selected_start(
+    match plan_selected_start(
         runtime,
         registry,
         material_id,
         targets,
         std::collections::BTreeMap::new(),
-    )
-    .map(AutoStartPlan::Remote)
+    ) {
+        Ok(command) => Ok(AutoStartPlan::Remote(command)),
+        Err(_) => {
+            // Неготовые/неподдерживающие формат Agent продолжают существующую
+            // подготовку и присоединяются позже. Локальная готовность, recovery
+            // и поддержка форматов повторно проверяются при самом Open.
+            Ok(AutoStartPlan::Local { material_id })
+        }
+    }
 }
 
 fn start_local_standalone(
@@ -1670,7 +1682,16 @@ fn start_local_standalone(
         &show,
         &materials,
     ) {
-        Ok(()) => CommandReply::Accepted { operation: None },
+        Ok(()) => {
+            runtime.show.set_auto_plan(true);
+            let _ = runtime.materials.handle(
+                super::material_runtime::MaterialCommand::SetActiveMaterial {
+                    id: Some(material_id),
+                },
+                Instant::now(),
+            );
+            CommandReply::Accepted { operation: None }
+        }
         Err(error) => CommandReply::Rejected(AppError {
             code: "show_local_start_failed",
             message: error,
@@ -1955,12 +1976,57 @@ fn reconcile_auto_participants(
     runtime: &mut RuntimeState,
     registry: &presentator_fleet::AgentRegistry,
     now: Instant,
+    events: &SyncSender<SequencedApplicationEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
 ) {
     if runtime.mode != AppMode::Controller || !runtime.show.auto_plan() {
         return;
     }
     let snapshot = runtime.show.snapshot();
     let Some(active) = snapshot.active() else {
+        let playback = runtime.playback.snapshot();
+        if !playback.standalone
+            || matches!(
+                playback.phase,
+                presentator_engine_api::PlaybackPhase::Idle
+                    | presentator_engine_api::PlaybackPhase::Closing
+            )
+        {
+            return;
+        }
+        let Some(material_id) = runtime.materials.snapshot().0.active_material else {
+            return;
+        };
+        let material_ready = registry.agents().iter().any(|agent| {
+            agent.state == presentator_fleet::registry::AgentConnectionState::Online
+                && runtime.participation.show_enabled(&agent.agent_id)
+                && runtime
+                    .materials
+                    .get(material_id)
+                    .is_some_and(|material| material.agent_ready(&agent.agent_id))
+        });
+        if material_ready {
+            let position = playback.position.slide;
+            let result = handle_show_command(
+                ShowCommand::StartAuto { material_id },
+                runtime,
+                events,
+                wake,
+            );
+            if let CommandReply::Rejected(error) = result {
+                presentator_diagnostics::jlog!(
+                    "[Application] embedded group handoff rejected: {}",
+                    error.message
+                );
+            } else if let Some(slide) = position.filter(|slide| *slide > 1) {
+                let _ = handle_show_command(
+                    ShowCommand::GoToSlide(slide),
+                    runtime,
+                    events,
+                    wake,
+                );
+            }
+        }
         return;
     };
     if active.closing {
@@ -2035,9 +2101,27 @@ fn handle_show_command(
     let command = match command {
         ShowCommand::StartAuto { material_id } => {
             auto_start = true;
+            runtime.pending_local_start = None;
+            let _ = runtime.playback.command(
+                super::playback::PlaybackCommand::SetEnabled(true),
+                &runtime.show.snapshot(),
+                &runtime.materials.snapshot().0,
+            );
             match plan_auto_start(runtime, &registry, material_id) {
                 Ok(AutoStartPlan::Remote(command)) => command,
                 Ok(AutoStartPlan::Local { material_id }) => {
+                    if runtime.show.snapshot().active().is_some() {
+                        let result = handle_show_command(
+                            ShowCommand::Close { saved: None },
+                            runtime,
+                            events,
+                            wake,
+                        );
+                        if !matches!(result, CommandReply::Rejected(_)) {
+                            runtime.pending_local_start = Some(material_id);
+                        }
+                        return result;
+                    }
                     return start_local_standalone(runtime, material_id);
                 }
                 Err(error) => return reject(error),
@@ -2152,6 +2236,7 @@ fn handle_show_command(
             }
         }
         ShowCommand::Close { saved } => {
+            runtime.pending_local_start = None;
             if runtime.show.snapshot().active().is_none()
                 && runtime.playback.snapshot().phase
                     != presentator_engine_api::PlaybackPhase::Idle
@@ -2223,6 +2308,7 @@ fn handle_show_command(
             }
         }
         ShowCommand::ForceFinish { saved } => {
+            runtime.pending_local_start = None;
             if runtime.show.snapshot().active().is_none()
                 && runtime.playback.snapshot().phase
                     != presentator_engine_api::PlaybackPhase::Idle
@@ -2308,10 +2394,26 @@ fn handle_show_command(
             Ok(_) => CommandReply::Accepted { operation: None },
             Err(error) => reject(error),
         },
-        ShowCommand::GoToSlide(number) => match runtime.show.go_to(number, now, &registry) {
-            Ok(_) => CommandReply::Accepted { operation: None },
-            Err(error) => reject(error),
-        },
+        ShowCommand::GoToSlide(number) => {
+            if runtime.show.snapshot().active().is_none() {
+                let show = runtime.show.snapshot();
+                let (materials, _) = runtime.materials.snapshot();
+                return match runtime.playback.command(
+                    super::playback::PlaybackCommand::Step {
+                        action: super::playback::PlaybackNavAction::GoTo(number),
+                    },
+                    &show,
+                    &materials,
+                ) {
+                    Ok(()) => CommandReply::Accepted { operation: None },
+                    Err(error) => reject(error),
+                };
+            }
+            match runtime.show.go_to(number, now, &registry) {
+                Ok(_) => CommandReply::Accepted { operation: None },
+                Err(error) => reject(error),
+            }
+        }
         ShowCommand::NativeAction(action) => {
             match runtime.show.native_action(action, now, &registry) {
                 Ok(_) => CommandReply::Accepted { operation: None },

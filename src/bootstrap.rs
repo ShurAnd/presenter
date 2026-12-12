@@ -72,11 +72,11 @@ fn controller_shell(args: &[String]) -> ControllerShell {
             })
         });
     match value.as_deref() {
-        None | Some("legacy") => ControllerShell::Legacy,
-        Some("tauri") => ControllerShell::Tauri,
+        None | Some("tauri") => ControllerShell::Tauri,
+        Some("legacy") => ControllerShell::Legacy,
         Some(other) => {
             jlog!(
-                "[Запуск] Неизвестная оболочка Controller «{other}»; используется legacy"
+                "[Запуск] Неизвестная оболочка «{other}»; используется Tauri"
             );
             ControllerShell::Legacy
         }
@@ -163,6 +163,34 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    if args.iter().any(|a| a == "--agent-lifecycle-probe") {
+        match ui::agent::runtime::lifecycle_probe() {
+            Ok(message) => {
+                jlog!("{message}");
+                println!("{message}");
+            }
+            Err(error) => {
+                jlog!("AGENT_LIFECYCLE_PROBE FAIL: {error}");
+                eprintln!("AGENT_LIFECYCLE_PROBE FAIL: {error}");
+                std::process::exit(2);
+            }
+        }
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--agent-stage-probe") {
+        match ui::agent::native_stage::native_stage_probe() {
+            Ok(message) => {
+                jlog!("{message}");
+                println!("{message}");
+            }
+            Err(error) => {
+                jlog!("AGENT_STAGE_PROBE FAIL: {error}");
+                eprintln!("AGENT_STAGE_PROBE FAIL: {error}");
+                std::process::exit(2);
+            }
+        }
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--webview2-check") {
         match ui::tauri::webview2::installed_version() {
             Some(version) => println!("WEBVIEW2 OK version={version}"),
@@ -201,41 +229,35 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let initial_mode = launch_mode();
     let light_agent = initial_mode == fleet::AppMode::Agent;
-    if !light_agent {
-        match controller_shell(&args) {
-            ControllerShell::Tauri => match ui::tauri::webview2::installed_version() {
-                Some(version) => {
-                    jlog!("[Запуск] Tauri Controller; WebView2 {version}");
-                    match ui::tauri::run() {
-                        Ok(()) => return Ok(()),
-                        Err(error) => {
-                            jlog!("[Tauri] Запуск не удался: {error}; переход к legacy Controller");
-                            message_box(
-                                &format!(
-                                    "Не удалось запустить Tauri Controller:\n{error}\n\n\
-                                     Будет открыт legacy Controller. Application Runtime не создаётся повторно."
-                                ),
-                                true,
-                            );
-                        }
+    if controller_shell(&args) == ControllerShell::Tauri {
+        match ui::tauri::webview2::installed_version() {
+            Some(version) => {
+                jlog!("[Запуск] Tauri {}; WebView2 {version}", initial_mode.as_str());
+                match ui::tauri::run(initial_mode) {
+                    Ok(()) => return Ok(()),
+                    Err(error) => {
+                        jlog!("[Tauri] Запуск не удался: {error}");
+                        fatal_message(&format!(
+                            "Не удалось запустить Tauri {}:\n{error}\n\n\
+                             Legacy GUI можно запустить только явно: --ui legacy.",
+                            initial_mode.as_str()
+                        ));
+                        return Ok(());
                     }
                 }
-                None => {
-                    jlog!(
-                        "[Запуск] WebView2 Runtime не найден; Tauri Controller не создаётся, используется legacy"
-                    );
-                    message_box(
-                        "Microsoft Edge WebView2 Runtime не найден.\n\n\
-                         Открывается legacy Controller. Agent и legacy Controller работают без WebView2.\n\
-                         Установите Evergreen WebView2 Runtime или используйте офлайн-установщик Microsoft.",
-                        false,
-                    );
-                }
-            },
-            ControllerShell::Legacy => {}
+            }
+            None => {
+                jlog!("[Запуск] WebView2 Runtime не найден; Tauri GUI не создаётся");
+                message_box(
+                    "Microsoft Edge WebView2 Runtime не найден.\n\n\
+                     Установите Microsoft Edge WebView2 Evergreen Runtime и запустите Presentator снова.\n\
+                     Для диагностики можно использовать: presentator.exe --webview2-check\n\
+                     Временный Legacy GUI доступен только по явному параметру --ui legacy.",
+                    true,
+                );
+                return Ok(());
+            }
         }
-    } else if controller_shell(&args) == ControllerShell::Tauri {
-        jlog!("[Запуск] --ui tauri игнорируется для Agent: Agent использует egui");
     }
     let (w, h) = if light_agent {
         (AGENT_INITIAL_WIDTH, AGENT_INITIAL_HEIGHT)
@@ -318,15 +340,13 @@ pub(crate) fn app_icon() -> Arc<egui::IconData> {
     .clone()
 }
 
-pub(crate) fn persist_app_mode(mode: fleet::AppMode) {
+pub(crate) fn persist_app_mode(mode: fleet::AppMode) -> std::io::Result<()> {
     let mut cfg = load_main_config();
     if cfg.app_mode == mode.as_str() {
-        return;
+        return Ok(());
     }
     cfg.app_mode = mode.as_str().into();
-    if let Err(error) = write_main_preference(&cfg) {
-        jlog!("Не удалось сохранить режим: {error}");
-    }
+    write_main_preference(&cfg)
 }
 
 pub(crate) fn write_main_preference(cfg: &Config) -> std::io::Result<()> {

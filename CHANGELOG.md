@@ -4,12 +4,52 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
-## Пакет №11 · 12 декабря 2026
+## Пакет №11.4 · 12 декабря 2026
 
-[Операторский React GUI](docs/architecture-v2/33_REACT_OPERATOR_GUI.md) доступен через
-`--mode controller --ui tauri`. Презентации, плеер и ВКС работают через один
-ApplicationClient и SnapshotStore. До приёмки Windows сохраняются прежний
-запуск по умолчанию, Legacy Controller и Agent. Проверки Windows PENDING.
+- В production Controller один встроенный проигрыватель PDF/Image/Video заменяет
+  пользовательский локальный режим и отдельные media windows. StartShow работает без
+  Agent/Fleet, готовые Agent участвуют автоматически и могут отключаться без остановки
+  операторского decoder.
+- PDF/Image идут через PreviewService/resource identity и подтверждение `img.onload`;
+  standalone PDF поддерживает GoTo. Видео сохраняет libmpv/MFPlay на дочернем HWND Tauri,
+  без JSON/Base64 frames и второго HTML player.
+- Standalone→group использует LocalRebind с сохранением generation. Исправлены групповой
+  VideoControl engine identity, Starting→Running race и host/video join confirmation.
+- Application API probe 40/40 Debug, реальные PDF/Image/MP4/WebM GUI probes и screenshots;
+  Release/физическая матрица перечислены в отчёте. PPTX сохранён до №12.
+  Подробности: `docs/architecture-v2/36_EMBEDDED_OPERATOR_PLAYER.md`.
+
+## Пакет №11.3 · 12 декабря 2026
+
+- Controller и Agent переключаются из настроек Tauri в одном процессе/EXE. Единый
+  `ShellState` владеет ролью и lifecycle; новая роль создаётся только после подтверждённого
+  release и сохранения режима, Running публикуется после React readiness.
+- Agent shutdown использует атомарный intent вне bounded queue; queued commands получают
+  terminal cancelled. Повторные request_id проверяются при исполнении, frontend sequence
+  защищает от повтора после eviction.
+- Role Switch API 1 проверяет frontend session/RuntimeInstanceId, очищает subscriptions,
+  сохраняет профиль/настройки/AgentId и блокирует запуск поверх Unconfirmed. Controller
+  material workers и startup cleanup получили фактическое завершение.
+- GDI frame confirmation учитывает результат StretchDIBits и принадлежность HWND/frame.
+- Release build/probes, пять переходов, GUI Controller→Agent→Controller и close/reload PASS;
+  физические форматы и индуцированные startup/Unconfirmed faults PENDING. Подробности:
+  `docs/architecture-v2/35_TAURI_ROLE_SWITCH.md`.
+
+## Пакет №11.2 · 12 декабря 2026
+
+- Tauri стал GUI обеих ролей по умолчанию; Legacy требует `--ui legacy`, автоматического
+  fallback на egui нет. React получает фактическую роль из Rust.
+- Agent получил фоновый Runtime и компактный API 1: Fleet/cache/offline/show/scene/
+  Chairman/Restore работают без egui Context и не создают Controller Runtime.
+- PDF/Raster/Image переведены на RGBA frames и Win32/GDI сцену с подтверждением
+  `WM_PAINT`; PowerPoint COM, libmpv, Protocol 4 и форматы данных сохранены.
+- Добавлены compact light/dark React GUI, production/lifecycle/stage probes, реальные
+  screenshots и измерения 1/2/5/10 Agent. Release build/probes и локальные Lab PASS;
+  физическая приёмка форматов и Chairman/Restore PENDING. Подробности и baseline FAIL:
+  `docs/architecture-v2/34_TAURI_AGENT_GUI.md`.
+
+Пакеты №11/11.1 реализовали операторский React GUI на ApplicationClient и
+SnapshotStore: `docs/architecture-v2/33_REACT_OPERATOR_GUI.md`.
 
 ## Architecture v2 — 2026-12
 

@@ -19,7 +19,17 @@ function pump() {
     });
   }
 }
-function Tile({ id, sha, page }: { id: string; sha: string; page: number }) {
+function Tile({
+  id,
+  sha,
+  page,
+  mode = 'thumb',
+}: {
+  id: string;
+  sha: string;
+  page: number;
+  mode?: 'thumb' | 'pdf' | 'video';
+}) {
   const [url, set] = useState(''),
     [failed, fail] = useState(false),
     [retry, reload] = useState(0);
@@ -30,18 +40,21 @@ function Tile({ id, sha, page }: { id: string; sha: string; page: number }) {
       timer: number | undefined;
     async function task() {
       try {
-        const bytes = await client.thumbnailBytes(id, sha, page);
+        const bytes = await client.thumbnailBytes(id, sha, page, mode === 'pdf');
         if (alive) {
           blob = URL.createObjectURL(new Blob([bytes]));
           set(blob);
         }
       } catch {
         if (alive) {
-          if (++attempt < 4)
-            timer = window.setTimeout(() => {
-              queue.add(task);
-              pump();
-            }, attempt * 850);
+          if (++attempt < (mode === 'video' ? 16 : 4))
+            timer = window.setTimeout(
+              () => {
+                queue.add(task);
+                pump();
+              },
+              Math.min(2000, attempt * 850),
+            );
           else fail(true);
         }
       }
@@ -54,7 +67,7 @@ function Tile({ id, sha, page }: { id: string; sha: string; page: number }) {
       queue.delete(task);
       if (blob) URL.revokeObjectURL(blob);
     };
-  }, [id, sha, page, retry]);
+  }, [id, sha, page, retry, mode]);
   return failed ? (
     <span
       className="bad"
@@ -66,12 +79,17 @@ function Tile({ id, sha, page }: { id: string; sha: string; page: number }) {
         reload(retry + 1);
       }}
     >
-      ↻ Нет эскиза
+      ↻{' '}
+      {mode === 'pdf'
+        ? 'Повторить загрузку страницы'
+        : mode === 'video'
+          ? 'Повторить загрузку кадра'
+          : 'Нет эскиза'}
     </span>
   ) : url ? (
     <img src={url} alt={'Страница ' + page} onError={() => fail(true)} />
   ) : (
-    <>…</>
+    <>{mode === 'pdf' ? 'Загрузка страницы…' : mode === 'video' ? 'Подготовка кадра…' : '…'}</>
   );
 }
 function Strip({
@@ -139,6 +157,81 @@ function Strip({
     </div>
   );
 }
+function NativeVideoSurface({ active }: { active: boolean }) {
+  const { s, report } = useUI();
+  const ref = useRef<HTMLDivElement>(null);
+  const [surfaceId] = useState(() => {
+    const bytes = new Uint32Array(2);
+    crypto.getRandomValues(bytes);
+    return `video-${bytes[0].toString(16)}-${bytes[1].toString(16)}`;
+  });
+  const p = s.playback;
+  useEffect(() => {
+    if (p.engine !== 'video' || p.phase === 'idle' || p.engine_generation === '0') return;
+    const element = ref.current;
+    if (!element) return;
+    let disposed = false;
+    let frame: number | undefined;
+    let pending = Promise.resolve();
+    const publish = (visible: boolean) => {
+      const rect = element.getBoundingClientRect();
+      const request = {
+        surfaceId,
+        generation: p.engine_generation,
+        groupId: p.group_id,
+        materialSha256: p.material_sha256,
+        bounds: {
+          x: rect.left,
+          y: rect.top,
+          width: rect.width,
+          height: rect.height,
+          scale: window.devicePixelRatio || 1,
+        },
+        visible,
+      };
+      pending = pending
+        .then(() => client.updateVideoSurface(request))
+        .catch(() => {
+          if (!disposed && visible) report('Не удалось разместить встроенное видео');
+        });
+    };
+    const schedule = () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        publish(active && p.phase !== 'closing');
+      });
+    };
+    const observer = new ResizeObserver(schedule);
+    observer.observe(element);
+    window.addEventListener('resize', schedule);
+    schedule();
+    return () => {
+      disposed = true;
+      observer.disconnect();
+      window.removeEventListener('resize', schedule);
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      pending = pending
+        .then(() =>
+          client.updateVideoSurface({
+            surfaceId,
+            generation: p.engine_generation,
+            groupId: p.group_id,
+            materialSha256: p.material_sha256,
+            bounds: { x: 0, y: 0, width: 0, height: 0, scale: 1 },
+            visible: false,
+          }),
+        )
+        .catch(() => {});
+    };
+  }, [active, p.engine, p.engine_generation, p.group_id, p.material_sha256, p.phase, surfaceId]);
+  return (
+    <div ref={ref} className="native-video-surface" aria-label="Встроенное видео">
+      {!p.video && <span>Подготовка видео…</span>}
+    </div>
+  );
+}
+
 function Video() {
   const { s, send } = useUI(),
     v = s.playback.video;
@@ -174,7 +267,7 @@ function Video() {
       <div className="row wrap">
         <small>
           {v
-            ? 'Локально · ' +
+            ? 'Видео · ' +
               (v.playing ? 'Играет' : v.stopped ? 'Стоп' : 'Пауза') +
               (v.muted ? ' · Без звука' : '')
             : 'Нет локальной телеметрии'}{' '}
@@ -224,13 +317,13 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
     p.thumbnails.find((t) => t.material_id === m?.id)?.expected_pages || 0,
   );
   const page = live
-    ? ((p.target_material_id === m?.id ? p.page : undefined) ??
-      g?.target.slide ??
-      s.playback.observed?.slide ??
+    ? (s.playback.observed?.slide ??
+      (p.target_material_id === m?.id ? p.page : undefined) ??
       1)
     : Math.min(browse, total);
   const resource =
     m &&
+    !video &&
     p.target_material_id === m.id &&
     p.resource?.material_sha256 === m.sha256 &&
     (!slides || (p.resource?.page ?? 1) === page)
@@ -264,6 +357,30 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
       if (slides && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
         e.preventDefault();
         step(e.key === 'ArrowRight');
+      } else if (
+        live &&
+        video &&
+        s.playback.video?.seek_available &&
+        (e.key === 'ArrowRight' || e.key === 'ArrowLeft')
+      ) {
+        e.preventDefault();
+        if (!e.repeat) {
+          const position = s.playback.video.position_seconds;
+          void send('video_control', {
+            agent_id: null,
+            control: {
+              seek: {
+                seconds: Math.max(
+                  0,
+                  Math.min(
+                    s.playback.video.duration_seconds,
+                    position + (e.key === 'ArrowRight' ? 10 : -10),
+                  ),
+                ),
+              },
+            },
+          });
+        }
       }
       if (e.code === 'Space' && live && video && s.playback.video) {
         e.preventDefault();
@@ -301,9 +418,9 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
                 : g.restoring
                   ? 'Восстановление'
                   : 'Группа · ожиданий ' + g.pending_confirmations
-              : 'Локально · ' + tr(s.playback.phase)
+              : 'Проигрыватель · ' + tr(s.playback.phase)
             : 'Просмотр'}
-          {video ? ' · Миниатюра' : m?.kind === 'powerpoint' ? ' · Статика' : ''}
+          {video && !live ? ' · Миниатюра' : m?.kind === 'powerpoint' ? ' · Статика' : ''}
         </small>
       </div>
       <div
@@ -325,12 +442,25 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
             transform: 'translate(' + offset[0] + 'px,' + offset[1] + 'px) scale(' + zoom + ')',
           }}
         >
-          {valid && preview.url ? (
-            <img draggable={false} src={preview.url} alt="Текущий слайд" />
+          {video && live ? (
+            <NativeVideoSurface active={active} />
+          ) : resource && valid && preview.url ? (
+            <img
+              draggable={false}
+              src={preview.url}
+              alt="Текущий слайд"
+              onLoad={() => void client.presentPreview(resource).catch(() => {})}
+            />
           ) : (!resource || preview.error) &&
             m?.sha256 &&
             (slides || video || m.kind === 'image') ? (
-            <Tile key={page + '-' + retry} id={m.id} sha={m.sha256} page={page} />
+            <Tile
+              key={page + '-' + retry}
+              id={m.id}
+              sha={m.sha256}
+              page={video ? 1 : page}
+              mode={video ? 'video' : m.kind === 'pdf' ? 'pdf' : 'thumb'}
+            />
           ) : m ? (
             'Загрузка превью…'
           ) : (
@@ -338,7 +468,7 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
           )}
         </div>
       </div>
-      {(error || (m && !resource)) && (
+      {!video && m?.kind !== 'pdf' && (error || (m && !resource)) && (
         <small className="cut" title={error || ''}>
           {error ? 'Ошибка превью' : 'Эскиз · полное превью недоступно'}{' '}
           <button
@@ -352,7 +482,7 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
         </small>
       )}
       <div className="row controls wrap">
-        <div className="row tight">
+        {!(video && live) && <div className="row tight">
           <button onClick={() => scale(zoom - 0.25)}>−</button>
           <button title="Сбросить" onClick={() => scale(1)}>
             {zoom * 100}%
@@ -369,7 +499,7 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
             </Button>
           ))}
           <button onClick={() => scale(1)}>Вписать</button>
-        </div>
+        </div>}
         {slides && (
           <div className="row nav">
             <Button title="Назад" ready={live ? nav.previous : page > 1} action={() => step(false)}>
@@ -393,6 +523,46 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
             />{' '}
             / {total}
             <Button title="Далее" ready={live ? nav.next : page < total} action={() => step(true)}>
+              →
+            </Button>
+          </div>
+        )}
+        {video && live && s.playback.video && (
+          <div className="row nav" aria-label="Перемотка видео стрелками">
+            <Button
+              title="Назад на 10 секунд"
+              ready={s.playback.video.seek_available && s.playback.video.position_seconds > 0}
+              action={() =>
+                send('video_control', {
+                  agent_id: null,
+                  control: {
+                    seek: {
+                      seconds: Math.max(0, s.playback.video!.position_seconds - 10),
+                    },
+                  },
+                })
+              }
+            >
+              ←
+            </Button>
+            <small>10 с</small>
+            <Button
+              title="Вперёд на 10 секунд"
+              ready={s.playback.video.seek_available}
+              action={() =>
+                send('video_control', {
+                  agent_id: null,
+                  control: {
+                    seek: {
+                      seconds: Math.min(
+                        s.playback.video!.duration_seconds,
+                        s.playback.video!.position_seconds + 10,
+                      ),
+                    },
+                  },
+                })
+              }
+            >
               →
             </Button>
           </div>

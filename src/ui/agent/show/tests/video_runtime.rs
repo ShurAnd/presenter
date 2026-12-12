@@ -177,7 +177,7 @@ use super::*;
         let mut new = current(2, 10, file("clip.mp4", 'a'));
         new.path = Some(PathBuf::from("C:\\agent-cache\\clip.mp4"));
         show.current = Some(new);
-        show.tick(&egui::Context::default());
+        show.tick();
         assert!(show.video.is_none(), "видео не стартует до освобождения прежнего runtime");
         assert!(!show.current.as_ref().unwrap().open_started);
     }

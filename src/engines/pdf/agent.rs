@@ -57,7 +57,7 @@ pub(crate) enum PdfEvent {
 }
 
 struct PdfTexture {
-    texture: egui::TextureHandle,
+    frame: crate::engines::image::frame::AgentFrame,
     bytes: u64,
 }
 
@@ -73,7 +73,7 @@ pub(crate) struct PdfRuntime {
     pub(crate) position: PdfPosition,
     textures: HashMap<PageKey, PdfTexture>,
     failed: HashSet<PageKey>,
-    shown_texture: Option<egui::TextureHandle>,
+    shown_texture: Option<crate::engines::image::frame::AgentFrame>,
     page_px: (u32, u32),
 }
 
@@ -143,7 +143,7 @@ impl PdfRuntime {
         self.position.request(page)
     }
 
-    pub(crate) fn poll(&mut self, ctx: &egui::Context, gen: u64) -> Vec<PdfEvent> {
+    pub(crate) fn poll(&mut self, gen: u64) -> Vec<PdfEvent> {
         let mut events = Vec::new();
         while let Ok(out) = self.rx.try_recv() {
             match out {
@@ -153,16 +153,11 @@ impl PdfRuntime {
                 },
                 Out::Page { key, image } if key.id == gen => {
                     self.failed.remove(&key);
-                    let page = key.page;
                     let bytes = (image.size[0] as u64)
                         .saturating_mul(image.size[1] as u64)
                         .saturating_mul(4);
-                    let texture = ctx.load_texture(
-                        format!("agent-pdf-{gen}-{page}-{}x{}", key.w, key.h),
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    );
-                    self.textures.insert(key, PdfTexture { texture, bytes });
+                    let frame = crate::engines::image::frame::AgentFrame::from_color(image);
+                    self.textures.insert(key, PdfTexture { frame, bytes });
                     self.trim();
                 }
                 Out::PageErr { key, msg } if key.id == gen => {
@@ -241,7 +236,7 @@ impl PdfRuntime {
         let _ = self.wake.try_send(());
     }
 
-    pub(crate) fn texture(&self, gen: u64) -> Option<(usize, egui::TextureHandle, bool)> {
+    pub(crate) fn frame(&self, gen: u64) -> Option<(usize, crate::engines::image::frame::AgentFrame, bool)> {
         let desired = self.position.desired().saturating_sub(1) as usize;
         let key = PageKey {
             id: gen,
@@ -252,16 +247,16 @@ impl PdfRuntime {
             view: FULL_VIEW,
         };
         if let Some(entry) = self.textures.get(&key) {
-            return Some((desired, entry.texture.clone(), true));
+            return Some((desired, entry.frame.clone(), true));
         }
         self.position.shown().and_then(|page| {
-            self.shown_texture.clone().map(|texture| (page.saturating_sub(1) as usize, texture, false))
+            self.shown_texture.clone().map(|frame| (page.saturating_sub(1) as usize, frame, false))
         })
     }
 
-    pub(crate) fn confirm_presented(&mut self, page: usize, texture: egui::TextureHandle) -> Option<u32> {
+    pub(crate) fn confirm_presented(&mut self, page: usize, frame: crate::engines::image::frame::AgentFrame) -> Option<u32> {
         let confirmed = self.position.confirm_presented(page)?;
-        self.shown_texture = Some(texture);
+        self.shown_texture = Some(frame);
         Some(confirmed)
     }
 
@@ -299,6 +294,14 @@ impl Drop for PdfRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_frame(
+        _name: impl Into<String>,
+        image: egui::ColorImage,
+        _options: egui::TextureOptions,
+    ) -> crate::engines::image::frame::AgentFrame {
+        crate::engines::image::frame::AgentFrame::from_color(image)
+    }
 
     #[test]
     fn position_is_unknown_until_the_requested_page_is_presented() {
@@ -373,8 +376,8 @@ mod tests {
                 thumb: false,
                 view: FULL_VIEW,
             };
-            let texture = ctx.load_texture(format!("bounded-{page}"), image, egui::TextureOptions::LINEAR);
-            runtime.textures.insert(key, PdfTexture { texture, bytes: (2048 * 2048 * 4) as u64 });
+            let texture = test_frame(format!("bounded-{page}"), image, egui::TextureOptions::LINEAR);
+            runtime.textures.insert(key, PdfTexture { frame: texture, bytes: (2048 * 2048 * 4) as u64 });
         }
         for page in 0..100usize {
             runtime.failed.insert(PageKey {
@@ -408,11 +411,11 @@ mod tests {
                 view: FULL_VIEW,
             };
             let image = egui::ColorImage::from_rgba_unmultiplied([2, 2], &[0u8; 16]);
-            let texture = ctx.load_texture(format!("resized-{index}"), image, egui::TextureOptions::LINEAR);
+            let texture = test_frame(format!("resized-{index}"), image, egui::TextureOptions::LINEAR);
             if index == 0 {
                 displayed = Some(texture.clone());
             }
-            runtime.textures.insert(key, PdfTexture { texture, bytes: 8 * 1024 * 1024 });
+            runtime.textures.insert(key, PdfTexture { frame: texture, bytes: 8 * 1024 * 1024 });
         }
         runtime.confirm_presented(1, displayed.unwrap());
         runtime.trim();
@@ -429,11 +432,12 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/3.0/pdf_10_slides.pdf")
     }
 
-    fn wait_page(runtime: &mut PdfRuntime, ctx: &egui::Context, gen: u64, page: u32) -> egui::TextureHandle {
+    fn wait_page(runtime: &mut PdfRuntime, ctx: &egui::Context, gen: u64, page: u32) -> crate::engines::image::frame::AgentFrame {
+        let _ = ctx;
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             runtime.want(640, 480, gen);
-            for event in runtime.poll(ctx, gen) {
+            for event in runtime.poll(gen) {
                 match event {
                     PdfEvent::PageCount(pages) => {
                         assert_eq!(pages, 10);
@@ -442,7 +446,7 @@ mod tests {
                     PdfEvent::Failed { error, .. } => panic!("PDF render failed: {error}"),
                 }
             }
-            if let Some((rendered, texture, true)) = runtime.texture(gen) {
+            if let Some((rendered, texture, true)) = runtime.frame(gen) {
                 if rendered == page as usize - 1 && runtime.position.total().is_some() {
                     return texture;
                 }
@@ -479,7 +483,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut failed = false;
         while Instant::now() < deadline && !failed {
-            for event in runtime.poll(&ctx, 8) {
+            for event in runtime.poll(8) {
                 if let PdfEvent::Failed { page: None, .. } = event {
                     failed = true;
                 }

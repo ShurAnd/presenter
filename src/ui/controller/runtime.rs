@@ -2069,6 +2069,30 @@ impl App {
             })
     }
 
+    pub(crate) fn operator_runtime_rebind(
+        &mut self,
+        generation: u64,
+        from_group_id: u64,
+        group_id: u64,
+        material_sha256: &str,
+        standalone: bool,
+    ) -> bool {
+        if !self.operator_runtime_matches_engine(generation, from_group_id, material_sha256) {
+            return false;
+        }
+        if let Some(material) = self.operator_runtime.material.as_mut() {
+            material.group_id = group_id;
+            material.standalone = standalone;
+        }
+        self.operator_runtime.standalone = standalone;
+        if let Some(published) = self.operator_runtime.published_engine.as_mut() {
+            if published.generation == generation {
+                published.group_id = group_id;
+            }
+        }
+        true
+    }
+
     pub(crate) fn operator_runtime_video_matches(
         &self,
         group_id: u64,

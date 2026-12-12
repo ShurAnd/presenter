@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Preview } from './Preview';
+import { Preview } from './SlidePreview';
 import { Button, client, Icon, tr, usePref, useUI } from './common';
 import type { Material, ParticipationAgent } from './types';
 
@@ -297,16 +297,6 @@ export function Presentations({ active }: { active: boolean }) {
                     Исключить все
                   </button>
                 </div>
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={p.local_playback_enabled}
-                    onChange={(e) =>
-                      send('set_local_playback_enabled', { enabled: e.target.checked })
-                    }
-                  />
-                  Локальный экран
-                </label>
                 {!s.fleet.server_running && (
                   <button onClick={() => open('Синхронизация')}>Настроить Fleet</button>
                 )}
@@ -348,7 +338,7 @@ export function Presentations({ active }: { active: boolean }) {
               <div className="block stack">
                 <b className="cut">{live ? current?.name || g?.material_name : 'Нет показа'}</b>
                 <span>
-                  Локально · {tr(p.phase)} {p.observed?.slide ? ' · ' + p.observed.slide : ''}
+                  Проигрыватель · {tr(p.phase)} {p.observed?.slide ? ' · ' + p.observed.slide : ''}
                 </span>
                 {g && (
                   <span>

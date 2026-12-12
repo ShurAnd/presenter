@@ -41,7 +41,7 @@ if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
 # The Controller is the only process started here. It spawns Agents itself, so
 # this script does not duplicate profile preparation or process bookkeeping.
 $arguments = @(
-    '--mode', 'controller',
+    '--mode', 'controller', '--ui', 'legacy',
     '--profile', $ControllerProfile,
     '--lab',
     '--lab-agents', "$Agents",

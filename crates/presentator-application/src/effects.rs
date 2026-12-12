@@ -139,7 +139,7 @@ pub enum PlatformEffect {
         reason: String,
         expires_at: Instant,
     },
-    /// Семантическое действие локального Native PowerPoint.
+    /// Семантическое действие локального Native PowerPoint или PDF.
     LocalStep {
         id: EffectId,
         generation: u64,
@@ -147,6 +147,18 @@ pub enum PlatformEffect {
         material_sha256: String,
         kind: MaterialKind,
         action: super::playback::PlaybackNavAction,
+        expires_at: Instant,
+    },
+    /// Изменяет Fleet group identity существующего встроенного движка после
+    /// появления удалённых участников. Поколение и исполнительный ресурс
+    /// сохраняются, повторный Open не выполняется.
+    LocalRebind {
+        id: EffectId,
+        generation: u64,
+        from_group_id: u64,
+        group_id: u64,
+        material_sha256: String,
+        standalone: bool,
         expires_at: Instant,
     },
     /// Транспортная команда самостоятельного локального видео.
@@ -170,6 +182,7 @@ impl PlatformEffect {
             | Self::LocalOpen { id, .. }
             | Self::LocalClose { id, .. }
             | Self::LocalStep { id, .. }
+            | Self::LocalRebind { id, .. }
             | Self::LocalVideoControl { id, .. } => *id,
         }
     }
@@ -183,6 +196,7 @@ impl PlatformEffect {
             | Self::LocalOpen { generation, .. }
             | Self::LocalClose { generation, .. }
             | Self::LocalStep { generation, .. }
+            | Self::LocalRebind { generation, .. }
             | Self::LocalVideoControl { generation, .. } => *generation,
         }
     }
@@ -196,6 +210,7 @@ impl PlatformEffect {
             | Self::LocalOpen { expires_at, .. }
             | Self::LocalClose { expires_at, .. }
             | Self::LocalStep { expires_at, .. }
+            | Self::LocalRebind { expires_at, .. }
             | Self::LocalVideoControl { expires_at, .. } => *expires_at,
         }
     }
@@ -209,6 +224,7 @@ impl PlatformEffect {
             Self::LocalOpen { .. } => "local_open",
             Self::LocalClose { .. } => "local_close",
             Self::LocalStep { .. } => "local_native_action",
+            Self::LocalRebind { .. } => "local_rebind",
             Self::LocalVideoControl { .. } => "local_video_control",
         }
     }

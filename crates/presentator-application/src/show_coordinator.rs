@@ -7245,7 +7245,6 @@ impl ShowCoordinator {
                 // Локальный Idle не является намерением оператора завершить группу.
                 // Активное мероприятие снимается только после явного Close либо замены.
                 active.closing
-                    && !active.participants.is_empty()
                     && active.participants.values().all(|participant| {
                         participant.phase == PresentationPhase::Idle && participant.recovery.is_none()
                     })

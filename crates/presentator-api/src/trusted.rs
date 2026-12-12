@@ -64,6 +64,11 @@ pub fn effect_identity(effect: &PlatformEffect, now: Instant) -> TrustedEffectId
             material_sha256,
             ..
         }
+        | PlatformEffect::LocalRebind {
+            group_id,
+            material_sha256,
+            ..
+        }
         | PlatformEffect::LocalVideoControl {
             group_id,
             material_sha256,

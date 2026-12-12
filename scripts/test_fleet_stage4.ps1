@@ -456,7 +456,7 @@ $agentProfile = "$profile-lab-agent-01"
 $agentDir = Join-Path $profileRoot $agentProfile
 $agentLog = Join-Path $agentDir 'presentator.log'
 $arguments = @(
-    '--mode', 'controller', '--profile', $profile, '--lab', '--lab-agents', '1',
+    '--mode', 'controller', '--ui', 'legacy', '--profile', $profile, '--lab', '--lab-agents', '1',
     '--lab-port', "$Port", '--add', $fixtureA, '--add', $tempB
 )
 $controller = Start-Process -FilePath $Exe -ArgumentList $arguments -PassThru

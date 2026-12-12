@@ -7,12 +7,13 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
 Обязательные правила разработки — [`../../AGENTS.md`](../../AGENTS.md).
 Компактная история — [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
-## Пакет №11 · 12 декабря 2026
+## Пакет №11.4 · 12 декабря 2026
 
-[Операторский React GUI](33_REACT_OPERATOR_GUI.md) доступен через
-`--mode controller --ui tauri`. Презентации, плеер и ВКС работают через один
-ApplicationClient и SnapshotStore. До приёмки Windows сохраняются прежний
-запуск по умолчанию, Legacy Controller и Agent. Проверки Windows PENDING.
+[Controller получил единый встроенный проигрыватель](36_EMBEDDED_OPERATOR_PLAYER.md)
+PDF/Image/Video без локального режима и отдельных media windows. Видео использует libmpv/
+MFPlay на дочерней native surface, standalone→group сохраняет generation через LocalRebind.
+Native PPTX сохранён до №12; Agent/Legacy и форматы не изменены. Проверки и физический
+PENDING перечислены в отчёте.
 
 ## Состояние пакетов
 
@@ -103,6 +104,10 @@ ApplicationClient и SnapshotStore. До приёмки Windows сохраняю
   Отчёт:
   [32C_TAURI_PRODUCTION_READINESS.md](32C_TAURI_PRODUCTION_READINESS.md).
 
+- **Пакет №11.4 — единый встроенный Controller player.** Удалён пользовательский local
+  mode; PDF/Image/Video работают без Agent, native video surface не передаёт кадры через
+  WebView IPC. Lifecycle и handoff: [36_EMBEDDED_OPERATOR_PLAYER.md](36_EMBEDDED_OPERATOR_PLAYER.md).
+
 Инварианты: приложение **3.2.0**, Application API **1**, Fleet Protocol **4**, `.fleet` **2**,
 `.presentatorpack` **1**. Полный `cargo test` остаётся отключён решением
 владельца до отдельного разрешения.
@@ -124,10 +129,10 @@ ApplicationClient и SnapshotStore. До приёмки Windows сохраняю
 - Fleet, доверие, SHA-256 cache, докачка, офлайн-пакеты, CLI/lab и существующие
   конфигурации сохраняются.
 
-Одно-EXE сочетание Tauri и egui проверено по варианту B: повторный запуск того
-же EXE в режимах controller/egui/agent, с завершением старого процесса. Два GUI
-внутри одного процесса не считаются доказанными. Agent не инициализирует
-Tauri/WebView2; отсутствие WebView2 на чистой машине остаётся отдельной приёмкой.
+Один EXE содержит Tauri и Legacy egui. Production Controller и Agent используют Tauri;
+одновременно существует только один Runtime активной роли. Переключение подтверждено внутри
+одного процесса пакетом №11.3. Legacy запускается только явным `--ui legacy`; отсутствие
+WebView2 показывает диагностику без автоматического fallback.
 
 ## Документы аудита
 
@@ -215,4 +220,7 @@ OOXML и очистки находятся в документе 15. Стары�
   production readiness №10.1.2: custom protocol без Vite, React readiness probe,
   поздний видео Closed, preview lifecycle, PowerPoint HWND Close probe и
   SnapshotStore recovery.
-- Пакет №11 (финальный React GUI) и production OOXML не начаты; требуется отдельное задание.
+- [33_REACT_OPERATOR_GUI.md](33_REACT_OPERATOR_GUI.md) — операторский React GUI №11/11.1.
+- [34_TAURI_AGENT_GUI.md](34_TAURI_AGENT_GUI.md) — Agent Runtime/API, React GUI,
+  Win32/GDI показ, lifecycle, производительность и handoff №11.3.
+- Пакеты №11.3/11.4 и production OOXML не начаты; требуется отдельное задание.

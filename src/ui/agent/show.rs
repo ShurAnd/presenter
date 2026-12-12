@@ -1,4 +1,5 @@
 use crate::*;
+use super::native_stage;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use fleet::AgentHandle;
@@ -446,7 +447,8 @@ pub(crate) struct AgentShow {
     stage_visible: bool,
     stage_sent: bool,
     stage_top: Option<bool>,
-    bg: Option<background::Background>,
+    bg: Option<crate::engines::image::frame::AgentBackground>,
+    native_stage: native_stage::NativeStage,
     bg_shown: bool,
     bg_tx: Sender<Result<background::Frames, String>>,
     bg_rx: Receiver<Result<background::Frames, String>>,
@@ -752,6 +754,10 @@ impl AgentShow {
         self.chairman_ack.take()
     }
 
+    pub(crate) fn chairman_authority(&self) -> Option<ChairmanAuthorityState> {
+        self.chairman_authority.clone()
+    }
+
     /// Последняя ещё не отправленная позиция. Новое изменение заменяет её.
     pub(crate) fn chairman_navigation(&self) -> Option<ChairmanNavigationEvent> {
         self.chairman_pending.clone()
@@ -1033,6 +1039,7 @@ impl AgentShow {
             stage_sent: false,
             stage_top: None,
             bg: None,
+            native_stage: native_stage::NativeStage::new(),
             bg_shown: false,
             bg_tx,
             bg_rx,
@@ -3071,11 +3078,11 @@ impl AgentShow {
         self.dirty = true;
     }
 
-    pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+    pub(crate) fn poll(&mut self) {
         while let Ok(result) = self.bg_rx.try_recv() {
             self.bg_loading = false;
             match result {
-                Ok(frames) => self.bg = Some(background::Background::new(ctx, frames)),
+                Ok(frames) => self.bg = Some(crate::engines::image::frame::AgentBackground::new(frames)),
                 Err(error) => {
                     jlog!("[AgentShow] BACKGROUND_LOAD_FAILED reason={error}");
                 }
@@ -3090,9 +3097,9 @@ impl AgentShow {
                 AgentShowEvent::Esc => self.esc(),
             }
         }
-        self.poll_pdf(ctx);
-        self.poll_image(ctx);
-        self.poll_raster(ctx);
+        self.poll_pdf();
+        self.poll_image();
+        self.poll_raster();
         self.poll_video();
         self.poll_pdf_release();
         self.poll_image_release();
@@ -3100,18 +3107,11 @@ impl AgentShow {
         self.poll_video_release();
         self.promote_queued();
         if !self.stopping {
-            self.tick(ctx);
+            self.tick();
         }
-        self.stage_window(ctx);
-        self.hold_show_windows(ctx);
+        self.stage_window();
+        self.hold_show_windows();
         ppt::grab_esc(self.current.is_some() || self.background_scene_active());
-        if self.current.is_some()
-            || self.finishing.is_some()
-            || self.queued_open.is_some()
-            || self.stage_visible
-        {
-            ctx.request_repaint_after(Duration::from_millis(40));
-        }
     }
 
     fn poll_resolve(&mut self) {
@@ -3144,11 +3144,11 @@ impl AgentShow {
         }
     }
 
-    fn poll_pdf(&mut self, ctx: &egui::Context) {
+    fn poll_pdf(&mut self) {
         let Some(gen) = self.current.as_ref().filter(|current| current.kind == MaterialKind::Pdf)
             .map(|current| current.com_gen) else { return };
         let Some(mut pdf) = self.pdf.take() else { return };
-        let events = pdf.poll(ctx, gen);
+        let events = pdf.poll(gen);
         self.pdf = Some(pdf);
         for event in events {
             match event {
@@ -3193,11 +3193,11 @@ impl AgentShow {
         })
     }
 
-    fn pdf_presented(&mut self, gen: u64, page: usize, texture: egui::TextureHandle) {
+    fn pdf_presented(&mut self, gen: u64, page: usize, frame: crate::engines::image::frame::AgentFrame) {
         if !ppt::stage_window_ready() || !self.pdf_target_matches(gen) {
             return;
         }
-        let Some(confirmed) = self.pdf.as_mut().and_then(|pdf| pdf.confirm_presented(page, texture)) else { return };
+        let Some(confirmed) = self.pdf.as_mut().and_then(|pdf| pdf.confirm_presented(page, frame)) else { return };
         self.status.current_slide = Some(confirmed);
         self.status.click_index = None;
         self.status.click_count = None;
@@ -3225,7 +3225,7 @@ impl AgentShow {
         })
     }
 
-    fn poll_raster(&mut self, ctx: &egui::Context) {
+    fn poll_raster(&mut self) {
         let Some(gen) = self
             .current
             .as_ref()
@@ -3235,7 +3235,7 @@ impl AgentShow {
             return;
         };
         let Some(mut raster) = self.raster.take() else { return };
-        let events = raster.poll(ctx, gen);
+        let events = raster.poll(gen);
         self.raster = Some(raster);
         for event in events {
             match event {
@@ -3256,14 +3256,14 @@ impl AgentShow {
         }
     }
 
-    fn raster_presented(&mut self, gen: u64, slide: u32, texture: egui::TextureHandle) {
+    fn raster_presented(&mut self, gen: u64, slide: u32, frame: crate::engines::image::frame::AgentFrame) {
         if !ppt::stage_window_ready() || !self.raster_target_matches(gen) {
             return;
         }
         let Some(confirmed) = self
             .raster
             .as_mut()
-            .and_then(|raster| raster.confirm_presented(slide, texture))
+            .and_then(|raster| raster.confirm_presented(slide, frame))
         else {
             return;
         };
@@ -3282,11 +3282,11 @@ impl AgentShow {
         jlog!("[AgentShow] RASTER_PRESENTED show={gen} slide={confirmed}");
     }
 
-    fn poll_image(&mut self, ctx: &egui::Context) {
+    fn poll_image(&mut self) {
         let Some(gen) = self.current.as_ref().filter(|current| current.kind == MaterialKind::Image)
             .map(|current| current.com_gen) else { return };
         let Some(mut image) = self.image.take() else { return };
-        let events = image.poll(ctx, gen);
+        let events = image.poll(gen);
         self.image = Some(image);
         for event in events {
             match event {
@@ -3308,13 +3308,13 @@ impl AgentShow {
         }
     }
 
-    fn start_image(&mut self, gen: u64, ctx: &egui::Context) {
+    fn start_image(&mut self, gen: u64) {
         let Some(current) = self.current.as_mut() else { return };
         if current.closing || current.open_started {
             return;
         }
         let Some(path) = current.path.clone() else { return };
-        let max_side = ctx.input(|i| i.max_texture_side).min(8192).max(1) as u32;
+        let max_side = 8192;
         match agent_image::ImageRuntime::new(gen, path, max_side) {
             Ok(runtime) => {
                 current.open_started = true;
@@ -3765,7 +3765,7 @@ impl AgentShow {
         self.video.as_ref().map(|video| video.status().clone())
     }
 
-    fn image_presented(&mut self, gen: u64, _texture: egui::TextureHandle) {
+    fn image_presented(&mut self, gen: u64) {
         if !ppt::stage_window_ready() || !self.image_target_matches(gen) {
             return;
         }
@@ -3831,14 +3831,13 @@ impl AgentShow {
         }
     }
 
-    fn tick(&mut self, ctx: &egui::Context) {
+    fn tick(&mut self) {
         self.expire_native_action_flights();
         let Some(current) = self.current.as_ref() else { return };
         if current.kind == MaterialKind::Video {
             // Новый VideoRuntime не стартует, пока не подтверждено освобождение
             // предыдущего показа: иначе два движка/окна пересекаются.
             if self.finishing.is_some() {
-                ctx.request_repaint_after(Duration::from_millis(50));
                 return;
             }
             let gen = current.com_gen;
@@ -3848,12 +3847,11 @@ impl AgentShow {
             return;
         }
         if current.is_raster() {
-            self.tick_raster(ctx);
+            self.tick_raster();
             return;
         }
         if self.finishing.is_some() {
             // Предыдущий показ ещё не подтвердил освобождение ресурсов.
-            ctx.request_repaint_after(Duration::from_millis(50));
             return;
         }
         if current.closing || current.path.is_none() {
@@ -3866,7 +3864,7 @@ impl AgentShow {
             return;
         }
         if current.kind == MaterialKind::Image {
-            self.start_image(gen, ctx);
+            self.start_image(gen);
             return;
         }
         let opened = current.opened;
@@ -3890,13 +3888,13 @@ impl AgentShow {
             background_hold_ok: opened.elapsed() >= SWITCH_BG,
         };
         match launch_step(phase, input) {
-            LaunchStep::Wait(ms) => ctx.request_repaint_after(Duration::from_millis(ms)),
+            LaunchStep::Wait(_) => {}
             LaunchStep::Idle => {
                 self.poll_focus();
                 self.poll_goto();
             }
             LaunchStep::RequestMinimize => {
-                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Minimized(true));
+                native_stage::minimize_main(self.main_hwnd);
                 self.main_minimized = true;
                 self.set_phase(gen, PptPhase::WaitingMainWindow(Instant::now()));
             }
@@ -3929,11 +3927,10 @@ impl AgentShow {
                             _ => None,
                         };
                         match since.and_then(|since| reveal_retry_delay(since.elapsed())) {
-                            Some(delay) => {
+                            Some(_delay) => {
                                 jlog!(
                                     "[AgentShow] REVEAL_RETRY show={gen} hwnd={hwnd:#x} reason={error}"
                                 );
-                                ctx.request_repaint_after(delay);
                             }
                             None => {
                                 self.fail_current(format!("окно показа не подтверждено: {error}"))
@@ -3980,7 +3977,7 @@ impl AgentShow {
         }
     }
 
-    fn tick_raster(&mut self, ctx: &egui::Context) {
+    fn tick_raster(&mut self) {
         let Some(current) = self.current.as_ref().filter(|current| current.is_raster()) else {
             return;
         };
@@ -4013,9 +4010,7 @@ impl AgentShow {
                 self.raster_retry_at = now + RASTER_RETRY_INTERVAL;
             }
         }
-        // poll() уже запрашивает общий repaint, пока показ активен; это
-        // ограничивает ожидание и не создаёт COM-вызовов.
-        ctx.request_repaint_after(Duration::from_millis(40));
+        // poll() повторяет ограниченное ожидание без создания COM-вызовов.
     }
 
     fn start_powerpoint(&mut self, gen: u64) {
@@ -4981,7 +4976,7 @@ impl AgentShow {
     /// Удержать показ поверх обычных окон и убрать с экрана основное окно
     /// Agent. Проверки редкие (500 мс): при нормальном порядке ничего не
     /// отправляется, при нарушении — один SetWindowPos/ Minimize.
-    fn hold_show_windows(&mut self, ctx: &egui::Context) {
+    fn hold_show_windows(&mut self) {
         let now = Instant::now();
         if now < self.window_guard_at {
             return;
@@ -4991,10 +4986,7 @@ impl AgentShow {
             // Сцена без материала (фон/таймер/часы) также занимает экран.
             if self.stage_visible {
                 if !self.main_minimized || !ppt::main_window_minimized(self.main_hwnd) {
-                    ctx.send_viewport_cmd_to(
-                        egui::ViewportId::ROOT,
-                        egui::ViewportCommand::Minimized(true),
-                    );
+                    native_stage::minimize_main(self.main_hwnd);
                     self.main_minimized = true;
                 }
                 return;
@@ -5007,14 +4999,7 @@ impl AgentShow {
                 && self.queued_open.is_none()
                 && !self.stage_visible
             {
-                ctx.send_viewport_cmd_to(
-                    egui::ViewportId::ROOT,
-                    egui::ViewportCommand::Minimized(false),
-                );
-                ctx.send_viewport_cmd_to(
-                    egui::ViewportId::ROOT,
-                    egui::ViewportCommand::Focus,
-                );
+                native_stage::restore_main(self.main_hwnd);
                 self.main_minimized = false;
             }
             return;
@@ -5025,10 +5010,7 @@ impl AgentShow {
         // Основное окно Agent не должно перекрывать показ. Минимизация уже
         // используется существующим PPT-launch и не останавливает event loop.
         if !self.main_minimized || !ppt::main_window_minimized(self.main_hwnd) {
-            ctx.send_viewport_cmd_to(
-                egui::ViewportId::ROOT,
-                egui::ViewportCommand::Minimized(true),
-            );
+            native_stage::minimize_main(self.main_hwnd);
             self.main_minimized = true;
         }
         // Видеопоток единолично владеет парой video/stage, пока HWND жив.
@@ -5054,254 +5036,169 @@ impl AgentShow {
         }
     }
 
-    fn stage_window(&mut self, ctx: &egui::Context) {
-        fn focus_needed(sent: bool, previous_top: Option<bool>, top: bool) -> bool {
-            top && (!sent || previous_top != Some(true))
-        }
-
+    fn stage_window(&mut self) {
         if !self.stage_visible {
+            self.native_stage.hide();
             return;
         }
         if self.bg.is_none() && !self.bg_attempted {
             self.bg_loading = true;
             self.bg_attempted = true;
             let tx = self.bg_tx.clone();
-            let max_side = ctx.input(|i| i.max_texture_side) as u32;
             std::thread::spawn(move || {
-                // Каждый Agent использует собственный настроенный фон;
-                // при его отсутствии load() сам берёт стандартный Presentator.
-                let _ = tx.send(background::load(max_side));
+                let _ = tx.send(background::load(8192));
             });
         }
-        // Сцена остаётся AlwaysOnTop также под Native PowerPoint. Иначе при
-        // появлении slideshow уровень окна меняется Normal↔AlwaysOnTop, и при
-        // видимой панели задач фон успевает мигнуть. PowerPoint поднимается
-        // отдельно существующим hold_slideshow_topmost и остаётся выше сцены.
+        native_stage::take_painted(&mut self.native_stage);
+        let inputs = self.native_stage.pump();
+        native_stage::take_painted(&mut self.native_stage);
+        let video_chair = self.chairman_video_ready();
+        let video_phase = self.status.video.as_ref().map(|video| video.state);
+        let pdf_nav_state = self.pdf.as_ref().map(|pdf| (pdf.position.desired(), pdf.position.total()));
+        let mut local_pdf_page = None;
+        for input in inputs {
+            match input {
+                native_stage::NativeStageInput::Close => self.close_local(),
+                native_stage::NativeStageInput::Escape => self.esc(),
+                native_stage::NativeStageInput::DoubleClick if self.background_scene_active() => {
+                    self.close_background_scene();
+                }
+                native_stage::NativeStageInput::DoubleClick => {}
+                native_stage::NativeStageInput::Key(key) => {
+                    if video_chair {
+                        let action = match key {
+                            0x20 => video_phase.and_then(video_space_action),
+                            0x53 => Some(ChairmanVideoControl::Stop),
+                            0x52 => Some(ChairmanVideoControl::Restart),
+                            _ => None,
+                        };
+                        if action.is_some() {
+                            self.chairman_video_action = action;
+                        }
+                    }
+                    if let Some((desired, total)) = pdf_nav_state {
+                        local_pdf_page = match key {
+                            0x27 | 0x22 => total.map_or(Some(desired.saturating_add(1)), |total| {
+                                (desired < total).then_some(desired + 1)
+                            }),
+                            0x25 | 0x21 => (desired > 1).then_some(desired - 1),
+                            0x24 => (desired > 1).then_some(1),
+                            0x23 => total.filter(|total| desired < *total),
+                            _ => None,
+                        };
+                    }
+                }
+            }
+        }
         let normal_top = true;
         let video_hwnd = self.live_video_hwnd();
         let video_active = video_hwnd.is_some();
         let top = video::stage_on_top(normal_top, video_hwnd);
-        let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(egui::vec2(1920.0, 1080.0));
-        let builder = egui::ViewportBuilder::default()
-            .with_title(ppt::STAGE_TITLE)
-            .with_icon(app_icon())
-            .with_position(egui::Pos2::ZERO)
-            .with_inner_size(monitor + egui::vec2(0.0, 1.0))
-            .with_decorations(false)
-            .with_window_level(if top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal });
         let sent = self.stage_sent;
         let previous_top = self.stage_top;
         if sent && previous_top != Some(top) {
             let gen = self.current.as_ref().map_or(0, |current| current.com_gen);
-            jlog!(
-                "[AgentShow] STAGE_ZORDER_CHANGED gen={gen} top={top} previous={previous_top:?} video={video_active}"
-            );
+            jlog!("[AgentShow] STAGE_ZORDER_CHANGED gen={gen} top={top} previous={previous_top:?} video={video_active}");
         }
-        // Двойной щелчок закрывает только самостоятельный фон; активный
-        // материал, часы и таймер сохраняют прежнее поведение.
-        let background_close_allowed = self.background_scene_active();
-        let mut background_double_click = false;
-        let mut close = false;
-        let bg = self.bg.as_ref().map(background::Background::texture);
+        let monitor_rect = display::target("").map(|monitor| monitor.rect);
+        let (width, height) = monitor_rect
+            .map(|rect| ((rect.2 - rect.0).max(16) as u32, (rect.3 - rect.1).max(16) as u32))
+            .unwrap_or((1920, 1080));
         let pdf_gen = self.current.as_ref().filter(|current| current.kind == MaterialKind::Pdf)
             .map(|current| current.com_gen);
         if let Some(gen) = pdf_gen {
-            let ppp = ctx.pixels_per_point();
-            let max_side = ctx.input(|i| i.max_texture_side).min(16384) as f32;
-            let width = (monitor.x * ppp).round().clamp(16.0, max_side) as u32;
-            let height = (monitor.y * ppp).round().clamp(16.0, max_side) as u32;
             if let Some(pdf) = self.pdf.as_mut() {
                 pdf.want(width, height, gen);
             }
         }
-        let pdf_view = pdf_gen.and_then(|gen| self.pdf.as_ref().and_then(|pdf| pdf.texture(gen)));
+        let pdf_view = pdf_gen.and_then(|gen| self.pdf.as_ref().and_then(|pdf| pdf.frame(gen)));
         let image_gen = self.current.as_ref().filter(|current| current.kind == MaterialKind::Image)
             .map(|current| current.com_gen);
-        let image_view = image_gen.and_then(|_| self.image.as_ref().and_then(agent_image::ImageRuntime::texture).cloned());
+        let image_view = image_gen.and_then(|_| self.image.as_ref().and_then(agent_image::ImageRuntime::frame).cloned());
         let raster_gen = self.current.as_ref().filter(|current| current.is_raster())
             .map(|current| current.com_gen);
-        let raster_view = raster_gen.and_then(|_| {
-            self.raster
-                .as_ref()
-                .and_then(agent_raster::RasterRuntime::texture)
-        });
+        let raster_view = raster_gen.and_then(|_| self.raster.as_ref().and_then(agent_raster::RasterRuntime::frame));
+        let material_visible = image_view.is_some() || raster_view.is_some() || pdf_view.is_some();
         let scene = self.scene.clone();
         let scene_extra = self.scene_received.elapsed().as_millis() as u64;
-        let scene_timer = scene.as_ref().and_then(|scene| {
-            if scene.kind != SceneKind::Timer {
-                return None;
-            }
-            scene.timer.as_ref().map(|timer| crate::network::net::TimerInfo {
-                countdown: timer.countdown,
-                total: timer.total,
-                elapsed: timer.elapsed_ms + if timer.running { scene_extra } else { 0 },
-                running: timer.running,
+        let overlay = if material_visible {
+            None
+        } else if let Some(scene) = scene.as_ref().filter(|scene| scene.kind == SceneKind::Timer) {
+            scene.timer.as_ref().map(|timer| {
+                let info = crate::network::net::TimerInfo {
+                    countdown: timer.countdown,
+                    total: timer.total,
+                    elapsed: timer.elapsed_ms + if timer.running { scene_extra } else { 0 },
+                    running: timer.running,
+                };
+                let (text, phase) = presentator_core::timer_text(&info, 0);
+                native_stage::SceneOverlay::Timer { text, phase }
             })
-        });
-        let mut scene_repaint = None;
-        let mut presented = None;
-        let mut presented_image = None;
-        let mut presented_raster = None;
-        let pdf_nav_state = self.pdf.as_ref().map(|pdf| (pdf.position.desired(), pdf.position.total()));
-        let mut local_pdf_page = None;
-        let mut bg_drawn = false;
-        // Видеоокно Agent не активируется, поэтому клавиши приходят в окно
-        // показа. Управление доступно только действующему председателю.
-        let video_chair = self.chairman_video_ready();
-        let video_phase = self.status.video.as_ref().map(|video| video.state);
-        let mut video_action = None;
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("agent-stage"), builder, |ctx, _| {
-            if (!sent || previous_top != Some(top)) && !video_active {
-                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if top {
-                    egui::WindowLevel::AlwaysOnTop
-                } else {
-                    egui::WindowLevel::Normal
-                }));
+        } else if scene.as_ref().is_some_and(|scene| scene.kind == SceneKind::Clock) {
+            let time = screen::local_time();
+            Some(native_stage::SceneOverlay::Clock {
+                time: format!("{:02}:{:02}:{:02}", time.h, time.m, time.s),
+                date: screen::date_text(&time),
+            })
+        } else {
+            None
+        };
+        let background_frame = if material_visible {
+            None
+        } else {
+            if let Some(background) = self.bg.as_mut() {
+                let _ = background.tick();
+                Some(background.frame().clone())
+            } else {
+                None
             }
-            if focus_needed(sent, previous_top, top) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                let gen = self.current.as_ref().map_or(0, |current| current.com_gen);
-                jlog!("[AgentShow] STAGE_FOCUS_REQUESTED show={gen} previous_top={previous_top:?}");
+        };
+        let selected = image_view.as_ref().map(|frame| (frame, false)).or_else(|| {
+            raster_view.as_ref().map(|(_, frame, _)| (frame, false))
+        }).or_else(|| {
+            pdf_view.as_ref().map(|(_, frame, _)| (frame, false))
+        }).or_else(|| background_frame.as_ref().map(|frame| (frame, true)));
+        let presented = self.native_stage.present(
+            selected.map(|(frame, _)| frame),
+            selected.is_some_and(|(_, cover)| cover),
+            overlay,
+        );
+        if let Err(error) = presented {
+            if self.current.is_some() {
+                self.fail_current(format!("нативная сцена недоступна: {error}"));
+            } else {
+                self.status.error = Some(format!("нативная сцена недоступна: {error}"));
+                self.dirty = true;
             }
-            if ctx.input(|i| i.viewport().close_requested()) {
-                close = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            }
-            if video_chair {
-                if let Some(phase) = video_phase {
-                    video_action = ctx.input_mut(|input| {
-                        if input.consume_key(egui::Modifiers::NONE, egui::Key::Space) {
-                            video_space_action(phase)
-                        } else if input.consume_key(egui::Modifiers::NONE, egui::Key::S) {
-                            Some(ChairmanVideoControl::Stop)
-                        } else if input.consume_key(egui::Modifiers::NONE, egui::Key::R) {
-                            Some(ChairmanVideoControl::Restart)
-                        } else {
-                            None
-                        }
-                    });
-                }
-            }
-            if let Some((desired, total)) = pdf_nav_state {
-                local_pdf_page = ctx.input(|i| {
-                    if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::PageDown) {
-                        total.map_or(Some(desired.saturating_add(1)), |total| {
-                            (desired < total).then_some(desired + 1)
-                        })
-                    } else if i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::PageUp) {
-                        (desired > 1).then_some(desired - 1)
-                    } else if i.key_pressed(egui::Key::Home) {
-                        (desired > 1).then_some(1)
-                    } else if i.key_pressed(egui::Key::End) {
-                        total.filter(|total| desired < *total)
-                    } else {
-                        None
-                    }
-                });
-            }
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ctx, |ui| {
-                let rect = ui.max_rect();
-                if let Some(texture) = &image_view {
-                    let size = texture.size_vec2();
-                    let scale = (rect.width() / size.x).min(rect.height() / size.y);
-                    let image_rect = egui::Rect::from_center_size(rect.center(), size * scale);
-                    ui.painter().image(
-                        texture.id(),
-                        image_rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                    presented_image = Some(texture.clone());
-                } else if let Some((slide, texture, desired)) = &raster_view {
-                    let size = texture.size_vec2();
-                    let scale = (rect.width() / size.x).min(rect.height() / size.y);
-                    let image_rect = egui::Rect::from_center_size(rect.center(), size * scale);
-                    ui.painter().image(
-                        texture.id(),
-                        image_rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                    if *desired {
-                        presented_raster = Some((*slide, texture.clone()));
-                    }
-                } else if let Some((page, texture, desired)) = &pdf_view {
-                    let size = texture.size_vec2();
-                    let scale = (rect.width() / size.x).min(rect.height() / size.y);
-                    let image_rect = egui::Rect::from_center_size(rect.center(), size * scale);
-                    ui.painter().image(
-                        texture.id(),
-                        image_rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                    if *desired {
-                        presented = Some((*page, texture.clone()));
-                    }
-                } else {
-                    // Сцена без материала: пользовательский фон рисуется
-                    // первым, часы/таймер — поверх него. Чёрная сцена остаётся
-                    // только безопасным fallback при отсутствии фона.
-                    if let Some(texture) = bg {
-                        let size = texture.size_vec2();
-                        let scale = (rect.width() / size.x).max(rect.height() / size.y);
-                        let image_rect =
-                            egui::Rect::from_center_size(rect.center(), size * scale);
-                        ui.painter().with_clip_rect(rect).image(
-                            texture.id(),
-                            image_rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                        bg_drawn = true;
-                    } else {
-                        ui.painter().rect_filled(rect, 0.0, STAGE_BG);
-                    }
-                    if let Some(timer) = &scene_timer {
-                        scene_repaint =
-                            crate::ui::common::screen::draw_timer(ui.painter(), rect, timer);
-                    } else if scene
-                        .as_ref()
-                        .is_some_and(|scene| scene.kind == SceneKind::Clock)
-                    {
-                        scene_repaint = Some(crate::ui::common::screen::draw_clock(ui.painter(), rect));
-                    }
-                }
-                if background_close_allowed {
-                    let response = ui.interact(
-                        rect,
-                        ui.id().with("agent-background-close"),
-                        egui::Sense::click()
-                    );
-                    if response.double_clicked() {
-                        background_double_click = true;
-                    }
-                }
-            });
-        });
+            return;
+        }
+        let painted = presented.unwrap_or(false);
         self.stage_sent = true;
         self.stage_top = Some(top);
-        if let Some(delay) = scene_repaint {
-            ctx.request_repaint_after(delay);
+        if top && (!sent || previous_top != Some(true)) {
+            self.native_stage.focus();
+            let gen = self.current.as_ref().map_or(0, |current| current.com_gen);
+            jlog!("[AgentShow] STAGE_FOCUS_REQUESTED show={gen} previous_top={previous_top:?}");
         }
-        if video_action.is_some() {
-            self.chairman_video_action = video_action;
+        if !material_visible && background_frame.is_some() {
+            self.bg_shown |= painted;
         }
-        self.bg_shown |= bg_drawn;
         if !video_active {
             ppt::stage_topmost(top);
         }
-        if let Some(monitor) = display::target("") {
-            display::fit_hwnd(ppt::own_stage_window(), monitor.rect, 1);
+        if let Some(rect) = monitor_rect {
+            display::fit_hwnd(ppt::own_stage_window(), rect, 1);
         }
-        if let (Some(gen), Some(texture)) = (image_gen, presented_image) {
-            self.image_presented(gen, texture);
-        }
-        if let (Some(gen), Some((page, texture))) = (pdf_gen, presented) {
-            self.pdf_presented(gen, page, texture);
-        }
-        if let (Some(gen), Some((slide, texture))) = (raster_gen, presented_raster) {
-            self.raster_presented(gen, slide, texture);
+        if painted {
+            if let Some(gen) = image_gen.filter(|_| image_view.is_some()) {
+                self.image_presented(gen);
+            }
+            if let (Some(gen), Some((page, frame, true))) = (pdf_gen, pdf_view) {
+                self.pdf_presented(gen, page, frame);
+            }
+            if let (Some(gen), Some((slide, frame, true))) = (raster_gen, raster_view) {
+                self.raster_presented(gen, slide, frame);
+            }
         }
         if let Some(page) = local_pdf_page {
             if self.status.phase == PresentationPhase::Shown
@@ -5316,11 +5213,6 @@ impl AgentShow {
                 }
             }
         }
-        if close {
-            self.close_local();
-        } else if background_double_click {
-            self.close_background_scene();
-        }
     }
 
     /// Тестовый локальный цикл видео без egui-окна/сцены.
@@ -5330,7 +5222,7 @@ impl AgentShow {
         self.poll_video();
         self.poll_video_release();
         self.promote_queued();
-        self.tick(&egui::Context::default());
+        self.tick();
     }
 
     pub(crate) fn stop_async(&mut self) -> Option<Receiver<()>> {
@@ -5354,6 +5246,7 @@ impl AgentShow {
             self.close_finishing();
         }
         self.stage_visible = false;
+        self.native_stage.destroy();
         ppt::grab_esc(false);
         ppt::install_esc_hook(|| {});
         let mut pending = Vec::new();

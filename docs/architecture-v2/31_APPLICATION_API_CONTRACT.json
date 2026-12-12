@@ -192,10 +192,14 @@
     "persisted_across_process_restart": false,
     "automatic_start_targets": "online authorized Agents with show_enabled and compatible readiness",
     "late_agent_join": "existing show recovery route after readiness",
-    "start_without_remote_targets": "existing standalone PlaybackRuntime when local playback is enabled; no empty show group",
+    "start_without_remote_targets": "embedded operator player through existing standalone PlaybackRuntime; no local playback flag and no empty show group",
+    "standalone_to_group": "LocalRebind preserves engine generation and decoder; late join uses existing recovery",
     "statuses": ["connected", "authorized", "ready", "show_enabled", "participating", "showing", "close_pending", "close_confirmed", "close_unconfirmed", "actual_state_known", "pending", "error", "restore_available"]
   },
   "playback": {
+    "embedded_projection": ["material_id", "phase", "engine_generation", "observed", "video", "pending_open", "closing", "error"],
+    "start_requires_local_playback_enabled": false,
+    "standalone_pdf_go_to": true,
     "local_video_telemetry": ["position_seconds", "duration_seconds", "playing", "stopped", "muted", "seek_available"],
     "telemetry_source": "LocalEngineObservation from production StageHost",
     "position_is_requested_seek": false,
@@ -205,7 +209,14 @@
   "resources": {
     "preview": {
       "request": "PreviewResourceRequest",
-      "transport": "raw bytes; metadata identity is part of snapshot PreviewResourceRef"
+      "transport": "raw bytes; metadata identity is part of snapshot PreviewResourceRef",
+      "presentation_confirmation": "preview_resource_presented accepts only the current validated resource after WebView img.onload; PreviewDto.presented is read-only"
+    },
+    "embedded_video_surface": {
+      "request": "update_video_surface(runtime_instance_id, surface_id, generation, group_id, material_sha256, bounds, visible)",
+      "renderer": "existing libmpv/MFPlay on a child native HWND of the Tauri main window",
+      "frames_over_ipc": false,
+      "arbitrary_file_access": false
     },
     "thumbnail": {
       "request": "ThumbnailResourceRequest(material_id, material_sha256, page)",
@@ -218,9 +229,11 @@
     "application_api_probe": "--application-api-probe",
     "tauri_shell_probe": "--tauri-shell-probe",
     "tauri_executor_probe": "--tauri-executor-probe",
+    "embedded_player_probe": "--embedded-player-probe with explicit PRESENTATOR_PROBE_FILE",
     "frontend_snapshot_store_selftest": "npm run selftest:store",
     "webview2_check": "--webview2-check",
-    "debug_scenarios": 39,
-    "release_scenarios": 37
+    "debug_scenarios": 40,
+    "release_scenarios": 38,
+    "standalone_group_handoff": "40_standalone_group_handoff_preserves_engine"
   }
 }

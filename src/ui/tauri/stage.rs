@@ -8,11 +8,12 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use presentator_api::{ApiError, ApiErrorCode};
 use presentator_application::commands::{AppCommand, ShowCommand};
 use presentator_application::playback::PlaybackCommand;
 use presentator_application::effects::{EffectId, EffectStatus, PlatformEffect, PlatformEffectResult};
@@ -24,8 +25,19 @@ use presentator_engine_api::{EngineKind, VideoObservation};
 use crate::engines::powerpoint::{Host as PptHost, NavAction, PptEvent};
 use crate::engines::video::{Video, VideoEvent};
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoSurfaceUpdate {
+    pub surface_id: String,
+    pub generation: u64,
+    pub group_id: u64,
+    pub material_sha256: String,
+    pub rect: (i32, i32, i32, i32),
+    pub visible: bool,
+}
+
 pub enum StageCommand {
     Effect(PlatformEffect),
+    VideoSurface(VideoSurfaceUpdate),
     /// Диагностика: заранее зарегистрировать retired video identity, чтобы
     /// проверить поздний Closed без зависимости от реального backend timing.
     DiagnosticRetireVideo {
@@ -52,6 +64,12 @@ impl StageSender {
         }
     }
 
+    pub fn update_video_surface(&self, update: VideoSurfaceUpdate) -> Result<(), ApiError> {
+        self.tx
+            .try_send(StageCommand::VideoSurface(update))
+            .map_err(|error| ApiError::new(ApiErrorCode::Busy, format!("video surface queue: {error}")))
+    }
+
     pub fn probe_retire_video(&self, generation: u64, group_id: u64, material_sha256: &str) -> bool {
         self.tx
             .try_send(StageCommand::DiagnosticRetireVideo {
@@ -66,7 +84,7 @@ impl StageSender {
 pub struct StageHost {
     tx: StageSender,
     stop: Arc<AtomicBool>,
-    join: Option<std::thread::JoinHandle<()>>,
+    join: Option<std::thread::JoinHandle<bool>>,
     video_tx: SyncSender<(u64, VideoEvent)>,
 }
 
@@ -78,6 +96,7 @@ impl StageHost {
         video_events: Receiver<(u64, VideoEvent)>,
         video_tx: SyncSender<(u64, VideoEvent)>,
         muted: bool,
+        operator_parent: Option<isize>,
     ) -> Result<Self, String> {
         let (tx, rx) = sync_channel(64);
         let stop = Arc::new(AtomicBool::new(false));
@@ -95,11 +114,14 @@ impl StageHost {
                     video_events,
                     video_tx,
                     muted,
+                    operator_parent,
                 );
-                let mut window = StageWindow::new().ok();
+                // PDF/Image живут только в identity-checked WebView resources.
+                // Временный отдельный native route сохранён исключительно для PPTX.
+                let mut window: Option<StageWindow> = None;
                 while !stop_thread.load(Ordering::SeqCst) {
                     if let Some(window) = window.as_mut() {
-                        if window.pump() {
+                        if window.pump(&host) {
                             // User closed the operator stage; close through the
                             // application playback lifecycle, not by dropping a
                             // lease behind PlaybackRuntime's back.
@@ -116,6 +138,7 @@ impl StageHost {
                     host.tick(&mut window);
                     match host.rx.recv_timeout(Duration::from_millis(10)) {
                         Ok(StageCommand::Effect(effect)) => host.apply(effect, &mut window),
+                        Ok(StageCommand::VideoSurface(update)) => host.update_video_surface(update),
                         Ok(StageCommand::DiagnosticRetireVideo {
                             generation,
                             group_id,
@@ -126,7 +149,7 @@ impl StageHost {
                     }
                     host.flush();
                 }
-                host.shutdown(&mut window);
+                host.shutdown(&mut window)
             })
             .map_err(|error| format!("windows stage thread: {error}"))?;
         Ok(Self {
@@ -145,11 +168,11 @@ impl StageHost {
         self.video_tx.try_send((generation, event)).is_ok()
     }
 
-    pub fn stop(&mut self) {
+    pub fn stop(&mut self) -> bool {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        self.join
+            .take()
+            .is_none_or(|join| join.join().unwrap_or(false))
     }
 
 }
@@ -163,6 +186,7 @@ impl Drop for StageHost {
 struct CurrentStage {
     generation: u64,
     group_id: u64,
+    standalone: bool,
     material_sha256: String,
     kind: MaterialKind,
     backend: StageBackend,
@@ -281,6 +305,9 @@ struct StageState {
     next_request: u64,
     last_error: Option<String>,
     last_video_observation: Instant,
+    operator_parent: Option<isize>,
+    video_surface: Option<VideoSurfaceUpdate>,
+    applied_video_surface: Option<VideoSurfaceUpdate>,
 }
 
 impl StageState {
@@ -292,6 +319,7 @@ impl StageState {
         video_events: Receiver<(u64, VideoEvent)>,
         video_tx: SyncSender<(u64, VideoEvent)>,
         muted: bool,
+        operator_parent: Option<isize>,
     ) -> Self {
         Self {
             handle,
@@ -314,7 +342,51 @@ impl StageState {
             next_request: 1,
             last_error: None,
             last_video_observation: Instant::now() - Duration::from_secs(10),
+            operator_parent,
+            video_surface: None,
+            applied_video_surface: None,
         }
+    }
+
+    fn update_video_surface(&mut self, update: VideoSurfaceUpdate) {
+        if !update.visible
+            && self.video_surface.as_ref().is_some_and(|current| {
+                current.surface_id != update.surface_id
+            })
+        {
+            return;
+        }
+        let playback = self.handle.snapshot().show.playback_lifecycle.clone();
+        if playback.generation.0 != update.generation
+            || !playback
+                .material_sha256
+                .eq_ignore_ascii_case(&update.material_sha256)
+        {
+            return;
+        }
+        self.video_surface = Some(update);
+        self.apply_video_surface();
+    }
+
+    fn apply_video_surface(&mut self) {
+        let Some(update) = self.video_surface.clone() else { return };
+        if self.applied_video_surface.as_ref() == Some(&update) {
+            return;
+        }
+        let Some(current) = self.current.as_ref() else { return };
+        if current.generation != update.generation
+            || current.group_id != update.group_id
+            || !current
+                .material_sha256
+                .eq_ignore_ascii_case(&update.material_sha256)
+        {
+            return;
+        }
+        let StageBackend::Video(lease) = &current.backend else { return };
+        let (x, y, width, height) = update.rect;
+        lease.video.set_rect(x, y, width, height);
+        lease.video.set_visible(update.visible);
+        self.applied_video_surface = Some(update);
     }
 
     fn retire_video_identity(&mut self, generation: u64, group_id: u64, sha: &str) {
@@ -1271,9 +1343,7 @@ impl StageState {
                 Some("PDF страница не подготовлена до deadline".into()),
             );
         }
-        if window.is_none() {
-            *window = StageWindow::new().ok();
-        }
+        self.apply_video_surface();
     }
 
     fn drain_pdf(&mut self, window: &mut Option<StageWindow>) {
@@ -1416,6 +1486,7 @@ impl StageState {
                     group_id,
                     material_sha256: material_sha256.clone(),
                     kind,
+                    standalone,
                     backend: StageBackend::Image,
                     effect_open: Some(id),
                     expires_at,
@@ -1562,6 +1633,15 @@ impl StageState {
                             presentator_application::playback::PlaybackNavAction::Previous => {
                                 NavAction::Previous
                             }
+                            presentator_application::playback::PlaybackNavAction::GoTo(_) => {
+                                self.enqueue_result(
+                                    id,
+                                    generation,
+                                    EffectStatus::Failed,
+                                    Some("временный Native PPTX использует существующий Next/Previous route".into()),
+                                );
+                                return;
+                            }
                         };
                         match self.ppt.native_action(generation, request_id, nav) {
                             Ok(()) => {
@@ -1601,6 +1681,38 @@ impl StageState {
                             Some("формат не поддерживает локальную навигацию".into()),
                         );
                     }
+                }
+            }
+            PlatformEffect::LocalRebind {
+                id,
+                generation,
+                from_group_id,
+                group_id,
+                material_sha256,
+                standalone,
+                ..
+            } => {
+                let matches = self.current.as_ref().is_some_and(|current| {
+                    current.generation == generation
+                        && current.group_id == from_group_id
+                        && current.material_sha256.eq_ignore_ascii_case(&material_sha256)
+                });
+                if matches {
+                    if let Some(current) = self.current.as_mut() {
+                        current.group_id = group_id;
+                        current.standalone = standalone;
+                        if let StageBackend::Video(lease) = &mut current.backend {
+                            lease.group_id = group_id;
+                        }
+                    }
+                    self.enqueue_result(id, generation, EffectStatus::Completed, None);
+                } else {
+                    self.enqueue_result(
+                        id,
+                        generation,
+                        EffectStatus::Cancelled,
+                        Some("rebind относится к другому встроенному ресурсу".into()),
+                    );
                 }
             }
             PlatformEffect::LocalVideoControl {
@@ -1977,10 +2089,20 @@ impl StageState {
     ) -> Result<(), String> {
         let video_tx = self.video_tx.clone();
         let event_generation = generation;
-        let video = Video::start_operator(&source, None, self.muted, move |event| {
-            let _ = video_tx.try_send((event_generation, event));
-        });
-        video.set_visible(true);
+        let video = if let Some(parent) = self.operator_parent {
+            Video::start_embedded(&source, parent, self.muted, move |event| {
+                let _ = video_tx.try_send((event_generation, event));
+            })
+        } else {
+            // Headless executor не имеет главного HWND. Production Controller
+            // всегда передаёт parent и использует только embedded surface.
+            let video = Video::start_operator(&source, None, self.muted, move |event| {
+                let _ = video_tx.try_send((event_generation, event));
+            });
+            video.set_visible(true);
+            video
+        };
+        self.applied_video_surface = None;
         if let Some(current) = self.current.as_mut() {
             current.backend = StageBackend::Video(VideoLease {
                 generation,
@@ -2022,6 +2144,12 @@ impl StageState {
             }
             presentator_application::playback::PlaybackNavAction::Previous => {
                 (lease.current as usize).saturating_sub(1).max(1)
+            }
+            presentator_application::playback::PlaybackNavAction::GoTo(page) => {
+                if page == 0 || page as usize > lease.pages {
+                    return Err(format!("PDF страница {page} вне диапазона 1..{}", lease.pages));
+                }
+                page as usize
             }
         } as u32;
         if next == lease.current {
@@ -2287,20 +2415,34 @@ impl StageState {
                     );
                 }
             }
-            VideoEvent::Window(_) => {}
+            VideoEvent::Window(hwnd) => {
+                stage_video_generation().store(generation, Ordering::SeqCst);
+                stage_video_hwnd().store(hwnd, Ordering::SeqCst);
+            }
             VideoEvent::KeySpace => {
-                if let Some(lease) = self.current_video() {
+                let control = self.current_video().map(|lease| {
                     if lease.playing {
-                        lease.video.pause();
+                        presentator_fleet::protocol::VideoControl::Pause
                     } else {
-                        lease.video.resume();
+                        presentator_fleet::protocol::VideoControl::Resume
                     }
+                });
+                if let Some(control) = control {
+                    let _ = self.handle.try_submit(AppCommand::VideoControl {
+                        agent_id: None,
+                        control,
+                    });
                 }
             }
             VideoEvent::KeySeek(delta) => {
-                if let Some(lease) = self.current_video() {
-                    let target = (lease.position + f64::from(delta)).clamp(0.0, 86_400.0);
-                    lease.video.seek_to(target);
+                let target = self.current_video().map(|lease| {
+                    (lease.position + f64::from(delta)).clamp(0.0, 86_400.0)
+                });
+                if let Some(seconds) = target {
+                    let _ = self.handle.try_submit(AppCommand::VideoControl {
+                        agent_id: None,
+                        control: presentator_fleet::protocol::VideoControl::Seek(seconds),
+                    });
                 }
             }
             VideoEvent::Closed => unreachable!("handled above"),
@@ -2308,6 +2450,14 @@ impl StageState {
     }
 
     fn on_video_closed(&mut self, generation: u64) {
+        if stage_video_generation().load(Ordering::SeqCst) == generation {
+            stage_video_generation().store(0, Ordering::SeqCst);
+            stage_video_hwnd().store(0, Ordering::SeqCst);
+        }
+        if self.video_surface.as_ref().is_some_and(|surface| surface.generation == generation) {
+            self.video_surface = None;
+            self.applied_video_surface = None;
+        }
         if let Some(retired) = self.retired_video.as_ref() {
             if retired.generation == generation {
                 let retired = self.retired_video.take().expect("checked");
@@ -2567,28 +2717,43 @@ impl StageState {
         }
     }
 
-    fn shutdown(&mut self, window: &mut Option<StageWindow>) {
+    fn shutdown(&mut self, window: &mut Option<StageWindow>) -> bool {
         if let Some(current) = self.current.as_ref() {
             self.ppt.close_generation(current.generation);
         }
+        let mut releases = Vec::new();
         if let Some(mut lease) = self.current.take() {
             if let StageBackend::Video(video) = &mut lease.backend {
-                let _ = video.video.stop_async();
+                releases.extend(video.video.stop_async());
             }
         }
         if let Some(mut lease) = self.video.take() {
-            let _ = lease.video.stop_async();
+            releases.extend(lease.video.stop_async());
         }
         self.retired_video = None;
+        self.video_surface = None;
+        self.applied_video_surface = None;
         clear_stage_image();
         set_probe_observed_slide(None);
         stage_ppt_hwnd().store(0, Ordering::SeqCst);
         stage_ppt_closing_hwnd().store(0, Ordering::SeqCst);
         stage_ppt_last_closed_hwnd().store(0, Ordering::SeqCst);
+        stage_video_generation().store(0, Ordering::SeqCst);
+        stage_video_hwnd().store(0, Ordering::SeqCst);
         if let Some(mut window) = window.take() {
             window.destroy();
         }
         self.flush();
+        let mut confirmed = true;
+        for release in releases {
+            if release.recv_timeout(Duration::from_secs(8)).is_err() {
+                presentator_diagnostics::jlog!(
+                    "[TauriStage] video worker release не подтверждён за 8 с"
+                );
+                confirmed = false;
+            }
+        }
+        confirmed
     }
 }
 
@@ -2657,6 +2822,37 @@ fn stage_observed_slide() -> &'static std::sync::atomic::AtomicU32 {
     &SLIDE
 }
 
+fn stage_video_hwnd() -> &'static std::sync::atomic::AtomicIsize {
+    static HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    &HWND
+}
+
+fn stage_video_generation() -> &'static AtomicU64 {
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    &GENERATION
+}
+
+/// Диагностика дочерней native video surface; HWND не попадает в public DTO.
+pub fn probe_video_surface_visible() -> bool {
+    #[cfg(windows)]
+    {
+        let raw = stage_video_hwnd().load(Ordering::SeqCst);
+        if raw == 0 || !crate::engines::video::own_window_valid(raw) {
+            return false;
+        }
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(
+                windows::Win32::Foundation::HWND(raw as *mut _),
+            )
+            .as_bool()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn stage_ppt_hwnd() -> &'static std::sync::atomic::AtomicIsize {
     static HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
     &HWND
@@ -2708,56 +2904,6 @@ struct StageWindow {
 }
 
 impl StageWindow {
-    fn new() -> Result<Self, String> {
-        use windows::Win32::Foundation::HINSTANCE;
-        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, RegisterClassW, CS_HREDRAW, CS_VREDRAW, WNDCLASSW,
-            WS_OVERLAPPEDWINDOW,
-        };
-
-        static REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
-        let registered = REGISTERED.get_or_init(|| {
-            let instance = unsafe { GetModuleHandleW(None) }
-                .map_err(|error| error.to_string())?;
-            let class_name = wide("PresentatorTauriStage");
-            let wc = WNDCLASSW {
-                style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(stage_wndproc),
-                hInstance: HINSTANCE(instance.0),
-                lpszClassName: windows::core::PCWSTR(class_name.as_ptr()),
-                ..Default::default()
-            };
-            if unsafe { RegisterClassW(&wc) } == 0 {
-                return Err("RegisterClassW(PresentatorTauriStage) failed".into());
-            }
-            Ok(())
-        });
-        registered.clone()?;
-        let instance = unsafe { GetModuleHandleW(None) }.map_err(|e| e.to_string())?;
-        let class_name = wide("PresentatorTauriStage");
-        let title = wide("Presentator — operator screen");
-        let hwnd = unsafe {
-            CreateWindowExW(
-                Default::default(),
-                windows::core::PCWSTR(class_name.as_ptr()),
-                windows::core::PCWSTR(title.as_ptr()),
-                WS_OVERLAPPEDWINDOW,
-                120,
-                120,
-                960,
-                540,
-                None,
-                None,
-                HINSTANCE(instance.0),
-                None,
-            )
-        }
-        .map_err(|error| error.to_string())?;
-        stage_window_handle().store(hwnd.0 as isize, Ordering::SeqCst);
-        Ok(Self { hwnd })
-    }
-
     fn show_image(&mut self, width: u32, height: u32, rgba: &[u8]) {
         use windows::Win32::Graphics::Gdi::InvalidateRect;
         use windows::Win32::UI::WindowsAndMessaging::{
@@ -2787,7 +2933,7 @@ impl StageWindow {
         }
     }
 
-    fn pump(&mut self) -> bool {
+    fn pump(&mut self, host: &StageState) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
         };
@@ -2796,6 +2942,21 @@ impl StageWindow {
         }
         let mut message = MSG::default();
         while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            // The focused stage receives these keys instead of WebView2.
+            if message.hwnd == self.hwnd
+                && message.message == 0x0100 // WM_KEYDOWN
+                && matches!(message.wParam.0, 0x25 | 0x27)
+                && host.current.as_ref().is_some_and(|c| matches!(&c.backend, StageBackend::Pdf(_)))
+            {
+                use presentator_application::commands::NavigationCommand;
+                let step = if message.wParam.0 == 0x27 {
+                    NavigationCommand::Next
+                } else {
+                    NavigationCommand::Previous
+                };
+                let _ = host.handle.try_submit(AppCommand::Navigate(step));
+                continue;
+            }
             unsafe {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
@@ -2812,87 +2973,6 @@ impl StageWindow {
         stage_window_handle().store(0, Ordering::SeqCst);
         clear_stage_image();
     }
-}
-
-extern "system" fn stage_wndproc(
-    hwnd: windows::Win32::Foundation::HWND,
-    message: u32,
-    wparam: windows::Win32::Foundation::WPARAM,
-    lparam: windows::Win32::Foundation::LPARAM,
-) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::Graphics::Gdi::{
-        BeginPaint, EndPaint, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER,
-        BI_RGB, DIB_RGB_COLORS, PAINTSTRUCT, SRCCOPY,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, WM_CLOSE, WM_ERASEBKGND, WM_PAINT,
-    };
-    const WM_KEYDOWN: u32 = 0x0100;
-    const VK_ESCAPE: usize = 0x1B;
-    match message {
-        WM_CLOSE => {
-            stage_close_requested().store(true, Ordering::SeqCst);
-            windows::Win32::Foundation::LRESULT(0)
-        }
-        WM_KEYDOWN if wparam.0 == VK_ESCAPE => {
-            stage_close_requested().store(true, Ordering::SeqCst);
-            windows::Win32::Foundation::LRESULT(0)
-        }
-        WM_ERASEBKGND => windows::Win32::Foundation::LRESULT(1),
-        WM_PAINT => {
-            unsafe {
-                let mut paint = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut paint);
-                let mut rect = windows::Win32::Foundation::RECT::default();
-                let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect);
-                let brush = windows::Win32::Graphics::Gdi::CreateSolidBrush(
-                    windows::Win32::Foundation::COLORREF(0),
-                );
-                windows::Win32::Graphics::Gdi::FillRect(hdc, &rect, brush);
-                let _ = windows::Win32::Graphics::Gdi::DeleteObject(brush);
-                if let Ok(image) = stage_image().lock() {
-                    if let Some((width, height, data)) = image.as_ref() {
-                        if *width > 0 && *height > 0 {
-                            let info = BITMAPINFO {
-                                bmiHeader: BITMAPINFOHEADER {
-                                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                                    biWidth: *width as i32,
-                                    biHeight: -(*height as i32),
-                                    biPlanes: 1,
-                                    biBitCount: 32,
-                                    biCompression: BI_RGB.0,
-                                    ..Default::default()
-                                },
-                                ..Default::default()
-                            };
-                            let _ = StretchDIBits(
-                                hdc,
-                                0,
-                                0,
-                                rect.right - rect.left,
-                                rect.bottom - rect.top,
-                                0,
-                                0,
-                                *width as i32,
-                                *height as i32,
-                                Some(data.as_ptr() as *const _),
-                                &info,
-                                DIB_RGB_COLORS,
-                                SRCCOPY,
-                            );
-                        }
-                    }
-                }
-                let _ = EndPaint(hwnd, &paint);
-            }
-            windows::Win32::Foundation::LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
-    }
-}
-
-fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 

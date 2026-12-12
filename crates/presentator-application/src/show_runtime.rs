@@ -641,10 +641,11 @@ impl ShowRuntime {
         if agent_id.is_none() {
             if let Some(active) = self.service.snapshot().active() {
                 let effect_id = self.allocate_effect();
+                let engine_generation = self.service.snapshot().playback.engine_generation.0;
                 self.push_effect(
                     PlatformEffect::VideoControl {
                         id: effect_id,
-                        generation: self.generation,
+                        generation: engine_generation,
                         group_id: active.group_id,
                         // Локальный video effect принадлежит группе/материалу,
                         // а не отдельному Agent show_id.
@@ -1045,10 +1046,11 @@ impl ShowRuntime {
         if let Some(control) = local_video {
             if let Some(active) = self.service.snapshot().active() {
                 let effect_id = self.allocate_effect();
+                let engine_generation = self.service.snapshot().playback.engine_generation.0;
                 self.push_effect(
                     PlatformEffect::VideoControl {
                         id: effect_id,
-                        generation: self.generation,
+                        generation: engine_generation,
                         group_id: active.group_id,
                         material_sha256: active.material.sha256.clone(),
                         control,
@@ -1208,8 +1210,13 @@ impl ShowRuntime {
             // Повторный completion не должен повторно менять состояние.
             return;
         };
-        if pending.generation != result.generation || result.generation != self.generation {
-            // Поздний результат старого Controller не применяется к новому.
+        let expected_generation = if pending.kind == "video_control" {
+            self.service.snapshot().playback.engine_generation.0
+        } else {
+            self.generation
+        };
+        if pending.generation != result.generation || result.generation != expected_generation {
+            // Поздний результат старого Controller/engine не применяется к новому.
             self.last_effect_status = Some(format!(
                 "{}: cancelled (stale generation)",
                 pending.kind

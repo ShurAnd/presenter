@@ -1770,6 +1770,11 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         };
         active_show.kind = Some(MaterialKind::PowerPoint);
         active_show.target_slide = ShowPosition::Indexed(2);
+        active_show.playback.operator_observed = Some(crate::playback::PlaybackPosition {
+            slide: Some(2),
+            click: None,
+            click_count: None,
+        });
         preview.update(&materials, &active_show, &PlaybackLifecycleSnapshot::default());
         let active_preview = preview.snapshot();
         if active_preview.mode != PreviewMode::ActiveGroup

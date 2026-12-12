@@ -440,7 +440,9 @@ impl eframe::App for AppShell {
                     self.runtime.finish_shutdown_cleanup();
                     self.create_runtime(ctx, phase.target);
                     let total = phase.started.elapsed().as_millis();
-                    persist_app_mode(phase.target);
+                    if let Err(error) = persist_app_mode(phase.target) {
+                        jlog!("[ModeSwitch] Не удалось сохранить режим: {error}");
+                    }
                     let title = match phase.target {
                         fleet::AppMode::Controller => format!("Presentator v{}", env!("CARGO_PKG_VERSION")),
                         fleet::AppMode::Agent => agent_window_title(),

@@ -4,6 +4,7 @@ import type {
   EventBatch,
   FrontendReadyReport,
   LifecycleStatus,
+  PreviewRef,
   Snapshot,
   SubscriptionStart,
 } from './types';
@@ -144,10 +145,43 @@ export class ApplicationClient {
     });
   }
 
+  async presentPreview(resource: PreviewRef): Promise<void> {
+    await invoke('preview_resource_presented', {
+      request: {
+        api_version: API_VERSION,
+        runtime_instance_id: await this.runtimeInstance(),
+        resource,
+      },
+    });
+  }
+
+  async updateVideoSurface(input: {
+    surfaceId: string;
+    generation: string;
+    groupId: string;
+    materialSha256: string;
+    bounds: { x: number; y: number; width: number; height: number; scale: number };
+    visible: boolean;
+  }): Promise<void> {
+    await invoke('update_video_surface', {
+      request: {
+        api_version: API_VERSION,
+        runtime_instance_id: await this.runtimeInstance(),
+        surface_id: input.surfaceId,
+        generation: input.generation,
+        group_id: input.groupId,
+        material_sha256: input.materialSha256,
+        bounds: input.bounds,
+        visible: input.visible,
+      },
+    });
+  }
+
   async thumbnailBytes(
     materialId: string,
     materialSha256: string,
     page: number,
+    fullPdf = false,
   ): Promise<ArrayBuffer> {
     return invoke<ArrayBuffer>('thumbnail_resource_bytes', {
       request: {
@@ -156,6 +190,7 @@ export class ApplicationClient {
         material_id: materialId,
         material_sha256: materialSha256,
         page,
+        ...(fullPdf ? { full_pdf: true } : {}),
       },
     });
   }
@@ -235,10 +270,6 @@ export class ApplicationClient {
     return this.submit({ type: 'close_scene', params: {} });
   }
 
-  async setLocalScene(screen: 'background' | 'clock' | 'timer'): Promise<CommandReceipt> {
-    return this.submit({ type: 'set_local_scene', params: { screen } });
-  }
-
   async setTimer(countdown: boolean, seconds: number): Promise<CommandReceipt> {
     return this.submit({ type: 'set_timer', params: { countdown, seconds } });
   }
@@ -255,13 +286,6 @@ export class ApplicationClient {
     return this.submit({
       type: 'select_preview_material',
       params: { material_id: materialId },
-    });
-  }
-
-  async setLocalPlaybackEnabled(enabled: boolean): Promise<CommandReceipt> {
-    return this.submit({
-      type: 'set_local_playback_enabled',
-      params: { enabled },
     });
   }
 

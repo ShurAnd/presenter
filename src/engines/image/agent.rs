@@ -15,7 +15,7 @@ pub(crate) enum ImageEvent {
 pub(crate) struct ImageRuntime {
     rx: Receiver<(u64, Result<egui::ColorImage, String>)>,
     worker: Option<std::thread::JoinHandle<bool>>,
-    texture: Option<egui::TextureHandle>,
+    frame: Option<super::frame::AgentFrame>,
     error: Option<String>,
     size: Option<[usize; 2]>,
 }
@@ -31,10 +31,10 @@ impl ImageRuntime {
                 true
             })
             .map_err(|error| format!("не удалось запустить загрузку изображения: {error}"))?;
-        Ok(Self { rx, worker: Some(worker), texture: None, error: None, size: None })
+        Ok(Self { rx, worker: Some(worker), frame: None, error: None, size: None })
     }
 
-    pub(crate) fn poll(&mut self, ctx: &egui::Context, gen: u64) -> Vec<ImageEvent> {
+    pub(crate) fn poll(&mut self, gen: u64) -> Vec<ImageEvent> {
         let mut events = Vec::new();
         while let Ok((id, result)) = self.rx.try_recv() {
             if id != gen {
@@ -43,11 +43,7 @@ impl ImageRuntime {
             match result {
                 Ok(image) => {
                     self.size = Some(image.size);
-                    self.texture = Some(ctx.load_texture(
-                        format!("agent-image-{gen}"),
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    ));
+                    self.frame = Some(super::frame::AgentFrame::from_color(image));
                     self.error = None;
                     events.push(ImageEvent::Ready);
                 }
@@ -60,8 +56,8 @@ impl ImageRuntime {
         events
     }
 
-    pub(crate) fn texture(&self) -> Option<&egui::TextureHandle> {
-        self.texture.as_ref()
+    pub(crate) fn frame(&self) -> Option<&super::frame::AgentFrame> {
+        self.frame.as_ref()
     }
 
     #[cfg(test)]
@@ -104,12 +100,11 @@ mod tests {
 
     #[test]
     fn image_decodes_async_and_reports_actual_size() {
-        let ctx = egui::Context::default();
         let mut runtime = ImageRuntime::new(7, png(), 4096).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut ready = false;
         while Instant::now() < deadline && !ready {
-            for event in runtime.poll(&ctx, 7) {
+            for event in runtime.poll(7) {
                 if matches!(event, ImageEvent::Ready) {
                     ready = true;
                 }
@@ -117,7 +112,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(ready, "изображение не декодировано");
-        assert!(runtime.texture().is_some());
+        assert!(runtime.frame().is_some());
         assert_eq!(runtime.size(), Some([1920, 1080]));
         assert_eq!(runtime.error(), None);
         runtime.stop_async().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
@@ -134,22 +129,21 @@ mod tests {
 
     #[test]
     fn stale_generation_and_corrupt_image_are_reported_without_hanging() {
-        let ctx = egui::Context::default();
         let mut runtime = ImageRuntime::new(8, png(), 4096).unwrap();
         // Дожидаемся фактического завершения worker, а не полного тайм-аута:
         // после этого готовый результат уже лежит в канале и должен быть
         // отброшен только из-за чужого поколения.
         let done = runtime.stop_async().expect("image worker release");
         done.recv_timeout(Duration::from_secs(5)).expect("image worker did not finish");
-        assert!(runtime.poll(&ctx, 999).is_empty(), "результат чужого поколения не должен приниматься");
-        assert!(runtime.texture().is_none(), "чужое поколение не должно создать текстуру");
+        assert!(runtime.poll(999).is_empty(), "результат чужого поколения не должен приниматься");
+        assert!(runtime.frame().is_none(), "чужое поколение не должно создать текстуру");
         let path = std::env::temp_dir().join(format!("presentator_bad_image_{}.png", crate::network::net::unique_prefix()));
         std::fs::write(&path, b"not an image").unwrap();
         let mut broken = ImageRuntime::new(9, path.clone(), 4096).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut failed = false;
         while Instant::now() < deadline && !failed {
-            for event in broken.poll(&ctx, 9) {
+            for event in broken.poll(9) {
                 if let ImageEvent::Failed(error) = event {
                     assert!(!error.is_empty());
                     failed = true;

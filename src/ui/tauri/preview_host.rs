@@ -48,11 +48,11 @@ impl PreviewHost {
         Ok(Self { stop, join: Some(join) })
     }
 
-    pub fn stop(&mut self) {
+    pub fn stop(&mut self) -> bool {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        self.join
+            .take()
+            .is_none_or(|join| join.join().is_ok())
     }
 }
 
@@ -642,7 +642,13 @@ fn prepare_thumbnails(
             while Instant::now() < deadline && !stop.load(Ordering::SeqCst) {
                 for result in video_thumb.poll() {
                     if result.request_id == request && result.identity == identity {
-                        thumb = result.result.ok();
+                        match result.result {
+                            Ok(frame) => thumb = Some(frame),
+                            Err(error) => {
+                                presentator_diagnostics::jlog!("[TauriPreview] video frame: {error}");
+                                return;
+                            }
+                        }
                     }
                 }
                 if thumb.is_some() {
@@ -667,7 +673,7 @@ fn prepare_thumbnails(
                 return;
             };
             let mut bytes = Vec::new();
-            if fitted
+            if image::DynamicImage::ImageRgb8(fitted.to_rgb8())
                 .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg)
                 .is_ok()
                 && std::fs::write(&path, bytes).is_ok()

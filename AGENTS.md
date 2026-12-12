@@ -4,13 +4,20 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
-## Пакет №11 · 12 декабря 2026
+## Пакет №11.4 · 12 декабря 2026
 
-[Операторский React GUI](docs/architecture-v2/33_REACT_OPERATOR_GUI.md) доступен через
-`--mode controller --ui tauri`. Презентации, плеер и ВКС работают через один
-ApplicationClient и SnapshotStore. До приёмки Windows сохраняются прежний
-запуск по умолчанию, Legacy Controller и Agent. Проверки Windows PENDING.
+Production Controller использует один встроенный проигрыватель для PDF, изображений и
+видео без переключателя локального экрана и отдельных top-level media windows. `StartShow`
+не зависит от local playback flag/Fleet; Agent участвуют автоматически. PDF/Image идут через
+identity-checked resources, видео — через существующий libmpv/MFPlay на дочернем HWND
+главного Tauri window, без кадров в JSON/Base64. `LocalRebind` сохраняет decoder/generation
+при standalone→group. Native PowerPoint временно сохранён до №12; Agent и Legacy не
+переписываются. Исправлены Starting→Running race и host/video stop confirmation.
+Архитектура, проверки, физический PENDING и handoff:
+[36_EMBEDDED_OPERATOR_PLAYER.md](docs/architecture-v2/36_EMBEDDED_OPERATOR_PLAYER.md).
+Смена роли — [35_TAURI_ROLE_SWITCH.md](docs/architecture-v2/35_TAURI_ROLE_SWITCH.md).
 Тестовые адаптеры operator_stdio и operator-browser не включать в production.
+Пакет №12 и production OOXML не начинать.
 
 ## Текущее состояние Architecture v2
 
@@ -193,6 +200,12 @@ ApplicationClient и SnapshotStore. До приёмки Windows сохраняю
   visibility/observed slide/target 5/video telemetry/offline. Checks и Release
   PASS; физическая приёмка PENDING. Отчёт:
   `docs/architecture-v2/32B_TAURI_EXECUTION_HOST_STABILIZATION.md`.
+- Пакет №11.4 убрал пользовательский локальный режим Tauri Controller. Центральная
+  область воспроизводит PDF/Image/Video без Agent; native child surface сохраняет
+  libmpv/MFPlay и единый VideoControl. Standalone остаётся внутренним Rust contract,
+  `LocalRebind` сохраняет playback resource при появлении группы. Native PPTX — временное
+  исключение до №12. Проверки и handoff:
+  `docs/architecture-v2/36_EMBEDDED_OPERATOR_PLAYER.md`.
 - Пакет №10.1.2 сделал production Tauri автономным: feature
   `custom-protocol = ["tauri/custom-protocol"]` включается Release-сборкой,
   `build_release.ps1` собирает `frontend/dist` и встраивает его в EXE; Vite/Node
@@ -219,7 +232,7 @@ ApplicationClient и SnapshotStore. До приёмки Windows сохраняю
 ## Продукт и неизменяемые возможности
 
 Presentator — Windows-приложение для показа PowerPoint, PDF, изображений,
-видео и локального аудио. Controller объединяет локальный показ, рабочее место
+видео и локального аудио. Controller объединяет встроенный проигрыватель, рабочее место
 оператора, Vinteo и Fleet. Agent — управляемое устройство с проверенным кэшем.
 Classic — локальная функциональность Controller, а не отдельный Fleet runtime.
 
@@ -247,14 +260,14 @@ Classic — локальная функциональность Controller, а �
   Application API frontend contract — **1**. Общий `Cargo.lock`
   находится в корне.
 - Controller и Agent выбираются через `--mode controller|agent`; `--mode classic`
-  остаётся совместимым alias Controller. Переключение возможно внутри процесса
-  после подтверждённого освобождения ресурсов.
-- Текущий GUI использует eframe/egui. Прикладные события пока применяются в GUI
-  tick; новый код не должен углублять эту зависимость. Стабильный внешний API —
-  `presentator-api` v1; внутренние AppCommand и observations не открывать frontend.
-- Целевой Controller: независимый Application Runtime и API, Tauri 2,
-  React + TypeScript, WebView2. OOXML будет TypeScript-адаптером, а не
-  обязательной зависимостью Rust core.
+  остаётся совместимым alias Controller. Внутрипроцессное переключение сохранено в
+  Legacy и реализовано в Tauri через единый `ShellState`: подтверждённый shutdown,
+  сохранение режима, запуск новой роли и frontend readiness.
+- Production GUI обеих ролей — Tauri 2, React + TypeScript и WebView2; Legacy egui
+  запускается только явным `--ui legacy`. Стабильный Controller API —
+  `presentator-api` v1, отдельный Agent API — v1; внутренние AppCommand, observations
+  и Fleet handles не открывать frontend.
+- OOXML будет TypeScript-адаптером, а не обязательной зависимостью Rust core.
 - `ShowCoordinator` — единственный владелец активной группы, цели, участников,
   Native/Raster, председателя, recovery и Restore. Второй координатор не создавать.
 - Списки материалов и аудио Controller — единственный источник истины. Кэш Agent
@@ -275,7 +288,7 @@ Classic — локальная функциональность Controller, а �
 | Controller Fleet UI | `src/ui/controller/fleet.rs` |
 | Группа, навигация, председатель, Restore | `crates/presentator-application/src/show_coordinator.rs` |
 | Native PowerPoint, COM, HWND, экспорт | `src/engines/powerpoint/` |
-| Agent application и сцена | `src/ui/agent/` |
+| Agent application, Runtime/API и нативная сцена | `src/ui/agent/mod.rs`, `runtime.rs`, `show.rs`, `native_stage.rs` |
 | PDF renderer | `crates/presentator-engines/src/pdf.rs`, desktop adapter `src/engines/pdf/render.rs` |
 | Neutral engine/image/media contracts | `crates/presentator-engine-api/` |
 | Изображения и Raster runtime | `src/engines/image/`, `src/materials/raster.rs` |
@@ -296,7 +309,7 @@ Classic — локальная функциональность Controller, а �
 | Local time, FileLock, ConfigFileLock, DPAPI, file safety, display, registry, PDFium bundle | `crates/presentator-platform-windows/` |
 | Прикладной runtime, команды, snapshot, recovery | `crates/presentator-application/`, compatibility re-export `src/application/mod.rs` |
 | Стабильный Application API v1, frontend DTO, subscriptions, resources, trusted adapters | `crates/presentator-api/`, handoff `docs/architecture-v2/31_APPLICATION_API.md` |
-| Tauri 2 Controller shell, IPC/events/resources, StageHost/PreviewHost/OfflineHost, WebView2 fallback, production custom protocol и frontend readiness | `src/ui/tauri/`, `tauri.conf.json`, `capabilities/`, `frontend/` (`preview.ts`, `usePreviewResource.ts`), handoff `docs/architecture-v2/32_TAURI_PRODUCTION_SHELL.md`, `32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md`, `32B_TAURI_EXECUTION_HOST_STABILIZATION.md`, `32C_TAURI_PRODUCTION_READINESS.md` |
+| Tauri 2 Controller/Agent shells, единый ShellState/Role Switch API 1, IPC/events/resources, StageHost/PreviewHost/OfflineHost, AgentState, production custom protocol и frontend readiness | `src/ui/tauri/`, `tauri.conf.json`, `capabilities/`, `frontend/`, Agent `AgentApp.tsx`/`agentApi.ts`, handoff `docs/architecture-v2/32_TAURI_PRODUCTION_SHELL.md`, `32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md`, `32B_TAURI_EXECUTION_HOST_STABILIZATION.md`, `32C_TAURI_PRODUCTION_READINESS.md`, `34_TAURI_AGENT_GUI.md`, `35_TAURI_ROLE_SWITCH.md`, `36_EMBEDDED_OPERATOR_PLAYER.md` |
 | Авторитетная политика участия Agent (show_enabled, scoped disable/enable) | `crates/presentator-application/src/participation.rs`, `show_coordinator.rs`, `show_runtime.rs` |
 | Legacy App adapter и desktop application probe | `src/ui/legacy.rs`, `src/diagnostics/application.rs` |
 | Общие GUI-компоненты | `src/ui/common/` |
@@ -374,10 +387,17 @@ python scripts/scan_ui_symbols.py  # после изменения egui GUI
 ```
 
 Для Tauri/Application API дополнительно: frontend `npm ci` + `npm run typecheck` +
-`npm run selftest:store` + `npm run build`, `--application-api-probe`,
-`--tauri-shell-probe`, `--tauri-executor-probe`, `--webview2-check` (см.
-`docs/architecture-v2/32_TAURI_PRODUCTION_SHELL.md` и
-`32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md`). `--wipe`/destructive git
+`npm run selftest:store` + `npm run selftest:preview` + `npm run build`,
+`--application-api-probe`, `--tauri-shell-probe`, `--tauri-executor-probe`,
+`--webview2-check`; для Agent также `--agent-production-probe`,
+`--agent-lifecycle-probe` и `--agent-stage-probe`; после изменения смены роли также
+`--role-switch-probe` и `scripts/test_role_switch.ps1` (см.
+`docs/architecture-v2/32_TAURI_PRODUCTION_SHELL.md`,
+`32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md`, `34_TAURI_AGENT_GUI.md` и
+`35_TAURI_ROLE_SWITCH.md`). Для встроенного проигрывателя также
+`--embedded-player-probe` с явным `PRESENTATOR_PROBE_FILE` и
+`scripts/test_embedded_player.ps1` (реальные WebView/native surface и screenshots).
+`--wipe`/destructive git
 команды и удаление пользовательских артефактов запрещены.
 
 Автоматические тесты — только если задание явно разрешает; запускать целевые

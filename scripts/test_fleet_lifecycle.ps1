@@ -43,7 +43,7 @@ function Wait-Log([string]$path, [string]$pattern, [int]$seconds) {
 }
 function Start-LabController([string]$profile, [int]$agents, [int]$disconnectAfter, [int]$port) {
     $args = @(
-        '--mode', 'controller', '--profile', $profile, '--lab',
+        '--mode', 'controller', '--ui', 'legacy', '--profile', $profile, '--lab',
         '--lab-agents', "$agents", '--lab-port', "$port"
     )
     if ($disconnectAfter -gt 0) { $args += @('--lab-disconnect-after', "$disconnectAfter") }

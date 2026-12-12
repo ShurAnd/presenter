@@ -1,6 +1,8 @@
 //! Компактное приложение Agent: подключение, кэш и удалённый показ материалов.
 //! Не содержит полный Controller, локальный аудиоплеер и Vinteo.
 
+pub(crate) mod native_stage;
+pub(crate) mod runtime;
 pub(crate) mod show;
 pub(crate) mod stage;
 
@@ -13,6 +15,7 @@ pub(crate) struct AgentApp {
     settings_open: bool,
     dark: bool,
     main_hwnd: isize,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
     /// `--auto-connect`: подключиться один раз после старта лабораторного стенда.
     auto_connect_pending: bool,
     /// 7.6.5: импорт .fleet запросил подключение; ждём подтверждённого
@@ -69,6 +72,20 @@ impl AgentApp {
         let dark = load_main_config().dark;
         apply_titlebar(main_hwnd, dark);
         theme::configure(ctx, dark);
+        let context = ctx.clone();
+        Self::new_runtime(
+            auto_connect,
+            main_hwnd,
+            std::sync::Arc::new(move || context.request_repaint()),
+        )
+    }
+
+    pub(crate) fn new_runtime(
+        auto_connect: bool,
+        main_hwnd: isize,
+        wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let dark = load_main_config().dark;
         let path = fleet::settings_path();
         let mut cfg = fleet::config::load_for_profile(&path, false, crate::storage::profile::is_active());
         if cfg.ensure_agent_id() {
@@ -91,6 +108,7 @@ impl AgentApp {
             settings_open: false,
             dark,
             main_hwnd,
+            wake,
             auto_connect_pending: auto_connect,
             connect_after_stop: false,
             lab_mode: crate::storage::profile::is_lab(),
@@ -138,6 +156,10 @@ impl AgentApp {
     pub(crate) fn shutdown_agent(&mut self) {
         self.disconnect();
         self.auto_connect_pending = false;
+        self.connect_after_stop = false;
+        self.cache_clear_reconnect = false;
+        self.cache_clear_requested = false;
+        self.return_requested = None;
         self.lab_disconnect_at = None;
         if self.cache_import.is_running() {
             self.cache_import.request_stop("Agent завершает работу");
@@ -164,7 +186,16 @@ impl AgentApp {
         AgentShutdown { flags, show_done: self.show_done.take() }
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
+    pub(crate) fn poll(&mut self) {
+        if self.auto_connect_pending {
+            self.auto_connect_pending = false;
+            self.connect();
+        }
+        if self.lab_disconnect_at.is_some_and(|at| Instant::now() >= at) {
+            self.lab_disconnect_at = None;
+            jlog!("[FleetAgent] FLEET_AGENT_MANUAL_DISCONNECT reason=lab_timer");
+            self.disconnect();
+        }
         self.fleet.agent.closing.retain(|h| !h.finished());
         if import_connect_ready(
             self.connect_after_stop,
@@ -173,7 +204,7 @@ impl AgentApp {
         ) {
             self.connect_after_stop = false;
             jlog!("[FleetAgent] IMPORT_CONNECT_READY previous worker finished");
-            self.connect(ctx);
+            self.connect();
         }
         let commands = self.fleet.agent.handle.as_ref().map(|h| {
             let current = h.current_session();
@@ -334,9 +365,6 @@ impl AgentApp {
         if self.fleet.agent.identify_until.is_some_and(|t| Instant::now() >= t) {
             self.fleet.agent.identify_until = None;
         }
-        if let Some(until) = self.fleet.agent.identify_until {
-            ctx.request_repaint_after(until.saturating_duration_since(Instant::now()).min(Duration::from_secs(1)));
-        }
         if let Some((s, finished)) = self.fleet.agent.handle.as_ref().map(|h| (h.snapshot(), h.finished())) {
             self.fleet.agent.state = s.state;
             self.fleet.agent.note = s.note;
@@ -358,8 +386,8 @@ impl AgentApp {
                 self.fleet.agent.handle = None;
             }
         }
-        self.poll_cache_clear(ctx);
-        self.poll_cache_import(ctx);
+        self.poll_cache_clear();
+        self.poll_cache_import();
         let chairman_update = if self.fleet.agent.state == AgentLinkState::Connected {
             self.fleet.agent
                 .handle
@@ -374,9 +402,9 @@ impl AgentApp {
             }
             None => self.show.clear_chairman_authority(),
         }
-        self.show.poll(ctx);
+        self.show.poll();
         if let Some(control) = self.show.take_chairman_video_action() {
-            self.send_chairman_video(control);
+            let _ = self.send_chairman_video(control);
         }
         if self.show.take_dirty() {
             if let Some(agent) = self.fleet.agent.handle.as_ref() {
@@ -421,9 +449,6 @@ impl AgentApp {
             {
                 self.return_requested = None;
             }
-        }
-        if self.fleet.agent.handle.is_some() {
-            ctx.request_repaint_after(Duration::from_secs(1));
         }
     }
 
@@ -494,7 +519,7 @@ impl AgentApp {
         });
     }
 
-    fn poll_cache_import(&mut self, ctx: &egui::Context) {
+    fn poll_cache_import(&mut self) {
         self.cache_import.poll();
         let _changed = self.cache_import.take_dirty();
         let snapshot = self.cache_import.snapshot();
@@ -521,12 +546,9 @@ impl AgentApp {
                 summary.cancelled
             );
         }
-        if snapshot.running {
-            ctx.request_repaint_after(Duration::from_millis(200));
-        }
     }
 
-    fn poll_cache_clear(&mut self, ctx: &egui::Context) {
+    fn poll_cache_clear(&mut self) {
         if let Some(rx) = self.cache_clear_rx.take() {
             match rx.try_recv() {
                 Ok(outcome) => {
@@ -546,13 +568,12 @@ impl AgentApp {
                         }
                     }
                     if reconnect {
-                        self.connect(ctx);
+                        self.connect();
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     self.fleet.agent.status = "Очистка кэша…".into();
                     self.cache_clear_rx = Some(rx);
-                    ctx.request_repaint_after(Duration::from_millis(150));
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     if let Some(done) = self.cache_clear_done.take() {
@@ -659,7 +680,7 @@ impl AgentApp {
         }
     }
 
-    fn connect(&mut self, ctx: &egui::Context) {
+    pub(crate) fn connect(&mut self) {
         self.fleet.agent.closing.retain(|h| !h.finished());
         if self.fleet.agent.handle.is_some() || !self.fleet.agent.closing.is_empty() {
             return;
@@ -680,8 +701,7 @@ impl AgentApp {
         }
         let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
         let (tx, rx) = std::sync::mpsc::sync_channel(fleet::agent::AGENT_EVENT_QUEUE);
-        let c = ctx.clone();
-        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || c.request_repaint());
+        let wake = self.wake.clone();
         self.fleet.agent.handle = Some(fleet::agent::start_with_cache(
             self.fleet.agent.cfg.clone(),
             secret,
@@ -807,18 +827,24 @@ impl AgentApp {
     fn send_chairman_video(
         &mut self,
         control: fleet::protocol::ChairmanVideoControl
-    ) {
+    ) -> Result<(), String> {
         let Some(agent) = self.fleet.agent.handle.as_ref() else {
             self.fleet.agent.status = "Нет связи с Controller".into();
-            return;
+            return Err("Нет связи с Controller".into());
         };
         match self.show.chairman_video_command(control) {
             Ok(command) => {
                 if let Err(error) = agent.send_chairman_video_command(command) {
-                    self.fleet.agent.status = error;
+                    self.fleet.agent.status = error.clone();
+                    Err(error)
+                } else {
+                    Ok(())
                 }
             }
-            Err(error) => self.fleet.agent.status = error
+            Err(error) => {
+                self.fleet.agent.status = error.clone();
+                Err(error)
+            }
         }
     }
 
@@ -826,18 +852,24 @@ impl AgentApp {
         &mut self,
         shape_id: i32,
         control: fleet::protocol::MediaControl
-    ) {
+    ) -> Result<(), String> {
         let Some(agent) = self.fleet.agent.handle.as_ref() else {
             self.fleet.agent.status = "Нет связи с Controller".into();
-            return;
+            return Err("Нет связи с Controller".into());
         };
         match self.show.chairman_media_command(shape_id, control) {
             Ok(command) => {
                 if let Err(error) = agent.send_chairman_media_command(command) {
-                    self.fleet.agent.status = error;
+                    self.fleet.agent.status = error.clone();
+                    Err(error)
+                } else {
+                    Ok(())
                 }
             }
-            Err(error) => self.fleet.agent.status = error
+            Err(error) => {
+                self.fleet.agent.status = error.clone();
+                Err(error)
+            }
         }
     }
 
@@ -920,7 +952,7 @@ impl AgentApp {
             });
         });
         if let Some(control) = action {
-            self.send_chairman_media(selected, control);
+            let _ = self.send_chairman_media(selected, control);
         }
     }
 
@@ -1009,7 +1041,7 @@ impl AgentApp {
             }
         });
         if let Some(control) = action {
-            self.send_chairman_video(control);
+            let _ = self.send_chairman_video(control);
         }
     }
 
@@ -1140,16 +1172,12 @@ fn size_text(bytes: u64) -> String {
 
 impl eframe::App for AgentApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll(ctx);
-        if self.auto_connect_pending {
-            self.auto_connect_pending = false;
-            self.connect(ctx);
-        }
-        if self.lab_disconnect_at.is_some_and(|at| Instant::now() >= at) {
-            self.lab_disconnect_at = None;
-            jlog!("[FleetAgent] FLEET_AGENT_MANUAL_DISCONNECT reason=lab_timer");
-            self.disconnect();
-        }
+        self.poll();
+        ctx.request_repaint_after(if self.show.is_active() || self.fleet.agent.handle.is_some() {
+            Duration::from_millis(40)
+        } else {
+            Duration::from_millis(200)
+        });
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("Presentator Agent");
@@ -1334,8 +1362,7 @@ impl eframe::App for AgentApp {
                                     && self.cache_clear_rx.is_none(),
                                 cbutton("Подключиться", GREEN),
                             ).clicked() {
-                                let ctx = ui.ctx().clone();
-                                self.connect(&ctx);
+                                self.connect();
                             }
                         }
                         if self.fleet.agent.handle.is_none() && btn(ui, "Сохранить настройки", GRAY).clicked() {

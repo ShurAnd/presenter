@@ -604,10 +604,21 @@ impl App {
                             EffectStatus::Cancelled,
                             Some("local step относится к другому движку".into()),
                         )
+                    } else if matches!(
+                        action,
+                        crate::application::playback::PlaybackNavAction::GoTo(_)
+                    ) {
+                        (
+                            EffectStatus::Failed,
+                            Some("абсолютный standalone GoTo сохранён только для Tauri PDF".into()),
+                        )
                     } else {
                         let direction = match action {
                             crate::application::playback::PlaybackNavAction::Next => 1,
                             crate::application::playback::PlaybackNavAction::Previous => -1,
+                            crate::application::playback::PlaybackNavAction::GoTo(_) => {
+                                unreachable!("GoTo handled above")
+                            }
                         };
                         let accepted = if kind == crate::core::material::MaterialKind::PowerPoint {
                             let action = match action {
@@ -616,6 +627,9 @@ impl App {
                                 }
                                 crate::application::playback::PlaybackNavAction::Previous => {
                                     crate::engines::powerpoint::NavAction::Previous
+                                }
+                                crate::application::playback::PlaybackNavAction::GoTo(_) => {
+                                    unreachable!("GoTo handled above")
                                 }
                             };
                             self.operator_runtime_native_action_tracked(action, Some(id))
@@ -630,6 +644,29 @@ impl App {
                                 Some("локальный шаг отклонён adapter'ом".into()),
                             )
                         }
+                    }
+                }
+                PlatformEffect::LocalRebind {
+                    generation,
+                    from_group_id,
+                    group_id,
+                    material_sha256,
+                    standalone,
+                    ..
+                } => {
+                    if self.operator_runtime_rebind(
+                        generation,
+                        from_group_id,
+                        group_id,
+                        &material_sha256,
+                        standalone,
+                    ) {
+                        (EffectStatus::Completed, None)
+                    } else {
+                        (
+                            EffectStatus::Cancelled,
+                            Some("rebind относится к другому локальному движку".into()),
+                        )
                     }
                 }
                 PlatformEffect::LocalVideoControl {

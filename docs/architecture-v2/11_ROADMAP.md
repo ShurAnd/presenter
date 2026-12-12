@@ -270,6 +270,43 @@ legacy ждёт переноса регрессий в №4 и извлечен�
   ошибки/progress; нет прямого Fleet/COM из React.
 - **Порядок:** read-only layout → preview resources → navigation → targets/devices →
   operations/errors → accessibility/theme.
+- **Статус №11.2:** технически реализован перевод Agent на React/Tauri. Обе роли по
+  умолчанию используют Tauri; Legacy требует `--ui legacy`, автоматический egui
+  fallback удалён. Agent Runtime/API 1 отделён от egui Context, React получает роль
+  из Rust, Controller Runtime/DTO не создаются. PDF/Raster/Image используют RGBA
+  frames и Win32/GDI `WM_PAINT`; PowerPoint COM и libmpv сохранены. Добавлены compact
+  light/dark GUI, offline import/cache, Chairman/Restore controls и production/
+  lifecycle/stage probes. Release build/probes, 2 Agent, подключение 5/10 Agent,
+  адресные API/PDF/Image/Raster/Fleet проверки PASS. Физическая приёмка форматов,
+  Chairman/Restore, minimized/reload и performance во время показа PENDING; baseline
+  transfer timeouts и ресурсы WebView2 зафиксированы. Отчёт и handoff:
+  [34_TAURI_AGENT_GUI.md](34_TAURI_AGENT_GUI.md). Смена роли — №11.3; локальный показ
+  Controller — №11.4; массовое удаление Legacy и интеграция OOXML не начинались.
+
+### 11.3. Смена роли внутри Tauri
+
+- **Статус:** технически завершено в проверенном объёме. Настройки обеих ролей используют
+  Role Switch API 1 и единый `ShellState`; последовательная замена выполняется в том же
+  процессе/EXE после подтверждённого shutdown и сохранения активного профиля. Running
+  публикуется после frontend readiness. Agent shutdown надёжен при полной bounded queue,
+  request_id идемпотентны на границе исполнения и после eviction. Release probes, пять
+  последовательных переходов, GUI обе стороны, close/reload и Lab profile PASS.
+  Физические форматы/Chairman/Restore и управляемая индукция startup/Unconfirmed faults
+  PENDING. Механизм, матрица, screenshots и handoff:
+  [35_TAURI_ROLE_SWITCH.md](35_TAURI_ROLE_SWITCH.md).
+
+### 11.4. Отказ от локального показа Controller
+
+- **Статус:** реализован единый встроенный проигрыватель PDF/Image/Video. Production React
+  не содержит local playback/local scene переключателей; StartShow не требует Agent/Fleet.
+  PDF/Image используют identity-checked resources, видео — существующий libmpv/MFPlay на
+  дочерней native surface. Standalone→group использует LocalRebind без смены generation.
+  Application/API/executor и реальные PDF/Image/MP4/WebM GUI probes PASS; физическая
+  приёмка нескольких Agent/DPI и владельческая приёмка PENDING. Архитектура, метрики,
+  сохранённые Legacy routes и точный handoff №12:
+  [36_EMBEDDED_OPERATOR_PLAYER.md](36_EMBEDDED_OPERATOR_PLAYER.md).
+- **Объём:** отдельное решение и миграция local stage Controller; выполнено по отдельному
+  заданию. Пакет №12 не начинать в рамках №11.4.
 
 ### 12. Интеграция OOXML
 
@@ -333,8 +370,8 @@ legacy ждёт переноса регрессий в №4 и извлечен�
 
 ### 17. Удаление старого GUI и операторского PowerPoint
 
-- **Объём:** удалить legacy Controller/React-заменённые панели и A-код operator PPT;
-  оставить egui Agent/Classic по согласованному составу, Native B и COM C.
+- **Объём:** удалить legacy Controller/Agent и React-заменённые панели после №11.2 и
+  физической приёмки; удалить A-код operator PPT, сохранив Native B и COM C.
 - **Зависимости:** №12–16 полностью приняты. **Компоненты:** legacy-ui, operator A,
   старые тесты/dependencies/features.
 - **Риски:** удалить Native Agent/Classic, preview export, универсальную навигацию;

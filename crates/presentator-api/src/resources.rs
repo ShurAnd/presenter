@@ -1,3 +1,4 @@
+use presentator_application::commands::AppCommand;
 use presentator_application::snapshot::ApplicationSnapshot;
 use serde::{Deserialize, Serialize};
 
@@ -107,6 +108,9 @@ pub struct PreviewResourceRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThumbnailResourceRequest {
+    /// Request the full PDF page for browsing without changing playback.
+    #[serde(default)]
+    pub full_pdf: bool,
     pub api_version: u32,
     pub runtime_instance_id: RuntimeInstanceId,
     pub material_id: MaterialId,
@@ -216,6 +220,35 @@ impl ApplicationApi {
         Ok(resource)
     }
 
+    /// Ограниченное подтверждение WebView onLoad. Это не EffectResult и не
+    /// подтверждение Open: resource identity должна совпасть с актуальным
+    /// PreviewService target, а наблюдение не меняет playback authority.
+    pub fn present_preview_resource(&self, request: PreviewResourceRequest) -> ApiResult<()> {
+        self.validate(request.api_version, &request.runtime_instance_id)?;
+        request.resource.validate()?;
+        let current = PreviewResourceRef::from_snapshot(&self.handle.snapshot()).ok_or_else(|| {
+            ApiError::new(
+                ApiErrorCode::ResourceNotFound,
+                "активный preview resource отсутствует",
+            )
+        })?;
+        if current != request.resource {
+            return Err(ApiError::stale(
+                "подтверждение относится к прежнему preview resource",
+            ));
+        }
+        self.handle
+            .try_submit(AppCommand::Preview(
+                presentator_application::preview::PreviewCommand::ObservePresented {
+                    generation: request.resource.preview_generation.to_u64(),
+                    sha256: request.resource.material_sha256.clone(),
+                    slide: request.resource.page,
+                },
+            ))
+            .map_err(|error| ApiError::new(ApiErrorCode::Busy, error.message))?;
+        Ok(())
+    }
+
     pub fn thumbnail_resource(
         &self,
         request: ThumbnailResourceRequest,
@@ -251,6 +284,11 @@ impl ApplicationApi {
             ));
         }
         let pages = u32::try_from(material.pages).unwrap_or(u32::MAX);
+        use presentator_core::material::MaterialKind;
+        if request.full_pdf && material.kind != MaterialKind::Pdf {
+            return Err(ApiError::invalid("полный размер доступен только для PDF"));
+        }
+        let pages = if material.kind == MaterialKind::Video { 1 } else { pages };
         if request.page > pages {
             return Err(ApiError::new(
                 ApiErrorCode::ResourceNotFound,
@@ -258,7 +296,8 @@ impl ApplicationApi {
             ));
         }
         let resource_id = format!(
-            "thb1:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}",
+            if request.full_pdf { "pdf1" } else { "thb1" },
             self.runtime_instance_id(),
             request.material_id,
             material_sha.to_ascii_lowercase(),

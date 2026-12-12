@@ -1165,6 +1165,83 @@ fn run_in(dir: &Path) -> Result<String, String> {
         wait_playback_idle(&api, &mut effects)?;
         check(&mut checks, "38_all_agents_disabled_uses_local")?;
 
+        // Standalone→group не пересоздаёт встроенный decoder/generation;
+        // отключение всех Agent и повторное включение также не перезапускает его.
+        submit_simple(
+            &api,
+            "handoff-local-start",
+            UserCommand::StartShow {
+                material_id: image_id.clone(),
+            },
+        )?;
+        wait_receipt(&api, "handoff-local-start", CommandStatus::Accepted)?;
+        let generation = api.snapshot().playback.engine_generation.clone();
+        submit_simple(
+            &api,
+            "handoff-enable-one",
+            UserCommand::SetAgentShowEnabled {
+                agent_id: "api-agent".into(),
+                enabled: true,
+            },
+        )?;
+        wait_receipt(&api, "handoff-enable-one", CommandStatus::Accepted)?;
+        require(
+            wait_until(Duration::from_secs(3), || {
+                effects.pump(32);
+                let snapshot = api.snapshot();
+                !snapshot.playback.standalone
+                    && snapshot.playback.engine_generation == generation
+                    && snapshot.active_show.as_ref().is_some_and(|show| {
+                        show.participants.contains_key("api-agent")
+                    })
+            }),
+            format!(
+                "standalone→group не сохранил generation/LocalRebind: before={} playback={:?} active={:?} effects={:?}",
+                generation,
+                api.snapshot().playback,
+                api.snapshot().active_show,
+                identities.lock().unwrap_or_else(|error| error.into_inner()),
+            ),
+        )?;
+        submit_simple(
+            &api,
+            "handoff-disable-all",
+            UserCommand::SetAllAgentsShowEnabled { enabled: false },
+        )?;
+        wait_receipt(&api, "handoff-disable-all", CommandStatus::Accepted)?;
+        let snapshot = api.snapshot();
+        require(
+            !snapshot.playback.standalone
+                && snapshot.playback.engine_generation == generation
+                && snapshot
+                    .active_show
+                    .as_ref()
+                    .is_some_and(|show| show.participants.is_empty()),
+            "отключение всех Agent остановило или пересоздало operator playback",
+        )?;
+        submit_simple(
+            &api,
+            "handoff-reenable-one",
+            UserCommand::SetAgentShowEnabled {
+                agent_id: "api-agent".into(),
+                enabled: true,
+            },
+        )?;
+        wait_receipt(&api, "handoff-reenable-one", CommandStatus::Accepted)?;
+        require(
+            wait_until(Duration::from_secs(3), || {
+                effects.pump(32);
+                api.snapshot().active_show.as_ref().is_some_and(|show| {
+                    show.participants.contains_key("api-agent")
+                }) && api.snapshot().playback.engine_generation == generation
+            }),
+            "повторное включение Agent не сохранило operator generation",
+        )?;
+        submit_simple(&api, "handoff-close", UserCommand::CloseShow)?;
+        wait_receipt(&api, "handoff-close", CommandStatus::Accepted)?;
+        wait_playback_idle(&api, &mut effects)?;
+        check(&mut checks, "40_standalone_group_handoff_preserves_engine")?;
+
         // Неизвестный AgentId не создаёт постоянную policy entry и отклоняется
         // по авторитетному registry/активной истории.
         submit_simple(

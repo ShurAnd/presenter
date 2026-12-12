@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use tauri::{Manager, RunEvent, WindowEvent};
 
-use super::composition::ControllerState;
+pub use super::shell::ShellState;
 
-pub fn run() -> Result<(), String> {
+pub fn run(mode: presentator_core::AppMode) -> Result<(), String> {
     let builder = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             super::ipc::api_version,
@@ -27,67 +27,102 @@ pub fn run() -> Result<(), String> {
             super::ipc::command_result,
             super::ipc::cancel_command,
             super::ipc::preview_resource_bytes,
+            super::ipc::preview_resource_presented,
             super::ipc::thumbnail_resource_bytes,
+            super::ipc::update_video_surface,
             super::ipc::pick_material_files,
             super::ipc::pick_save_path,
             super::ipc::request_shutdown,
+            super::agent_ipc::agent_api_version,
+            super::agent_ipc::agent_frontend_ready,
+            super::agent_ipc::agent_snapshot,
+            super::agent_ipc::agent_snapshot_and_subscribe,
+            super::agent_ipc::agent_poll_events,
+            super::agent_ipc::agent_unsubscribe_events,
+            super::agent_ipc::agent_submit_command,
+            super::agent_ipc::agent_command_result,
+            super::agent_ipc::agent_pick_enrollment,
+            super::agent_ipc::agent_pick_cache_files,
+            super::agent_ipc::agent_request_shutdown,
+            super::agent_ipc::frontend_role,
+            super::role_switch::role_switch_state,
+            super::role_switch::request_role_switch,
+            super::role_switch::cancel_role_switch,
+            super::role_switch::role_switch_exit,
         ])
         .on_page_load(|webview, payload| {
             if webview.label() == "main"
                 && payload.event() == tauri::webview::PageLoadEvent::Started
             {
-                if let Some(state) = webview.try_state::<Arc<ControllerState>>() {
+                if let Some(state) = webview.try_state::<Arc<ShellState>>() {
                     // Reload создаёт новую frontend session; старые Rust
                     // subscriptions не должны переживать навигацию.
-                    state.events.clear();
+                    state.rotate_frontend_session();
                 }
             }
         })
-        .setup(|app| {
-            let state = ControllerState::start(app.handle().clone())
+        .setup(move |app| {
+            let shell = ShellState::start(mode, app.handle().clone())
                 .map_err(std::io::Error::other)?;
-            app.manage(state.clone());
-            let frontend_probe = std::env::args().any(|arg| arg == "--tauri-production-probe");
-            if frontend_probe {
+            app.manage(shell.clone());
+            let embedded_probe = std::env::args().any(|arg| arg == "--embedded-player-probe")
+                && mode == presentator_core::AppMode::Controller;
+            let role_switch_probe = std::env::args().any(|arg| arg == "--role-switch-probe");
+            let controller_probe = std::env::args().any(|arg| arg == "--tauri-production-probe")
+                && mode == presentator_core::AppMode::Controller;
+            let agent_probe = std::env::args().any(|arg| arg == "--agent-production-probe")
+                && mode == presentator_core::AppMode::Agent;
+            if embedded_probe {
                 let handle = app.handle().clone();
-                let probe_state = state.clone();
+                let probe_state = shell.clone();
+                std::thread::spawn(move || embedded_player_probe_run(probe_state, handle));
+            } else if role_switch_probe {
+                let handle = app.handle().clone();
+                let probe_state = shell.clone();
+                std::thread::spawn(move || role_switch_probe_run(probe_state, handle));
+            } else if controller_probe || agent_probe {
+                let handle = app.handle().clone();
+                let probe_state = shell.clone();
                 std::thread::spawn(move || {
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
                     while std::time::Instant::now() < deadline {
-                        if probe_state.frontend_ready() {
-                            if let Some(report) = probe_state.frontend_report() {
-                                let message = format!(
-                                    "TAURI_FRONTEND_PROBE OK api={} runtime={} revision={} lifecycle={}",
-                                    report.api_version,
-                                    report.runtime_instance_id,
-                                    report.snapshot_revision,
-                                    report.lifecycle
-                                );
-                                presentator_diagnostics::jlog!("{message}");
-                                println!("{message}");
-                            }
+                        let report = probe_state
+                            .frontend_ready()
+                            .then(|| probe_state.frontend_report())
+                            .flatten();
+                        if let Some(report) = report {
+                            let prefix = if agent_probe { "AGENT_PRODUCTION_PROBE" } else { "TAURI_FRONTEND_PROBE" };
+                            let message = format!(
+                                "{prefix} OK role={} api={} runtime={} revision={} lifecycle={}",
+                                probe_state.role(),
+                                report.api_version,
+                                report.runtime_instance_id,
+                                report.snapshot_revision,
+                                report.lifecycle
+                            );
+                            presentator_diagnostics::jlog!("{message}");
+                            println!("{message}");
                             probe_state.begin_exit_with_code(handle, 0);
                             return;
                         }
                         std::thread::sleep(std::time::Duration::from_millis(100));
                     }
-                    presentator_diagnostics::jlog!(
-                        "TAURI_FRONTEND_PROBE FAIL: React readiness timeout"
-                    );
-                    eprintln!("TAURI_FRONTEND_PROBE FAIL: React readiness timeout");
+                    let prefix = if agent_probe { "AGENT_PRODUCTION_PROBE" } else { "TAURI_FRONTEND_PROBE" };
+                    presentator_diagnostics::jlog!("{prefix} FAIL: React readiness timeout");
+                    eprintln!("{prefix} FAIL: React readiness timeout");
                     probe_state.begin_exit_with_code(handle, 2);
                 });
-            } else if std::env::args().any(|arg| arg == "--tauri-auto-close") {
+            } else if std::env::args().any(|arg| arg == "--tauri-auto-close" || arg == "--agent-auto-close") {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(3));
-                    state.begin_exit(handle);
+                    shell.begin_exit(handle);
                 });
             }
             Ok(())
         })
         .on_window_event(|window, event| {
-            let state = window.state::<Arc<ControllerState>>();
+            let state = window.state::<Arc<ShellState>>();
             match event {
                 WindowEvent::CloseRequested { api, .. } => {
                     if window.label() == "main" {
@@ -96,7 +131,7 @@ pub fn run() -> Result<(), String> {
                     }
                 }
                 WindowEvent::Destroyed => {
-                    state.events.clear();
+                    state.clear_events();
                     state.begin_exit(window.app_handle().clone());
                 }
                 _ => {}
@@ -106,7 +141,7 @@ pub fn run() -> Result<(), String> {
         .map_err(|error| format!("Tauri build: {error}"))?;
     builder.run(|app, event| {
         if let RunEvent::ExitRequested { api, .. } = event {
-            if let Some(state) = app.try_state::<Arc<ControllerState>>() {
+            if let Some(state) = app.try_state::<Arc<ShellState>>() {
                 if !state.shutdown_started() {
                     api.prevent_exit();
                     state.begin_exit(app.clone());
@@ -115,6 +150,382 @@ pub fn run() -> Result<(), String> {
         }
     });
     Ok(())
+}
+
+fn role_switch_probe_run(shell: Arc<ShellState>, app: tauri::AppHandle) {
+    let result = (|| -> Result<String, String> {
+        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        while !shell.frontend_ready() && std::time::Instant::now() < ready_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if !shell.frontend_ready() {
+            return Err("initial frontend readiness timeout".into());
+        }
+        let profile = crate::storage::profile::name().map(str::to_string);
+        let initial_fleet = crate::fleet::config::load_from(&crate::fleet::settings_path());
+        let controller_listen = initial_fleet.controller.listen.clone();
+        let controller_port = initial_fleet.controller.port;
+        let initial_agent_id = initial_fleet.agent.agent_id.clone();
+        let initial_agent_name = initial_fleet.agent.name.clone();
+        let initial_dark = crate::load_main_config().dark;
+        let mut runtime_ids = std::collections::BTreeSet::new();
+        runtime_ids.insert(shell.runtime_instance_id().ok_or_else(|| "initial RuntimeInstanceId отсутствует".to_string())?);
+        let mut established_agent_id = initial_agent_id.clone();
+        for transition in 0..5 {
+            let from = shell.role();
+            let target = if from == "controller" { "agent" } else { "controller" };
+            let runtime = shell.runtime_instance_id().ok_or_else(|| "RuntimeInstanceId потерян перед переходом".to_string())?;
+            let session = shell.frontend_session_id();
+            let request = super::role_switch::RoleSwitchRequest {
+                api_version: super::role_switch::ROLE_SWITCH_API_VERSION,
+                frontend_session_id: session.clone(),
+                runtime_instance_id: runtime.clone(),
+                target_role: if target == "agent" {
+                    super::role_switch::RoleSwitchTarget::Agent
+                } else {
+                    super::role_switch::RoleSwitchTarget::Controller
+                },
+            };
+            if transition == 0 {
+                let concurrent_shell = shell.clone();
+                let concurrent_app = app.clone();
+                let concurrent_request = super::role_switch::RoleSwitchRequest {
+                    api_version: request.api_version,
+                    frontend_session_id: request.frontend_session_id.clone(),
+                    runtime_instance_id: request.runtime_instance_id.clone(),
+                    target_role: request.target_role,
+                };
+                let first = std::thread::spawn(move || concurrent_shell.switch_role(concurrent_app, concurrent_request));
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                if shell.switch_role(app.clone(), request).is_ok() {
+                    return Err("одновременный duplicate role switch принят дважды".into());
+                }
+                first.join().map_err(|_| "role switch worker panic".to_string())?
+                    .map_err(|error| format!("первый переход: {}", error.message))?;
+            } else {
+                shell.switch_role(app.clone(), request)
+                    .map_err(|error| format!("переход {transition}: {}", error.message))?;
+            }
+            let status = shell.role_switch_status();
+            let new_runtime = status.runtime_instance_id.clone().ok_or_else(|| "новая роль без RuntimeInstanceId".to_string())?;
+            if status.phase != "running" || status.current_role != target || new_runtime == runtime {
+                return Err(format!("некорректный transition status: {status:?}"));
+            }
+            runtime_ids.insert(new_runtime);
+            if crate::load_main_config().app_mode != target {
+                return Err(format!("роль {target} не сохранена в активном профиле"));
+            }
+            if crate::storage::profile::name().map(str::to_string) != profile {
+                return Err("активный профиль изменился при переходе".into());
+            }
+            let fleet = crate::fleet::config::load_from(&crate::fleet::settings_path());
+            if fleet.controller.listen != controller_listen || fleet.controller.port != controller_port {
+                return Err("Controller settings изменились при смене роли".into());
+            }
+            if fleet.agent.name != initial_agent_name {
+                return Err("Agent settings изменились при смене роли".into());
+            }
+            if established_agent_id.is_empty() && !fleet.agent.agent_id.is_empty() {
+                established_agent_id = fleet.agent.agent_id.clone();
+            }
+            if fleet.agent.agent_id != established_agent_id {
+                return Err("AgentId изменился при последовательной смене ролей".into());
+            }
+            let stale = super::role_switch::RoleSwitchRequest {
+                api_version: super::role_switch::ROLE_SWITCH_API_VERSION,
+                frontend_session_id: session,
+                runtime_instance_id: runtime.clone(),
+                target_role: if target == "agent" {
+                    super::role_switch::RoleSwitchTarget::Agent
+                } else {
+                    super::role_switch::RoleSwitchTarget::Controller
+                },
+            };
+            if shell.switch_role(app.clone(), stale).is_ok() {
+                return Err("запрос прежней frontend session повторно переключил роль".into());
+            }
+            if target == "agent" {
+                if shell.controller().is_ok() {
+                    return Err("Controller managed API остался активным в Agent".into());
+                }
+                let stale_command = crate::ui::agent::runtime::AgentCommandRequest {
+                    api_version: crate::ui::agent::runtime::AGENT_API_VERSION,
+                    runtime_instance_id: runtime.clone(),
+                    request_id: format!("stale-role-command-{transition}"),
+                    frontend_session_id: Some("stale-role-session".into()),
+                    client_sequence: Some("1".into()),
+                    command: crate::ui::agent::runtime::AgentCommand::CloseShow,
+                };
+                let agent = shell.agent().map_err(|error| error.message)?;
+                if agent.runtime.submit(stale_command).is_ok() {
+                    return Err("команда прежнего RuntimeInstanceId принята новой ролью".into());
+                }
+            } else if shell.agent().is_ok() {
+                return Err("Agent managed API остался активным в Controller".into());
+            }
+        }
+        if runtime_ids.len() != 6 {
+            return Err(format!("RuntimeInstanceId не уникальны: {}", runtime_ids.len()));
+        }
+        if crate::load_main_config().dark != initial_dark {
+            return Err("общие настройки темы изменились при переходах".into());
+        }
+        Ok(format!(
+            "ROLE_SWITCH_PROBE OK transitions=5 runtime_ids={} profile={} agent_id_stable={} stale=inactive duplicate=rejected",
+            runtime_ids.len(),
+            profile.as_deref().unwrap_or("default"),
+            !established_agent_id.is_empty()
+        ))
+    })();
+    match result {
+        Ok(message) => {
+            presentator_diagnostics::jlog!("{message}");
+            println!("{message}");
+            shell.begin_exit_with_code(app, 0);
+        }
+        Err(error) => {
+            presentator_diagnostics::jlog!("ROLE_SWITCH_PROBE FAIL: {error}");
+            eprintln!("ROLE_SWITCH_PROBE FAIL: {error}");
+            shell.begin_exit_with_code(app, 2);
+        }
+    }
+}
+
+fn embedded_player_probe_run(shell: Arc<ShellState>, app: tauri::AppHandle) {
+    let result = embedded_player_probe(&shell, &app);
+    match result {
+        Ok(message) => {
+            presentator_diagnostics::jlog!("{message}");
+            println!("{message}");
+            shell.begin_exit_with_code(app, 0);
+        }
+        Err(error) => {
+            presentator_diagnostics::jlog!("EMBEDDED_PLAYER_PROBE FAIL: {error}");
+            eprintln!("EMBEDDED_PLAYER_PROBE FAIL: {error}");
+            shell.begin_exit_with_code(app, 2);
+        }
+    }
+}
+
+fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Result<String, String> {
+    let path = std::env::var_os("PRESENTATOR_PROBE_FILE")
+        .map(PathBuf::from)
+        .ok_or_else(|| "PRESENTATOR_PROBE_FILE не задан".to_string())?;
+    if !path.is_file() {
+        return Err("probe material не существует".into());
+    }
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let kind = presentator_core::material::MaterialKind::from_name(&name)
+        .filter(|kind| matches!(kind, presentator_core::material::MaterialKind::Pdf | presentator_core::material::MaterialKind::Image | presentator_core::material::MaterialKind::Video))
+        .ok_or_else(|| "embedded probe поддерживает PDF/Image/Video".to_string())?;
+    let controller = shell.controller().map_err(|error| error.message)?;
+    let api = controller.api.clone();
+    embedded_wait(&api, |_| shell.frontend_ready(), "frontend readiness")?;
+    let mut sequence = 0u64;
+    embedded_submit(
+        &api,
+        presentator_api::UserCommand::AddMaterials {
+            files: vec![presentator_api::commands::MaterialFileInput { path, name: Some(name) }],
+        },
+        &mut sequence,
+    )?;
+    embedded_wait(&api, |snapshot| {
+        snapshot.materials.items.first().is_some_and(|material| {
+            material.status == presentator_api::PreparationStatusDto::Ready
+                && material.sha256.is_some()
+        })
+    }, "material preparation")?;
+    let material_id = api.snapshot().materials.items[0].id.clone();
+    let open_started = std::time::Instant::now();
+    embedded_submit(
+        &api,
+        presentator_api::UserCommand::StartShow { material_id },
+        &mut sequence,
+    )?;
+    embedded_wait(&api, |snapshot| {
+        snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
+    }, "embedded Active")?;
+    if kind != presentator_core::material::MaterialKind::Video {
+        embedded_wait(&api, |snapshot| snapshot.preview.presented, "WebView resource onLoad")?;
+    } else {
+        embedded_wait(&api, |_| super::stage::probe_video_surface_visible(), "native video surface")?;
+    }
+    let generation = api.snapshot().playback.engine_generation.to_string();
+    if std::env::var_os("PRESENTATOR_PROBE_RELOAD").is_some() {
+        let runtime = shell.runtime_instance_id().ok_or_else(|| "RuntimeInstanceId потерян".to_string())?;
+        let session = shell.frontend_session_id();
+        app.get_webview_window("main")
+            .ok_or_else(|| "main WebView отсутствует".to_string())?
+            .eval("window.location.reload()")
+            .map_err(|error| error.to_string())?;
+        embedded_wait(&api, |_| shell.frontend_session_id() != session, "WebView reload")?;
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        if shell.runtime_instance_id().as_deref() != Some(runtime.as_str()) {
+            return Err("reload создал новый Runtime".into());
+        }
+        if kind == presentator_core::material::MaterialKind::Video
+            && !super::stage::probe_video_surface_visible()
+        {
+            return Err("reload не восстановил embedded video surface".into());
+        }
+        embedded_log("EMBEDDED_PLAYER_PROBE RELOAD same_runtime=true surface=restored");
+    }
+    embedded_log(&format!(
+        "EMBEDDED_PLAYER_PROBE READY kind={kind:?} generation={generation} open_ms={}",
+        open_started.elapsed().as_millis()
+    ));
+    std::thread::sleep(std::time::Duration::from_millis(
+        std::env::var("PRESENTATOR_PROBE_HOLD_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(1200),
+    ));
+    match kind {
+        presentator_core::material::MaterialKind::Pdf => {
+            let next_started = std::time::Instant::now();
+            embedded_submit(&api, presentator_api::UserCommand::Next, &mut sequence)?;
+            embedded_wait(&api, |snapshot| snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(2), "PDF Next")?;
+            embedded_wait(&api, |snapshot| snapshot.preview.page == Some(2) && snapshot.preview.presented, "PDF page 2 presentation")?;
+            let next_ms = next_started.elapsed().as_millis();
+            let goto_started = std::time::Instant::now();
+            embedded_submit(&api, presentator_api::UserCommand::GoToSlide { slide: 3 }, &mut sequence)?;
+            embedded_wait(&api, |snapshot| snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(3), "PDF GoTo")?;
+            embedded_wait(&api, |snapshot| snapshot.preview.page == Some(3) && snapshot.preview.presented, "PDF page 3 presentation")?;
+            embedded_log(&format!(
+                "EMBEDDED_PLAYER_PROBE PDF_NAV next=2 goto=3 presented=true next_ms={next_ms} goto_ms={}",
+                goto_started.elapsed().as_millis()
+            ));
+        }
+        presentator_core::material::MaterialKind::Video => {
+            embedded_submit(&api, presentator_api::UserCommand::VideoControl { agent_id: None, control: presentator_api::commands::VideoControlDto::Start }, &mut sequence)?;
+            embedded_wait(&api, |snapshot| snapshot.playback.video.as_ref().is_some_and(|video| video.playing && video.position_seconds > 0.1), "video playing")?;
+            embedded_log("EMBEDDED_PLAYER_PROBE VIDEO_PLAYING observed=true");
+            if std::env::var_os("PRESENTATOR_PROBE_ROLE_SWITCH").is_some() {
+                let event_path = std::env::temp_dir().join(format!(
+                    "presentator-embedded-role-{}.json",
+                    std::process::id()
+                ));
+                embedded_submit(
+                    &api,
+                    presentator_api::UserCommand::SaveEventAs { path: event_path },
+                    &mut sequence,
+                )?;
+                embedded_wait(&api, |snapshot| !snapshot.event.dirty, "probe event save")?;
+                let request = super::role_switch::RoleSwitchRequest {
+                    api_version: super::role_switch::ROLE_SWITCH_API_VERSION,
+                    frontend_session_id: shell.frontend_session_id(),
+                    runtime_instance_id: shell.runtime_instance_id().ok_or_else(|| "RuntimeInstanceId отсутствует".to_string())?,
+                    target_role: super::role_switch::RoleSwitchTarget::Agent,
+                };
+                shell.switch_role(app.clone(), request)
+                    .map_err(|error| format!("role switch during video: {}", error.message))?;
+                if shell.role() != "agent" || super::stage::probe_video_surface_visible() {
+                    return Err("native video surface пережила Controller→Agent".into());
+                }
+                embedded_log("EMBEDDED_PLAYER_PROBE ROLE_SWITCH role=agent video_released=true");
+                return Ok("EMBEDDED_PLAYER_PROBE OK kind=Video role_switch=agent video_released=true".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(
+                std::env::var("PRESENTATOR_PROBE_PLAY_HOLD_MS")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(800),
+            ));
+            let duration = api.snapshot().playback.video.map(|video| video.duration_seconds).unwrap_or(0.0);
+            let target = (duration * 0.5).max(0.5);
+            let seek_started = std::time::Instant::now();
+            embedded_submit(&api, presentator_api::UserCommand::VideoControl { agent_id: None, control: presentator_api::commands::VideoControlDto::Seek { seconds: target } }, &mut sequence)?;
+            embedded_wait(&api, |snapshot| snapshot.playback.video.as_ref().is_some_and(|video| (video.position_seconds - target).abs() <= 1.0), "video Seek")?;
+            embedded_log(&format!(
+                "EMBEDDED_PLAYER_PROBE VIDEO_SEEK position={target:.2} observed=true seek_ms={}",
+                seek_started.elapsed().as_millis()
+            ));
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            embedded_submit(&api, presentator_api::UserCommand::VideoControl { agent_id: None, control: presentator_api::commands::VideoControlDto::Pause }, &mut sequence)?;
+            embedded_wait(&api, |snapshot| snapshot.playback.video.as_ref().is_some_and(|video| !video.playing), "video Pause")?;
+            embedded_submit(&api, presentator_api::UserCommand::VideoControl { agent_id: None, control: presentator_api::commands::VideoControlDto::Resume }, &mut sequence)?;
+            embedded_wait(&api, |snapshot| snapshot.playback.video.as_ref().is_some_and(|video| video.playing), "video Resume")?;
+            for muted in [true, false] {
+                embedded_submit(&api, presentator_api::UserCommand::VideoControl { agent_id: None, control: presentator_api::commands::VideoControlDto::SetMuted { muted } }, &mut sequence)?;
+                embedded_wait(&api, |snapshot| snapshot.playback.video.as_ref().is_some_and(|video| video.muted == Some(muted)), "video Mute")?;
+            }
+            if (1.0..=30.0).contains(&duration) {
+                let end = (duration - 0.25).max(0.0);
+                embedded_submit(&api, presentator_api::UserCommand::VideoControl { agent_id: None, control: presentator_api::commands::VideoControlDto::Seek { seconds: end } }, &mut sequence)?;
+                embedded_wait(&api, |snapshot| snapshot.playback.video.as_ref().is_some_and(|video| video.stopped), "video EOF")?;
+                embedded_log("EMBEDDED_PLAYER_PROBE VIDEO_EOF observed=true");
+            }
+            embedded_submit(&api, presentator_api::UserCommand::VideoControl { agent_id: None, control: presentator_api::commands::VideoControlDto::Restart }, &mut sequence)?;
+            embedded_wait(&api, |snapshot| snapshot.playback.video.as_ref().is_some_and(|video| video.playing), "video Restart")?;
+            embedded_submit(&api, presentator_api::UserCommand::VideoControl { agent_id: None, control: presentator_api::commands::VideoControlDto::Stop }, &mut sequence)?;
+            embedded_wait(&api, |snapshot| snapshot.playback.video.as_ref().is_some_and(|video| video.stopped), "video Stop")?;
+        }
+        _ => {}
+    }
+    embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
+    embedded_wait(&api, |snapshot| snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle, "embedded Close")?;
+    if super::stage::probe_window_visible() || super::stage::probe_video_surface_visible() {
+        return Err("после Close осталась видимая native surface".into());
+    }
+    Ok(format!("EMBEDDED_PLAYER_PROBE OK kind={kind:?} generation={generation} closed=true"))
+}
+
+fn embedded_submit(
+    api: &presentator_api::ApplicationApi,
+    command: presentator_api::UserCommand,
+    sequence: &mut u64,
+) -> Result<(), String> {
+    *sequence += 1;
+    let request_id = format!("embedded-player-{}", *sequence);
+    let runtime = api.runtime_instance_id();
+    let mut receipt = api.submit(presentator_api::CommandRequest {
+        api_version: presentator_api::APPLICATION_API_VERSION,
+        runtime_instance_id: runtime.clone(),
+        request_id: request_id.clone(),
+        frontend_session_id: Some("embedded-player-probe".into()),
+        client_sequence: Some(presentator_api::JsId::from_u64(*sequence)),
+        command,
+    })
+    .map_err(|error| error.message)?;
+    for _ in 0..200 {
+        if receipt.status == presentator_api::CommandStatus::Accepted {
+            return Ok(());
+        }
+        if !matches!(receipt.status, presentator_api::CommandStatus::Queued | presentator_api::CommandStatus::Pending) {
+            return Err(format!("embedded command {}: {:?}", request_id, receipt.error));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        receipt = api.command_result(presentator_api::CommandResultRequest {
+            api_version: presentator_api::APPLICATION_API_VERSION,
+            runtime_instance_id: runtime.clone(),
+            request_id: request_id.clone(),
+        })
+        .map_err(|error| error.message)?;
+    }
+    Err(format!("embedded command {request_id}: result timeout"))
+}
+
+fn embedded_wait(
+    api: &presentator_api::ApplicationApi,
+    mut predicate: impl FnMut(&presentator_api::ApplicationSnapshotDto) -> bool,
+    what: &str,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    while std::time::Instant::now() < deadline {
+        if predicate(&api.snapshot()) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Err(format!("{what}: timeout; playback={:?} preview={:?}", api.snapshot().playback, api.snapshot().preview))
+}
+
+fn embedded_log(message: &str) {
+    presentator_diagnostics::jlog!("{message}");
+    println!("{message}");
 }
 
 /// Real production-executor diagnostic without WebView/Tauri. It starts the
@@ -174,6 +585,7 @@ pub fn executor_probe() -> Result<String, String> {
         video_rx,
         video_tx,
         false,
+        None,
     )?;
     let raster_ready: super::offline_host::RasterReadyMap =
         Arc::new(Mutex::new(std::collections::BTreeMap::new()));
@@ -426,9 +838,9 @@ pub fn executor_probe() -> Result<String, String> {
             material.kind,
             presentator_core::material::MaterialKind::Pdf
                 | presentator_core::material::MaterialKind::Image
-        ) && !super::stage::probe_window_visible()
+        ) && super::stage::probe_window_visible()
         {
-            return Err("stage target probe: PDF/Image окно не видимо".into());
+            return Err("stage target probe: создано отдельное PDF/Image окно".into());
         }
         if material.kind == presentator_core::material::MaterialKind::PowerPoint
             && !super::stage::probe_ppt_window_visible()
@@ -717,9 +1129,9 @@ pub fn executor_probe() -> Result<String, String> {
             stage_kind,
             Some(presentator_core::material::MaterialKind::Pdf)
                 | Some(presentator_core::material::MaterialKind::Image)
-        ) && !super::stage::probe_window_visible()
+        ) && super::stage::probe_window_visible()
         {
-            return Err("executor probe: PDF/Image окно не подтвердило видимость".into());
+            return Err("executor probe: создано отдельное PDF/Image окно".into());
         }
         if stage_kind == Some(presentator_core::material::MaterialKind::PowerPoint)
             && !super::stage::probe_ppt_window_visible()
@@ -991,6 +1403,26 @@ pub fn executor_probe() -> Result<String, String> {
                 != Some(before)
             {
                 return Err("executor probe: local Previous не вернул observed slide".into());
+            }
+            if kind == Some(presentator_core::material::MaterialKind::Pdf) {
+                let target = pages.min(3).max(1) as u32;
+                handle
+                    .try_submit(presentator_application::commands::AppCommand::Show(
+                        presentator_application::commands::ShowCommand::GoToSlide(target),
+                    ))
+                    .map_err(|error| format!("standalone GoTo: {error:?}"))?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                while std::time::Instant::now() < deadline {
+                    if handle.snapshot().show.playback_lifecycle.position.slide == Some(target) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                if handle.snapshot().show.playback_lifecycle.position.slide != Some(target)
+                    || super::stage::probe_observed_slide() != Some(target)
+                {
+                    return Err("executor probe: standalone PDF GoTo не подтверждён".into());
+                }
             }
             nav_verified = true;
         }

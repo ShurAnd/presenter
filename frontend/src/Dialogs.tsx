@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { Button, client, type DialogName, tr, usePref, useUI } from './common';
 import { Credentials, Volume } from './Media';
 import { selected } from './Presentations';
+import { RoleModeSettings } from './RoleModeSettings';
+import { requestRoleSwitch } from './roleSwitch';
 
 function Sync() {
   const { s, send, report } = useUI(),
@@ -285,6 +287,45 @@ export function Dialogs({
     participation,
     readiness,
   } = s;
+
+  const performRoleSwitch = async (): Promise<boolean> => {
+    const active = !!active_show
+      || (playback.standalone && playback.phase !== 'idle')
+      || s.sync.active
+      || ['preparing', 'transferring', 'waiting_for_raster', 'ready_to_export'].includes(s.offline.state);
+    if (active && !window.confirm('Идёт показ или выполняется операция. Они будут завершены перед сменой режима. Продолжить?')) {
+      return false;
+    }
+    try {
+      await requestRoleSwitch('agent');
+      return true;
+    } catch (reason) {
+      report(`Не удалось переключить режим: ${String(reason)}`);
+      return false;
+    }
+  };
+  const requestControllerRoleSwitch = async (): Promise<boolean> => {
+    if (!s.event.dirty) return performRoleSwitch();
+    confirm('Сохранить изменения мероприятия и перейти в режим Агент?', () => {
+      void (async () => {
+        if (!(await send('save_event'))) {
+          report('Мероприятие не сохранено; режим не изменён');
+          return;
+        }
+        const deadline = Date.now() + 10000;
+        while (Date.now() < deadline) {
+          const current = await client.snapshot().catch(() => null);
+          if (current && !current.event.dirty) {
+            await performRoleSwitch();
+            return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        report('Сохранение мероприятия не подтверждено; режим не изменён');
+      })();
+    });
+    return true;
+  };
   return (
     <dialog ref={ref} onCancel={() => open(null)} aria-label={name}>
       <h3>
@@ -310,27 +351,8 @@ export function Dialogs({
                 </button>
               ))}
             </div>
+            <RoleModeSettings currentRole="controller" onRequest={requestControllerRoleSwitch} />
             <b>Показ и устройства</b>
-            <label>
-              <input
-                type="checkbox"
-                checked={s.playback.local_playback_enabled}
-                onChange={() =>
-                  send('set_local_playback_enabled', {
-                    enabled: !s.playback.local_playback_enabled,
-                  })
-                }
-              />
-              Локальный экран
-            </label>
-            <div className="row wrap">
-              Локальная сцена{' '}
-              {(['background', 'clock', 'timer'] as const).map((screen) => (
-                <button key={screen} onClick={() => send('set_local_scene', { screen })}>
-                  {tr(screen)}
-                </button>
-              ))}
-            </div>
             <button onClick={() => open('Синхронизация')}>Fleet, синхронизация и экспорт</button>
             <Button ready={!!selected(s)} action={() => open('Материал')}>
               Выбранный материал

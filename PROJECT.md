@@ -1,18 +1,22 @@
 # Presentator — актуальное описание проекта
 
-## Пакет №11 · 12 декабря 2026
+## Пакет №11.4 · 12 декабря 2026
 
-[Операторский React GUI](docs/architecture-v2/33_REACT_OPERATOR_GUI.md) доступен через
-`--mode controller --ui tauri`. Презентации, плеер и ВКС работают через один
-ApplicationClient и SnapshotStore. До приёмки Windows сохраняются прежний
-запуск по умолчанию, Legacy Controller и Agent. Проверки Windows PENDING.
+[Controller получил единый встроенный проигрыватель](docs/architecture-v2/36_EMBEDDED_OPERATOR_PLAYER.md):
+PDF, изображения и видео показываются в большой центральной области без обязательного
+локального режима и отдельных top-level окон. `StartShow` работает без Fleet/Agent;
+готовые Agent участвуют автоматически, а standalone→group сохраняет engine/decoder через
+`LocalRebind`. Видео использует существующий libmpv/MFPlay на дочерней native surface,
+без видеокадров в JSON/Base64. Временный Native PowerPoint operator route сохранён до №12.
+Исправлены Starting→Running race смены роли и подтверждение host/video release.
+Физическая приёмка форматов, нескольких Agent и DPI остаётся PENDING.
 
 ## Назначение
 
 Presentator — переносимое Windows-приложение для подготовки и показа материалов
-на локальном компьютере и на управляемых устройствах. Оно объединяет рабочее
-место оператора, локальный показ, защищённую доставку материалов, управление
-группой Agent и интеграцию с ВКС Vinteo.
+на компьютере оператора и на управляемых устройствах. Оно объединяет рабочее
+место оператора со встроенным проигрывателем, защищённую доставку материалов,
+управление группой Agent и интеграцию с ВКС Vinteo.
 
 Текущая версия — **3.2.0**, рабочая ветка — `v3.2`.
 Приложение распространяется как один `presentator.exe`; Python и Node.js на
@@ -44,7 +48,8 @@ Presentator — переносимое Windows-приложение для по�
 Возможности Controller:
 
 - добавление, упорядочивание, сохранение и восстановление списков материалов;
-- локальный оконный или полноэкранный показ PowerPoint, PDF, видео и изображений;
+- встроенный показ PDF, видео и изображений в центральной области; временный Native
+  PowerPoint operator route до №12 и прежние окна в explicit Legacy;
 - локальный аудиоплеер;
 - встроенное рабочее место оператора и отдельное окно для второго монитора;
 - миниатюры, предпросмотр, PPTX XML-анализ и подготовка Raster;
@@ -57,8 +62,9 @@ Presentator — переносимое Windows-приложение для по�
 - экспорт и импорт `.presentatorpack`;
 - подключение и управление ВКС Vinteo.
 
-Controller не является демонстрационным участником Fleet. Самостоятельный показ
-у оператора существует отдельно от группы и не входит в число Agent.
+Controller не является демонстрационным участником Fleet. Внутренний standalone playback
+используется при отсутствии удалённой группы, но не является отдельным пользовательским
+режимом и не входит в число Agent.
 
 ### Agent
 
@@ -84,8 +90,9 @@ Classic — прежняя локальная функциональность �
   `presentator-materials`, `presentator-engines`, `presentator-application`,
   `presentator-api`; версия задана в `Cargo.toml`. Application API имеет
   самостоятельную frontend contract version 1.
-- eframe/egui — Agent, Classic и legacy Controller; Tauri 2 + WebView2 — production
-  Controller shell (`--ui tauri`), встроенный frontend без Node/Vite в Release.
+- Tauri 2 + WebView2 — production Controller и Agent, встроенный frontend без
+  Node/Vite в Release; eframe/egui — Legacy Controller/Agent и Classic по явному
+  `--ui legacy`. Физическая сцена Agent использует Win32/GDI, PowerPoint COM и libmpv.
 - Microsoft PowerPoint COM и Win32 — Native PowerPoint, HWND, фокус, мониторы.
 - PDFium 7881 через `pdfium-render`; Hayro — альтернативный PDF renderer.
 - libmpv и MFPlay — видео; Media Foundation — подготовка первого кадра.
@@ -102,8 +109,12 @@ PDFium и Hayro пересекаются намеренно. Fleet TLS и Vinteo
 ### Процесс и жизненный цикл
 
 `src/main.rs` — composition root и `App`; `src/bootstrap.rs` — CLI/инициализация,
-`src/ui/shell.rs` — `AppShell`, смена Controller/Agent и `ShutdownBarrier`. Режимы могут переключаться без повторного
-запуска EXE, но только после подтверждённого освобождения конфликтующих ресурсов.
+`src/ui/shell.rs` — Legacy `AppShell`, смена Controller/Agent и `ShutdownBarrier`. В Legacy
+режимы могут переключаться без повторного запуска EXE после подтверждённого
+освобождения конфликтующих ресурсов. Tauri использует единый managed `ShellState`:
+старая роль останавливается и подтверждает release, режим сохраняется, новая роль
+запускается только затем и становится Running после React readiness. При Unconfirmed
+новая роль не создаётся.
 Timeout не считается подтверждением завершения worker или COM-документа.
 
 В текущем legacy GUI часть прикладных событий применяется во время eframe update.
@@ -118,17 +129,25 @@ Runtime: пользовательские и trusted команды раздел
 `presentator.exe --application-api-probe`. Handoff:
 `docs/architecture-v2/31_APPLICATION_API.md`.
 
-Production Tauri 2 Controller (`--mode controller --ui tauri`) использует этот же API
-и единственный Runtime; legacy Controller остаётся доступен через `--ui legacy` и по
-умолчанию. Автоматическое участие Agent принадлежит Application Runtime: все online
+Production Tauri 2 Controller (`--mode controller`) использует Application API и
+единственный Controller Runtime; Agent (`--mode agent`) создаёт только независимый
+Agent Runtime/API 1. Legacy Controller/Agent остаются доступны через `--ui legacy`.
+Роль передаётся frontend из Rust; Controller components не загружаются в Agent.
+Настройки обеих ролей используют Role Switch API 1: frontend передаёт только target role,
+frontend session и RuntimeInstanceId. Старые subscriptions очищаются, неактивная роль
+возвращает стабильную ошибку. Повторный обычный запуск открывает последнюю успешно
+выбранную роль, явные CLI overrides сохранены.
+Автоматическое участие Agent принадлежит Application Runtime: все online
 authorized Agent с `show_enabled` входят в Start plan, ручное отключение точечно
 исключает устройство и сохраняется в рабочей сессии. Windows execution host
-(`StageHost`, `PreviewHost`) подключён к той же composition: локальный операторский
-PPTX/PDF/image/video stage, preview/thumbnails нового PPTX, image/video миниатюры и
+(`StageHost`, `PreviewHost`) подключён к Controller composition: встроенный PDF/image/video
+player, временный Native PPTX, preview/thumbnails нового PPTX, image/video миниатюры и
 RasterPreparation исполняются реальными existing components. StartShow без Agent
-использует standalone playback, а не пустую группу. Документы:
-`docs/architecture-v2/32_TAURI_PRODUCTION_SHELL.md` и
-`docs/architecture-v2/32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md`.
+использует internal standalone playback, а не пустую группу или отдельный GUI mode. Agent PDF/Raster/Image выводятся
+существующими worker через Win32/GDI `WM_PAINT`, PowerPoint и video сохраняют COM/
+libmpv. Документы: `docs/architecture-v2/32_TAURI_PRODUCTION_SHELL.md`,
+`32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md`, `34_TAURI_AGENT_GUI.md` и
+`35_TAURI_ROLE_SWITCH.md`.
 
 ### Показ и навигация
 
@@ -211,6 +230,10 @@ presentator.exe --profile <имя>
 presentator.exe --lab [--lab-agents N] [--lab-port PORT] [--auto-connect]
 presentator.exe --application-probe
 presentator.exe --application-api-probe
+presentator.exe --agent-production-probe
+presentator.exe --agent-lifecycle-probe
+presentator.exe --agent-stage-probe
+presentator.exe --role-switch-probe
 ```
 
 `--profile` изолирует настройки, Fleet, Vinteo, журнал и кэш. `--lab` явно
@@ -406,6 +429,13 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
   typecheck/selftests/build, Release без Vite, legacy Controller/Agent PASS;
   физическая приёмка PENDING. Отчёт:
   `docs/architecture-v2/32C_TAURI_PRODUCTION_READINESS.md`.
+
+- Пакет №11.4 убрал пользовательский локальный режим Tauri Controller. Центральная
+  область воспроизводит PDF/Image/Video без Agent и отдельных top-level media windows;
+  libmpv/MFPlay работает на дочерней native surface, кадры не передаются через IPC.
+  Standalone→group сохраняет decoder через LocalRebind. Временный Native PPTX сохранён
+  до №12; Legacy и Agent сохранены. Проверки и handoff:
+  `docs/architecture-v2/36_EMBEDDED_OPERATOR_PLAYER.md`.
 
 Действующий Roadmap: `docs/architecture-v2/11_ROADMAP.md`.
 Результаты очистки: `docs/architecture-v2/15_CLEANUP_RESULTS.md`.

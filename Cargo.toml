@@ -73,8 +73,8 @@ presentator-recovery.workspace = true
 presentator-storage.workspace = true
 presentator-vinteo.workspace = true
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
-# Production Tauri 2 Controller shell. Version pinned to the verified prototype;
-# Agent/egui launch does not initialise Tauri or WebView2.
+# Production Tauri 2 Controller/Agent shells. Version pinned to the verified prototype;
+# explicit Legacy GUI (`--ui legacy`) does not initialise Tauri or WebView2.
 tauri = { version = "=2.13.0", features = [] }
 hayro = { version = "0.8", features = ["embed-fonts"] }
 # PDFium 7881 вшивается в Windows-ex на этапе сборки;

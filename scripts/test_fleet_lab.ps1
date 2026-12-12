@@ -43,7 +43,7 @@ function Read-Log([string]$path) {
 }
 
 $arguments = @(
-    '--mode', 'controller',
+    '--mode', 'controller', '--ui', 'legacy',
     '--profile', $controllerProfile,
     '--lab',
     '--lab-agents', "$Agents",

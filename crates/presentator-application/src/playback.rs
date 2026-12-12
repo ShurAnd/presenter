@@ -188,6 +188,7 @@ impl Default for PlaybackAuthority {
 #[derive(Clone, Debug, Default)]
 pub struct PlaybackLifecycleSnapshot {
     pub generation: EngineGeneration,
+    pub material_id: Option<u64>,
     pub enabled: bool,
     pub phase: PlaybackPhase,
     pub group_id: u64,
@@ -236,6 +237,7 @@ pub fn release_observation(
 pub enum PlaybackNavAction {
     Next,
     Previous,
+    GoTo(u32),
 }
 
 /// Итог остановки локального playback. Поля намеренно разделяют

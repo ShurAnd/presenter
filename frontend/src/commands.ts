@@ -39,10 +39,6 @@ export interface Commands {
   set_target_selected: { agent_id: string; selected: boolean };
   select_all_targets: { agent_ids: string[]; selected: boolean };
   set_display_mode: { agent_id: string; mode: 'native' | 'raster'; active: boolean };
-  open_standalone: { material_id: string };
-  close_standalone: void;
-  reopen_standalone: void;
-  set_local_playback_enabled: { enabled: boolean };
   video_control: {
     agent_id: string | null;
     control:
@@ -70,7 +66,6 @@ export interface Commands {
   audio_set_volume: { volume: number };
   show_scene: { kind: Scene };
   close_scene: void;
-  set_local_scene: { screen: Scene };
   set_timer: { countdown: boolean; seconds: number };
   run_timer: { run: boolean };
   reset_timer: void;

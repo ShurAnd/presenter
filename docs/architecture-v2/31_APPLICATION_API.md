@@ -553,3 +553,20 @@ Push, merge и tag не выполнялись. Пакет остановлен 
   идемпотентные start/stop, защита от поздних snapshot, EventGap retry/backoff,
   освобождение Blob URL. Добавлен `npm run selftest:store`.
 - Подробный отчёт: `32B_TAURI_EXECUTION_HOST_STABILIZATION.md`.
+
+## 19. Пакет №11.4 — встроенный операторский проигрыватель
+
+- `StartShow { material_id }` не зависит от `local_playback_enabled`, Fleet или наличия
+  готовых Agent. Legacy variants сохранены в API, но production React их не вызывает.
+- `PlaybackDto.material_id` и `PreviewDto.presented` — новые optional-compatible проекции.
+  Standalone PDF поддерживает `go_to_slide` через тот же `PlaybackRuntime`.
+- `preview_resource_presented` принимает только актуальный `PreviewResourceRequest` после
+  `img.onload`; это не произвольный `EffectResult` и не подтверждение Open движка.
+- `update_video_surface` проверяет RuntimeInstanceId, material/SHA/group/generation,
+  mount identity и координаты. Видео исполняется существующим libmpv/MFPlay на дочернем
+  HWND главного Tauri window; видеокадры через JSON/Base64 не передаются.
+- `LocalRebind` сохраняет поколение и decoder при standalone→group. Поздние Agent
+  используют прежний recovery; отключение всех Agent не останавливает проигрыватель.
+- `40_standalone_group_handoff_preserves_engine` проверяет late join, disable all и
+  re-enable без смены generation. Debug probe — 40 сценариев, Release — 38.
+- Машинный contract обновлён в `31_APPLICATION_API_CONTRACT.json`; версия API остаётся 1.

@@ -17,7 +17,10 @@ use presentator_api::resources::{
     ImageFormatDto, PreviewResource, PreviewResourceMetadata, PreviewResourceRef,
     ThumbnailResource, ThumbnailResourceMetadata, ThumbnailResourceRequest,
 };
-use presentator_api::{ApiError, ApiResult, ApplicationApi};
+use presentator_api::{
+    ApiError, ApiErrorCode, ApiResult, ApplicationApi, EngineGeneration, GroupId,
+    RuntimeInstanceId,
+};
 use presentator_application::commands::{
     AppCommand, CommandReply, FleetCommand, ShowCommand,
 };
@@ -30,18 +33,19 @@ use presentator_application::runtime::{
     ApplicationDependencies, ApplicationHandle,
 };
 use sha2::{Digest, Sha256};
+use tauri::Manager;
 
 use crate::engines::powerpoint::Host as PptHost;
 use crate::ui::tauri::events::EventRegistry;
 use crate::ui::tauri::offline_host::{OfflineHost, RasterReadyMap};
 use crate::ui::tauri::preview_host::PreviewHost;
-use crate::ui::tauri::stage::{StageHost, StageSender};
+use crate::ui::tauri::stage::{StageHost, StageSender, VideoSurfaceUpdate};
 
 /// Runtime-bounded material and platform effect dispatch. Local platform
 /// effects are forwarded to the dedicated Windows stage host thread.
 pub struct EffectHost {
     stop: Arc<AtomicBool>,
-    join: Option<std::thread::JoinHandle<()>>,
+    join: Option<std::thread::JoinHandle<bool>>,
 }
 
 impl EffectHost {
@@ -63,7 +67,7 @@ impl EffectHost {
             .spawn(move || {
                 // Material workers are bounded; the dispatcher backlog is
                 // bounded separately by TrustedEffectDispatcher.
-                start_material_workers(rx, material_handle, thread_stop.clone());
+                let material_workers = start_material_workers(rx, material_handle, thread_stop.clone());
                 while !thread_stop.load(Ordering::SeqCst) {
                     let report = dispatcher.pump(16);
                     if report.platform_effects == 0
@@ -75,16 +79,26 @@ impl EffectHost {
                         std::thread::yield_now();
                     }
                 }
+                let mut confirmed = true;
+                for worker in material_workers {
+                    if worker.join().is_err() {
+                        presentator_diagnostics::jlog!(
+                            "[TauriMaterial] worker аварийно завершился"
+                        );
+                        confirmed = false;
+                    }
+                }
+                confirmed
             })
             .map_err(|error| format!("effect host thread: {error}"))?;
         Ok(Self { stop, join: Some(join) })
     }
 
-    pub fn stop(&mut self) {
+    pub fn stop(&mut self) -> bool {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        self.join
+            .take()
+            .is_none_or(|join| join.join().unwrap_or(false))
     }
 }
 
@@ -157,6 +171,7 @@ impl presentator_api::PlatformEffectExecutor for TauriPlatformExecutor {
             PlatformEffect::LocalOpen { .. }
                 | PlatformEffect::LocalClose { .. }
                 | PlatformEffect::LocalStep { .. }
+                | PlatformEffect::LocalRebind { .. }
                 | PlatformEffect::LocalVideoControl { .. }
                 | PlatformEffect::VideoControl { .. }
                 | PlatformEffect::CloseLocalGroup { .. }
@@ -177,6 +192,7 @@ impl presentator_api::PlatformEffectExecutor for TauriPlatformExecutor {
             PlatformEffect::LocalOpen { .. }
             | PlatformEffect::LocalClose { .. }
             | PlatformEffect::LocalStep { .. }
+            | PlatformEffect::LocalRebind { .. }
             | PlatformEffect::LocalVideoControl { .. }
             | PlatformEffect::VideoControl { .. }
             | PlatformEffect::CloseLocalGroup { .. } => self.result(
@@ -304,14 +320,15 @@ fn start_material_workers(
     rx: Receiver<MaterialJob>,
     handle: Arc<ApplicationHandle>,
     stop: Arc<AtomicBool>,
-) {
+) -> Vec<std::thread::JoinHandle<()>> {
     let worker_count = 2usize;
     let rx = Arc::new(Mutex::new(rx));
+    let mut workers = Vec::new();
     for index in 0..worker_count {
         let rx = rx.clone();
         let stop = stop.clone();
         let handle = handle.clone();
-        let _ = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name(format!("tauri-material-{index}"))
             .spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
@@ -325,8 +342,15 @@ fn start_material_workers(
                     let Some(job) = job else { continue };
                     run_material_job(job, &handle);
                 }
-            });
+            })
+        {
+            Ok(worker) => workers.push(worker),
+            Err(error) => presentator_diagnostics::jlog!(
+                "[TauriMaterial] worker {index} не запущен: {error}"
+            ),
+        }
     }
+    workers
 }
 
 fn run_material_job(job: MaterialJob, handle: &Arc<ApplicationHandle>) {
@@ -476,11 +500,11 @@ impl WorkflowAdapter {
         let (width, height) = (fitted.width(), fitted.height());
         let mut bytes = Vec::new();
         fitted
-            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg)
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
             .map_err(|error| {
                 ApiError::new(
                     presentator_api::ApiErrorCode::InternalError,
-                    format!("JPEG preview не создан: {error}"),
+                    format!("PNG preview не создан: {error}"),
                 )
             })?;
         Ok((bytes, width, height))
@@ -774,10 +798,19 @@ impl UserWorkflowAdapter for WorkflowAdapter {
         let cached = self.preview_cache_file(
             &resource.material_sha256,
             resource.page.unwrap_or(1),
-            presentator_materials::preview::LARGE_SIZE,
+            if resource.kind.as_deref() == Some("video") {
+                presentator_materials::preview::THUMB_SIZE
+            } else {
+                presentator_materials::preview::LARGE_SIZE
+            },
         );
         let (bytes, width, height) = match cached {
-            Ok(value) => value,
+            Ok(value) if resource.kind.as_deref() != Some("image") => value,
+            Ok(_) if resource.kind.as_deref() == Some("image") => {
+                // Центральный Image resource сохраняет alpha; JPEG thumbnail
+                // cache по-прежнему используется для миниатюр.
+                self.render_image_fallback(&resource.material_sha256, 1920, 1080)?
+            }
             Err(error) if resource.kind.as_deref() == Some("image") => {
                 self.render_image_fallback(&resource.material_sha256, 1920, 1080)
                     .map_err(|_| error)?
@@ -792,13 +825,23 @@ impl UserWorkflowAdapter for WorkflowAdapter {
                 .map_err(|_| error)?
             }
             Err(error) => return Err(error),
+            Ok(_) => {
+                return Err(ApiError::new(
+                    ApiErrorCode::InternalError,
+                    "неизвестный тип image resource",
+                ));
+            }
         };
         Ok(PreviewResource {
             metadata: PreviewResourceMetadata {
                 resource: resource.clone(),
                 width,
                 height,
-                format: ImageFormatDto::Jpeg,
+                format: if resource.kind.as_deref() == Some("image") {
+                    ImageFormatDto::Png
+                } else {
+                    ImageFormatDto::Jpeg
+                },
             },
             bytes,
         })
@@ -811,7 +854,11 @@ impl UserWorkflowAdapter for WorkflowAdapter {
         let cached = self.preview_cache_file(
             &request.material_sha256,
             request.page,
-            presentator_materials::preview::THUMB_SIZE,
+            if request.full_pdf {
+                presentator_materials::preview::LARGE_SIZE
+            } else {
+                presentator_materials::preview::THUMB_SIZE
+            },
         );
         let material_kind = self
             .handle
@@ -834,11 +881,9 @@ impl UserWorkflowAdapter for WorkflowAdapter {
                 self.render_image_fallback(&request.material_sha256, 320, 180)
                     .map_err(|_| error)?
             }
-            Err(error)
-                if material_kind == Some(presentator_core::material::MaterialKind::Pdf) =>
-            {
-                self.render_pdf_fallback(&request.material_sha256, request.page, 320, 180)
-                    .map_err(|_| error)?
+            Err(_) if material_kind == Some(presentator_core::material::MaterialKind::Pdf) => {
+                let (w, h) = if request.full_pdf { (1920, 1080) } else { (320, 180) };
+                self.render_pdf_fallback(&request.material_sha256, request.page, w, h)?
             }
             Err(error) => return Err(error),
         };
@@ -851,7 +896,8 @@ impl UserWorkflowAdapter for WorkflowAdapter {
                 height,
                 format: ImageFormatDto::Jpeg,
                 resource_id: format!(
-                    "thb1:{}:{}:{}:{}",
+                    "{}:{}:{}:{}:{}",
+                    if request.full_pdf { "pdf1" } else { "thb1" },
                     request.runtime_instance_id,
                     request.material_id,
                     request.material_sha256.to_ascii_lowercase(),
@@ -861,6 +907,29 @@ impl UserWorkflowAdapter for WorkflowAdapter {
             bytes,
         })
     }
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoSurfaceBounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub scale: f64,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoSurfaceRequest {
+    pub api_version: u32,
+    pub runtime_instance_id: RuntimeInstanceId,
+    pub surface_id: String,
+    pub generation: EngineGeneration,
+    pub group_id: GroupId,
+    pub material_sha256: String,
+    pub bounds: VideoSurfaceBounds,
+    pub visible: bool,
 }
 
 /// Отчёт React о фактическом mount и успешном получении snapshot.
@@ -877,6 +946,7 @@ pub struct FrontendReadyReport {
 /// state; reload WebView не вызывает `ControllerState::start` повторно.
 pub struct ControllerState {
     pub api: Arc<ApplicationApi>,
+    handle: Arc<ApplicationHandle>,
     pub events: EventRegistry,
     pub host: Mutex<Option<EffectHost>>,
     pub stage: Mutex<Option<StageHost>>,
@@ -894,10 +964,59 @@ struct WakeBridge {
     app: Mutex<Option<tauri::AppHandle>>,
 }
 
+#[derive(Default)]
+struct ControllerStartupCleanup {
+    handle: Option<Arc<ApplicationHandle>>,
+    ppt: Option<Arc<PptHost>>,
+    stage: Option<StageHost>,
+    preview: Option<PreviewHost>,
+    offline: Option<OfflineHost>,
+    host: Option<EffectHost>,
+}
+
+impl Drop for ControllerStartupCleanup {
+    fn drop(&mut self) {
+        if let Some(mut host) = self.host.take() {
+            host.stop();
+        }
+        if let Some(mut offline) = self.offline.take() {
+            offline.stop();
+        }
+        if let Some(handle) = self.handle.take() {
+            handle.request_shutdown();
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while !handle.done_flag().load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        if let Some(mut preview) = self.preview.take() {
+            preview.stop();
+        }
+        if let Some(mut stage) = self.stage.take() {
+            stage.stop();
+        }
+        if let Some(ppt) = self.ppt.take() {
+            if let Some(release) = ppt.stop_async() {
+                let _ = release.recv_timeout(Duration::from_secs(8));
+            }
+        }
+    }
+}
+
 impl ControllerState {
     pub fn start(app: tauri::AppHandle) -> Result<Arc<Self>, String> {
+        let mut cleanup = ControllerStartupCleanup::default();
+        if let Some(window) = app.get_webview_window("main") {
+            window
+                .set_title(&format!("Presentator v{}", env!("CARGO_PKG_VERSION")))
+                .map_err(|error| error.to_string())?;
+            let _ = window.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize {
+                width: 640.0,
+                height: 430.0,
+            })));
+        }
         let wake = Arc::new(WakeBridge {
-            app: Mutex::new(Some(app)),
+            app: Mutex::new(Some(app.clone())),
         });
         let wake_for_runtime = wake.clone();
         let dependencies = ApplicationDependencies::new(
@@ -917,6 +1036,7 @@ impl ControllerState {
             Arc::new(move || wake_for_runtime.wake()),
             dependencies,
         ));
+        cleanup.handle = Some(handle.clone());
         let adapter = Arc::new(WorkflowAdapter::new(handle.clone()));
         let owner = ApplicationRuntimeOwner::new();
         let api = owner
@@ -937,6 +1057,12 @@ impl ControllerState {
                 }
             },
         ));
+        cleanup.ppt = Some(ppt.clone());
+        let operator_parent = app
+            .get_webview_window("main")
+            .and_then(|window| window.hwnd().ok())
+            .map(|hwnd| hwnd.0 as isize)
+            .ok_or_else(|| "главный HWND для встроенного видео недоступен".to_string())?;
         let stage = StageHost::start(
             handle.clone(),
             ppt.clone(),
@@ -944,7 +1070,9 @@ impl ControllerState {
             video_rx,
             video_tx,
             false,
+            Some(operator_parent),
         )?;
+        cleanup.stage = Some(stage);
         let raster_ready: RasterReadyMap =
             Arc::new(Mutex::new(std::collections::BTreeMap::new()));
         let preview = PreviewHost::start(
@@ -953,8 +1081,12 @@ impl ControllerState {
             preview_ppt_rx,
             Some(raster_ready.clone()),
         )?;
+        cleanup.preview = Some(preview);
         let offline = OfflineHost::start(handle.clone(), raster_ready)?;
-        let host = EffectHost::start(handle.clone(), Some(stage.sender()))?;
+        cleanup.offline = Some(offline);
+        let stage_sender = cleanup.stage.as_ref().map(StageHost::sender);
+        let host = EffectHost::start(handle.clone(), stage_sender)?;
+        cleanup.host = Some(host);
         // Operator preview remains independent. Local physical stage is an
         // explicit StartShow intent; preview selection alone never opens it.
         let _ = handle.try_submit(AppCommand::Playback(
@@ -967,14 +1099,16 @@ impl ControllerState {
                 volume: 74,
             },
         ));
+        cleanup.handle.take();
         Ok(Arc::new(Self {
             api,
+            handle,
             events: EventRegistry::default(),
-            host: Mutex::new(Some(host)),
-            stage: Mutex::new(Some(stage)),
-            preview: Mutex::new(Some(preview)),
-            offline: Mutex::new(Some(offline)),
-            ppt,
+            host: Mutex::new(cleanup.host.take()),
+            stage: Mutex::new(cleanup.stage.take()),
+            preview: Mutex::new(cleanup.preview.take()),
+            offline: Mutex::new(cleanup.offline.take()),
+            ppt: cleanup.ppt.take().expect("PPT host initialized"),
             _owner: owner,
             shutdown_started: AtomicBool::new(false),
             frontend_ready: AtomicBool::new(false),
@@ -983,13 +1117,68 @@ impl ControllerState {
         }))
     }
 
-    pub fn request_shutdown(&self) -> bool {
-        self.api.request_shutdown();
-        true
-    }
-
-    pub fn shutdown_started(&self) -> bool {
-        self.shutdown_started.load(Ordering::SeqCst)
+    pub fn update_video_surface(&self, request: VideoSurfaceRequest) -> ApiResult<()> {
+        let invalid = |message: &str| ApiError::new(ApiErrorCode::InvalidRequest, message);
+        if request.api_version != presentator_api::APPLICATION_API_VERSION {
+            return Err(ApiError::new(ApiErrorCode::InvalidVersion, "video surface API version"));
+        }
+        if request.runtime_instance_id.to_u64() != self.handle.instance_id() {
+            return Err(ApiError::stale("video surface относится к прежнему Runtime"));
+        }
+        if request.surface_id.is_empty()
+            || request.surface_id.len() > 128
+            || !request
+                .surface_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(invalid("некорректная identity native surface"));
+        }
+        let playback = self.handle.snapshot().show.playback_lifecycle.clone();
+        if playback.kind != Some(presentator_core::material::MaterialKind::Video)
+            || playback.generation.0 != request.generation.to_u64()
+            || playback.group_id != request.group_id.to_u64()
+            || !playback
+                .material_sha256
+                .eq_ignore_ascii_case(&request.material_sha256)
+        {
+            return Err(ApiError::stale("video surface относится к другому материалу или generation"));
+        }
+        let b = request.bounds;
+        if ![b.x, b.y, b.width, b.height, b.scale]
+            .into_iter()
+            .all(|value| value.is_finite())
+            || !(0.25..=8.0).contains(&b.scale)
+            || b.x.abs() > 65_536.0
+            || b.y.abs() > 65_536.0
+            || b.width < 0.0
+            || b.height < 0.0
+            || b.width > 32_768.0
+            || b.height > 32_768.0
+            || (request.visible && (b.width < 1.0 || b.height < 1.0))
+        {
+            return Err(invalid("некорректные координаты native surface"));
+        }
+        let coordinate = |value: f64| value.clamp(i32::MIN as f64, i32::MAX as f64).round() as i32;
+        let update = VideoSurfaceUpdate {
+            surface_id: request.surface_id,
+            generation: request.generation.to_u64(),
+            group_id: request.group_id.to_u64(),
+            material_sha256: request.material_sha256.to_ascii_lowercase(),
+            rect: (
+                coordinate(b.x * b.scale),
+                coordinate(b.y * b.scale),
+                coordinate(b.width * b.scale),
+                coordinate(b.height * b.scale),
+            ),
+            visible: request.visible,
+        };
+        let stage = self.stage.lock().unwrap_or_else(|error| error.into_inner());
+        stage
+            .as_ref()
+            .ok_or_else(|| ApiError::new(ApiErrorCode::NotReady, "StageHost уже остановлен"))?
+            .sender()
+            .update_video_surface(update)
     }
 
     pub fn mark_frontend_ready(&self, report: FrontendReadyReport) -> ApiResult<()> {
@@ -1046,10 +1235,113 @@ impl ControllerState {
             .clone()
     }
 
-    /// Tauri exit request: остановить Runtime, дождаться подтверждения в
-    /// пределах существующей политики и только затем завершить процесс.
-    pub fn begin_exit(self: &Arc<Self>, app: tauri::AppHandle) {
-        self.begin_exit_with_code(app, 0);
+    pub fn stop_for_role_switch(&self) -> Result<(), Vec<String>> {
+        if self.shutdown_started.swap(true, Ordering::SeqCst) {
+            return Err(vec!["Controller shutdown уже инициирован другой операцией".into()]);
+        }
+        let unconfirmed = self.stop_confirmed();
+        if unconfirmed.is_empty() {
+            Ok(())
+        } else {
+            Err(unconfirmed)
+        }
+    }
+
+    fn stop_confirmed(&self) -> Vec<String> {
+        let mut unconfirmed = Vec::new();
+        if let Ok(mut offline) = self.offline.lock() {
+            if let Some(mut offline) = offline.take() {
+                if !offline.stop() {
+                    unconfirmed.push("OfflineHost thread аварийно завершился".into());
+                }
+            }
+        }
+        self.events.clear();
+        self.api.request_shutdown();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let status = self.api.lifecycle_status();
+            if status.confirmed_stopped || status.lifecycle == presentator_api::RuntimeLifecycleDto::Unconfirmed {
+                break;
+            }
+            if Instant::now() >= deadline {
+                unconfirmed.push("Application Runtime thread не завершился за 12 с".into());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let status = self.api.lifecycle_status();
+        let deferred_playback = status
+            .shutdown
+            .as_ref()
+            .is_some_and(|shutdown| {
+                shutdown
+                    .unconfirmed_reasons
+                    .iter()
+                    .any(|reason| reason == "playback_resources_unconfirmed")
+            });
+        if !status.shutdown_confirmed {
+            let reasons = status
+                .shutdown
+                .as_ref()
+                .map(|shutdown| shutdown.unconfirmed_reasons.clone())
+                .unwrap_or_default();
+            let mut has_other = false;
+            for reason in reasons {
+                if reason != "playback_resources_unconfirmed" {
+                    unconfirmed.push(reason);
+                    has_other = true;
+                }
+            }
+            if !has_other && !deferred_playback {
+                unconfirmed.push("Application ShutdownReport не подтвердил ресурсы".into());
+            }
+        }
+        if let Ok(mut preview) = self.preview.lock() {
+            if let Some(mut preview) = preview.take() {
+                if !preview.stop() {
+                    unconfirmed.push("PreviewHost thread аварийно завершился".into());
+                }
+            }
+        }
+        let mut adapter_release_confirmed = true;
+        if let Ok(mut stage) = self.stage.lock() {
+            if let Some(mut stage) = stage.take() {
+                if !stage.stop() {
+                    adapter_release_confirmed = false;
+                    unconfirmed.push("StageHost или video worker не подтвердил освобождение".into());
+                }
+            }
+        }
+        if let Some(release) = self.ppt.stop_async() {
+            match release.recv_timeout(Duration::from_secs(8)) {
+                Ok(()) => {}
+                Err(_) => {
+                    adapter_release_confirmed = false;
+                    unconfirmed.push("PowerPoint COM release не подтверждён за 8 с".into());
+                }
+            }
+        }
+        if let Ok(mut host) = self.host.lock() {
+            if let Some(mut host) = host.take() {
+                if !host.stop() {
+                    unconfirmed.push("EffectHost thread аварийно завершился".into());
+                }
+            }
+        }
+        if deferred_playback && !adapter_release_confirmed {
+            unconfirmed.push("playback_resources_unconfirmed".into());
+        }
+        if let Ok(mut wake) = self.wake.app.lock() {
+            *wake = None;
+        }
+        if !unconfirmed.is_empty() {
+            presentator_diagnostics::jlog!(
+                "[Tauri] shutdown completed with unconfirmed resources: {:?}",
+                unconfirmed
+            );
+        }
+        unconfirmed
     }
 
     pub fn begin_exit_with_code(self: &Arc<Self>, app: tauri::AppHandle, exit_code: i32) {
@@ -1060,56 +1352,7 @@ impl ControllerState {
         std::thread::Builder::new()
             .name("tauri-shutdown".into())
             .spawn(move || {
-                if let Ok(mut offline) = state.offline.lock() {
-                    if let Some(offline) = offline.as_mut() {
-                        offline.stop();
-                    }
-                }
-                state.api.request_shutdown();
-                let deadline = Instant::now() + Duration::from_secs(12);
-                loop {
-                    let status = state.api.lifecycle_status();
-                    if status.confirmed_stopped || status.lifecycle == presentator_api::RuntimeLifecycleDto::Unconfirmed {
-                        if !status.shutdown_confirmed {
-                            presentator_diagnostics::jlog!(
-                                "[Tauri] shutdown completed with unconfirmed resources: {:?}",
-                                status
-                                    .shutdown
-                                    .as_ref()
-                                    .map(|shutdown| shutdown.unconfirmed_reasons.clone())
-                            );
-                        }
-                        break;
-                    }
-                    if Instant::now() >= deadline {
-                        presentator_diagnostics::jlog!(
-                            "[Tauri] shutdown confirmation timeout; process exit remains explicit"
-                        );
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                if let Ok(mut preview) = state.preview.lock() {
-                    if let Some(preview) = preview.as_mut() {
-                        preview.stop();
-                    }
-                }
-                if let Ok(mut stage) = state.stage.lock() {
-                    if let Some(stage) = stage.as_mut() {
-                        stage.stop();
-                    }
-                }
-                if let Some(release) = state.ppt.stop_async() {
-                    let _ = release.recv_timeout(Duration::from_secs(8));
-                }
-                if let Ok(mut host) = state.host.lock() {
-                    if let Some(host) = host.as_mut() {
-                        host.stop();
-                    }
-                }
-                if let Ok(mut wake) = state.wake.app.lock() {
-                    *wake = None;
-                }
+                let _ = state.stop_confirmed();
                 app.exit(exit_code);
             })
             .ok();

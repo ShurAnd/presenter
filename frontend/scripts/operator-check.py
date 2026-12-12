@@ -93,6 +93,19 @@ with sync_playwright() as pw:
  for ratio in [1.25,2]:
   session.send("Emulation.setDeviceMetricsOverride",dict(width=1280,height=720,deviceScaleFactor=ratio,mobile=False))
   shot('18-dpr-'+str(ratio))
+ ev('scenario(1,false)')
+ wait("document.querySelector('.center strong').innerText.includes('Программа')")
+ count=ev('audit.commands.length')
+ p.keyboard.press('ArrowRight')
+ wait("audit.fullPage===2 && document.querySelector('.canvas img')?.naturalWidth===1280")
+ assert ev("audit.commands.length")==count
+ p.locator('.strip button').nth(2).click()
+ wait("audit.fullPage===3 && document.querySelector('.canvas img')?.naturalWidth===1280")
+ assert ev("audit.commands.length")==count
+ ev('audit.frameMisses=2;scenario(2,false)')
+ wait("audit.frameMisses===0 && document.querySelector('.canvas img')?.naturalWidth===320", timeout=7000)
+ assert 'Ошибка превью' not in p.locator('.center').inner_text()
+ print('PASS PDF pages 2/3 full size, no live command; delayed video thumbnail')
  assert not errors,errors
  print('PASS',ev('audit.commands.map(c=>c.type)'))
  b.close()

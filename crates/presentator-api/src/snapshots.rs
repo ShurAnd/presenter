@@ -389,6 +389,9 @@ pub struct VideoTelemetryDto {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlaybackDto {
     pub group_id: GroupId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_id: Option<MaterialId>,
+    /// Legacy compatibility projection; production StartShow от него не зависит.
     pub local_playback_enabled: bool,
     pub material_sha256: String,
     pub engine: String,
@@ -465,6 +468,8 @@ pub struct PreviewDto {
     pub page: Option<u32>,
     pub cache_ready: bool,
     pub ready: bool,
+    /// Фактический onLoad текущего identity-checked ресурса.
+    pub presented: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1340,6 +1345,7 @@ fn playback_to_dto(
     if lifecycle.standalone {
         return PlaybackDto {
             group_id: GroupId::from_u64(lifecycle.group_id),
+            material_id: lifecycle.material_id.map(JsId::from_u64),
             local_playback_enabled: lifecycle.enabled,
             material_sha256: lifecycle.material_sha256.clone(),
             engine: match lifecycle.kind {
@@ -1368,10 +1374,15 @@ fn playback_to_dto(
     }
     PlaybackDto {
         group_id: GroupId::from_u64(playback.group_id),
+        material_id: lifecycle.material_id.map(JsId::from_u64),
         local_playback_enabled: lifecycle.enabled,
         material_sha256: playback.material_sha256.clone(),
         engine: playback.engine.label().to_string(),
-        engine_generation: EngineGeneration::from_u64(playback.engine_generation.0),
+        engine_generation: if lifecycle.generation.0 != 0 {
+            EngineGeneration::from_u64(lifecycle.generation.0)
+        } else {
+            EngineGeneration::from_u64(playback.engine_generation.0)
+        },
         authority_epoch: AuthorityEpoch::from_u64(playback.authority_epoch),
         phase: lifecycle.phase.into(),
         standalone: lifecycle.standalone,
@@ -1411,7 +1422,7 @@ fn navigation_to_dto(snapshot: &ApplicationSnapshot, playback: &PlaybackDto) -> 
     } else if playback.phase == PlaybackPhaseDto::Active
         && (snapshot.show.playback.capabilities.navigation
             || (playback.standalone
-                && matches!(playback.engine.as_str(), "native" | "pdf" | "image")))
+                && matches!(playback.engine.as_str(), "native" | "pdf")))
     {
         (ReadinessDto::yes(), ReadinessDto::yes())
     } else {
@@ -1425,7 +1436,8 @@ fn navigation_to_dto(snapshot: &ApplicationSnapshot, playback: &PlaybackDto) -> 
         previous,
         go_to: if active.is_some_and(|show| {
             matches!(show.kind, Some(MaterialKind::PowerPoint | MaterialKind::Pdf))
-        }) {
+        }) || (playback.standalone && playback.engine == "pdf")
+        {
             ReadinessDto::yes()
         } else {
             ReadinessDto::no(ReadinessReason::Unsupported)
@@ -1455,6 +1467,7 @@ fn preview_to_dto(snapshot: &ApplicationSnapshot) -> PreviewDto {
         page: preview.target_slide,
         cache_ready: preview.cache_ready,
         ready: preview.ready,
+        presented: preview.presented,
         error: preview.error.clone(),
         resource,
         thumbnails: preview
@@ -1983,30 +1996,22 @@ fn readiness_to_dto(
     navigation: &NavigationDto,
     vinteo: &VinteoDto,
 ) -> InterfaceReadinessDto {
-    let has_auto_target = snapshot.fleet.registry.agents().iter().any(|agent| {
-        agent.state == presentator_fleet::registry::AgentConnectionState::Online
-            && snapshot.participation.show_enabled(&agent.agent_id)
+    let has_ready_material = snapshot.materials.materials.iter().any(|material| {
+        material.ready()
+            && matches!(
+                material.kind,
+                MaterialKind::PowerPoint | MaterialKind::Pdf | MaterialKind::Image | MaterialKind::Video
+            )
     });
-    let has_ready_material = snapshot.materials.materials.iter().any(|material| material.ready());
-    let local_ready = !has_auto_target
-        && snapshot.show.playback_lifecycle.enabled
-        && snapshot.show.playback_lifecycle.phase == PlaybackPhase::Idle;
-    let remote_ready = has_auto_target
-        && snapshot.sync.active
-        && snapshot.fleet.server_running;
     let can_start = if snapshot.recovery_blocks_show() {
         ReadinessDto::no(ReadinessReason::RecoveryPending)
     } else if !has_ready_material {
         ReadinessDto::no(ReadinessReason::NoReadyMaterial)
-    } else if !remote_ready && !local_ready {
-        // Agent не обязателен для локального preview. StartShow может открыть
-        // standalone playback только при явно включённом локальном показе.
-        if !has_auto_target {
-            ReadinessDto::no(ReadinessReason::NoTargets)
-        } else {
-            ReadinessDto::no(ReadinessReason::FleetNotRunning)
-        }
+    } else if snapshot.show.closing || snapshot.show.playback_lifecycle.closing {
+        ReadinessDto::no(ReadinessReason::Closing)
     } else {
+        // Agent, Fleet и legacy local_playback_enabled не ограничивают запуск
+        // готового материала во встроенном проигрывателе.
         ReadinessDto::yes()
     };
     let can_close = if snapshot.show.active().is_some()
