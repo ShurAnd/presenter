@@ -206,6 +206,7 @@
     "local_video_telemetry": ["position_seconds", "duration_seconds", "playing", "stopped", "muted", "seek_available"],
     "telemetry_source": "LocalEngineObservation from production StageHost or identity-checked OoxmlPlayerObservation",
     "navigation_projection": ["current_navigation", "last_navigation", "navigation_history", "pending_local_navigation", "agent_navigation"],
+    "navigation_synchronization": ["pending", "action_sent", "slide_observed", "animation_step_observed", "visual_phase_unknown", "requires_reconciliation", "not_required", "unconfirmed", "failed"],
     "agent_navigation_fields": ["agent_id", "session_id", "show_id", "operation_id", "navigation_intent_id", "phase", "queue_depth", "target_slide", "observed", "semantic_native_mapping_known", "requires_reconciliation", "visual_phase_unknown", "correction_attempts", "last_outcome", "last_ack_ms"],
     "local_navigation_queue_limit": 32,
     "native_action_global_limit": 32,
@@ -220,7 +221,8 @@
     "preview": {
       "request": "PreviewResourceRequest",
       "transport": "raw bytes; metadata identity is part of snapshot PreviewResourceRef",
-      "presentation_confirmation": "preview_resource_presented accepts only the current validated resource after WebView img.onload; PreviewDto.presented is read-only"
+      "presentation_confirmation": "preview_resource_presented accepts only the current validated resource after WebView img.onload; PreviewDto.presented is read-only",
+      "progressive_quality": "PreviewHost observes the actual LARGE cache resource; PreviewService advances preview_generation so the frontend replaces the thumbnail fallback without reselection"
     },
     "embedded_video_surface": {
       "request": "update_video_surface(runtime_instance_id, surface_id, generation, group_id, material_sha256, bounds, visible)",

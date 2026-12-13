@@ -23,6 +23,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $PSScriptRoot 'test_profile.ps1')
 if ([string]::IsNullOrWhiteSpace($Exe)) {
     $Exe = Join-Path $root 'target\release\presentator.exe'
 }
@@ -31,8 +32,7 @@ if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
 }
 
 $suffix = (Get-Date -Format 'HHmmss') + '-' + $PID
-$controllerProfile = "smoke-controller-$suffix"
-if ($controllerProfile.Length -gt 48) { $controllerProfile = $controllerProfile.Substring(0, 48) }
+$controllerProfile = New-TestProfileName "smoke-controller-$suffix"
 $profileRoot = Join-Path $env:APPDATA "presenter\profiles"
 $controllerDir = Join-Path $profileRoot $controllerProfile
 $controllerLog = Join-Path $controllerDir 'presentator.log'

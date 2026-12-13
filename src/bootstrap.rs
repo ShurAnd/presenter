@@ -48,10 +48,26 @@ fn message_box(text: &str, error: bool) {
     eprintln!("{text}");
 }
 
+fn automated_launch(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        arg == "--lab"
+            || arg == "--webview2-check"
+            || arg == "--tauri-auto-close"
+            || arg == "--agent-auto-close"
+            || (arg.starts_with("--")
+                && !arg.starts_with("--profile")
+                && arg.ends_with("-probe"))
+    })
+}
+
 /// Понятная ошибка до создания окна (некорректный профиль, занятый профиль).
-fn fatal_message(text: &str) {
+fn fatal_message(text: &str, automated: bool) {
     jlog!("[Запуск] {text}");
-    message_box(text, true);
+    if automated {
+        eprintln!("Presentator startup error: {text}");
+    } else {
+        message_box(text, true);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,7 +108,12 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             Arc::new(presentator_platform_windows::SystemClock),
             env!("CARGO_PKG_VERSION"),
         );
-        fatal_message(&format!("Не удалось применить профиль:\n{e}"));
+        let message = format!("Не удалось применить профиль:\n{e}");
+        let automated = automated_launch(&args);
+        fatal_message(&message, automated);
+        if automated {
+            return Err(message.into());
+        }
         return Ok(());
     }
     journal::init(
@@ -124,7 +145,11 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _instance_lock = match profile::acquire_instance_lock() {
         Ok(lock) => lock,
         Err(e) => {
-            fatal_message(&e);
+            let automated = automated_launch(&args);
+            fatal_message(&e, automated);
+            if automated {
+                return Err(e.into());
+            }
             return Ok(());
         }
     };
@@ -237,24 +262,31 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(()) => return Ok(()),
                     Err(error) => {
                         jlog!("[Tauri] Запуск не удался: {error}");
-                        fatal_message(&format!(
+                        let message = format!(
                             "Не удалось запустить Tauri {}:\n{error}\n\n\
                              Legacy GUI можно запустить только явно: --ui legacy.",
                             initial_mode.as_str()
-                        ));
+                        );
+                        let automated = automated_launch(&args);
+                        fatal_message(&message, automated);
+                        if automated {
+                            return Err(message.into());
+                        }
                         return Ok(());
                     }
                 }
             }
             None => {
                 jlog!("[Запуск] WebView2 Runtime не найден; Tauri GUI не создаётся");
-                message_box(
-                    "Microsoft Edge WebView2 Runtime не найден.\n\n\
+                let message = "Microsoft Edge WebView2 Runtime не найден.\n\n\
                      Установите Microsoft Edge WebView2 Evergreen Runtime и запустите Presentator снова.\n\
                      Для диагностики можно использовать: presentator.exe --webview2-check\n\
-                     Временный Legacy GUI доступен только по явному параметру --ui legacy.",
-                    true,
-                );
+                     Временный Legacy GUI доступен только по явному параметру --ui legacy.";
+                if automated_launch(&args) {
+                    eprintln!("Presentator startup error: {message}");
+                    return Err(message.into());
+                }
+                message_box(message, true);
                 return Ok(());
             }
         }
@@ -356,4 +388,24 @@ pub(crate) fn write_main_preference(cfg: &Config) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     config::write_atomic(&path, &text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::automated_launch;
+
+    #[test]
+    fn diagnostic_launches_are_non_interactive_before_profile_validation() {
+        for args in [
+            vec!["--embedded-player-probe".into()],
+            vec!["--application-api-probe".into()],
+            vec!["--mode".into(), "agent".into(), "--lab".into()],
+            vec!["--webview2-check".into()],
+        ] {
+            assert!(automated_launch(&args));
+        }
+        assert!(!automated_launch(&["--mode".into(), "controller".into()]));
+        assert!(!automated_launch(&["--profile=my-probe".into()]));
+        assert!(!automated_launch(&["--profile".into(), "my-probe".into()]));
+    }
 }

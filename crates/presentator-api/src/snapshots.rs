@@ -1435,6 +1435,7 @@ fn navigation_outcome_dto(
             NavigationSynchronization::SlideObserved => "slide_observed",
             NavigationSynchronization::AnimationStepObserved => "animation_step_observed",
             NavigationSynchronization::VisualPhaseUnknown => "visual_phase_unknown",
+            NavigationSynchronization::RequiresReconciliation => "requires_reconciliation",
             NavigationSynchronization::NotRequired => "not_required",
             NavigationSynchronization::Unconfirmed => "unconfirmed",
             NavigationSynchronization::Failed => "failed",

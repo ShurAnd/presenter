@@ -578,3 +578,99 @@ fn new_semantic_intent_cancels_already_queued_stale_correction() {
         tracking.navigation_intent_id != Some(1501) && !tracking.correction
     }));
 }
+
+#[test]
+fn queued_action_refreshes_baseline_from_latest_confirmed_agent_position() {
+    let (mut c, now) = multi_group();
+    let mut id = 45_000;
+    let mut next = || { id += 1; id };
+    let first = semantic(&mut c, 1601, NavigationOutcome::AnimationStarted, (1, 0, false), (1, 1, true), now, &mut next);
+    sent(&mut c, &first, now);
+    let _ = semantic(&mut c, 1602, NavigationOutcome::AnimationStarted, (1, 1, false), (1, 2, true), now, &mut next);
+    let op_a = first.native_actions.iter().find(|command| command.agent_id == "a").unwrap().operation_id;
+    ack(&mut c, "a", 10, op_a, 1, 1, 2, now, &mut next);
+    let queued = c.active().unwrap().native_actions.iter().find(|tracking| {
+        tracking.authority_agent == "a" && tracking.send_state == NativeActionSendState::Queued
+    }).expect("second NativeAction queued");
+    assert_eq!(queued.baseline_click, Some(0), "enqueue baseline is only provisional");
+    let dispatched = c.pump_native_actions(Some("a"), now);
+    assert_eq!(dispatched.native_actions.len(), 1);
+    let tracking = c.active().unwrap().native_actions.iter().find(|tracking| {
+        tracking.operation_id == dispatched.native_actions[0].operation_id
+    }).unwrap();
+    assert_eq!(tracking.baseline_slide, Some(1));
+    assert_eq!(tracking.baseline_click, Some(1));
+    let second_intent = c.active().unwrap().navigation_history.iter().find(|intent| intent.effect_id == 1602).unwrap().operation_id;
+    assert_eq!(tracking.navigation_intent_id, Some(second_intent));
+}
+
+#[test]
+fn late_ack_timeout_and_tick_timeout_cancel_the_same_relative_backlog() {
+    for late_ack in [false, true] {
+        let (mut c, now) = multi_group();
+        let mut id = 46_000;
+        let mut next = || { id += 1; id };
+        let first = semantic(&mut c, 1701, NavigationOutcome::AnimationStarted, (1, 0, false), (1, 1, true), now, &mut next);
+        sent(&mut c, &first, now);
+        let _ = semantic(&mut c, 1702, NavigationOutcome::AnimationStarted, (1, 1, false), (1, 2, true), now, &mut next);
+        let op_a = first.native_actions.iter().find(|command| command.agent_id == "a").unwrap().operation_id;
+        let expired = now + NATIVE_ACTION_CONFIRM_TIMEOUT;
+        if late_ack {
+            ack(&mut c, "a", 10, op_a, 1, 1, 2, expired, &mut next);
+        } else {
+            c.expire(expired);
+        }
+        assert!(!c.active().unwrap().native_actions.iter().any(|tracking| tracking.authority_agent == "a"));
+        assert_eq!(
+            c.active().unwrap().native_actions.iter().any(|tracking| tracking.authority_agent == "b"),
+            late_ack,
+            "late ACK expires only A; the tick also reaches B's identical deadline"
+        );
+        let navigation = &c.active().unwrap().participants["a"].native_navigation;
+        assert!(navigation.requires_reconciliation);
+        assert!(navigation.visual_phase_unknown);
+        assert_eq!(navigation.last_outcome.as_deref(), Some("unconfirmed"));
+        assert!(c.pump_native_actions(Some("a"), expired).native_actions.is_empty());
+    }
+}
+
+#[test]
+fn superseded_terminal_result_does_not_overwrite_newer_agent_projection() {
+    let (mut c, now) = multi_group();
+    let mut id = 47_000;
+    let mut next = || { id += 1; id };
+    let first = semantic(&mut c, 1801, NavigationOutcome::AnimationStarted, (1, 0, false), (1, 1, true), now, &mut next);
+    sent(&mut c, &first, now);
+    let _ = semantic(&mut c, 1802, NavigationOutcome::AnimationStarted, (1, 1, false), (1, 2, true), now, &mut next);
+    let op_a = first.native_actions.iter().find(|command| command.agent_id == "a").unwrap().operation_id;
+    c.active.as_mut().unwrap().participants.get_mut("a").unwrap().native_navigation.last_outcome = Some("newer_queued".into());
+    ack(&mut c, "a", 10, op_a, 1, 1, 2, now, &mut next);
+    let navigation = &c.active().unwrap().participants["a"].native_navigation;
+    assert_eq!(navigation.last_outcome.as_deref(), Some("newer_queued"));
+    assert_ne!(navigation.last_operation_id, Some(op_a));
+    assert!(!navigation.visual_phase_unknown);
+}
+
+#[test]
+fn skipped_agent_remains_in_navigation_result_and_state_is_bounded() {
+    let (mut c, now) = multi_group();
+    let mut id = 48_000;
+    let mut next = || { id += 1; id };
+    c.active.as_mut().unwrap().participants.get_mut("b").unwrap().native_action = false;
+    let started = semantic(&mut c, 1901, NavigationOutcome::AnimationStarted, (1, 0, false), (1, 1, true), now, &mut next);
+    sent(&mut c, &started, now);
+    let op_a = started.native_actions.iter().find(|command| command.agent_id == "a").unwrap().operation_id;
+    ack(&mut c, "a", 10, op_a, 1, 1, 2, now, &mut next);
+    assert_eq!(
+        c.active().unwrap().last_navigation.as_ref().unwrap().synchronization,
+        NavigationSynchronization::RequiresReconciliation
+    );
+    assert_eq!(c.active().unwrap().participants["b"].native_navigation.last_outcome.as_deref(), Some("skipped"));
+    assert!(c.active().unwrap().participants["b"].native_navigation.requires_reconciliation);
+    let intent = c.active().unwrap().navigation_history.iter().find(|intent| intent.effect_id == 1901).unwrap().operation_id;
+    assert_eq!(c.active().unwrap().native_intent_participants[&intent].len(), 3);
+    for effect in 1902..(1902 + MAX_NAVIGATION_HISTORY as u64 + 4) {
+        let _ = semantic(&mut c, effect, NavigationOutcome::AnimationCompleted, (1, 1, true), (1, 1, false), now, &mut next);
+    }
+    assert!(c.active().unwrap().native_intent_participants.len() <= MAX_NAVIGATION_HISTORY);
+}

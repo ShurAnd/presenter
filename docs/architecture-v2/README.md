@@ -7,14 +7,14 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
 Обязательные правила разработки — [`../../AGENTS.md`](../../AGENTS.md).
 Компактная история — [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
-## Пакет №13.2 · 13 декабря 2026
+## Пакет №13.3 · 13 декабря 2026
 
-[Быстрые команды и multi-Agent synchronization](40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md)
-используют bounded local FIFO и независимые per-Agent Native queues/ACK. Медленный Agent не
-блокирует оператора, stale outcomes не откатывают target, SlideChanged отменяет unsent relative
-actions, OOXML step не присваивается Native ClickIndex. Correction ограничена одной операцией;
-API публикует current/last navigation и per-Agent progress. Реальный Native+Raster WSS Lab PASS;
-два физических Native Agent и pixel visual sync PENDING. Handoff №13.3 — в отчёте.
+[Reconnect, Restore и рабочие процессы оператора](41_PPTX_RECOVERY_AND_RESTORE.md)
+сохраняют актуальный absolute target и индивидуальный lifecycle каждого Agent. Native restart/
+RestoreDevice подтверждён реальным Lab без пересоздания OOXML Player; animation mapping остаётся
+честно Unknown. Исправлены NativeAction baseline/timeout/projection, профили, progressive preview
+и native Drag & Drop. Same-host перекрытый Raster paint, физический Drag & Drop, два Native Agent
+и pixel visual sync PENDING. Handoff №13.4 — в отчёте.
 
 ## Состояние пакетов
 
@@ -129,6 +129,12 @@ API публикует current/last navigation и per-Agent progress. Реаль
   реальный Native+Raster WSS Lab и Debug/Release probes PASS; два физических Native Agent и
   pixel visual sync PENDING. Отчёт и handoff №13.3:
   [40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md](40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md).
+- **Пакет №13.3 — recovery и operator workflows.** Per-Agent reconnect/Restore, актуальный
+  absolute target и Native animation Unknown реализованы без replay. Добавлены исправления
+  NativeAction, бездиалоговые test profiles, LARGE readiness и native Drag & Drop. 189 Coordinator
+  regressions и реальный Native restart PASS; перекрытый same-host Raster paint и физический
+  Drag & Drop PENDING. Отчёт и handoff №13.4:
+  [41_PPTX_RECOVERY_AND_RESTORE.md](41_PPTX_RECOVERY_AND_RESTORE.md).
 
 Инварианты: приложение **3.2.0**, Application API **1**, Fleet Protocol **4**, `.fleet` **2**,
 `.presentatorpack` **1**. Полный `cargo test` остаётся отключён решением

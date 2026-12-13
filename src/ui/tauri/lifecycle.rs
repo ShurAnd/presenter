@@ -834,6 +834,78 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         }
         _ => {}
     }
+    if real_agents {
+        if let Some(signal) = std::env::var_os("PRESENTATOR_PROBE_RECOVERY_SIGNAL").map(PathBuf::from) {
+            let native_id = real_agent_ids[0].clone();
+            let ack = std::env::var_os("PRESENTATOR_PROBE_RECOVERY_ACK")
+                .map(PathBuf::from)
+                .ok_or_else(|| "PRESENTATOR_PROBE_RECOVERY_ACK не задан".to_string())?;
+            embedded_wait(&api, |_| signal.is_file(), "external Native Agent stop")?;
+            let target_started = std::time::Instant::now();
+            embedded_submit(&api, presentator_api::UserCommand::GoToSlide { slide: 3 }, &mut sequence)?;
+            embedded_wait(&api, |snapshot| {
+                snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(3)
+            }, "operator target while Native Agent offline")?;
+            std::fs::write(&ack, b"target=3\n").map_err(|error| error.to_string())?;
+            embedded_log(&format!(
+                "EMBEDDED_PLAYER_PROBE RECOVERY_TARGET slide=3 target_ms={} native_offline=true",
+                target_started.elapsed().as_millis()
+            ));
+            embedded_wait(&api, |snapshot| {
+                snapshot.participation.agents.iter().any(|agent| {
+                    agent.agent_id == native_id && agent.connected && agent.authorized
+                }) && snapshot.materials.items.first().is_some_and(|material| {
+                    material.agents.get(&native_id).is_some_and(|readiness| readiness.ready)
+                })
+            }, "restarted Native Agent authorization and readiness")?;
+            let restore_started = std::time::Instant::now();
+            embedded_submit(
+                &api,
+                presentator_api::UserCommand::RestoreDevice { agent_id: native_id.clone() },
+                &mut sequence,
+            )?;
+            embedded_wait(&api, |snapshot| {
+                snapshot.participation.agents.iter().any(|agent| {
+                    agent.agent_id == native_id
+                        && agent.showing
+                        && agent.current_slide == Some(3)
+                        && !agent.pending
+                })
+            }, "Native RestoreDevice current slide")?;
+            let restore_ms = restore_started.elapsed().as_millis();
+            if api.snapshot().playback.engine_generation.to_string() != generation {
+                return Err("RestoreDevice пересоздал операторский OOXML Player".into());
+            }
+            embedded_log(&format!(
+                "EMBEDDED_PLAYER_PROBE RESTORE_DEVICE slide=3 restore_ms={restore_ms} ooxml_generation=same"
+            ));
+            let all_started = std::time::Instant::now();
+            embedded_wait(&api, |snapshot| {
+                real_agent_ids.iter().all(|agent_id| {
+                    snapshot.participation.agents.iter().any(|agent| {
+                        &agent.agent_id == agent_id && agent.connected && agent.authorized
+                    }) && snapshot.materials.items.first().is_some_and(|material| {
+                        material.agents.get(agent_id).is_some_and(|readiness| readiness.ready)
+                    })
+                })
+            }, "mixed group readiness before RestoreAll")?;
+            embedded_submit(&api, presentator_api::UserCommand::RestoreAll, &mut sequence)?;
+            embedded_wait(&api, |snapshot| {
+                real_agent_ids.iter().all(|agent_id| {
+                    snapshot.participation.agents.iter().any(|agent| {
+                        &agent.agent_id == agent_id
+                            && agent.showing
+                            && agent.current_slide == Some(3)
+                            && !agent.pending
+                    })
+                })
+            }, "RestoreAll mixed group")?;
+            embedded_log(&format!(
+                "EMBEDDED_PLAYER_PROBE RESTORE_ALL native=3 raster=3 restore_all_ms={} ooxml_generation=same",
+                all_started.elapsed().as_millis()
+            ));
+        }
+    }
     let late_observation = (kind == presentator_core::material::MaterialKind::PowerPoint)
         .then(|| controller.ooxml.last_observation())
         .flatten();

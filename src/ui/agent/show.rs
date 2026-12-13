@@ -3240,12 +3240,14 @@ impl AgentShow {
         for event in events {
             match event {
                 agent_raster::RasterEvent::Ready { total } => {
+                    jlog!("[AgentShow] RASTER_DECODED show={gen} wait={:?} total={total}", self.raster_wait_slide);
                     if self.status.total_slides != Some(total) {
                         self.status.total_slides = Some(total);
                         self.dirty = true;
                     }
                 }
                 agent_raster::RasterEvent::Failed { slide, error } => {
+                    jlog!("[AgentShow] RASTER_DECODE_FAILED show={gen} slide={slide} error={error}");
                     let text = format!("Raster: слайд {slide} не готов: {error}");
                     if self.status.error.as_deref() != Some(text.as_str()) {
                         self.status.error = Some(text);

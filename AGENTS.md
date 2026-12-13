@@ -4,6 +4,19 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
+## Пакет №13.3 · 13 декабря 2026
+
+Reconnect/Restore используют существующий individual RecoveryState и актуальный material/absolute
+slide без replay relative actions. OOXML→Native не присваивает semantic step в ClickIndex и публикует
+`slide_observed_animation_unknown`. NativeAction baseline обновляется перед dispatch, оба timeout route
+отменяют relative backlog, skipped participants входят в bounded synchronization state, stale terminal
+не меняет новый projection. Test profiles имеют parent до 35 с SHA-256 suffix и child до 48; diagnostic
+startup ошибки не открывают MessageBox. LARGE resource readiness меняет preview generation и заменяет
+thumbnail. Native Tauri Drag & Drop использует существующий AddMaterials. 189 Coordinator и 16 OOXML
+regressions, Debug probes и реальный Native restart/RestoreDevice PASS; перекрытый same-host Raster
+paint, физический Drag & Drop, два Native Agent и pixel visual sync PENDING. Архитектура, traces,
+метрики и handoff №13.4: [41_PPTX_RECOVERY_AND_RESTORE.md](docs/architecture-v2/41_PPTX_RECOVERY_AND_RESTORE.md).
+
 ## Пакет №13.2 · 13 декабря 2026
 
 Быстрая OOXML navigation использует bounded FIFO 32 с применением semantic outcomes только
@@ -260,6 +273,13 @@ export/thumbnails и старые `.ppt/.pps` сохранены; `.pptx` Native
   navigation и per-Agent progress. 184 Coordinator regressions, реальный Native+Raster Lab и
   Debug/Release probes PASS; два физических Native Agent/pixel visual sync PENDING. Отчёт и handoff
   №13.3: `docs/architecture-v2/40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md`.
+- Пакет №13.3 стабилизировал reconnect/Restore и operator workflows. Recovery использует актуальный
+  absolute target, не replay relative actions и различает slide/Unknown animation. Исправлены
+  NativeAction baseline/timeout/skipped/stale projection. Test profiles не превышают 48 вместе с
+  child suffix и не блокируют automation диалогом; LARGE preview автоматически заменяет thumbnail;
+  native Drag & Drop использует AddMaterials. 189 Coordinator regressions и реальный Native restart
+  PASS; перекрытый same-host Raster paint и физический Drag & Drop PENDING. Отчёт и handoff №13.4:
+  `docs/architecture-v2/41_PPTX_RECOVERY_AND_RESTORE.md`.
 - Пакет №10.1.2 сделал production Tauri автономным: feature
   `custom-protocol = ["tauri/custom-protocol"]` включается Release-сборкой,
   `build_release.ps1` собирает `frontend/dist` и встраивает его в EXE; Vite/Node

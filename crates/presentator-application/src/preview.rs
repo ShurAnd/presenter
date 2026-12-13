@@ -76,6 +76,7 @@ pub struct PreviewSnapshot {
     pub target_slide: Option<u32>,
     pub cache_ready: bool,
     pub ready: bool,
+    pub resource_ready: bool,
     /// WebView подтвердил onLoad именно текущего resource, а не получение URL.
     pub presented: bool,
     pub error: Option<String>,
@@ -108,6 +109,13 @@ pub enum PreviewCommand {
         sha256: String,
         slide: Option<u32>,
     },
+    /// Платформенный cache подтвердил полноразмерный resource текущего preview.
+    ObserveResourceReady {
+        generation: u64,
+        item_id: u64,
+        sha256: String,
+        slide: u32,
+    },
     /// Ошибка платформенного preview для конкретного поколения.
     ReportError {
         generation: u64,
@@ -120,6 +128,7 @@ pub struct PreviewService {
     cache: BTreeMap<u64, (String, u32)>,
     local_slide: Option<(u64, String, u64, u32)>,
     presented: Option<(u64, String, Option<u32>)>,
+    resource_ready: Option<(u64, String, u32)>,
     error: Option<String>,
     generation: u64,
     snapshot: PreviewSnapshot,
@@ -136,6 +145,7 @@ impl Default for PreviewService {
             cache: BTreeMap::new(),
             local_slide: None,
             presented: None,
+            resource_ready: None,
             error: None,
             generation: 0,
             snapshot: PreviewSnapshot::default(),
@@ -164,6 +174,7 @@ impl PreviewService {
         self.selected = None;
         self.local_slide = None;
         self.presented = None;
+        self.resource_ready = None;
         self.cache.clear();
         self.snapshot = PreviewSnapshot::default();
         self.dirty = true;
@@ -215,6 +226,21 @@ impl PreviewService {
             } => {
                 self.presented = Some((generation, sha256.to_ascii_lowercase(), slide));
                 self.dirty = true;
+            }
+            PreviewCommand::ObserveResourceReady {
+                generation,
+                item_id,
+                sha256,
+                slide,
+            } => {
+                if generation == self.generation
+                    && self.snapshot.material_id == Some(item_id)
+                    && self.snapshot.sha256.eq_ignore_ascii_case(&sha256)
+                    && self.snapshot.target_slide.unwrap_or(1) == slide
+                {
+                    self.resource_ready = Some((item_id, sha256.to_ascii_lowercase(), slide));
+                    self.dirty = true;
+                }
             }
             PreviewCommand::ReportError {
                 generation,
@@ -403,6 +429,11 @@ impl PreviewService {
             }
         }
 
+        next.resource_ready = self.resource_ready.as_ref().is_some_and(|(item_id, sha, slide)| {
+            next.material_id == Some(*item_id)
+                && next.sha256.eq_ignore_ascii_case(sha)
+                && next.target_slide.unwrap_or(1) == *slide
+        });
         next.generation = self.generation;
         next.presented = self.presented.as_ref().is_some_and(|(generation, sha, slide)| {
             *generation == next.generation
@@ -418,6 +449,7 @@ impl PreviewService {
             || next.target_slide != self.snapshot.target_slide
             || next.selected_material != self.snapshot.selected_material
             || next.ready != self.snapshot.ready
+            || next.resource_ready != self.snapshot.resource_ready
             || next.cache_ready != self.snapshot.cache_ready
             || next.thumbnails != self.snapshot.thumbnails
             || next.error != self.snapshot.error;

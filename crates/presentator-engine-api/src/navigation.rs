@@ -57,6 +57,7 @@ pub enum NavigationSynchronization {
     SlideObserved,
     AnimationStepObserved,
     VisualPhaseUnknown,
+    RequiresReconciliation,
     NotRequired,
     Unconfirmed,
     Failed,

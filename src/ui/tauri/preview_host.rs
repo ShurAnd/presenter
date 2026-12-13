@@ -11,14 +11,14 @@ use std::time::{Duration, Instant};
 
 use presentator_application::commands::AppCommand;
 use presentator_application::material_runtime::MaterialCommand;
-use presentator_application::preview::ThumbnailNeed;
+use presentator_application::preview::{PreviewCommand, ThumbnailNeed};
 use presentator_application::runtime::ApplicationHandle;
 use presentator_core::material::MaterialKind;
 
 use crate::engines::powerpoint::{Host as PptHost, PptEvent};
 use crate::engines::pdf::preview::{PdfPreview, PdfPreviewEvent};
 use crate::materials::preview::{PreviewEngine, PreviewImageFormat, PreviewKey, PreviewWorker};
-use crate::materials::preview::{PreviewCache, THUMB_SIZE, PREVIEW_CACHE_VERSION};
+use crate::materials::preview::{PreviewCache, LARGE_SIZE, THUMB_SIZE, PREVIEW_CACHE_VERSION};
 use crate::materials::raster::RasterPreparation;
 use crate::ui::tauri::offline_host::{RasterReadyMap, ReadyRasterSet};
 use crate::materials::thumbnails::{
@@ -103,6 +103,8 @@ fn run_preview_host(
     let mut last_raster_generation = u64::MAX;
     let mut thumb_counter = 0u64;
     let mut last_thumb_attempt = Instant::now() - Duration::from_secs(30);
+    let mut last_resource_report: Option<(u64, u64, String, u32)> = None;
+    let mut last_resource_probe = Instant::now() - Duration::from_millis(250);
 
     while !stop.load(Ordering::SeqCst) {
         drain_worker(&mut engine, &ctx, &out_rx);
@@ -229,6 +231,46 @@ fn run_preview_host(
 
         let actions = engine.tick();
         dispatch_actions(&ppt, &mut engine, &mut worker, &mut pdf, &ctx, actions);
+
+        if let Some(item_id) = preview.material_id.filter(|_| {
+            preview.ready && !preview.sha256.is_empty() && preview.kind != Some(MaterialKind::Audio)
+        }) {
+            let slide = preview.target_slide.unwrap_or(1);
+            let size = if preview.kind == Some(MaterialKind::Video) {
+                THUMB_SIZE
+            } else {
+                LARGE_SIZE
+            };
+            let key = PreviewKey::new(&preview.sha256, slide, size, PREVIEW_CACHE_VERSION);
+            let identity = (preview.generation, item_id, preview.sha256.clone(), slide);
+            if last_resource_probe.elapsed() >= Duration::from_millis(250)
+                && last_resource_report.as_ref() != Some(&identity)
+            {
+                last_resource_probe = Instant::now();
+                let path = crate::materials::preview::cache_path_for(engine.cache().root(), &key);
+                let dimensions = image::image_dimensions(&path).ok();
+                let ready = engine.state(&key) == crate::materials::preview::PreviewState::Ready
+                    || dimensions.is_some();
+                if ready {
+                    let command = AppCommand::Preview(PreviewCommand::ObserveResourceReady {
+                        generation: preview.generation,
+                        item_id,
+                        sha256: preview.sha256.clone(),
+                        slide,
+                    });
+                    if handle.try_submit(command).is_ok() {
+                        last_resource_report = Some(identity);
+                        presentator_diagnostics::jlog!(
+                            "[TauriPreview] PREVIEW_RESOURCE_READY generation={} item={} slide={} dimensions={:?}",
+                            preview.generation,
+                            item_id,
+                            slide,
+                            dimensions
+                        );
+                    }
+                }
+            }
+        }
 
         if last_thumb_attempt.elapsed() >= Duration::from_secs(5) {
             if let Some(need) = choose_thumbnail_task(&snapshot, &store, &mut engine) {

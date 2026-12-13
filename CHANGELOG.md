@@ -4,6 +4,21 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## Пакет №13.3 · 13 декабря 2026
+
+- Reconnect/Restore используют актуальный absolute target и индивидуальный lifecycle Agent; старые
+  relative actions не replay, OOXML semantic step не подменяет Native ClickIndex. Native recovery
+  публикует отдельный слайд и неизвестную animation phase.
+- NativeAction baseline обновляется перед dispatch; timeout маршруты едины, skipped participants
+  учитываются, stale terminal не переписывает новый per-Agent projection.
+- Автоматические test profiles укладываются в лимит 48 вместе с дочерним suffix; diagnostic startup
+  завершает ошибку без модального OK. LARGE preview readiness автоматически заменяет thumbnail.
+- Controller получил native Tauri Drag & Drop через существующий AddMaterials, без новых filesystem
+  capabilities и отдельного MaterialService.
+- 189 Coordinator regressions, 16 OOXML Host, Debug probes и реальный Native restart/RestoreDevice
+  PASS. Same-host перекрытый Raster paint, физический Drag & Drop и два Native Agent PENDING.
+  Подробности: `docs/architecture-v2/41_PPTX_RECOVERY_AND_RESTORE.md`.
+
 ## Пакет №13.2 · 13 декабря 2026
 
 - Локальные navigation intents образуют bounded FIFO 32; out-of-order outcomes буферизуются

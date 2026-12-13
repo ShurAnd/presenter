@@ -1029,6 +1029,31 @@ main.agent section.agent-card {
   color: var(--muted);
   line-height: 1.35;
 }
+.material-drop-overlay {
+  position: fixed;
+  inset: 10px;
+  z-index: 900;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  border: 2px dashed var(--accent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--sel) 76%, transparent);
+}
+.material-drop-overlay section {
+  display: grid;
+  gap: 6px;
+  padding: 18px 26px;
+  text-align: center;
+  color: var(--accent);
+  background: var(--surface);
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  box-shadow: 0 4px 20px #162b4730;
+}
+.material-drop-overlay strong {
+  font-size: 18px;
+}
 .role-switch-overlay {
   --surface: #fff;
   --soft: #f6f8fb;

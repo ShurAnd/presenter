@@ -357,6 +357,14 @@ legacy ждёт переноса регрессий в №4 и извлечен�
   184 Coordinator regressions, реальный Native+Raster WSS Lab и Debug/Release probes PASS; два
   физических Native Agent и pixel visual sync PENDING. Документ и handoff №13.3:
   [40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md](40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md).
+- **Статус №13.3:** технически реализованы reconnect/Restore и пользовательские исправления в
+  проверенном объёме. Recovery использует актуальный material/absolute slide и individual lifecycle;
+  старые relative actions не replay, OOXML semantic step не становится Native ClickIndex. Dispatch
+  baseline, timeout, skipped participants и stale projection №13.2 исправлены. Добавлены безопасные
+  test profiles, автоматическое LARGE preview replacement и native Tauri Drag & Drop. 189 Coordinator
+  regressions, 16 OOXML Host, Debug probes и реальный Native restart/RestoreDevice PASS; same-host
+  перекрытый Raster paint, физический Drag & Drop и два Native Agent PENDING. Документ и handoff
+  №13.4: [41_PPTX_RECOVERY_AND_RESTORE.md](41_PPTX_RECOVERY_AND_RESTORE.md).
 
 ### 14. Гиперссылки, триггеры и мультимедиа PPTX
 

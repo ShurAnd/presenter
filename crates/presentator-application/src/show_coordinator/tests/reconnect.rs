@@ -917,3 +917,51 @@ use super::*;
         let audible = c.video_control_all(VideoControl::Restart, &mut next).unwrap();
         assert_eq!(audible.video.len(), 2, "при включённом звуке Restart разрешён");
     }
+
+    #[test]
+    fn ooxml_reconnect_restores_slide_without_inventing_native_click() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        let mut id = 10_100;
+        let mut next = || { id += 1; id };
+        c.authorize_session("a", 1);
+        c.update_slide_animation_capability("a", true);
+        c.update_absolute_click_capability("a", true);
+        c.on_status("a", &status_click(10, 2, 0, 5, 0, 1), now);
+        c.go_to(5, now, &mut next).unwrap();
+        {
+            let active = c.active.as_mut().unwrap();
+            active.local_ooxml = true;
+            active.target_click = Some(3);
+            active.target_click_count = Some(5);
+            active.restore_click = Some(3);
+        }
+        c.on_offline("a", 1);
+        c.authorize_session("a", 2);
+        let mut resumed = status_click(10, 2, 0, 5, 0, 2);
+        resumed.session_id = 2;
+        let plan = c.on_status_reconciled("a", &resumed, now, &mut next);
+        assert_eq!(plan.commands.len(), 1);
+        assert_eq!(plan.commands[0].position, ShowPosition::Indexed(5));
+        assert_eq!(plan.commands[0].click_index, None);
+        assert!(!plan.commands[0].absolute_click);
+        let operation = plan.commands[0].operation_id;
+        let mut confirmed = status_click(10, 5, 0, 5, operation, 3);
+        confirmed.session_id = 2;
+        c.on_status_reconciled("a", &confirmed, now, &mut next);
+        let participant = &c.active().unwrap().participants["a"];
+        assert!(participant.recovery.is_none());
+        assert!(participant.native_navigation.visual_phase_unknown);
+        assert_eq!(
+            participant.native_navigation.last_outcome.as_deref(),
+            Some("slide_observed_animation_unknown")
+        );
+
+        let restore = c.restore_agent_at("a", now, &mut next).unwrap();
+        assert!(restore.commands.is_empty() && restore.open.is_empty());
+        assert_eq!(c.active().unwrap().target_click, None);
+        assert_eq!(c.active().unwrap().restore_click, None);
+        c.restore_tick(now + Duration::from_millis(10));
+        let result = c.restore_result("a").unwrap();
+        assert!(result.detail.contains("фазы анимации неизвестно"));
+    }

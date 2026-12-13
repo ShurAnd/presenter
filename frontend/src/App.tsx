@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { SnapshotStore } from './store';
 import type { CommandReceipt, Snapshot } from './types';
 import { client, Context, type DialogName, type Send, Icon, tr, usePref } from './common';
@@ -30,10 +31,12 @@ export default function App() {
     [error, fail] = useState(''),
     [notice, report] = useState(''),
     [receipt, record] = useState<CommandReceipt>();
+  const [dropActive, setDropActive] = useState(false);
   const [theme, change] = usePref('dark', 0),
     [tab, select] = useState(0),
     [dialog, open] = useState<DialogName | null>(null);
   const request = useRef({ text: '', action: (): void => {} });
+  const dropSend = useRef<Send | undefined>(undefined);
   const sequence = useRef(0);
   useEffect(() => {
     let alive = true,
@@ -70,6 +73,39 @@ export default function App() {
     };
   }, []);
   useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void getCurrentWebviewWindow()
+      .onDragDropEvent((event) => {
+        if (disposed) return;
+        const payload = event.payload;
+        if (payload.type === 'enter' || payload.type === 'over') {
+          setDropActive(true);
+        } else if (payload.type === 'leave') {
+          setDropActive(false);
+        } else if (payload.type === 'drop') {
+          setDropActive(false);
+          const files = payload.paths.filter((path) => path.trim().length > 0);
+          if (files.length) {
+            void dropSend.current?.('add_materials', {
+              files: files.map((path) => ({ path })),
+            });
+          }
+        }
+      })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(() => {
+        if (!disposed) report('Перетаскивание файлов недоступно');
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+  useEffect(() => {
     if (notice) {
       const id = setTimeout(() => report(''), 6500);
       return () => clearTimeout(id);
@@ -103,6 +139,7 @@ export default function App() {
   }
   const send: Send = (type, ...args) =>
     run(() => client.submit(args.length ? { type, params: args[0] } : { type }));
+  dropSend.current = send;
   const confirm = (text: string, action: () => void) => {
     request.current = { text, action };
     open('Подтверждение');
@@ -125,6 +162,14 @@ export default function App() {
       }}
     >
       <main className={theme ? 'dark' : ''}>
+        {dropActive && (
+          <div className="material-drop-overlay" role="status" aria-live="polite">
+            <section>
+              <strong>Добавить материалы</strong>
+              <span>Отпустите файлы</span>
+            </section>
+          </div>
+        )}
         <header className="row">
           <strong className="brand">
             <i>▶︎</i> Presentator

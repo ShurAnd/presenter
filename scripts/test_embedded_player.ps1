@@ -5,6 +5,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $PSScriptRoot 'test_profile.ps1')
 if (-not $ExePath) { $ExePath = Join-Path $root 'target\release\presentator.exe' }
 $ExePath = (Resolve-Path -LiteralPath $ExePath).Path
 $File = (Resolve-Path -LiteralPath $File).Path
@@ -44,7 +45,7 @@ public static class EmbeddedProbeWindow {
     }
 }
 '@
-$profile = 'embedded-player-' + $Prefix + '-' + (Get-Date -Format 'HHmmss') + '-' + $PID
+$profile = New-TestProfileName ('embedded-player-' + $Prefix + '-' + (Get-Date -Format 'HHmmss') + '-' + $PID)
 $outDir = Join-Path $root 'review_packages\Presentator_package114_evidence'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $stdout = Join-Path $outDir ($Prefix + '.out.log')

@@ -1,5 +1,17 @@
 # Presentator — актуальное описание проекта
 
+## Пакет №13.3 · 13 декабря 2026
+
+[Reconnect, Restore и рабочие процессы оператора](docs/architecture-v2/41_PPTX_RECOVERY_AND_RESTORE.md)
+используют существующий per-Agent recovery lifecycle и актуальный absolute slide без replay старых
+relative actions. OOXML→Native восстанавливает material/slide, а неизвестную animation phase публикует
+как Unknown/RequiresReconciliation. Исправлены dispatch baseline, единый timeout, skipped participants
+и stale terminal projection. Test profiles учитывают дочерний suffix, LARGE resource автоматически
+заменяет thumbnail, Controller поддерживает native Drag & Drop через существующий AddMaterials.
+189 Coordinator regressions, 16 OOXML Host, Debug probes и реальный Native restart/RestoreDevice PASS;
+same-host перекрытый Raster paint, физический Drag & Drop, два Native Agent и pixel visual sync PENDING.
+Chairman authority — №13.4.
+
 ## Пакет №13.2 · 13 декабря 2026
 
 [Быстрые команды и multi-Agent synchronization](docs/architecture-v2/40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md)
@@ -54,7 +66,8 @@ Raster передаёт только номер слайда и не имити�
 
 Возможности Controller:
 
-- добавление, упорядочивание, сохранение и восстановление списков материалов;
+- добавление через file picker и перетаскивание из Проводника, упорядочивание,
+  сохранение и восстановление списков материалов;
 - встроенный показ PPTX/PDF/video/image в центральной области; старые `.ppt/.pps`
   через Native PowerPoint diagnostic route и прежние окна в explicit Legacy;
 - локальный аудиоплеер;

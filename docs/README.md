@@ -1,12 +1,13 @@
 # Документация Presentator
 
-## Пакет №13.2 · 13 декабря 2026
+## Пакет №13.3 · 13 декабря 2026
 
-[Быстрые команды и multi-Agent synchronization](architecture-v2/40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md)
-используют bounded local FIFO и per-Agent queues/ACK. Медленный Agent не блокирует оператора,
-stale outcomes не откатывают target, OOXML step не присваивается Native ClickIndex, correction
-ограничена одной операцией. Реальный Native+Raster WSS Lab PASS; два физических Native Agent и
-pixel visual sync PENDING. Reconnect/restore — №13.3.
+[Reconnect, Restore и рабочие процессы оператора](architecture-v2/41_PPTX_RECOVERY_AND_RESTORE.md)
+используют индивидуальный recovery lifecycle и актуальный absolute slide без replay relative actions.
+OOXML→Native восстанавливает слайд и честно публикует неизвестную animation phase. Исправлены
+NativeAction baseline/timeout/projection, генерация профилей, progressive preview и native Drag & Drop.
+Реальный Native restart/RestoreDevice PASS; same-host перекрытый Raster paint, физический Drag & Drop,
+два Native Agent и pixel visual sync PENDING.
 
 ## С чего начать
 
@@ -131,6 +132,9 @@ pixel visual sync PENDING. Reconnect/restore — №13.3.
 - [`40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md`](architecture-v2/40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md) —
   пакет №13.2, bounded FIFO, per-Agent tracking/backpressure, correction, реальный mixed Lab,
   метрики и handoff №13.3.
+- [`41_PPTX_RECOVERY_AND_RESTORE.md`](architecture-v2/41_PPTX_RECOVERY_AND_RESTORE.md) —
+  пакет №13.3, reconnect/RestoreDevice/RestoreAll, Native animation policy, профили,
+  progressive preview, Drag & Drop, реальные traces и handoff №13.4.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —
   воспроизводимая сборка изолированного прототипа.
 

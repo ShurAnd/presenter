@@ -150,6 +150,7 @@ impl RasterRuntime {
                         {
                             break;
                         }
+                        jlog!("[AgentRaster] WORK_START gen={gen} slide={slide}");
                         let event = decode_slide(
                             &resolver,
                             &cache,
@@ -158,6 +159,7 @@ impl RasterRuntime {
                             export_version,
                             slide,
                         );
+                        jlog!("[AgentRaster] WORK_FINISH gen={gen} slide={slide} ok={}", matches!(event, RasterWorkEvent::Ready(_)));
                         if out_tx.send(event).is_err() {
                             return true;
                         }
