@@ -500,5 +500,6 @@ fn wait_preview_event(
 }
 
 mod lifecycle;
+mod navigation;
 mod preview;
 mod raster;

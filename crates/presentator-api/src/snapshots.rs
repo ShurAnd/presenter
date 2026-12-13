@@ -386,6 +386,30 @@ pub struct VideoTelemetryDto {
     pub seek_available: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavigationPositionDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slide: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_count: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animation_running: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavigationOutcomeDto {
+    pub operation_id: JsId,
+    pub effect_id: JsId,
+    pub engine_generation: JsId,
+    pub outcome: String,
+    pub before: NavigationPositionDto,
+    pub after: NavigationPositionDto,
+    pub native_action_count: usize,
+    pub synchronization: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlaybackDto {
     pub group_id: GroupId,
@@ -410,6 +434,8 @@ pub struct PlaybackDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_elapsed_ms: Option<JsId>,
     pub pending_operations: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_navigation: Option<NavigationOutcomeDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -1337,6 +1363,54 @@ fn video_to_dto(video: Option<presentator_application::playback::VideoObservatio
     })
 }
 
+fn navigation_outcome_dto(
+    navigation: &presentator_engine_api::NavigationIntentSnapshot,
+) -> NavigationOutcomeDto {
+    fn position(
+        position: presentator_engine_api::NavigationPosition,
+    ) -> NavigationPositionDto {
+        NavigationPositionDto {
+            slide: position.slide,
+            step: position.step,
+            step_count: position.step_count,
+            animation_running: position.animation_running,
+        }
+    }
+    use presentator_engine_api::{NavigationOutcome, NavigationSynchronization};
+    NavigationOutcomeDto {
+        operation_id: JsId::from_u64(navigation.operation_id),
+        effect_id: JsId::from_u64(navigation.effect_id),
+        engine_generation: JsId::from_u64(navigation.engine_generation),
+        outcome: match navigation.outcome {
+            NavigationOutcome::AnimationStarted => "animation_started",
+            NavigationOutcome::AnimationCompleted => "animation_completed",
+            NavigationOutcome::SlideChanged => "slide_changed",
+            NavigationOutcome::PreviousStep => "previous_step",
+            NavigationOutcome::Held => "held",
+            NavigationOutcome::EndOfShow => "end_of_show",
+            NavigationOutcome::Unsupported => "unsupported",
+            NavigationOutcome::Failed => "failed",
+            NavigationOutcome::Cancelled => "cancelled",
+            NavigationOutcome::Unconfirmed => "unconfirmed",
+        }
+        .into(),
+        before: position(navigation.before),
+        after: position(navigation.after),
+        native_action_count: navigation.native_action_count,
+        synchronization: match navigation.synchronization {
+            NavigationSynchronization::Pending => "pending",
+            NavigationSynchronization::ActionSent => "action_sent",
+            NavigationSynchronization::SlideObserved => "slide_observed",
+            NavigationSynchronization::AnimationStepObserved => "animation_step_observed",
+            NavigationSynchronization::VisualPhaseUnknown => "visual_phase_unknown",
+            NavigationSynchronization::NotRequired => "not_required",
+            NavigationSynchronization::Unconfirmed => "unconfirmed",
+            NavigationSynchronization::Failed => "failed",
+        }
+        .into(),
+    }
+}
+
 fn playback_to_dto(
     playback: &PlaybackSnapshot,
     lifecycle: &PlaybackLifecycleSnapshot,
@@ -1371,6 +1445,7 @@ fn playback_to_dto(
             video: video_to_dto(lifecycle.video),
             observed_elapsed_ms: None,
             pending_operations: playback.pending.len(),
+            last_navigation: None,
             error: lifecycle.error.clone(),
         };
     }
@@ -1400,6 +1475,7 @@ fn playback_to_dto(
             JsId::from_u64(duration_ms(now.saturating_duration_since(at)))
         }),
         pending_operations: playback.pending.len(),
+        last_navigation: playback.last_navigation.as_ref().map(navigation_outcome_dto),
         error: lifecycle
             .error
             .clone()

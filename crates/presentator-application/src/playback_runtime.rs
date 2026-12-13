@@ -21,7 +21,7 @@ use super::effects::{
 use super::material_snapshot::{MaterialSnapshot, MaterialView};
 use super::playback::{
     EngineGeneration, EngineKind, LocalEngineObservation, PlaybackCommand,
-    PlaybackLifecycleSnapshot, PlaybackPhase, PlaybackPosition, VideoObservation,
+    PlaybackLifecycleSnapshot, PlaybackNavAction, PlaybackPhase, PlaybackPosition, VideoObservation,
 };
 use super::show::ShowSnapshot;
 
@@ -250,6 +250,41 @@ impl PlaybackRuntime {
         self.enabled
     }
 
+    pub fn step(
+        &mut self,
+        action: PlaybackNavAction,
+        show: &ShowSnapshot,
+    ) -> Result<EffectId, String> {
+        let id = next_effect_id();
+        self.step_with_id(id, action, show)?;
+        Ok(id)
+    }
+
+    pub fn step_with_id(
+        &mut self,
+        id: EffectId,
+        action: PlaybackNavAction,
+        show: &ShowSnapshot,
+    ) -> Result<(), String> {
+        let current = self.active_control_lease(show, None)?;
+        let (generation, group_id, material_sha256, kind) = (
+            current.generation,
+            current.identity.group_id,
+            current.identity.file.sha256.clone(),
+            current.identity.kind,
+        );
+        let effect = PlatformEffect::LocalStep {
+            id,
+            generation: generation.0,
+            group_id,
+            material_sha256,
+            kind,
+            action,
+            expires_at: Instant::now() + CONTROL_DEADLINE,
+        };
+        self.push_local_control_effect(id, generation, "local_step", effect)
+    }
+
     pub fn command(
         &mut self,
         command: PlaybackCommand,
@@ -274,26 +309,7 @@ impl PlaybackRuntime {
                 self.dirty = true;
                 Ok(())
             }
-            PlaybackCommand::Step { action } => {
-                let current = self.active_control_lease(show, None)?;
-                let (generation, group_id, material_sha256, kind) = (
-                    current.generation,
-                    current.identity.group_id,
-                    current.identity.file.sha256.clone(),
-                    current.identity.kind,
-                );
-                let id = next_effect_id();
-                let effect = PlatformEffect::LocalStep {
-                    id,
-                    generation: generation.0,
-                    group_id,
-                    material_sha256,
-                    kind,
-                    action,
-                    expires_at: Instant::now() + CONTROL_DEADLINE,
-                };
-                self.push_local_control_effect(id, generation, "local_step", effect)
-            }
+            PlaybackCommand::Step { action } => self.step(action, show).map(|_| ()),
             PlaybackCommand::VideoControl { control } => {
                 let current = self.active_control_lease(show, Some(MaterialKind::Video))?;
                 let (generation, group_id, material_sha256) = (

@@ -1,0 +1,75 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavigationOutcome {
+    AnimationStarted,
+    AnimationCompleted,
+    SlideChanged,
+    PreviousStep,
+    Held,
+    EndOfShow,
+    Unsupported,
+    Failed,
+    Cancelled,
+    Unconfirmed,
+}
+
+impl NavigationOutcome {
+    pub fn is_confirmed_action(self) -> bool {
+        matches!(
+            self,
+            Self::AnimationStarted
+                | Self::AnimationCompleted
+                | Self::SlideChanged
+                | Self::PreviousStep
+                | Self::Held
+                | Self::EndOfShow
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavigationPosition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slide: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_count: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animation_running: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavigationObservation {
+    pub outcome: NavigationOutcome,
+    pub before: NavigationPosition,
+    pub after: NavigationPosition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavigationSynchronization {
+    Pending,
+    ActionSent,
+    SlideObserved,
+    AnimationStepObserved,
+    VisualPhaseUnknown,
+    NotRequired,
+    Unconfirmed,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+pub struct NavigationIntentSnapshot {
+    pub operation_id: u64,
+    pub effect_id: u64,
+    pub engine_generation: u64,
+    pub outcome: NavigationOutcome,
+    pub before: NavigationPosition,
+    pub after: NavigationPosition,
+    pub native_action_count: usize,
+    pub synchronization: NavigationSynchronization,
+}

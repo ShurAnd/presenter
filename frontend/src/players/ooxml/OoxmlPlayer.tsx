@@ -72,7 +72,12 @@ export function OoxmlPlayer({
 
     const report = async (
       phase: OoxmlPlayerPhase,
-      operation?: { effectId?: string; outcome: OoxmlOperationOutcome; error?: string },
+      operation?: {
+        effectId?: string;
+        outcome: OoxmlOperationOutcome;
+        navigation?: import('./types').SemanticNavigationObservation;
+        error?: string;
+      },
     ) => {
       if (!alive || !session) return;
       const observation = observationFor(
@@ -116,6 +121,7 @@ export function OoxmlPlayer({
           await report('ready', {
             effectId: operation.effect_id,
             outcome: result.outcome,
+            navigation: result.navigation,
             error: result.error,
           });
           identity.groupId = operation.group_id;
@@ -123,6 +129,7 @@ export function OoxmlPlayer({
           await report(engine.getState().animationRunning ? 'playing' : 'ready', {
             effectId: operation.effect_id,
             outcome: result.outcome,
+            navigation: result.navigation,
             error: result.error,
           });
         }
@@ -134,6 +141,17 @@ export function OoxmlPlayer({
           error: errorMessage(cause),
         });
       }
+    };
+
+    const executeBatch = async (operations: OoxmlPlayerOperation[]) => {
+      const close = operations.find((operation) => operation.action === 'close');
+      if (close) {
+        closed = true;
+        await engine.close();
+        await report('closed', { effectId: close.effect_id, outcome: 'completed' });
+        return;
+      }
+      for (const operation of operations) await execute(operation);
     };
 
     const run = async () => {
@@ -167,20 +185,17 @@ export function OoxmlPlayer({
           setPresented(true);
           await report(engine.getState().animationRunning ? 'playing' : 'ready');
         })();
-        const hasOpen = session.operations.some((operation) => operation.action === 'open');
-        if (!hasOpen) {
-          void openPromise.catch(async (cause) => {
-            if (alive && !isCancellation(cause)) {
-              setError(errorMessage(cause));
-              await report('failed', { outcome: 'failed', error: errorMessage(cause) });
-            }
-          });
-        }
-        for (const operation of session.operations) await execute(operation);
+        void openPromise.catch(async (cause) => {
+          if (alive && !closed && !isCancellation(cause)) {
+            setError(errorMessage(cause));
+            await report('failed', { outcome: 'failed', error: errorMessage(cause) });
+          }
+        });
+        await executeBatch(session.operations);
         while (alive && !closed) {
           try {
             const operations = await client.ooxmlPending(session.player_instance);
-            for (const operation of operations) await execute(operation);
+            await executeBatch(operations);
           } catch (cause) {
             if (alive && !closed && !(closingRef.current && isStaleObservationError(cause))) {
           setError(errorMessage(cause));

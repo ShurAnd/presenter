@@ -567,9 +567,15 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                         .last_observation()
                         .ok_or_else(|| "OOXML animation observation потеряна".to_string())?;
                     embedded_log(&format!(
-                        "EMBEDDED_PLAYER_PROBE OOXML_NEXT position={:?} animation_running={:?} next_ms={}",
+                        "EMBEDDED_PLAYER_PROBE OOXML_NEXT position={:?} animation_running={:?} semantic={:?} before={:?}/{:?} after={:?}/{:?} execution_ms={:?} next_ms={}",
                         api.snapshot().playback.observed,
                         observation.animation_running,
+                        observation.navigation.as_ref().map(|navigation| navigation.outcome),
+                        observation.navigation.as_ref().and_then(|navigation| navigation.before.slide),
+                        observation.navigation.as_ref().and_then(|navigation| navigation.before.step),
+                        observation.navigation.as_ref().and_then(|navigation| navigation.after.slide),
+                        observation.navigation.as_ref().and_then(|navigation| navigation.after.step),
+                        observation.navigation.as_ref().and_then(|navigation| navigation.execution_ms),
                         started.elapsed().as_millis()
                     ));
                     observations.push(observation);
@@ -580,10 +586,24 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                             .unwrap_or(0),
                     ));
                 }
+                let outcomes: Vec<_> = observations
+                    .iter()
+                    .map(|observation| {
+                        observation
+                            .navigation
+                            .as_ref()
+                            .map(|navigation| navigation.outcome)
+                    })
+                    .collect();
                 if automatic {
                     if observations[0].observed_slide != Some(1)
                         || observations[0].animation_running != Some(false)
                         || observations[1].observed_slide != Some(2)
+                        || outcomes
+                            != [
+                                Some(presentator_engine_api::NavigationOutcome::AnimationCompleted),
+                                Some(presentator_engine_api::NavigationOutcome::SlideChanged),
+                            ]
                     {
                         return Err("automatic animation group: Next semantics регрессировали".into());
                     }
@@ -592,6 +612,12 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                     || observations[1].observed_slide != Some(1)
                     || observations[1].animation_running != Some(false)
                     || observations[2].observed_slide != Some(2)
+                    || outcomes
+                        != [
+                            Some(presentator_engine_api::NavigationOutcome::AnimationStarted),
+                            Some(presentator_engine_api::NavigationOutcome::AnimationCompleted),
+                            Some(presentator_engine_api::NavigationOutcome::SlideChanged),
+                        ]
                 {
                     return Err("последняя animation group: Next завершил её со сменой слайда".into());
                 }

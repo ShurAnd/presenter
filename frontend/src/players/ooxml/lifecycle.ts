@@ -1,5 +1,5 @@
 import { API_VERSION } from '../../api';
-import type { AdapterState, OoxmlOperationOutcome, OoxmlPlayerObservation, OoxmlPlayerPhase, OoxmlPlayerSession } from './types';
+import type { AdapterState, OoxmlOperationOutcome, OoxmlPlayerObservation, OoxmlPlayerPhase, OoxmlPlayerSession, SemanticNavigationObservation } from './types';
 
 export function observationFor(
   runtimeInstanceId: string,
@@ -7,7 +7,12 @@ export function observationFor(
   identity: { materialId: string; materialSha256: string; generation: string; groupId: string },
   state: AdapterState,
   phase: OoxmlPlayerPhase,
-  operation?: { effectId?: string; outcome: OoxmlOperationOutcome; error?: string },
+  operation?: {
+    effectId?: string;
+    outcome: OoxmlOperationOutcome;
+    navigation?: SemanticNavigationObservation;
+    error?: string;
+  },
 ): OoxmlPlayerObservation {
   const active = phase === 'ready' || phase === 'playing';
   return {
@@ -24,6 +29,7 @@ export function observationFor(
           ...(operation.effectId
             ? { effect_id: operation.effectId, operation_outcome: operation.outcome }
             : {}),
+          ...(operation.navigation ? { navigation: operation.navigation } : {}),
           ...(operation.error ? { error: operation.error.slice(0, 2048) } : {}),
         }
       : {}),

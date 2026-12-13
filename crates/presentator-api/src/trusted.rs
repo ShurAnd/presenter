@@ -418,5 +418,7 @@ pub struct OoxmlPlayerObservation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animation_running: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation: Option<presentator_engine_api::NavigationObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

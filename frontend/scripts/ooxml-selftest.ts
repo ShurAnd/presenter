@@ -66,4 +66,31 @@ assert.equal(observation.observed_step, 3);
 assert.equal('step_count' in observation, false);
 assert.equal(observation.engine_generation, '9007199254740993');
 assert.equal(observation.material_id, '18446744073709551615');
-console.log('OOXML_SELFTEST OK identities=js_safe resource=stable unknown_step_count=omitted');
+const semantic = observationFor(
+  '117777000000000001',
+  session,
+  {
+    materialId: playback.material_id!,
+    materialSha256: playback.material_sha256,
+    generation: playback.engine_generation,
+    groupId: playback.group_id,
+  },
+  state,
+  'ready',
+  {
+    effectId: '9007199254740997',
+    outcome: 'completed',
+    navigation: {
+      outcome: 'animation_completed',
+      before: { slide: 2, step: 3, animation_running: true },
+      after: { slide: 2, step: 3, animation_running: false },
+      execution_ms: 4,
+    },
+  },
+);
+assert.equal(semantic.effect_id, '9007199254740997');
+assert.equal(semantic.navigation?.outcome, 'animation_completed');
+assert.equal(semantic.navigation?.before.animation_running, true);
+assert.equal(semantic.navigation?.after.animation_running, false);
+assert.equal(semantic.navigation?.execution_ms, 4);
+console.log('OOXML_SELFTEST OK identities=js_safe resource=stable unknown_step_count=omitted semantic=before_after');

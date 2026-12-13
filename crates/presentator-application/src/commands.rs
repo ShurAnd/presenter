@@ -214,6 +214,9 @@ pub enum ShowCommand {
     /// Наблюдение платформенного adapter'а о локальном движке: identity,
     /// generation, фаза и позиция. Не является командой движку.
     LocalEngine(crate::playback::LocalEngineObservation),
+    /// Terminal semantic outcome ранее принятого локального navigation intent.
+    /// Только Application Runtime решает, требуется ли действие Native/Raster.
+    LocalNavigationOutcome(crate::playback::LocalNavigationOutcome),
     LocalOperatorClick {
         group_id: u64,
         material_sha256: String,

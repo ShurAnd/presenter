@@ -33,6 +33,7 @@ export class OoxmlAdapter {
   private pendingLoad: PendingLoad | null = null;
   private stateTimer: number | null = null;
   private lastRuntimeSignature = '';
+  private actionStartedAt = 0;
   private listeners = new Set<() => void>();
   private state: AdapterState = {
     generation: 0,
@@ -302,6 +303,7 @@ export class OoxmlAdapter {
     const viewer = this.viewer;
     if (!viewer) return this.outcome('unsupported');
     const generation = this.generation;
+    this.actionStartedAt = performance.now();
     const before = this.readSnapshot();
     try {
       viewer.goToSlide(index);
@@ -320,6 +322,7 @@ export class OoxmlAdapter {
     const viewer = this.viewer;
     if (!viewer) return this.outcome('unsupported');
     const generation = this.generation;
+    this.actionStartedAt = performance.now();
     const before = this.readSnapshot();
     try {
       if (action === 'next') viewer.next();
@@ -383,12 +386,19 @@ export class OoxmlAdapter {
     const outcome: ActionOutcome = {
       kind,
       generation: this.generation,
-      beforeSlide: before?.slideIndex ?? 0,
-      afterSlide: after?.slideIndex ?? before?.slideIndex ?? 0,
-      beforeStep: before?.stepIndex ?? 0,
-      afterStep: after?.stepIndex ?? before?.stepIndex ?? 0,
+      beforeSlide: before?.slideIndex ?? null,
+      afterSlide: after?.slideIndex ?? null,
+      beforeStep: before?.stepIndex ?? null,
+      afterStep: after?.stepIndex ?? null,
+      beforeAnimationRunning: before?.animationRunning ?? null,
+      afterAnimationRunning: after?.animationRunning ?? null,
+      ...(this.actionStartedAt > 0
+        ? { executionMs: performance.now() - this.actionStartedAt }
+        : {}),
     };
+    this.actionStartedAt = 0;
     this.state.lastAction = kind;
+    this.state.lastOutcome = outcome;
     this.lastRuntimeSignature = this.runtimeSignature(after);
     this.emit();
     this.scheduleStateRefresh();
@@ -411,12 +421,18 @@ export class OoxmlAdapter {
     return {
       kind,
       generation: this.generation,
-      beforeSlide: before?.slideIndex ?? snapshot?.slideIndex ?? 0,
-      afterSlide: snapshot?.slideIndex ?? 0,
-      beforeStep: before?.stepIndex ?? snapshot?.stepIndex ?? 0,
-      afterStep: snapshot?.stepIndex ?? 0,
+      beforeSlide: before?.slideIndex ?? snapshot?.slideIndex ?? null,
+      afterSlide: snapshot?.slideIndex ?? null,
+      beforeStep: before?.stepIndex ?? snapshot?.stepIndex ?? null,
+      afterStep: snapshot?.stepIndex ?? null,
+      beforeAnimationRunning: before?.animationRunning ?? snapshot?.animationRunning ?? null,
+      afterAnimationRunning: snapshot?.animationRunning ?? null,
+      ...(this.actionStartedAt > 0
+        ? { executionMs: performance.now() - this.actionStartedAt }
+        : {}),
       ...(reason ? { reason } : {}),
     };
+    this.actionStartedAt = 0;
   }
 
   private readSnapshot(): PresentationSnapshot | null {

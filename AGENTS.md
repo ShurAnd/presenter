@@ -4,7 +4,16 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
-## Пакет №12.1 · 13 декабря 2026
+## Пакет №13.1 · 13 декабря 2026
+
+OOXML group navigation использует local-first semantic outcome с одним intent OperationId
+и EffectId: AnimationStarted вызывает один NativeAction, AnimationCompleted не вызывает
+blind Native Next, SlideChanged обновляет Native/Raster абсолютно, Raster не получает
+animation steps. Неизвестная визуальная фаза публикуется как Unknown, а не confirmed sync.
+Close при полном outbound использует отдельный bounded intent и одну физическую операцию
+для повторных Close; frontend отменяет уже выданные operations. Семантика, Native traces,
+ограничения и handoff №13.2:
+[39_PPTX_NAVIGATION_SEMANTICS.md](docs/architecture-v2/39_PPTX_NAVIGATION_SEMANTICS.md).
 
 OOXML Close имеет приоритет над bounded navigation queue; outbound разделён на обычную
 и критическую FIFO с общим лимитом 256 и резервом 34 для cancellation/Close. Lease и
@@ -19,8 +28,9 @@ navigation. Trusted OOXML bridge исполняет LocalOpen/LocalStep/LocalClo
 проверяет material/player/generation/operation identity и принимает только ограниченные
 observations. PPTX bytes идут raw resource с SHA/ZIP limits. Agent Native/Raster, COM
 export/thumbnails и старые `.ppt/.pps` сохранены; `.pptx` Native route остаётся только
-явным diagnostic fallback. Полная animation synchronization — №13, hyperlinks/triggers/
-media — №14, их не начинать. Архитектура, проверки, физический PENDING и handoff:
+явным diagnostic fallback. Быстрые серии и per-Agent progress — №13.2, reconnect/restore
+и Chairman — №13.3–13.4, hyperlinks/triggers/media — №14, их не начинать. Архитектура,
+проверки, физический PENDING и handoff:
 [37_PRODUCTION_OOXML_PLAYER.md](docs/architecture-v2/37_PRODUCTION_OOXML_PLAYER.md).
 Предыдущий embedded player: [36_EMBEDDED_OPERATOR_PLAYER.md](docs/architecture-v2/36_EMBEDDED_OPERATOR_PLAYER.md).
 Тестовые адаптеры operator_stdio и operator-browser не включать в production.
@@ -221,6 +231,14 @@ media — №14, их не начинать. Архитектура, прове�
   с критическим резервом 34 и запретил освобождение Lease/Player по Closed без
   подтверждённого Close Completed и совпадающей identity. Отчёт:
   `docs/architecture-v2/38_OOXML_CLOSE_PRIORITY.md`.
+- Пакет №13.1 ввёл semantic NavigationOutcome с before/after state и local-first
+  синхронизацию OOXML→Native/Raster. AnimationCompleted не порождает blind Native Next;
+  последняя animation group не меняет слайд преждевременно в проверенных OOXML и реальных
+  PowerPoint сценариях. Полный outbound Close и повторный Close объединены bounded intent;
+  stale Playing и claimed frontend navigation после Close отклоняются. Реальные Native COM
+  diagnostics PASS; физическая смешанная группа, быстрые серии и reconnect/Chairman —
+  последующие подпакеты/PENDING. Отчёт и handoff №13.2:
+  `docs/architecture-v2/39_PPTX_NAVIGATION_SEMANTICS.md`.
 - Пакет №10.1.2 сделал production Tauri автономным: feature
   `custom-protocol = ["tauri/custom-protocol"]` включается Release-сборкой,
   `build_release.ps1` собирает `frontend/dist` и встраивает его в EXE; Vite/Node

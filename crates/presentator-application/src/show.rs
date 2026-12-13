@@ -318,6 +318,41 @@ impl ShowService {
         self.mutate().go_to(number, now, next_operation)
     }
 
+    pub fn begin_local_navigation(
+        &mut self,
+        effect_id: u64,
+        action: crate::playback::PlaybackNavAction,
+        engine_generation: u64,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<u64, String> {
+        self.mutate().begin_local_navigation(
+            effect_id,
+            action,
+            engine_generation,
+            now,
+            next_operation,
+        )
+    }
+
+    pub fn cancel_local_navigation(
+        &mut self,
+        effect_id: u64,
+        outcome: crate::playback::NavigationOutcome,
+    ) {
+        self.mutate().cancel_local_navigation(effect_id, outcome);
+    }
+
+    pub fn complete_local_navigation(
+        &mut self,
+        outcome: crate::playback::LocalNavigationOutcome,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<NavigationPlan, String> {
+        self.mutate()
+            .complete_local_navigation(outcome, now, next_operation)
+    }
+
     pub fn native_action(
         &mut self,
         action: NativeAction,

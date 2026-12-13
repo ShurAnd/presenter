@@ -563,6 +563,58 @@ impl ShowRuntime {
         Ok(plan)
     }
 
+    pub fn begin_local_navigation(
+        &mut self,
+        effect_id: u64,
+        action: crate::playback::PlaybackNavAction,
+        engine_generation: u64,
+        now: Instant,
+    ) -> Result<u64, String> {
+        let mut next = || next_presentation_id();
+        let operation = self.service.begin_local_navigation(
+            effect_id,
+            action,
+            engine_generation,
+            now,
+            &mut next,
+        )?;
+        self.dirty = true;
+        Ok(operation)
+    }
+
+    pub fn cancel_local_navigation(
+        &mut self,
+        effect_id: u64,
+        outcome: crate::playback::NavigationOutcome,
+    ) {
+        self.service.cancel_local_navigation(effect_id, outcome);
+        self.dirty = true;
+    }
+
+    pub fn complete_local_navigation(
+        &mut self,
+        outcome: crate::playback::LocalNavigationOutcome,
+        now: Instant,
+        registry: &AgentRegistry,
+    ) -> Result<NavigationPlan, String> {
+        let started = Instant::now();
+        let mut next = || next_presentation_id();
+        let plan = self
+            .service
+            .complete_local_navigation(outcome, now, &mut next)?;
+        self.dispatch_plan(plan.clone(), registry, now, &mut next);
+        let last = self.service.snapshot().playback.last_navigation;
+        presentator_diagnostics::jlog!(
+            "[ShowRuntime] OOXML_NAV_DISPATCH intent={} effect={} native={} slides={} dispatch_us={}",
+            last.as_ref().map_or(0, |last| last.operation_id),
+            last.as_ref().map_or(0, |last| last.effect_id),
+            plan.native_actions.len(),
+            plan.commands.len(),
+            started.elapsed().as_micros()
+        );
+        Ok(plan)
+    }
+
     pub fn native_action(
         &mut self,
         action: NativeAction,

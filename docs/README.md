@@ -1,12 +1,12 @@
 # Документация Presentator
 
-## Пакет №12.1 · 13 декабря 2026
+## Пакет №13.1 · 13 декабря 2026
 
-[Production OOXML Player встроен в центральную область](architecture-v2/37_PRODUCTION_OOXML_PLAYER.md).
-PPTX открывается без отдельного operator PowerPoint, использует trusted resource/
-observations и единый Application Runtime. Agent Native/Raster и COM export сохранены.
-[Close priority и подтверждённое освобождение](architecture-v2/38_OOXML_CLOSE_PRIORITY.md)
-исправлены; физическая приёмка оборудования и нескольких Agent PENDING.
+[Семантическая навигация OOXML и Native PowerPoint](architecture-v2/39_PPTX_NAVIGATION_SEMANTICS.md)
+использует local-first outcome и один intent OperationId/EffectId. AnimationCompleted не
+вызывает blind Native Next; Raster получает только смену слайда. Реальные OOXML и Microsoft
+PowerPoint diagnostics PASS в заявленном объёме; физическая смешанная группа и быстрые серии
+остаются PENDING/№13.2.
 
 ## С чего начать
 
@@ -125,6 +125,9 @@ observations и единый Application Runtime. Agent Native/Raster и COM exp
   standalone/group handoff, corpus, Release diagnostics и handoff №13.
 - [`38_OOXML_CLOSE_PRIORITY.md`](architecture-v2/38_OOXML_CLOSE_PRIORITY.md) — пакет
   №12.1, приоритет Close, bounded outbound, подтверждённое Closed и регрессии.
+- [`39_PPTX_NAVIGATION_SEMANTICS.md`](architecture-v2/39_PPTX_NAVIGATION_SEMANTICS.md) —
+  пакет №13.1, semantic outcome, local-first Native/Raster synchronization, реальные
+  PowerPoint traces, Close/cancel регрессии и handoff №13.2.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —
   воспроизводимая сборка изолированного прототипа.
 

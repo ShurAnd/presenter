@@ -11,8 +11,20 @@ use presentator_core::material::{DisplayMode, MaterialKind};
 
 pub use presentator_engine_api::{
     EngineCapabilities, EngineGeneration, EngineKind, EngineObservation as LocalEngineObservation,
-    PlaybackPhase, PlaybackPosition, VideoObservation,
+    NavigationIntentSnapshot, NavigationObservation, NavigationOutcome, NavigationPosition,
+    NavigationSynchronization, PlaybackPhase, PlaybackPosition, VideoObservation,
 };
+
+#[derive(Clone, Debug)]
+pub struct LocalNavigationOutcome {
+    pub effect_id: u64,
+    pub engine_generation: u64,
+    pub group_id: u64,
+    pub material_sha256: String,
+    pub authority_epoch: u64,
+    pub action: PlaybackNavAction,
+    pub observation: NavigationObservation,
+}
 
 /// Who is allowed to change the authoritative desired position.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,6 +182,7 @@ pub struct PlaybackSnapshot {
     pub pending_capacity: usize,
     pub last_operation_outcome: Option<String>,
     pub animation_step: (Option<i32>, Option<i32>),
+    pub last_navigation: Option<NavigationIntentSnapshot>,
     /// Авторитетное состояние группового видео, выбранное Application
     /// Runtime. Adapter только применяет изменение и не выбирает участника.
     pub video: Option<presentator_fleet::protocol::VideoStatus>,
@@ -267,7 +280,7 @@ pub struct PlaybackShutdownReport {
 pub enum PlaybackCommand {
     /// Открыть самостоятельный локальный показ выбранного материала.
     OpenStandalone { item_id: u64 },
-    /// Семантическое действие локального Native PowerPoint.
+    /// Семантическое действие локального Native/OOXML PowerPoint.
     Step { action: PlaybackNavAction },
     /// Транспортная команда самостоятельного локального видео.
     VideoControl { control: presentator_fleet::protocol::VideoControl },

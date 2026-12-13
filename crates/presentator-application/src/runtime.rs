@@ -2083,6 +2083,42 @@ fn reconcile_auto_participants(
     }
 }
 
+fn begin_ooxml_navigation(
+    runtime: &mut RuntimeState,
+    action: super::playback::PlaybackNavAction,
+    now: Instant,
+) -> Result<bool, String> {
+    let lifecycle = runtime.playback.snapshot();
+    if lifecycle.engine != presentator_engine_api::EngineKind::OoxmlPowerPoint
+        || lifecycle.phase != presentator_engine_api::PlaybackPhase::Active
+    {
+        return Ok(false);
+    }
+    let effect_id = super::effects::next_effect_id();
+    runtime.show.begin_local_navigation(
+        effect_id,
+        action,
+        lifecycle.generation.0,
+        now,
+    )?;
+    let show = runtime.show.snapshot();
+    if let Err(error) = runtime
+        .playback
+        .step_with_id(effect_id, action, &show)
+    {
+        runtime
+            .show
+            .cancel_local_navigation(effect_id, super::playback::NavigationOutcome::Cancelled);
+        return Err(error);
+    }
+    presentator_diagnostics::jlog!(
+        "[Runtime] OOXML_NAV_INTENT effect={} generation={} action={action:?}",
+        effect_id,
+        lifecycle.generation.0
+    );
+    Ok(true)
+}
+
 fn handle_show_command(
     command: ShowCommand,
     runtime: &mut RuntimeState,
@@ -2386,7 +2422,13 @@ fn handle_show_command(
                 }),
             }
         }
-        ShowCommand::Next => match runtime.show.next(now, &registry) {
+        ShowCommand::Next => {
+            match begin_ooxml_navigation(runtime, super::playback::PlaybackNavAction::Next, now) {
+                Ok(true) => return CommandReply::Accepted { operation: None },
+                Ok(false) => {}
+                Err(error) => return reject(error),
+            }
+            match runtime.show.next(now, &registry) {
             Ok(_) => {
                 let show = runtime.show.snapshot();
                 let (materials, _) = runtime.materials.snapshot();
@@ -2405,8 +2447,15 @@ fn handle_show_command(
                 }
             }
             Err(error) => reject(error),
-        },
-        ShowCommand::Previous => match runtime.show.prev(now, &registry) {
+            }
+        }
+        ShowCommand::Previous => {
+            match begin_ooxml_navigation(runtime, super::playback::PlaybackNavAction::Previous, now) {
+                Ok(true) => return CommandReply::Accepted { operation: None },
+                Ok(false) => {}
+                Err(error) => return reject(error),
+            }
+            match runtime.show.prev(now, &registry) {
             Ok(_) => {
                 let show = runtime.show.snapshot();
                 let (materials, _) = runtime.materials.snapshot();
@@ -2425,7 +2474,8 @@ fn handle_show_command(
                 }
             }
             Err(error) => reject(error),
-        },
+            }
+        }
         ShowCommand::GoToSlide(number) => {
             if runtime.show.snapshot().active().is_none() {
                 let show = runtime.show.snapshot();
@@ -2440,6 +2490,15 @@ fn handle_show_command(
                     Ok(()) => CommandReply::Accepted { operation: None },
                     Err(error) => reject(error),
                 };
+            }
+            match begin_ooxml_navigation(
+                runtime,
+                super::playback::PlaybackNavAction::GoTo(number),
+                now,
+            ) {
+                Ok(true) => return CommandReply::Accepted { operation: None },
+                Ok(false) => {}
+                Err(error) => return reject(error),
             }
             match runtime.show.go_to(number, now, &registry) {
                 Ok(_) => {
@@ -2623,6 +2682,15 @@ fn handle_show_command(
             runtime.show.local_engine(observation, now);
             CommandReply::Accepted { operation: None }
         }
+        ShowCommand::LocalNavigationOutcome(outcome) => {
+            match runtime
+                .show
+                .complete_local_navigation(outcome, now, &registry)
+            {
+                Ok(_) => CommandReply::Accepted { operation: None },
+                Err(error) => reject(error),
+            }
+        }
         ShowCommand::TransitionOpen { agent_id } => {
             match runtime.show.transition_open(&agent_id, now, &registry) {
                 Ok(()) => CommandReply::Accepted { operation: None },
@@ -2739,6 +2807,21 @@ fn handle_show_command(
             CommandReply::Accepted { operation: None }
         }
         ShowCommand::EffectResult(result) => {
+            let navigation_outcome = match result.status {
+                super::effects::EffectStatus::Cancelled => {
+                    Some(super::playback::NavigationOutcome::Cancelled)
+                }
+                super::effects::EffectStatus::Failed => {
+                    Some(super::playback::NavigationOutcome::Failed)
+                }
+                super::effects::EffectStatus::Unconfirmed => {
+                    Some(super::playback::NavigationOutcome::Unconfirmed)
+                }
+                _ => None,
+            };
+            if let Some(outcome) = navigation_outcome {
+                runtime.show.cancel_local_navigation(result.id, outcome);
+            }
             runtime.playback.complete_effect(&result);
             runtime.show.complete_effect(result);
             CommandReply::Accepted { operation: None }

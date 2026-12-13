@@ -152,7 +152,29 @@ export interface PlaybackDto {
   video?: VideoTelemetryDto;
   observed_elapsed_ms?: JsId;
   pending_operations: number;
+  last_navigation?: NavigationOutcomeDto;
   error?: string;
+}
+
+export interface NavigationOutcomeDto {
+  operation_id: JsId;
+  effect_id: JsId;
+  engine_generation: JsId;
+  outcome: string;
+  before: {
+    slide?: number;
+    step?: number;
+    step_count?: number;
+    animation_running?: boolean;
+  };
+  after: {
+    slide?: number;
+    step?: number;
+    step_count?: number;
+    animation_running?: boolean;
+  };
+  native_action_count: number;
+  synchronization: string;
 }
 
 export interface VideoTelemetryDto {

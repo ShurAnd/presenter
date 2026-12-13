@@ -9,7 +9,8 @@ use presentator_api::{
 use presentator_application::commands::{AppCommand, ShowCommand};
 use presentator_application::effects::{EffectStatus, PlatformEffect, PlatformEffectResult};
 use presentator_application::playback::{
-    EngineGeneration, LocalEngineObservation, PlaybackNavAction, PlaybackPhase, PlaybackPosition,
+    EngineGeneration, LocalEngineObservation, LocalNavigationOutcome, PlaybackNavAction,
+    PlaybackPhase, PlaybackPosition,
 };
 use presentator_application::runtime::ApplicationHandle;
 use presentator_core::material::MaterialKind;
@@ -76,6 +77,18 @@ impl OutboundQueue {
             OutboundPriority::Critical => self.critical.push_front(command),
         }
     }
+
+    fn discard_stale_normal_observations(&mut self, generation: u64) {
+        self.normal.retain(|command| match command {
+            AppCommand::Show(ShowCommand::LocalEngine(observation)) => {
+                observation.generation.0 != generation
+            }
+            AppCommand::Show(ShowCommand::LocalNavigationOutcome(outcome)) => {
+                outcome.engine_generation != generation
+            }
+            _ => true,
+        });
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -98,6 +111,22 @@ struct PendingOperation {
     claimed_by: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+struct CloseTerminal {
+    status: EffectStatus,
+    error: Option<String>,
+    observation: Option<LocalEngineObservation>,
+}
+
+#[derive(Clone, Debug)]
+struct CloseIntent {
+    generation: u64,
+    cancelled: VecDeque<u64>,
+    waiters: VecDeque<u64>,
+    physical_effect_id: Option<u64>,
+    terminal: Option<CloseTerminal>,
+}
+
 #[derive(Default)]
 struct State {
     leases: BTreeMap<u64, Lease>,
@@ -105,6 +134,7 @@ struct State {
     players: BTreeMap<String, Player>,
     operations: VecDeque<PendingOperation>,
     outbound: OutboundQueue,
+    pending_close: Option<CloseIntent>,
     last_observation: Option<OoxmlPlayerObservation>,
     next_player: u64,
     stopped: bool,
@@ -165,7 +195,7 @@ impl OoxmlHost {
             self.flush();
             return Some(result);
         }
-        if !state.outbound.can_push(2, OutboundPriority::Normal) {
+        if !state.outbound.can_push(3, OutboundPriority::Normal) {
             return Some(Err("OOXML outbound queue заполнена".into()));
         }
         if state.operations.len() >= MAX_OPERATIONS {
@@ -411,7 +441,7 @@ impl OoxmlHost {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.stopped = true;
         state.players.clear();
-        state.leases.is_empty() && state.operations.is_empty()
+        state.leases.is_empty() && state.operations.is_empty() && state.pending_close.is_none()
     }
 
     pub fn diagnostics(&self) -> (usize, usize, usize) {
@@ -442,20 +472,26 @@ impl OoxmlHost {
 }
 
 fn apply_close(state: &mut State, id: u64, generation: u64) -> Result<(), String> {
-    if state.retired.contains_key(&generation) {
-        return push_result(
-            state,
-            id,
-            generation,
-            EffectStatus::Completed,
-            None,
-            OutboundPriority::Critical,
-        );
+    if let Some(intent) = state.pending_close.as_mut() {
+        if intent.generation != generation {
+            return Err("прежний OOXML Close ещё ожидает доставки terminal results".into());
+        }
+        if intent.waiters.contains(&id) {
+            return Ok(());
+        }
+        if intent.waiters.len() >= MAX_OPERATIONS {
+            return Err(format!("OOXML Close waiters заполнены ({MAX_OPERATIONS})"));
+        }
+        intent.waiters.push_back(id);
+        promote_close_intent(state);
+        return Ok(());
     }
-    let Some(lease) = state.leases.get(&generation).cloned() else {
+    let active = state.leases.contains_key(&generation);
+    if !active && !state.retired.contains_key(&generation) {
         return Err("OOXML Close относится к неизвестному resource".into());
-    };
-    let cancelled: Vec<u64> = state
+    }
+    let lease = state.leases.get(&generation).cloned();
+    let cancelled: VecDeque<u64> = state
         .operations
         .iter()
         .filter(|pending| {
@@ -464,29 +500,72 @@ fn apply_close(state: &mut State, id: u64, generation: u64) -> Result<(), String
         })
         .map(|pending| pending.operation.effect_id.to_u64())
         .collect();
-    let commands = cancelled
-        .into_iter()
-        .map(|cancelled_id| {
+    state.outbound.discard_stale_normal_observations(generation);
+    state.operations.retain(|pending| {
+        pending.operation.engine_generation.to_u64() != generation
+    });
+    let physical_effect_id = lease.map(|lease| {
+        state.operations.push_back(PendingOperation {
+            operation: operation_from_lease(&id, OoxmlPlayerAction::Close, &lease, None, None),
+            claimed_by: None,
+        });
+        id
+    });
+    state.pending_close = Some(CloseIntent {
+        generation,
+        cancelled,
+        waiters: VecDeque::from([id]),
+        physical_effect_id,
+        terminal: None,
+    });
+    promote_close_intent(state);
+    Ok(())
+}
+
+fn promote_close_intent(state: &mut State) {
+    loop {
+        if !state.outbound.can_push(1, OutboundPriority::Critical) {
+            return;
+        }
+        let Some(intent) = state.pending_close.as_mut() else {
+            return;
+        };
+        let command = if let Some(id) = intent.cancelled.pop_front() {
             result_command(
-                cancelled_id,
-                generation,
+                id,
+                intent.generation,
                 EffectStatus::Cancelled,
                 Some("операция отменена закрытием OOXML player".into()),
             )
-        })
-        .collect();
-    state
-        .outbound
-        .extend(commands, OutboundPriority::Critical)?;
-    state.operations.retain(|pending| {
-        pending.operation.engine_generation.to_u64() != generation
-            || pending.operation.action == OoxmlPlayerAction::Close
-    });
-    state.operations.push_back(PendingOperation {
-        operation: operation_from_lease(&id, OoxmlPlayerAction::Close, &lease, None, None),
-        claimed_by: None,
-    });
-    Ok(())
+        } else if let Some(terminal) = intent.terminal.as_mut() {
+            if let Some(observation) = terminal.observation.take() {
+                AppCommand::Show(ShowCommand::LocalEngine(observation))
+            } else if let Some(id) = intent.waiters.pop_front() {
+                result_command(
+                    id,
+                    intent.generation,
+                    terminal.status,
+                    terminal.error.clone(),
+                )
+            } else {
+                state.pending_close = None;
+                return;
+            }
+        } else if intent.physical_effect_id.is_none() {
+            if let Some(id) = intent.waiters.pop_front() {
+                result_command(id, intent.generation, EffectStatus::Completed, None)
+            } else {
+                state.pending_close = None;
+                return;
+            }
+        } else {
+            return;
+        };
+        state
+            .outbound
+            .extend(vec![command], OutboundPriority::Critical)
+            .expect("close capacity checked");
+    }
 }
 
 fn accept_observation(
@@ -582,6 +661,54 @@ fn accept_observation(
         OoxmlPlayerPhase::Closed => PlaybackPhase::Idle,
         OoxmlPlayerPhase::Failed => PlaybackPhase::Failed,
     };
+    if let Some((operation, outcome, index)) = operation.as_ref() {
+        if operation.action == OoxmlPlayerAction::Close {
+            let generation = operation.engine_generation.to_u64();
+            let expected = state.pending_close.as_ref().is_some_and(|intent| {
+                intent.generation == generation
+                    && intent.physical_effect_id == Some(operation.effect_id.to_u64())
+                    && intent.terminal.is_none()
+            });
+            if !expected {
+                return Err(ApiError::stale("OOXML Close intent уже заменён или завершён"));
+            }
+            let status = match outcome {
+                OoxmlOperationOutcome::Completed => EffectStatus::Completed,
+                OoxmlOperationOutcome::Cancelled => EffectStatus::Cancelled,
+                OoxmlOperationOutcome::Failed | OoxmlOperationOutcome::Busy => EffectStatus::Failed,
+            };
+            let error = observation.error.clone().or_else(|| {
+                (*outcome == OoxmlOperationOutcome::Busy).then(|| "OOXML player busy".into())
+            });
+            state.operations.remove(*index);
+            state.outbound.discard_stale_normal_observations(generation);
+            if *outcome == OoxmlOperationOutcome::Completed {
+                retire_lease(state, generation);
+                state
+                    .players
+                    .retain(|_, player| player.lease.generation != generation);
+            }
+            if let Some(intent) = state.pending_close.as_mut() {
+                intent.terminal = Some(CloseTerminal {
+                    status,
+                    error,
+                    observation: Some(LocalEngineObservation {
+                        group_id: observation.group_id.to_u64(),
+                        material_sha256: observation.material_sha256.to_ascii_lowercase(),
+                        generation: EngineGeneration(generation),
+                        kind: EngineKind::OoxmlPowerPoint,
+                        phase,
+                        position: None,
+                        video: None,
+                        authority_epoch: observation.authority_epoch.to_u64(),
+                    }),
+                });
+            }
+            state.last_observation = Some(observation);
+            promote_close_intent(state);
+            return Ok(());
+        }
+    }
     let position = (phase == PlaybackPhase::Active).then(|| PlaybackPosition {
         slide: observation.observed_slide,
         click: observation.observed_step,
@@ -607,6 +734,29 @@ fn accept_observation(
             authority_epoch: observation.authority_epoch.to_u64(),
         },
     ))];
+    if let Some((operation, _, _)) = &operation {
+        let action = match operation.action {
+            OoxmlPlayerAction::Next => Some(PlaybackNavAction::Next),
+            OoxmlPlayerAction::Previous => Some(PlaybackNavAction::Previous),
+            OoxmlPlayerAction::GoToSlide => Some(PlaybackNavAction::GoTo(
+                operation.target_slide.unwrap_or(0),
+            )),
+            _ => None,
+        };
+        if let (Some(action), Some(navigation)) = (action, observation.navigation) {
+            commands.push(AppCommand::Show(ShowCommand::LocalNavigationOutcome(
+                LocalNavigationOutcome {
+                    effect_id: operation.effect_id.to_u64(),
+                    engine_generation: operation.engine_generation.to_u64(),
+                    group_id: observation.group_id.to_u64(),
+                    material_sha256: observation.material_sha256.to_ascii_lowercase(),
+                    authority_epoch: observation.authority_epoch.to_u64(),
+                    action,
+                    observation: navigation,
+                },
+            )));
+        }
+    }
     if let Some((operation, outcome, _)) = &operation {
         let status = match outcome {
             OoxmlOperationOutcome::Completed => EffectStatus::Completed,
@@ -664,6 +814,7 @@ fn flush_outbound(
 ) {
     for _ in 0..MAX_OUTBOUND {
         let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+        promote_close_intent(&mut state);
         let Some((command, priority)) = state.outbound.pop_front() else {
             break;
         };
@@ -719,20 +870,6 @@ fn claim_operations(state: &mut State, player_instance: &str) -> Vec<OoxmlPlayer
     result
 }
 
-fn push_result(
-    state: &mut State,
-    id: u64,
-    generation: u64,
-    status: EffectStatus,
-    error: Option<String>,
-    priority: OutboundPriority,
-) -> Result<(), String> {
-    state.outbound.extend(
-        vec![result_command(id, generation, status, error)],
-        priority,
-    )
-}
-
 fn result_command(
     id: u64,
     generation: u64,
@@ -777,11 +914,27 @@ fn validate_operation_completion(
             if !matches!(
                 observation.phase,
                 OoxmlPlayerPhase::Ready | OoxmlPlayerPhase::Playing
-            ) || observation.observed_slide.is_none() =>
+            ) || observation.observed_slide.is_none()
+                || observation.navigation.is_none() =>
         {
             Err(ApiError::invalid(
-                "OOXML navigation Completed требует фактическую позицию",
+                "OOXML navigation Completed требует фактическую позицию и semantic outcome",
             ))
+        }
+        OoxmlPlayerAction::Next
+        | OoxmlPlayerAction::Previous
+        | OoxmlPlayerAction::GoToSlide => {
+            let navigation = observation.navigation.as_ref().expect("checked above");
+            if navigation.after.slide != observation.observed_slide
+                || navigation.after.step != observation.observed_step
+                || navigation.after.step_count != observation.step_count
+                || navigation.after.animation_running != observation.animation_running
+            {
+                return Err(ApiError::invalid(
+                    "OOXML semantic after-state не совпадает с фактическим observation",
+                ));
+            }
+            Ok(())
         }
         _ => Ok(()),
     }
@@ -802,6 +955,24 @@ fn validate_position(observation: &OoxmlPlayerObservation) -> ApiResult<()> {
         }
     {
         return Err(ApiError::invalid("некорректная OOXML позиция"));
+    }
+    if let Some(navigation) = observation.navigation {
+        for position in [navigation.before, navigation.after] {
+            if position.slide == Some(0)
+                || position.step.is_some_and(|step| step < 0)
+                || position.step_count.is_some_and(|count| count < 0)
+                || match (position.slide, observation.total_slides) {
+                    (Some(slide), Some(total)) => slide > total,
+                    _ => false,
+                }
+                || match (position.step, position.step_count) {
+                    (Some(step), Some(count)) => step > count,
+                    _ => false,
+                }
+            {
+                return Err(ApiError::invalid("некорректная OOXML semantic позиция"));
+            }
+        }
     }
     Ok(())
 }
@@ -899,6 +1070,7 @@ mod tests {
             observed_step: Some(0),
             step_count: Some(1),
             animation_running: Some(false),
+            navigation: None,
             error: None,
         }
     }
@@ -1066,6 +1238,161 @@ mod tests {
         state.outbound.push_front(command, priority);
         assert_eq!(state.outbound.len(), MAX_OUTBOUND);
         assert_eq!(state.outbound.critical.len(), CLOSE_OUTBOUND_RESERVE);
+    }
+
+    #[test]
+    fn close_with_full_normal_and_critical_backlog_preserves_all_terminal_results() {
+        let mut state = state_with_player();
+        fill_normal(&mut state, MAX_NORMAL_OUTBOUND);
+        let critical = (0..CLOSE_OUTBOUND_RESERVE)
+            .map(|index| {
+                result_command(
+                    20_000 + index as u64,
+                    GENERATION,
+                    EffectStatus::Cancelled,
+                    None,
+                )
+            })
+            .collect();
+        state
+            .outbound
+            .extend(critical, OutboundPriority::Critical)
+            .unwrap();
+        add_navigation(&mut state, MAX_OPERATIONS);
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+        assert_eq!(state.outbound.len(), MAX_OUTBOUND);
+        assert_eq!(state.operations.len(), 1);
+        claim_close(&mut state);
+        accept_observation(&mut state, close_observation(), 3).unwrap();
+        assert!(state.retired.contains_key(&GENERATION));
+        assert!(state.pending_close.is_some());
+        let mut delivered = Vec::new();
+        for _ in 0..MAX_OUTBOUND {
+            let Some((command, _)) = state.outbound.pop_front() else {
+                break;
+            };
+            delivered.push(command_id(&command));
+            promote_close_intent(&mut state);
+        }
+        promote_close_intent(&mut state);
+        assert!(state.pending_close.is_none());
+        assert_eq!(delivered.len(), MAX_OUTBOUND);
+        for id in 1..=MAX_OPERATIONS as u64 {
+            assert!(delivered.contains(&id), "cancellation {id} потерян");
+        }
+        assert!(delivered.contains(&CLOSE_ID));
+        while let Some((command, _)) = state.outbound.pop_front() {
+            delivered.push(command_id(&command));
+        }
+        assert_eq!(delivered.len(), MAX_OUTBOUND + MAX_OPERATIONS + 2);
+        assert!(state.outbound.normal.is_empty() && state.outbound.critical.is_empty());
+    }
+
+    #[test]
+    fn repeated_close_shares_one_physical_operation_and_completes_each_intent() {
+        let mut state = state_with_player();
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+        apply_close(&mut state, CLOSE_ID + 1, GENERATION).unwrap();
+        apply_close(&mut state, CLOSE_ID + 1, GENERATION).unwrap();
+        let operations = claim_operations(&mut state, PLAYER);
+        assert_eq!(operations.len(), 1);
+        assert_eq!(operations[0].effect_id.to_u64(), CLOSE_ID);
+        accept_observation(&mut state, close_observation(), 3).unwrap();
+        assert_eq!(
+            results(&state),
+            vec![
+                (CLOSE_ID, GENERATION, EffectStatus::Completed),
+                (CLOSE_ID + 1, GENERATION, EffectStatus::Completed),
+            ]
+        );
+        assert!(state.pending_close.is_none());
+        assert_eq!(state.retired.len(), 1);
+    }
+
+    #[test]
+    fn close_discards_stale_state_observations_but_keeps_terminal_results() {
+        let mut state = state_with_player();
+        let playing = AppCommand::Show(ShowCommand::LocalEngine(LocalEngineObservation {
+            group_id: 11,
+            material_sha256: "a".repeat(64),
+            generation: EngineGeneration(GENERATION),
+            kind: EngineKind::OoxmlPowerPoint,
+            phase: PlaybackPhase::Active,
+            position: Some(PlaybackPosition {
+                slide: Some(1),
+                click: Some(1),
+                click_count: Some(1),
+            }),
+            video: None,
+            authority_epoch: 3,
+        }));
+        state
+            .outbound
+            .extend(vec![playing], OutboundPriority::Normal)
+            .unwrap();
+        state
+            .outbound
+            .extend(
+                vec![result_command(
+                    55,
+                    GENERATION,
+                    EffectStatus::Completed,
+                    None,
+                )],
+                OutboundPriority::Normal,
+            )
+            .unwrap();
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+        claim_close(&mut state);
+        accept_observation(&mut state, close_observation(), 3).unwrap();
+        assert!(state.outbound.normal.iter().all(|command| !matches!(
+            command,
+            AppCommand::Show(ShowCommand::LocalEngine(observation))
+                if observation.generation.0 == GENERATION
+        )));
+        assert!(state.outbound.normal.iter().any(|command| matches!(
+            command,
+            AppCommand::Show(ShowCommand::EffectResult(result)) if result.id == 55
+        )));
+        assert!(results(&state).contains(&(CLOSE_ID, GENERATION, EffectStatus::Completed)));
+    }
+
+    #[test]
+    fn semantic_after_state_must_match_actual_observation() {
+        let mut state = state_with_player();
+        add_navigation(&mut state, 1);
+        claim_operations(&mut state, PLAYER);
+        let position = presentator_engine_api::NavigationPosition {
+            slide: Some(1),
+            step: Some(0),
+            step_count: Some(1),
+            animation_running: Some(false),
+        };
+        let mut valid = observation(
+            Some(1),
+            OoxmlPlayerPhase::Ready,
+            Some(OoxmlOperationOutcome::Completed),
+        );
+        valid.navigation = Some(presentator_engine_api::NavigationObservation {
+            outcome: presentator_engine_api::NavigationOutcome::Held,
+            before: position,
+            after: position,
+            execution_ms: Some(1),
+        });
+        accept_observation(&mut state, valid.clone(), 3).unwrap();
+        assert!(state.outbound.normal.iter().any(|command| matches!(
+            command,
+            AppCommand::Show(ShowCommand::LocalNavigationOutcome(outcome))
+                if outcome.effect_id == 1
+        )));
+        let mut invalid = valid;
+        invalid.effect_id = Some(2.into());
+        add_navigation(&mut state, 1);
+        state.operations.back_mut().unwrap().operation.effect_id = 2.into();
+        claim_operations(&mut state, PLAYER);
+        invalid.navigation.as_mut().unwrap().after.slide = Some(2);
+        assert!(accept_observation(&mut state, invalid, 3).is_err());
+        assert_eq!(state.operations.len(), 1);
     }
 
     #[test]

@@ -1,16 +1,16 @@
 # Presentator — актуальное описание проекта
 
-## Пакет №12 · 13 декабря 2026
+## Пакет №13.1 · 13 декабря 2026
 
-[Production OOXML Player встроен в центральную область Controller](docs/architecture-v2/37_PRODUCTION_OOXML_PLAYER.md).
-Форматы `.pptx/.ppsx` открываются без отдельного operator PowerPoint SlideShow, с едиными
-StartShow/Next/Previous/GoTo, trusted observations и сохранением generation/player при
-standalone→group. PPTX bytes передаются как identity-checked raw resource с SHA-256 и
-ZIP limits. Сохранены один Application/Playback/Show Runtime, Agent Native/Raster, COM
-export/thumbnails, PDF/Image/Video и диагностический Native fallback для старых `.ppt/.pps`.
-Реальные WebView2 probes и 22-fixture corpus PASS; полная синхронизация анимаций — №13,
-расширенные hyperlinks/triggers/media — №14. Физическая приёмка оборудования и нескольких
-Agent остаётся PENDING.
+[OOXML и Native PowerPoint используют semantic navigation](docs/architecture-v2/39_PPTX_NAVIGATION_SEMANTICS.md).
+Один intent OperationId/EffectId связывает LocalStep, фактический before/after outcome и
+последующее действие Agent. AnimationStarted вызывает один NativeAction, AnimationCompleted
+не вызывает blind Native Next, SlideChanged обновляет Native/Raster абсолютно, Raster не
+получает animation steps. Неизвестная визуальная фаза публикуется как Unknown. Close при
+полном outbound и повторный Close используют bounded intent без повторной физической
+операции; frontend отменяет claimed navigation. Реальные OOXML и Microsoft PowerPoint
+diagnostics PASS в заявленном объёме. Быстрые серии — №13.2, reconnect/Chairman — №13.3–13.4,
+физическая смешанная группа и попиксельная приёмка остаются PENDING.
 
 ## Назначение
 
@@ -264,6 +264,13 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
 
 ### Текущий статус
 
+- Пакет №13.1 технически реализован в проверенном объёме: neutral NavigationOutcome,
+  local-first OOXML→Native/Raster synchronization, один intent OperationId/EffectId,
+  честные synchronization statuses и bounded Close/cancel fixes. Последняя активная
+  animation group не меняет слайд при completion в реальных OOXML и Microsoft PowerPoint
+  сценариях; automatic groups и natural-completion reverse case проверены. Физическая
+  смешанная группа и полная визуальная эквивалентность PENDING. Документ и handoff №13.2:
+  `docs/architecture-v2/39_PPTX_NAVIGATION_SEMANTICS.md`.
 - Пакет №12 технически реализован в проверенном объёме: production OOXML Player
   встроен в центральную область, использует trusted resource/observation contracts,
   поддерживает Open/Close/Cancel, Next/Previous/GoTo, сохранённые animation semantics,

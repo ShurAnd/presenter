@@ -4,6 +4,25 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## Пакет №13.1 · 13 декабря 2026
+
+- Введены нейтральные NavigationOutcome и before/after observations с одним intent
+  OperationId/EffectId. OOXML group navigation сначала получает фактический local outcome,
+  затем выбирает Native/Raster действие через существующий ShowCoordinator.
+- AnimationStarted вызывает один NativeAction, AnimationCompleted не вызывает blind Native
+  Next, SlideChanged выполняет absolute target, Raster получает только slide. Unknown visual
+  phase не выдаётся за confirmed synchronization; Fleet Protocol 4 сохранён.
+- Реальные WebView2 long/automatic traces и Microsoft PowerPoint COM diagnostics подтвердили
+  completion последней группы без смены слайда, отдельный Next после неё и переход blind
+  Next после естественного завершения. Последний случай исключён отсутствием действия на
+  AnimationCompleted.
+- Close принимается при полном normal+critical outbound через bounded intent; повторный
+  Close использует одну физическую операцию и завершает все EffectId. Claimed frontend
+  navigation отменяется, stale Playing не реактивирует Closed generation.
+- Проверки Debug/Release и ограничения: `docs/architecture-v2/39_PPTX_NAVIGATION_SEMANTICS.md`.
+  Быстрые серии — №13.2, reconnect/Chairman — №13.3–13.4, физическая смешанная группа и
+  попиксельная приёмка PENDING.
+
 ## Пакет №12 · 13 декабря 2026
 
 - `.pptx/.ppsx` воспроизводятся pinned vendored OOXML Player непосредственно в центральной

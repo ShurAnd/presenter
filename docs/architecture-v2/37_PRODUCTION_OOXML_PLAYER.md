@@ -165,10 +165,12 @@ requested target.
 
 ## 7. Навигация и animation semantics
 
-Один пользовательский input вызывает один Application API intent. Group Next/Previous/
-GoTo сначала исполняет существующий ShowRuntime, затем один LocalStep при фактически
-Active local engine. При отсутствии локального engine Fleet команда сохраняет прежний
-Accepted без ошибки. Feedback telemetry в Next не превращается.
+Один пользовательский input вызывает один Application API intent. В пакете №12 Group Next/
+Previous/GoTo сначала исполнял существующий ShowRuntime, затем один LocalStep при фактически
+Active local engine. В №13.1 для OOXML порядок уточнён: сначала один LocalStep и фактический
+semantic outcome, затем сопоставленное Native/Raster действие через тот же ShowCoordinator.
+Для других engines прежний маршрут сохранён. При отсутствии локального engine Fleet команда
+сохраняет прежний Accepted без ошибки. Feedback telemetry в Next не превращается.
 
 Очередь backend FIFO ограничена 32. Operations бывают unclaimed/claimed (queued/
 executing), затем Completed/Failed/Cancelled/Busy; Runtime deadline обозначает
@@ -401,7 +403,9 @@ COM preview process может существовать для thumbnails и н�
     seeded Previous, transition timing и Native PowerPoint absolute click semantics.
     Эти расхождения нужно показывать, а не маскировать синхронным номером слайда.
 
-Пакет №13 не начат.
+Пакет №13.1 реализовал semantic local-first navigation и закрыл остаточные Close/cancel
+сценарии. Действующая модель, реальные Native traces и handoff №13.2:
+[39_PPTX_NAVIGATION_SEMANTICS.md](39_PPTX_NAVIGATION_SEMANTICS.md).
 
 ## 16. Физический checklist
 

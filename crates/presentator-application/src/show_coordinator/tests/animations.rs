@@ -541,3 +541,358 @@ use super::*;
         assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
         assert_eq!(c.active().unwrap().target_click, None);
     }
+
+
+    fn ooxml_group(mixed: bool) -> (ShowCoordinator, Instant) {
+        let mut c = ShowCoordinator::default();
+        let seeds = if mixed {
+            vec![seed("native", 10), seed("raster", 20)]
+        } else {
+            vec![seed("native", 10)]
+        };
+        c.start_with_modes(
+            1,
+            file(),
+            seeds,
+            &BTreeMap::from([("raster".to_string(), DisplayMode::Raster)]),
+        );
+        c.update_native_action_capability("native", true);
+        c.authorize_session("native", 1);
+        c.authorize_session("raster", 1);
+        let now = Instant::now();
+        c.on_status("native", &status_click(10, 1, 0, 1, 0, 1), now);
+        if mixed {
+            c.on_status("raster", &raster_status(20, 1, 0, 1), now);
+        }
+        let active = c.active.as_mut().unwrap();
+        active.total_slides = Some(2);
+        active.local_engine_generation = EngineGeneration(7);
+        active.local_engine_phase = crate::playback::PlaybackPhase::Active;
+        active.operator_observed = Some(PlaybackPosition {
+            slide: Some(1),
+            click: Some(0),
+            click_count: Some(1),
+        });
+        active.operator_observed_at = Some(now);
+        (c, now)
+    }
+
+    fn semantic_position(
+        slide: u32,
+        step: i32,
+        running: bool,
+    ) -> crate::playback::NavigationPosition {
+        crate::playback::NavigationPosition {
+            slide: Some(slide),
+            step: Some(step),
+            step_count: Some(1),
+            animation_running: Some(running),
+        }
+    }
+
+    fn semantic_outcome(
+        effect_id: u64,
+        action: crate::playback::PlaybackNavAction,
+        outcome: NavigationOutcome,
+        before: crate::playback::NavigationPosition,
+        after: crate::playback::NavigationPosition,
+    ) -> LocalNavigationOutcome {
+        LocalNavigationOutcome {
+            effect_id,
+            engine_generation: 7,
+            group_id: 1,
+            material_sha256: file().sha256,
+            authority_epoch: 0,
+            action,
+            observation: crate::playback::NavigationObservation {
+                outcome,
+                before,
+                after,
+                execution_ms: None,
+            },
+        }
+    }
+
+    #[test]
+    fn ooxml_last_animation_completion_does_not_advance_native_or_raster() {
+        let (mut c, now) = ooxml_group(true);
+        let mut id = 1000;
+        let mut next = || { id += 1; id };
+        c.begin_local_navigation(101, crate::playback::PlaybackNavAction::Next, 7, now, &mut next)
+            .unwrap();
+        let started = c.complete_local_navigation(
+            semantic_outcome(
+                101,
+                crate::playback::PlaybackNavAction::Next,
+                NavigationOutcome::AnimationStarted,
+                semantic_position(1, 0, false),
+                semantic_position(1, 1, true),
+            ),
+            now,
+            &mut next,
+        ).unwrap();
+        assert_eq!(started.native_actions.len(), 1);
+        assert!(started.commands.is_empty(), "Raster не получает animation start");
+
+        c.begin_local_navigation(102, crate::playback::PlaybackNavAction::Next, 7, now, &mut next)
+            .unwrap();
+        let completed = c.complete_local_navigation(
+            semantic_outcome(
+                102,
+                crate::playback::PlaybackNavAction::Next,
+                NavigationOutcome::AnimationCompleted,
+                semantic_position(1, 1, true),
+                semantic_position(1, 1, false),
+            ),
+            now,
+            &mut next,
+        ).unwrap();
+        assert!(completed.native_actions.is_empty());
+        assert!(completed.commands.is_empty(), "completion не переключает Raster и не завершает Native вторым Next");
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
+
+        c.begin_local_navigation(103, crate::playback::PlaybackNavAction::Next, 7, now, &mut next)
+            .unwrap();
+        let changed = c.complete_local_navigation(
+            semantic_outcome(
+                103,
+                crate::playback::PlaybackNavAction::Next,
+                NavigationOutcome::SlideChanged,
+                semantic_position(1, 1, false),
+                semantic_position(2, 0, false),
+            ),
+            now,
+            &mut next,
+        ).unwrap();
+        assert_eq!(changed.commands.len(), 2);
+        assert!(changed.commands.iter().any(|command| command.agent_id == "native"));
+        assert!(changed.commands.iter().any(|command| {
+            command.agent_id == "raster" && command.click_index.is_none()
+        }));
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(2));
+        let duplicate = c.complete_local_navigation(
+            semantic_outcome(
+                103,
+                crate::playback::PlaybackNavAction::Next,
+                NavigationOutcome::SlideChanged,
+                semantic_position(1, 1, false),
+                semantic_position(2, 0, false),
+            ),
+            now,
+            &mut next,
+        ).unwrap();
+        assert!(duplicate.commands.is_empty() && duplicate.native_actions.is_empty());
+    }
+
+    #[test]
+    fn ooxml_held_end_previous_and_unavailable_agent_do_not_create_blind_next() {
+        let (mut c, now) = ooxml_group(false);
+        let mut id = 2000;
+        let mut next = || { id += 1; id };
+        for (effect, outcome) in [
+            (201, NavigationOutcome::Held),
+            (202, NavigationOutcome::EndOfShow),
+        ] {
+            c.begin_local_navigation(effect, crate::playback::PlaybackNavAction::Next, 7, now, &mut next)
+                .unwrap();
+            let plan = c.complete_local_navigation(
+                semantic_outcome(
+                    effect,
+                    crate::playback::PlaybackNavAction::Next,
+                    outcome,
+                    semantic_position(1, 0, false),
+                    semantic_position(1, 0, false),
+                ),
+                now,
+                &mut next,
+            ).unwrap();
+            assert!(plan.native_actions.is_empty() && plan.commands.is_empty());
+            assert!(!c.active().unwrap().closing);
+        }
+
+        c.begin_local_navigation(203, crate::playback::PlaybackNavAction::Previous, 7, now, &mut next)
+            .unwrap();
+        let previous = c.complete_local_navigation(
+            semantic_outcome(
+                203,
+                crate::playback::PlaybackNavAction::Previous,
+                NavigationOutcome::PreviousStep,
+                semantic_position(1, 1, false),
+                semantic_position(1, 0, false),
+            ),
+            now,
+            &mut next,
+        ).unwrap();
+        assert_eq!(previous.native_actions.len(), 1);
+        assert_eq!(previous.native_actions[0].action, presentator_fleet::protocol::NativeAction::Previous);
+
+        c.active.as_mut().unwrap().participants.get_mut("native").unwrap().online = false;
+        c.begin_local_navigation(204, crate::playback::PlaybackNavAction::Next, 7, now, &mut next)
+            .unwrap();
+        let unavailable = c.complete_local_navigation(
+            semantic_outcome(
+                204,
+                crate::playback::PlaybackNavAction::Next,
+                NavigationOutcome::AnimationStarted,
+                semantic_position(1, 0, false),
+                semantic_position(1, 1, true),
+            ),
+            now,
+            &mut next,
+        ).unwrap();
+        assert!(unavailable.native_actions.is_empty());
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
+        assert_eq!(
+            c.active().unwrap().last_navigation.as_ref().unwrap().synchronization,
+            NavigationSynchronization::Unconfirmed
+        );
+    }
+
+    #[test]
+    fn stale_playing_does_not_reactivate_closed_ooxml_generation() {
+        let (mut c, now) = ooxml_group(false);
+        let closing = crate::playback::LocalEngineObservation {
+            group_id: 1,
+            material_sha256: file().sha256,
+            generation: EngineGeneration(7),
+            kind: EngineKind::OoxmlPowerPoint,
+            phase: crate::playback::PlaybackPhase::Closing,
+            position: None,
+            video: None,
+            authority_epoch: 0,
+        };
+        c.observe_local_engine(closing.clone(), now);
+        c.observe_local_engine(
+            crate::playback::LocalEngineObservation {
+                phase: crate::playback::PlaybackPhase::Idle,
+                ..closing.clone()
+            },
+            now,
+        );
+        c.observe_local_engine(
+            crate::playback::LocalEngineObservation {
+                phase: crate::playback::PlaybackPhase::Active,
+                position: Some(PlaybackPosition {
+                    slide: Some(1),
+                    click: Some(1),
+                    click_count: Some(1),
+                }),
+                ..closing
+            },
+            now,
+        );
+        let active = c.active().unwrap();
+        assert_eq!(active.local_engine_phase, crate::playback::PlaybackPhase::Idle);
+        assert!(active.operator_observed.is_none());
+    }
+
+    #[test]
+    fn native_same_click_reports_visual_phase_unknown() {
+        let (mut c, now) = ooxml_group(false);
+        let mut id = 3000;
+        let mut next = || { id += 1; id };
+        c.begin_local_navigation(301, crate::playback::PlaybackNavAction::Next, 7, now, &mut next)
+            .unwrap();
+        let plan = c.complete_local_navigation(
+            semantic_outcome(
+                301,
+                crate::playback::PlaybackNavAction::Next,
+                NavigationOutcome::AnimationStarted,
+                semantic_position(1, 0, false),
+                semantic_position(1, 1, true),
+            ),
+            now,
+            &mut next,
+        ).unwrap();
+        let operation = plan.native_actions[0].operation_id;
+        c.on_status("native", &status_click(10, 1, 0, 1, operation, 2), now);
+        assert_eq!(
+            c.active().unwrap().last_navigation.as_ref().unwrap().synchronization,
+            NavigationSynchronization::VisualPhaseUnknown
+        );
+    }
+
+
+    #[test]
+    fn ooxml_stale_identity_and_cancelled_intent_never_dispatch_native() {
+        let (mut c, now) = ooxml_group(false);
+        let mut id = 4000;
+        let mut next = || { id += 1; id };
+        c.begin_local_navigation(401, crate::playback::PlaybackNavAction::Next, 7, now, &mut next)
+            .unwrap();
+        let mut stale = semantic_outcome(
+            401,
+            crate::playback::PlaybackNavAction::Next,
+            NavigationOutcome::AnimationStarted,
+            semantic_position(1, 0, false),
+            semantic_position(1, 1, true),
+        );
+        stale.engine_generation = 8;
+        let plan = c.complete_local_navigation(stale.clone(), now, &mut next).unwrap();
+        assert!(plan.native_actions.is_empty() && plan.commands.is_empty());
+        stale.authority_epoch = 1;
+        let plan = c.complete_local_navigation(stale, now, &mut next).unwrap();
+        assert!(plan.native_actions.is_empty() && plan.commands.is_empty());
+        c.cancel_local_navigation(401, NavigationOutcome::Cancelled);
+        let late = c.complete_local_navigation(
+            semantic_outcome(
+                401,
+                crate::playback::PlaybackNavAction::Next,
+                NavigationOutcome::AnimationStarted,
+                semantic_position(1, 0, false),
+                semantic_position(1, 1, true),
+            ),
+            now,
+            &mut next,
+        ).unwrap();
+        assert!(late.native_actions.is_empty() && late.commands.is_empty());
+        assert_eq!(
+            c.active().unwrap().last_navigation.as_ref().unwrap().outcome,
+            NavigationOutcome::Cancelled
+        );
+    }
+
+    #[test]
+    fn ooxml_goto_uses_observed_absolute_slide_without_replaying_old_intent() {
+        let (mut c, now) = ooxml_group(true);
+        let mut id = 5000;
+        let mut next = || { id += 1; id };
+        c.begin_local_navigation(501, crate::playback::PlaybackNavAction::Next, 7, now, &mut next)
+            .unwrap();
+        c.complete_local_navigation(
+            semantic_outcome(
+                501,
+                crate::playback::PlaybackNavAction::Next,
+                NavigationOutcome::AnimationStarted,
+                semantic_position(1, 0, false),
+                semantic_position(1, 1, true),
+            ),
+            now,
+            &mut next,
+        ).unwrap();
+        c.begin_local_navigation(
+            502,
+            crate::playback::PlaybackNavAction::GoTo(2),
+            7,
+            now,
+            &mut next,
+        ).unwrap();
+        let goto = c.complete_local_navigation(
+            semantic_outcome(
+                502,
+                crate::playback::PlaybackNavAction::GoTo(2),
+                NavigationOutcome::SlideChanged,
+                semantic_position(1, 1, true),
+                semantic_position(2, 0, false),
+            ),
+            now,
+            &mut next,
+        ).unwrap();
+        assert_eq!(goto.native_actions.len(), 0);
+        assert_eq!(goto.commands.len(), 2);
+        assert!(goto.commands.iter().all(|command| {
+            command.position == ShowPosition::Indexed(2)
+                && (command.agent_id != "raster" || command.click_index.is_none())
+        }));
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(2));
+    }

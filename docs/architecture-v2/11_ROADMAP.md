@@ -340,6 +340,15 @@ legacy ждёт переноса регрессий в №4 и извлечен�
 - **Готово:** contract tests + физические два Agent, quick series/boundaries/chairman/
   recovery PASS; Protocol 4 сохранён.
 - **Порядок:** slides → animations → mixed group → chairman → reconnect/Restore.
+- **Статус №13.1:** технически реализована semantic основа в проверенном объёме.
+  Local-first NavigationOutcome различает AnimationStarted/AnimationCompleted/SlideChanged/
+  PreviousStep/Held/EndOfShow, один intent связывает OperationId/EffectId и before/after.
+  AnimationCompleted не вызывает blind Native Next; Raster получает только slide. Close при
+  полном outbound, повторный Close, frontend cancellation и stale Playing исправлены.
+  Реальные OOXML и Microsoft PowerPoint diagnostics PASS; физическая смешанная группа и
+  попиксельная приёмка PENDING. Документ и handoff №13.2:
+  [39_PPTX_NAVIGATION_SEMANTICS.md](39_PPTX_NAVIGATION_SEMANTICS.md). Быстрые серии,
+  per-Agent progress/backpressure — №13.2; reconnect/restore — №13.3; Chairman — №13.4.
 
 ### 14. Гиперссылки, триггеры и мультимедиа PPTX
 

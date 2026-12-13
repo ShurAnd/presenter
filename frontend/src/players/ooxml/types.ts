@@ -51,6 +51,32 @@ export interface OoxmlPlayerSession {
   capabilities: OoxmlCapabilities;
 }
 
+export type SemanticNavigationOutcome =
+  | 'animation_started'
+  | 'animation_completed'
+  | 'slide_changed'
+  | 'previous_step'
+  | 'held'
+  | 'end_of_show'
+  | 'unsupported'
+  | 'failed'
+  | 'cancelled'
+  | 'unconfirmed';
+
+export interface SemanticNavigationPosition {
+  slide?: number;
+  step?: number;
+  step_count?: number;
+  animation_running?: boolean;
+}
+
+export interface SemanticNavigationObservation {
+  outcome: SemanticNavigationOutcome;
+  before: SemanticNavigationPosition;
+  after: SemanticNavigationPosition;
+  execution_ms?: number;
+}
+
 export interface OoxmlPlayerObservation {
   api_version: number;
   runtime_instance_id: JsId;
@@ -68,6 +94,7 @@ export interface OoxmlPlayerObservation {
   observed_step?: number;
   step_count?: number;
   animation_running?: boolean;
+  navigation?: SemanticNavigationObservation;
   error?: string;
 }
 
@@ -116,15 +143,19 @@ export interface AdapterState {
   isAtEnd: boolean;
   presenting: boolean;
   lastAction: string;
+  lastOutcome?: ActionOutcome;
 }
 
 export interface ActionOutcome {
   kind: ActionKind;
   generation: number;
-  beforeSlide: number;
-  afterSlide: number;
-  beforeStep: number;
-  afterStep: number;
+  beforeSlide: number | null;
+  afterSlide: number | null;
+  beforeStep: number | null;
+  afterStep: number | null;
+  beforeAnimationRunning: boolean | null;
+  afterAnimationRunning: boolean | null;
+  executionMs?: number;
   reason?: string;
 }
 

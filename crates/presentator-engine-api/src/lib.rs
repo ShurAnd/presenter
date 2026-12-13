@@ -2,6 +2,7 @@ mod contracts;
 mod image;
 mod lifecycle;
 mod media;
+mod navigation;
 pub mod powerpoint;
 
 pub use media::{AudioCommand, AudioEvent, AudioInfo, AudioState, Deck, TrackInfo};
@@ -12,3 +13,7 @@ pub use contracts::{
 };
 pub use image::{AlphaRepresentation, ImageBuffer, ImageBufferError, PixelFormat};
 pub use lifecycle::{EngineObservationQueue, EngineResourceLedger, EngineResourceState};
+pub use navigation::{
+    NavigationIntentSnapshot, NavigationObservation, NavigationOutcome, NavigationPosition,
+    NavigationSynchronization,
+};
