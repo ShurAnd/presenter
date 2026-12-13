@@ -1009,9 +1009,6 @@ impl ShowRuntime {
         authority_epoch: u64,
     ) -> Result<(), String> {
         let snapshot = self.service.snapshot();
-        if snapshot.control_source != crate::show_coordinator::ControlSource::Operator {
-            return Err("локальное наблюдение оператора при чужом authority".into());
-        }
         let active = snapshot
             .active()
             .ok_or("нет активной группы показа")?;

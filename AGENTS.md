@@ -4,6 +4,17 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
+## Пакет №13.4 · 14 декабря 2026
+
+Shared Chairman сохраняет постоянное право Operator на навигацию и добавляет один назначенный
+Native Chairman без обязательного перехвата. Единый Runtime/Coordinator, AuthorityEpoch/ACK,
+bounded queues, recovery и Close priority сохранены. Chairman observation вызывает absolute OOXML
+correction без второго пользовательского intent; Native ClickIndex не становится OOXML step.
+Static PPTX preview использует явный material/slide target и фактически читаемый LARGE resource;
+Controller сохраняет геометрию по work area/DPI, native Drag & Drop ограничен левой панелью.
+Offline Skipped получает индивидуальный reconciliation. Проверки, метрики, Protocol limitations,
+физические PENDING и handoff №14: [42_SHARED_CHAIRMAN_CONTROL.md](docs/architecture-v2/42_SHARED_CHAIRMAN_CONTROL.md).
+
 ## Пакет №13.3 · 13 декабря 2026
 
 Reconnect/Restore используют существующий individual RecoveryState и актуальный material/absolute

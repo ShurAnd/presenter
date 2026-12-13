@@ -3187,6 +3187,16 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 chairman_playback.authority, chairman_playback.desired
             ));
         }
+        match handle.submit(AppCommand::Show(ShowCommand::Next)) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("shared Chairman Operator Next: {other:?}")),
+        }
+        if handle.snapshot().show.control_source
+            != crate::show_coordinator::ControlSource::Chairman("runtime-a".into())
+        {
+            return Err("Operator Next отозвал действующее назначение Chairman".into());
+        }
+        let shared_target = handle.snapshot().show.playback.desired.slide;
         let old_epoch = transfer.authority_epoch;
         match handle.submit(AppCommand::Show(ShowCommand::CaptureControl)) {
             CommandReply::Accepted { .. } => {}
@@ -3222,7 +3232,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         if !wait_until(Duration::from_secs(1), || {
             let snapshot = handle.snapshot();
             snapshot.show.control_source == crate::show_coordinator::ControlSource::Operator
-                && snapshot.show.playback.desired.slide == Some(3)
+                && snapshot.show.playback.desired.slide == shared_target
         }) {
             return Err("запоздалое действие старого chairman изменило цель".into());
         }

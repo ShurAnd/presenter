@@ -29,6 +29,7 @@ export function OoxmlPlayer({
   const activeRef = useRef(active);
   const closingRef = useRef(false);
   const nextRef = useRef(onNext);
+  const authorityRef = useRef(playback.authority_epoch);
   const [error, setError] = useState('');
   const [state, setState] = useState<AdapterState | null>(null);
   const [presented, setPresented] = useState(false);
@@ -36,6 +37,7 @@ export function OoxmlPlayer({
   activeRef.current = active;
   closingRef.current = playback.phase === 'closing';
   nextRef.current = onNext;
+  authorityRef.current = playback.authority_epoch;
 
   useEffect(() => {
     if (playback.phase === 'closing') void adapter.current?.close();
@@ -88,6 +90,7 @@ export function OoxmlPlayer({
         phase,
         operation,
       );
+      if (!operation) observation.authority_epoch = authorityRef.current;
       try {
         await client.ooxmlObserve(observation);
       } catch (cause) {
@@ -107,6 +110,7 @@ export function OoxmlPlayer({
 
     const execute = async (operation: OoxmlPlayerOperation) => {
       if (!alive || closed || !session) return;
+      session.authority_epoch = operation.authority_epoch ?? authorityRef.current;
       if (operation.action === 'close') {
         await engine.close();
         closed = true;
@@ -146,6 +150,7 @@ export function OoxmlPlayer({
     const executeBatch = async (operations: OoxmlPlayerOperation[]) => {
       const close = operations.find((operation) => operation.action === 'close');
       if (close) {
+        if (session) session.authority_epoch = close.authority_epoch ?? authorityRef.current;
         closed = true;
         await engine.close();
         await report('closed', { effectId: close.effect_id, outcome: 'completed' });

@@ -1120,10 +1120,7 @@ impl ControllerState {
             window
                 .set_title(&format!("Presentator v{}", env!("CARGO_PKG_VERSION")))
                 .map_err(|error| error.to_string())?;
-            let _ = window.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize {
-                width: 640.0,
-                height: 430.0,
-            })));
+            super::geometry::apply_controller_window(&window);
         }
         let wake = Arc::new(WakeBridge {
             app: Mutex::new(Some(app.clone())),

@@ -291,7 +291,12 @@ pub enum UserCommand {
     PrepareMaterial { material_id: MaterialId },
     RetryMaterialPreparation { material_id: MaterialId },
     CancelMaterialPreparation { material_id: MaterialId },
-    SelectPreviewMaterial { material_id: Option<MaterialId> },
+    SelectPreviewMaterial {
+        material_id: Option<MaterialId>,
+        /// Необязательный статический слайд; отсутствие сохраняет старый выбор.
+        #[serde(default)]
+        slide: Option<u32>,
+    },
     PrepareRaster { material_id: MaterialId },
     CancelRasterPreparation,
 
@@ -498,9 +503,13 @@ pub fn map_user_command(
         U::CancelMaterialPreparation { material_id } => AppCommand::Material(
             MaterialCommand::CancelPreparation { id: material_id.to_u64() },
         ),
-        U::SelectPreviewMaterial { material_id } => AppCommand::Preview(
-            PreviewCommand::SelectMaterial(material_id.map(|id| id.to_u64())),
-        ),
+        U::SelectPreviewMaterial { material_id, slide } => AppCommand::Preview(match slide {
+            Some(slide) if material_id.is_some() => PreviewCommand::SelectSlide {
+                item_id: material_id.expect("checked").to_u64(),
+                slide,
+            },
+            _ => PreviewCommand::SelectMaterial(material_id.map(|id| id.to_u64())),
+        }),
         U::PrepareRaster { material_id } => AppCommand::Raster(
             RasterCommand::PrepareItem(material_id.to_u64()),
         ),

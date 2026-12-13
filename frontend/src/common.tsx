@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useRef, useEffect, type ReactNode } from 'react';
+import { createContext, useContext, useState, useRef, useEffect, type ReactNode, type RefObject } from 'react';
 import { ApplicationClient } from './api';
 import type { Snapshot, Readiness, CommandReceipt } from './types';
 import type { Commands } from './commands';
@@ -28,6 +28,7 @@ interface UI {
   dark: boolean;
   toggle: () => void;
   receipt?: CommandReceipt;
+  dropTarget: RefObject<HTMLElement | null>;
 }
 export const Context = createContext<UI | null>(null);
 export function useUI() {

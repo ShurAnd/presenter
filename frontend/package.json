@@ -10,6 +10,7 @@
     "selftest:store": "vite build --ssr scripts/store-selftest.ts --outDir .selftest --emptyOutDir && node .selftest/store-selftest.js",
     "selftest:preview": "vite build --ssr scripts/preview-selftest.ts --outDir .selftest-preview --emptyOutDir && node .selftest-preview/preview-selftest.js",
     "selftest:ooxml": "vite build --ssr scripts/ooxml-selftest.ts --outDir .selftest-ooxml --emptyOutDir && node .selftest-ooxml/ooxml-selftest.js",
+    "selftest:dragdrop": "vite build --ssr scripts/drag-drop-selftest.ts --outDir .selftest-dragdrop --emptyOutDir && node .selftest-dragdrop/drag-drop-selftest.js",
     "preview": "vite preview --port 1421"
   },
   "dependencies": {

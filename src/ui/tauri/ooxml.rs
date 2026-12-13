@@ -185,12 +185,20 @@ impl OoxmlHost {
         if !self.owns(effect) {
             return None;
         }
+        let authority_epoch = self.handle.snapshot().show.playback.authority_epoch;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.stopped {
             return Some(Err("OOXML host остановлен".into()));
         }
         if let PlatformEffect::LocalClose { id, generation, .. } = effect {
             let result = apply_close(&mut state, *id, *generation);
+            for pending in &mut state.operations {
+                if pending.operation.action == OoxmlPlayerAction::Close
+                    && pending.operation.engine_generation.to_u64() == *generation
+                {
+                    pending.operation.authority_epoch = authority_epoch.into();
+                }
+            }
             drop(state);
             self.flush();
             return Some(result);
@@ -229,6 +237,7 @@ impl OoxmlHost {
                 state.leases.insert(*generation, lease);
                 OoxmlPlayerOperation {
                     effect_id: (*id).into(),
+                    authority_epoch: authority_epoch.into(),
                     action: OoxmlPlayerAction::Open,
                     engine_generation: (*generation).into(),
                     group_id: (*group_id).into(),
@@ -256,7 +265,7 @@ impl OoxmlHost {
                         (OoxmlPlayerAction::GoToSlide, Some(*slide))
                     }
                 };
-                operation_from_lease(id, action, &lease, target_slide, None)
+                operation_from_lease(id, action, &lease, target_slide, None, authority_epoch)
             }
             PlatformEffect::LocalRebind {
                 id,
@@ -278,6 +287,7 @@ impl OoxmlHost {
                     &lease,
                     None,
                     None,
+                    authority_epoch,
                 );
                 operation.from_group_id = Some((*from_group_id).into());
                 operation.group_id = (*group_id).into();
@@ -506,7 +516,7 @@ fn apply_close(state: &mut State, id: u64, generation: u64) -> Result<(), String
     });
     let physical_effect_id = lease.map(|lease| {
         state.operations.push_back(PendingOperation {
-            operation: operation_from_lease(&id, OoxmlPlayerAction::Close, &lease, None, None),
+            operation: operation_from_lease(&id, OoxmlPlayerAction::Close, &lease, None, None, 0),
             claimed_by: None,
         });
         id
@@ -844,9 +854,11 @@ fn operation_from_lease(
     lease: &Lease,
     target_slide: Option<u32>,
     target_click: Option<i32>,
+    authority_epoch: u64,
 ) -> OoxmlPlayerOperation {
     OoxmlPlayerOperation {
         effect_id: (*id).into(),
+        authority_epoch: authority_epoch.into(),
         action,
         engine_generation: lease.generation.into(),
         group_id: lease.group_id.into(),
@@ -1042,7 +1054,7 @@ mod tests {
                 _ => OoxmlPlayerAction::GoToSlide,
             };
             state.operations.push_back(PendingOperation {
-                operation: operation_from_lease(&(index as u64 + 1), action, &lease(), None, None),
+                operation: operation_from_lease(&(index as u64 + 1), action, &lease(), None, None, 3),
                 claimed_by: None,
             });
         }

@@ -12,7 +12,7 @@ export interface Commands {
   prepare_material: { material_id: string };
   retry_material_preparation: { material_id: string };
   cancel_material_preparation: { material_id: string };
-  select_preview_material: { material_id: string | null };
+  select_preview_material: { material_id: string | null; slide?: number };
   prepare_raster: { material_id: string };
   cancel_raster_preparation: void;
   new_event: void;

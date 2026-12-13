@@ -31,6 +31,7 @@ export interface OoxmlCapabilities {
 
 export interface OoxmlPlayerOperation {
   effect_id: JsId;
+  authority_epoch?: JsId;
   action: OoxmlPlayerAction;
   engine_generation: JsId;
   group_id: JsId;

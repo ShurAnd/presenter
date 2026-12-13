@@ -23,3 +23,5 @@ profiles/
 /frontend/dist/
 /frontend/.selftest/
 /frontend/.selftest-preview/
+/frontend/.selftest-ooxml/
+/frontend/.selftest-dragdrop/

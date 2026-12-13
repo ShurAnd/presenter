@@ -13,7 +13,9 @@ function Device({ a, m }: { a: ParticipationAgent; m?: Material }) {
     id = a.agent_id,
     p = s.active_show?.participants[id],
     n = s.playback.agent_navigation?.find((navigation) => navigation.agent_id === id),
-    f = s.fleet.agents.find((x) => x.agent_id === id);
+    f = s.fleet.agents.find((x) => x.agent_id === id),
+    chairman = s.active_show?.chairman_agent_id === id,
+    chairmanStatus = chairman ? s.active_show?.chairman_status : undefined;
   const status = a.close_unconfirmed
     ? 'Закрытие не подтверждено'
     : a.close_pending && !a.participating
@@ -51,7 +53,7 @@ function Device({ a, m }: { a: ParticipationAgent; m?: Material }) {
     <details>
       <summary className="row" title={[a.name, status, err].filter(Boolean).join(' · ')}>
         <span className={a.connected ? 'ok' : 'muted'}>{a.connected ? '●' : '○'}</span>
-        <b className="cut grow">{a.name || id}</b>
+        <b className="cut grow">{a.name || id}{chairman ? ' · Председатель' : ''}</b>
         <small className={err || a.close_unconfirmed ? 'bad' : ''}>
           {err ? '⚠ ' : a.pending ? '… ' : a.close_confirmed ? '■ ' : a.ready ? '✓ ' : ''}
           {a.connected ? (a.actual_display_mode ?? '—') : '—'} ·{' '}
@@ -73,6 +75,7 @@ function Device({ a, m }: { a: ParticipationAgent; m?: Material }) {
           {a.ready ? 'Готово' : tr(a.readiness_state)}
         </span>
         <b>{status}</b>
+        {chairman && <small>Председатель · {chairmanStatus === 'active' ? 'активен' : chairmanStatus === 'unavailable' ? 'недоступен' : chairmanStatus === 'recovering' ? 'восстановление' : chairmanStatus === 'failed' ? 'ошибка назначения' : 'назначение…'}</small>}
         {n && (
           <small>
             Очередь {n.queue_depth} · ACK {n.last_ack_ms ?? '—'} мс · Коррекции {n.correction_attempts}
@@ -137,7 +140,7 @@ function Device({ a, m }: { a: ParticipationAgent; m?: Material }) {
   );
 }
 export function Presentations({ active }: { active: boolean }) {
-  const { s, send, open, report, confirm } = useUI(),
+  const { s, send, open, report, confirm, dropTarget } = useUI(),
     g = s.active_show,
     p = s.playback,
     r = s.readiness,
@@ -216,7 +219,7 @@ export function Presentations({ active }: { active: boolean }) {
       <div className="workspace">
         {!!left && !focus && (
           <>
-            <aside style={{ width: left }}>
+            <aside ref={dropTarget} aria-label="Материалы" style={{ width: left }}>
               <h3>
                 Материалы <small>{items.length}</small>
               </h3>
@@ -339,7 +342,6 @@ export function Presentations({ active }: { active: boolean }) {
                 <details>
                   <summary>Дополнительно</summary>
                   <div className="row wrap">
-                    <button onClick={() => send('capture_control')}>Взять управление</button>
                     <button onClick={() => send('cancel_chairman')}>Снять председателя</button>
                     <button
                       onClick={() =>

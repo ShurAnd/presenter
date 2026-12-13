@@ -344,10 +344,10 @@ export class ApplicationClient {
     return this.submit({ type: 'prepare_raster', params: { material_id: materialId } });
   }
 
-  async selectPreviewMaterial(materialId: string | null): Promise<CommandReceipt> {
+  async selectPreviewMaterial(materialId: string | null, slide?: number): Promise<CommandReceipt> {
     return this.submit({
       type: 'select_preview_material',
-      params: { material_id: materialId },
+      params: { material_id: materialId, slide },
     });
   }
 

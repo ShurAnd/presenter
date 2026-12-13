@@ -199,6 +199,15 @@
     "standalone_to_group": "LocalRebind preserves engine generation and decoder; late join uses existing recovery",
     "statuses": ["connected", "authorized", "ready", "show_enabled", "participating", "showing", "close_pending", "close_confirmed", "close_unconfirmed", "actual_state_known", "pending", "error", "restore_available"]
   },
+  "shared_chairman": {
+    "operator_navigation_always_available_subject_to_readiness": true,
+    "operator_action_revokes_chairman": false,
+    "chairman_navigation_source": "identity-checked Native position observation under Protocol 4",
+    "ooxml_correction": "absolute GoTo with a separate EffectId and no new user navigation intent",
+    "native_click_index_is_ooxml_step": false,
+    "active_show_projection": ["chairman_agent_id", "chairman_status"],
+    "statuses": ["assigning", "active", "unavailable", "recovering", "failed"]
+  },
   "playback": {
     "embedded_projection": ["material_id", "phase", "engine_generation", "observed", "video", "pending_open", "closing", "error"],
     "start_requires_local_playback_enabled": false,
@@ -222,7 +231,10 @@
       "request": "PreviewResourceRequest",
       "transport": "raw bytes; metadata identity is part of snapshot PreviewResourceRef",
       "presentation_confirmation": "preview_resource_presented accepts only the current validated resource after WebView img.onload; PreviewDto.presented is read-only",
-      "progressive_quality": "PreviewHost observes the actual LARGE cache resource; PreviewService advances preview_generation so the frontend replaces the thumbnail fallback without reselection"
+      "progressive_quality": "PreviewHost observes readable dimensions of the actual LARGE cache resource; PreviewService advances preview_generation so the frontend replaces the thumbnail fallback without reselection",
+      "static_slide_selection": "select_preview_material accepts optional slide; omitted slide preserves the legacy call, static selection never sends Agent navigation",
+      "pptx_large_bounds": [1920, 1080],
+      "thumbnail_bounds": [320, 180]
     },
     "embedded_video_surface": {
       "request": "update_video_surface(runtime_instance_id, surface_id, generation, group_id, material_sha256, bounds, visible)",
@@ -252,6 +264,9 @@
     "ooxml_gui_runner": "scripts/test_ooxml_player.ps1",
     "frontend_ooxml_selftest": "npm run selftest:ooxml",
     "frontend_snapshot_store_selftest": "npm run selftest:store",
+    "shared_chairman_lab": "scripts/test_shared_chairman.ps1 with real Native PowerPoint keyboard input",
+    "native_drag_drop_target": "scripts/test_drag_drop_target.ps1",
+    "frontend_drag_drop_selftest": "npm run selftest:dragdrop",
     "webview2_check": "--webview2-check",
     "debug_scenarios": 40,
     "release_scenarios": 38,

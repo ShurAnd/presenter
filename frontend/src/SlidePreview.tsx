@@ -309,7 +309,9 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
     g = s.active_show;
   const [zoom, Z] = useState(1),
     [offset, move] = useState([0, 0]),
-    [browse, set] = useState(1),
+    [browse, set] = useState(() =>
+      !live && m && p.target_material_id === m.id ? (p.page ?? 1) : 1,
+    ),
     [retry, reload] = useState(0);
   const drag = useRef<number[]>([]);
   const video = m?.kind === 'video',
@@ -348,6 +350,15 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
       if (next ? nav.next.available : nav.previous.available) void send(next ? 'next' : 'previous');
     } else go(page + (next ? 1 : -1));
   }
+  useEffect(() => {
+    if (live || !m?.sha256 || (!slides && m.kind !== 'image')) return;
+    if (p.selected_material_id !== m.id || p.target_material_id !== m.id || p.page !== page) {
+      void send('select_preview_material', {
+        material_id: m.id,
+        slide: slides ? page : 1,
+      });
+    }
+  }, [live, m?.id, m?.sha256, m?.kind, slides, page, p.selected_material_id, p.target_material_id, p.page, send]);
   useEffect(() => {
     if (!active || (!slides && !video)) return;
     function key(e: KeyboardEvent) {
@@ -486,17 +497,23 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
           )}
         </div>
       </div>
-      {!video && !ooxml && m?.kind !== 'pdf' && (error || (m && !resource)) && (
+      {!video && !ooxml && m?.kind !== 'pdf' && (error || preview.loading || (m && !resource)) && (
         <small className="cut" title={error || ''}>
-          {error ? 'Ошибка превью' : 'Эскиз · полное превью недоступно'}{' '}
-          <button
-            onClick={() => {
-              reload(retry + 1);
-              preview.reload();
-            }}
-          >
-            Обновить
-          </button>
+          {error
+            ? 'Ошибка полного превью'
+            : resource
+              ? 'Подготовка полного превью…'
+              : 'Эскиз · подготовка полного превью…'}{' '}
+          {error && (
+            <button
+              onClick={() => {
+                reload(retry + 1);
+                preview.reload();
+              }}
+            >
+              Повторить
+            </button>
+          )}
         </small>
       )}
       <div className="row controls wrap">

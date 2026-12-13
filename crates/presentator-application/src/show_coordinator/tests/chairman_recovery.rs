@@ -82,19 +82,20 @@ use super::*;
     }
 
     #[test]
-    fn chairman_capture_restores_operator_navigation_and_epoch_is_monotonic() {
+    fn shared_chairman_preserves_operator_navigation_and_epoch_is_monotonic() {
         let (mut c, now) = chairman_group();
         let mut id = 4200;
         let mut next = || { id += 1; id };
         let first_epoch = complete_assignment(&mut c, "a", now).unwrap();
-        assert!(c.next(now, &mut next).is_err());
-        assert!(c.prev(now, &mut next).is_err());
-        assert!(c.go_to(2, now, &mut next).is_err());
+        assert!(c.next(now, &mut next).is_ok());
+        assert!(c.go_to(2, now, &mut next).is_ok());
+        assert_eq!(c.control_source(), ControlSource::Chairman("a".into()));
+        assert_eq!(c.chairman_state_for_agent("a").unwrap().authority_epoch, first_epoch);
         assert!(c.synchronize(now, &mut next).is_ok(), "ручная синхронизация разрешена");
         c.capture_control().unwrap();
         let before = c.active().unwrap().target_slide;
-        c.go_to(2, now, &mut next).unwrap();
-        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(2));
+        c.go_to(3, now, &mut next).unwrap();
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(3));
         force_all_ready(&mut c);
         let second_epoch = complete_assignment(&mut c, "a", now).unwrap();
         assert!(second_epoch > first_epoch, "отзыв и назначение увеличивают поколение");
@@ -102,7 +103,7 @@ use super::*;
             .on_chairman_navigation("a", 1, &chairman_event(first_epoch, 3, 7), now, &mut next)
             .is_err());
         assert_ne!(c.active().unwrap().target_slide, ShowPosition::Indexed(7));
-        assert_eq!(before, ShowPosition::Indexed(1));
+        assert_eq!(before, ShowPosition::Indexed(2));
     }
 
     #[test]

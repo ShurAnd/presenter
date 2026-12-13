@@ -713,3 +713,32 @@ use super::*;
         assert_eq!(show.desired_goto.unwrap().show_id, 20);
         assert_eq!(show.current.as_ref().unwrap().show_id, 20);
     }
+
+
+    #[test]
+    fn controller_native_action_is_not_reported_as_chairman_navigation() {
+        let mut show = empty_show();
+        let file = file("a.pptx", 'a');
+        show.current = Some(current(1, 10, file.clone()));
+        show.status.show_id = 10;
+        show.status.file = Some(file.clone());
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(1);
+        show.apply_chairman_update(1, Some(ChairmanAuthorityState {
+            show_id: 10,
+            presentation_sha256: file.sha256,
+            authority_epoch: 5,
+        }));
+        show.native_action_inflight.push_back(AgentNativeActionFlight {
+            request_id: 1,
+            operation_id: 42,
+            deadline: Instant::now() + Duration::from_secs(1),
+        });
+        show.update_position(10, 2, 42);
+        assert!(show.chairman_navigation().is_none(), "ACK команды не становится новым Next");
+        show.native_action_inflight.clear();
+        show.update_position(10, 2, 42);
+        assert!(show.chairman_navigation().is_none(), "baseline обновлён после команды");
+        show.update_position(10, 3, 10);
+        assert_eq!(show.chairman_navigation().map(|event| event.slide), Some(3));
+    }

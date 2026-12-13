@@ -90,6 +90,8 @@ pub enum PreviewCommand {
     /// Пользователь выбрал строку списка. Не меняет активный центральный
     /// preview, пока идёт показ.
     SelectMaterial(Option<u64>),
+    /// Явный выбор слайда статического preview; не является командой показа.
+    SelectSlide { item_id: u64, slide: u32 },
     /// Платформенный thumbnail cache сообщил готовый manifest.
     ObserveCache {
         item_id: u64,
@@ -125,6 +127,7 @@ pub enum PreviewCommand {
 
 pub struct PreviewService {
     selected: Option<u64>,
+    selected_slide: Option<(u64, u32)>,
     cache: BTreeMap<u64, (String, u32)>,
     local_slide: Option<(u64, String, u64, u32)>,
     presented: Option<(u64, String, Option<u32>)>,
@@ -142,6 +145,7 @@ impl Default for PreviewService {
     fn default() -> Self {
         Self {
             selected: None,
+            selected_slide: None,
             cache: BTreeMap::new(),
             local_slide: None,
             presented: None,
@@ -172,6 +176,7 @@ impl PreviewService {
         let cancelled = usize::from(self.selected.is_some())
             + usize::from(!self.snapshot.sha256.is_empty());
         self.selected = None;
+        self.selected_slide = None;
         self.local_slide = None;
         self.presented = None;
         self.resource_ready = None;
@@ -186,6 +191,18 @@ impl PreviewService {
             PreviewCommand::SelectMaterial(id) => {
                 if self.selected != id {
                     self.selected = id;
+                    self.selected_slide = None;
+                    self.error = None;
+                    self.dirty = true;
+                }
+            }
+            PreviewCommand::SelectSlide { item_id, slide } => {
+                let slide = slide.max(1);
+                if self.selected != Some(item_id)
+                    || self.selected_slide != Some((item_id, slide))
+                {
+                    self.selected = Some(item_id);
+                    self.selected_slide = Some((item_id, slide));
                     self.error = None;
                     self.dirty = true;
                 }
@@ -210,12 +227,14 @@ impl PreviewService {
                     },
                 );
                 if accept {
+                    let slide = slide.max(1);
                     self.local_slide = Some((
                         item_id,
                         sha256.to_ascii_lowercase(),
                         engine_generation,
-                        slide.max(1),
+                        slide,
                     ));
+                    self.selected_slide = Some((item_id, slide));
                     self.dirty = true;
                 }
             }
@@ -399,6 +418,8 @@ impl PreviewService {
                 next.kind = Some(material.kind);
                 next.target_slide = if material.kind == MaterialKind::Image {
                     Some(1)
+                } else if let Some((slide_item, slide)) = self.selected_slide {
+                    (slide_item == id).then_some(slide)
                 } else {
                     self.local_slide
                         .as_ref()
@@ -414,6 +435,9 @@ impl PreviewService {
                         })
                         .map(|(_, _, _, slide)| *slide)
                 };
+                if let Some(pages) = u32::try_from(material.pages).ok().filter(|pages| *pages > 0) {
+                    next.target_slide = next.target_slide.map(|slide| slide.min(pages));
+                }
                 next.cache_ready = self
                     .cache
                     .get(&id)
@@ -547,4 +571,66 @@ fn standalone_pdf_tracks_confirmed_page() {
         assert!(snapshot.generation > generation);
         generation = snapshot.generation;
     }
+}
+
+
+#[test]
+fn selected_static_slide_updates_target_and_rejects_stale_readiness() {
+    let material = crate::material_snapshot::MaterialView {
+        id: 7,
+        revision: 1,
+        name: "deck.pptx".into(),
+        kind: MaterialKind::PowerPoint,
+        src: std::env::current_exe().unwrap(),
+        pdf: None,
+        pages: 5,
+        status: crate::material_snapshot::PreparationStatus::Ready,
+        slides: None,
+        repeat: false,
+        linked: Vec::new(),
+        sha256: Some("a".repeat(64)),
+        size: Some(1),
+        hash_generation: 1,
+        native_ready: true,
+        raster_ready: false,
+        raster_slides: 0,
+        transfer: crate::material_snapshot::TransferStatus::Ready,
+        transfer_progress: 100,
+        transfer_error: None,
+        agents: BTreeMap::new(),
+        readiness_generation: 1,
+    };
+    let materials = MaterialSnapshot {
+        materials: std::sync::Arc::new(vec![material]),
+        ..Default::default()
+    };
+    let playback = PlaybackLifecycleSnapshot::default();
+    let show = ShowSnapshot::default();
+    let mut preview = PreviewService::default();
+    let mut previous_generation = 0;
+    for slide in [1, 3, 2] {
+        preview.handle(PreviewCommand::SelectSlide { item_id: 7, slide });
+        preview.update(&materials, &show, &playback);
+        let snapshot = preview.snapshot();
+        assert_eq!(snapshot.material_id, Some(7));
+        assert_eq!(snapshot.target_slide, Some(slide));
+        assert!(snapshot.generation > previous_generation);
+        previous_generation = snapshot.generation;
+    }
+    preview.handle(PreviewCommand::ObserveResourceReady {
+        generation: previous_generation - 1,
+        item_id: 7,
+        sha256: "a".repeat(64),
+        slide: 1,
+    });
+    preview.update(&materials, &show, &playback);
+    assert!(!preview.snapshot().resource_ready);
+    preview.handle(PreviewCommand::ObserveResourceReady {
+        generation: previous_generation,
+        item_id: 7,
+        sha256: "a".repeat(64),
+        slide: 2,
+    });
+    preview.update(&materials, &show, &playback);
+    assert!(preview.snapshot().resource_ready);
 }

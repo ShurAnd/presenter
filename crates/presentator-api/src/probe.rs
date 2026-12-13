@@ -680,6 +680,7 @@ fn run_in(dir: &Path) -> Result<String, String> {
         "preview-image",
         UserCommand::SelectPreviewMaterial {
             material_id: Some(image_id.clone()),
+            slide: None,
         },
     )?;
     let current_resource = loop {
@@ -707,6 +708,7 @@ fn run_in(dir: &Path) -> Result<String, String> {
         "preview-pdf",
         UserCommand::SelectPreviewMaterial {
             material_id: Some(pdf_id.clone()),
+            slide: None,
         },
     )?;
     require(

@@ -1,5 +1,16 @@
 # Presentator — актуальное описание проекта
 
+## Пакет №13.4 · 14 декабря 2026
+
+[Shared Chairman Control](docs/architecture-v2/42_SHARED_CHAIRMAN_CONTROL.md)
+сохраняет постоянное право Operator на навигацию и добавляет один назначенный Native Chairman.
+Действия обоих источников проходят единый Runtime/Coordinator; Operator не отзывает назначение,
+Chairman observation синхронизирует OOXML absolute correction без повторного пользовательского intent.
+Сохранены AuthorityEpoch/ACK, bounded queues, recovery и Close priority. Static PPTX preview
+автоматически готовит выбранный LARGE resource без показа/Fleet; Controller получил безопасную
+стартовую геометрию и native Drag & Drop только через панель материалов. Исправлен Offline Skipped
+projection. Проверки, screenshots, Protocol limitations и физические PENDING — в отчёте.
+
 ## Пакет №13.3 · 13 декабря 2026
 
 [Reconnect, Restore и рабочие процессы оператора](docs/architecture-v2/41_PPTX_RECOVERY_AND_RESTORE.md)
@@ -76,7 +87,7 @@ Raster передаёт только номер слайда и не имити�
 - выбор Agent, запуск и закрытие одной управляемой группы;
 - Next/Previous/GoTo, фактические позиции, Selective Sync и Restore;
 - Native/Raster по каждому участнику и управляемая смена режима;
-- Chairman Lock, Force Finish, восстановление мероприятия после аварии;
+- Shared Chairman, Force Finish, восстановление мероприятия после аварии;
 - групповое управление видео, Seek и индивидуальный Mute;
 - фон, таймер и часы сцены Agent;
 - экспорт и импорт `.presentatorpack`;

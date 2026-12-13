@@ -48,6 +48,9 @@ pub struct Config {
     /// Последняя нормальная геометрия отдельного окна оператора в точках egui:
     /// `[x, y, width, height]`. `None` — использовать центрирование по умолчанию.
     pub operator_window: Option<[f32; 4]>,
+    /// Последняя нормальная геометрия главного окна Tauri Controller в
+    /// логических пикселях `[x, y, width, height]`.
+    pub controller_window: Option<[f32; 4]>,
     /// Режим приложения: controller / agent (применяется после перезапуска).
     /// Устаревшее значение classic читается как controller.
     pub app_mode: String,
@@ -82,6 +85,7 @@ impl Default for Config {
             operator_show_material: false,
             operator_local_muted: true,
             operator_window: None,
+            controller_window: None,
             app_mode: "controller".into(),
         }
     }

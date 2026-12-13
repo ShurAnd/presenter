@@ -7,6 +7,13 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
 Обязательные правила разработки — [`../../AGENTS.md`](../../AGENTS.md).
 Компактная история — [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
+## Пакет №13.4 · 14 декабря 2026
+
+[Shared Chairman Control](42_SHARED_CHAIRMAN_CONTROL.md) добавляет назначенного Native Chairman
+без блокировки Operator и сохраняет единый Runtime/Coordinator, Protocol 4 и authority lifecycle.
+Также исправлены static PPTX LARGE preview, стартовая геометрия Controller и ограничение native
+Drag & Drop левой панелью. Проверки, screenshots, метрики, ограничения и handoff №14 — в отчёте.
+
 ## Пакет №13.3 · 13 декабря 2026
 
 [Reconnect, Restore и рабочие процессы оператора](41_PPTX_RECOVERY_AND_RESTORE.md)

@@ -405,4 +405,5 @@ use super::*;
         mod video;
     mod reconnect;
     mod restore;
+    mod chairman;
     mod chairman_recovery;

@@ -249,8 +249,9 @@ fn run_preview_host(
                 last_resource_probe = Instant::now();
                 let path = crate::materials::preview::cache_path_for(engine.cache().root(), &key);
                 let dimensions = image::image_dimensions(&path).ok();
-                let ready = engine.state(&key) == crate::materials::preview::PreviewState::Ready
-                    || dimensions.is_some();
+                // Resource API читает именно cache file: состояние движка без
+                // читаемых dimensions не подтверждает LARGE readiness.
+                let ready = dimensions.is_some();
                 if ready {
                     let command = AppCommand::Preview(PreviewCommand::ObserveResourceReady {
                         generation: preview.generation,

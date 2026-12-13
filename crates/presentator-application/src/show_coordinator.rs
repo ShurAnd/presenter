@@ -1488,6 +1488,8 @@ impl ShowCoordinator {
         &self.selected_targets
     }
 
+    /// Назначенный дополнительный источник управления, а не эксклюзивный
+    /// владелец навигации. Operator сохраняет право при любом значении.
     pub fn control_source(&self) -> ControlSource {
         match &self.chairman {
             Some(chairman) => ControlSource::Chairman(chairman.agent_id.clone()),
@@ -2004,13 +2006,13 @@ impl ShowCoordinator {
         Ok(true)
     }
 
-    /// Отменить только подготовку. Уже выполненные переключения режимов не
-    /// откатываются: устройства продолжают показ в фактическом режиме.
+    /// Снять активное назначение или отменить его подготовку. Уже выполненные
+    /// переключения режимов не откатываются: устройства продолжают показ.
     pub fn cancel_chairman_transfer(&mut self) -> Result<(), String> {
-        if self.chairman_transfer.is_none() {
-            return Err("нет подготовки председателя".into());
+        if self.chairman_transfer.is_none() && self.chairman.is_none() {
+            return Err("председатель не назначен".into());
         }
-        self.abort_chairman_control("назначение председателя отменено");
+        self.abort_chairman_control("председатель снят оператором");
         Ok(())
     }
 
@@ -2606,12 +2608,12 @@ impl ShowCoordinator {
         Ok((false, NavigationPlan::default()))
     }
 
-    /// Оператор немедленно забирает управление в любом состоянии подготовки.
+    /// Совместимый административный alias: снять председателя в любом состоянии.
     pub fn capture_control(&mut self) -> Result<(), String> {
         if self.chairman.is_none() && self.chairman_transfer.is_none() {
             return Err("активного председателя нет".into());
         }
-        self.abort_chairman_control("управление перехвачено оператором");
+        self.abort_chairman_control("председатель снят оператором");
         Ok(())
     }
 
@@ -5427,12 +5429,13 @@ impl ShowCoordinator {
     /// используют `next`/`prev`. Native PowerPoint учитывает шаг анимации;
     /// Raster и PDF сохраняют обычные границы слайдов. Целевой шаг важнее
     /// временного отставания подтверждений, поэтому быстрые нажатия не
-    /// пропускают анимации. Председатель и закрытие блокируют кнопки.
+    /// пропускают анимации. Назначенный председатель не блокирует оператора;
+    /// закрытие по-прежнему блокирует новые навигационные намерения.
     pub fn navigation_availability(&self) -> NavigationAvailability {
         let Some(active) = self.active.as_ref() else {
             return NavigationAvailability::default();
         };
-        if active.closing || self.chairman.is_some() {
+        if active.closing {
             return NavigationAvailability::default();
         }
         let Some(target) = active.target_slide.index() else {
@@ -5476,9 +5479,6 @@ impl ShowCoordinator {
     }
 
     pub fn next(&mut self, now: Instant, next_operation: &mut dyn FnMut() -> u64) -> Result<NavigationPlan, String> {
-        if self.chairman.is_some() {
-            return Err("управление у председателя; перехватите управление".into());
-        }
         if let Some((slide, click, count, already)) = self.consume_restore_click() {
             if !already {
                 let mut plan = self.step_to(slide, click, count, now, next_operation)?;
@@ -5594,9 +5594,6 @@ impl ShowCoordinator {
     }
 
     pub fn prev(&mut self, now: Instant, next_operation: &mut dyn FnMut() -> u64) -> Result<NavigationPlan, String> {
-        if self.chairman.is_some() {
-            return Err("управление у председателя; перехватите управление".into());
-        }
         if let Some((slide, click, count, already)) = self.consume_restore_click() {
             if !already {
                 let mut plan = self.step_to(slide, click, count, now, next_operation)?;
@@ -5685,9 +5682,6 @@ impl ShowCoordinator {
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64
     ) -> Result<NavigationPlan, String> {
-        if self.chairman.is_some() {
-            return Err("управление у председателя; перехватите управление".into());
-        }
         let active = self.active.as_ref().ok_or("нет активной группы показа")?;
         if active.closing {
             return Err("группа показа закрывается".into());
@@ -5719,9 +5713,6 @@ impl ShowCoordinator {
     }
 
     pub fn go_to(&mut self, number: u32, now: Instant, next_operation: &mut dyn FnMut() -> u64) -> Result<NavigationPlan, String> {
-        if self.chairman.is_some() {
-            return Err("управление у председателя; перехватите управление".into());
-        }
         let active = self.active.as_ref().ok_or("нет активной группы показа")?;
         if active.closing {
             return Err("группа показа закрывается".into());
@@ -5751,9 +5742,6 @@ impl ShowCoordinator {
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64,
     ) -> Result<u64, String> {
-        if self.chairman.is_some() {
-            return Err("управление у председателя; перехватите управление".into());
-        }
         let active = self.active.as_mut().ok_or("нет активной группы показа")?;
         if active.closing {
             return Err("группа показа закрывается".into());
@@ -6123,9 +6111,6 @@ impl ShowCoordinator {
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64
     ) -> Result<NavigationPlan, String> {
-        if self.chairman.is_some() {
-            return Err("управление у председателя; действие не распространяется".into());
-        }
         let active = self.active.as_mut().ok_or("нет активной группы показа")?;
         if active.closing {
             return Err("группа показа закрывается".into());
@@ -6277,6 +6262,8 @@ impl ShowCoordinator {
             for (agent, state) in participants.iter_mut() {
                 if matches!(*state, NativeIntentParticipantState::Pending(_)) && !recipients.contains(agent) {
                     *state = NativeIntentParticipantState::Skipped;
+                }
+                if matches!(*state, NativeIntentParticipantState::Skipped) {
                     if let Some(participant) = active.participants.get_mut(agent) {
                         participant.native_navigation.requires_reconciliation = true;
                         participant.native_navigation.last_outcome = Some("skipped".into());
@@ -6401,9 +6388,6 @@ impl ShowCoordinator {
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64
     ) -> Result<NavigationPlan, String> {
-        if self.chairman.is_some() {
-            return Err("управление у председателя; локальное действие не распространяется".into());
-        }
         let active = self.active.as_ref().ok_or("нет активной группы показа")?;
         if active.closing {
             return Err("группа показа закрывается".into());
@@ -6456,7 +6440,7 @@ impl ShowCoordinator {
         next_operation: &mut dyn FnMut() -> u64
     ) -> Result<NavigationPlan, String> {
         if self.chairman.is_some() {
-            return Err("управление у председателя; перехватите управление".into());
+            return Err("управление встроенным медиа принадлежит председателю".into());
         }
         self.media_control_inner(slide, shape_id, control, next_operation)
     }

@@ -365,6 +365,12 @@ legacy ждёт переноса регрессий в №4 и извлечен�
   regressions, 16 OOXML Host, Debug probes и реальный Native restart/RestoreDevice PASS; same-host
   перекрытый Raster paint, физический Drag & Drop и два Native Agent PENDING. Документ и handoff
   №13.4: [41_PPTX_RECOVERY_AND_RESTORE.md](41_PPTX_RECOVERY_AND_RESTORE.md).
+- **Статус №13.4:** Shared Chairman Control заменяет эксклюзивную передачу управления: Operator
+  всегда сохраняет навигацию, один назначенный Native Chairman получает дополнительное право.
+  Единый Runtime/Coordinator, bounded queues, AuthorityEpoch, anti-echo, recovery и Close priority
+  сохранены. Static PPTX preview получает выбранный LARGE resource без показа/Fleet; окно Controller
+  и Drop target панели материалов исправлены. Проверки и физические PENDING:
+  [42_SHARED_CHAIRMAN_CONTROL.md](42_SHARED_CHAIRMAN_CONTROL.md). Hyperlinks/triggers/media — №14.
 
 ### 14. Гиперссылки, триггеры и мультимедиа PPTX
 

@@ -1,5 +1,13 @@
 # Документация Presentator
 
+## Пакет №13.4 · 14 декабря 2026
+
+[Shared Chairman Control и пользовательские исправления](architecture-v2/42_SHARED_CHAIRMAN_CONTROL.md)
+сохраняют постоянную навигацию Operator и добавляют один назначенный Native Chairman без
+перехвата/отзыва при Operator actions. Документ фиксирует observation/correction anti-echo,
+полноценный static PPTX preview без Fleet/Agent, геометрию окна и Drag & Drop только через
+панель материалов, фактические проверки и оставшиеся физические PENDING.
+
 ## Пакет №13.3 · 13 декабря 2026
 
 [Reconnect, Restore и рабочие процессы оператора](architecture-v2/41_PPTX_RECOVERY_AND_RESTORE.md)

@@ -29,8 +29,6 @@ use super::*;
             suppress_until: Instant::now(),
             last_observed: Some((slide, Some(click))),
             observed_since: Instant::now(),
-            blocked_notice_at: None,
-            blocked_position: None,
             intent_sent_for: None,
             native_action_inflight: VecDeque::new(),
         }

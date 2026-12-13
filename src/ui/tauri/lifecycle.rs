@@ -131,6 +131,11 @@ pub fn run(mode: presentator_core::AppMode) -> Result<(), String> {
             match event {
                 WindowEvent::CloseRequested { api, .. } => {
                     if window.label() == "main" {
+                        if state.role() == "controller" {
+                            if let Some(webview) = window.app_handle().get_webview_window("main") {
+                                super::geometry::save_controller_window(&webview);
+                            }
+                        }
                         api.prevent_close();
                         state.begin_exit(window.app_handle().clone());
                     }
@@ -310,6 +315,131 @@ fn embedded_player_probe_run(shell: Arc<ShellState>, app: tauri::AppHandle) {
             shell.begin_exit_with_code(app, 2);
         }
     }
+}
+
+fn shared_chairman_probe(
+    api: &Arc<presentator_api::ApplicationApi>,
+    agent_ids: &[String],
+    generation: &str,
+    sequence: &mut u64,
+) -> Result<(), String> {
+    let native_id = agent_ids[0].clone();
+    let assignment_started = std::time::Instant::now();
+    embedded_submit(
+        api,
+        presentator_api::UserCommand::SetChairman { agent_id: native_id.clone() },
+        sequence,
+    )?;
+    embedded_wait(api, |snapshot| {
+        snapshot.active_show.as_ref().is_some_and(|show| {
+            show.chairman_agent_id.as_deref() == Some(native_id.as_str())
+                && show.chairman_status.as_deref() == Some("active")
+        })
+    }, "Shared Chairman authority ACK")?;
+    if !api.snapshot().navigation.next.available {
+        return Err("Operator Next заблокирован активным Chairman".into());
+    }
+    embedded_log(&format!(
+        "SHARED_CHAIRMAN ASSIGN agent={native_id} assignment_ms={}",
+        assignment_started.elapsed().as_millis()
+    ));
+    for (label, command, slide) in [
+        ("operator_next", presentator_api::UserCommand::Next, 2),
+        ("operator_goto", presentator_api::UserCommand::GoToSlide { slide: 4 }, 4),
+    ] {
+        let started = std::time::Instant::now();
+        embedded_submit(api, command, sequence)?;
+        embedded_wait(api, |snapshot| {
+            snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(slide)
+                && agent_ids.iter().all(|agent_id| {
+                    snapshot.participation.agents.iter().any(|agent| {
+                        &agent.agent_id == agent_id && agent.current_slide == Some(slide)
+                    })
+                })
+        }, "Shared Chairman operator navigation")?;
+        if api.snapshot().active_show.as_ref().and_then(|show| show.chairman_agent_id.as_deref())
+            != Some(native_id.as_str())
+        {
+            return Err("Operator action отменило назначение Chairman".into());
+        }
+        if api.snapshot().playback.engine_generation.to_string() != generation {
+            return Err("Operator action пересоздало OOXML Player".into());
+        }
+        embedded_log(&format!(
+            "SHARED_CHAIRMAN {label} slide={slide} outcome_ms={} chairman_preserved=true",
+            started.elapsed().as_millis()
+        ));
+    }
+    if std::env::var_os("PRESENTATOR_PROBE_DEFER_PHYSICAL").is_some() {
+        embedded_log("SHARED_CHAIRMAN PHYSICAL_INPUT PENDING external_native_input_not_requested");
+    } else {
+    let ready = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_READY")
+        .map(PathBuf::from)
+        .ok_or_else(|| "PRESENTATOR_PROBE_CHAIRMAN_READY не задан".to_string())?;
+    let done = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_DONE")
+        .map(PathBuf::from)
+        .ok_or_else(|| "PRESENTATOR_PROBE_CHAIRMAN_DONE не задан".to_string())?;
+    for input in 1..=2 {
+        let history = api.snapshot().playback.navigation_history.len();
+        std::fs::write(&ready, format!("next={input}\n")).map_err(|error| error.to_string())?;
+        embedded_wait(api, |_| {
+            std::fs::read_to_string(&done).is_ok_and(|value| value.trim() == input.to_string())
+        }, "physical Chairman keyboard input")?;
+        let started = std::time::Instant::now();
+        embedded_wait(api, |snapshot| {
+            snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(5)
+                && agent_ids.iter().all(|agent_id| {
+                    snapshot.participation.agents.iter().any(|agent| {
+                        &agent.agent_id == agent_id && agent.current_slide == Some(5)
+                    })
+                })
+        }, "Chairman observation to OOXML and group")?;
+        if api.snapshot().playback.navigation_history.len() != history {
+            return Err("OOXML correction стала повторным пользовательским navigation intent".into());
+        }
+        embedded_log(&format!(
+            "SHARED_CHAIRMAN chairman_next input={input} slide=5 sync_ms={} echo_suppressed=true",
+            started.elapsed().as_millis()
+        ));
+        if input == 1 {
+            embedded_submit(api, presentator_api::UserCommand::Previous, sequence)?;
+            embedded_wait(api, |snapshot| {
+                snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(4)
+                    && agent_ids.iter().all(|agent_id| {
+                        snapshot.participation.agents.iter().any(|agent| {
+                            &agent.agent_id == agent_id && agent.current_slide == Some(4)
+                        })
+                    })
+            }, "Operator Previous after Chairman")?;
+            embedded_log("SHARED_CHAIRMAN operator_previous slide=4 chairman_preserved=true");
+        }
+    }
+    }
+    let revoke_started = std::time::Instant::now();
+    embedded_submit(api, presentator_api::UserCommand::CancelChairman, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.active_show.as_ref().is_some_and(|show| show.chairman_agent_id.is_none())
+    }, "Shared Chairman revoke")?;
+    if !api.snapshot().participation.agents.iter().any(|agent| {
+        agent.agent_id == native_id && agent.showing && agent.connected
+    }) {
+        return Err("Снятие Chairman закрыло обычное участие Agent".into());
+    }
+    let final_slide = if std::env::var_os("PRESENTATOR_PROBE_DEFER_PHYSICAL").is_some() { 5 } else { 6 };
+    embedded_submit(api, presentator_api::UserCommand::Next, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(final_slide)
+            && agent_ids.iter().all(|agent_id| {
+                snapshot.participation.agents.iter().any(|agent| {
+                    &agent.agent_id == agent_id && agent.current_slide == Some(final_slide)
+                })
+            })
+    }, "Operator navigation after Chairman revoke")?;
+    embedded_log(&format!(
+        "SHARED_CHAIRMAN REVOKE revoke_ms={} participant_preserved=true operator_next={final_slide}",
+        revoke_started.elapsed().as_millis()
+    ));
+    Ok(())
 }
 
 fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Result<String, String> {
@@ -619,6 +749,16 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             .unwrap_or(1200),
     ));
     match kind {
+        presentator_core::material::MaterialKind::PowerPoint
+            if real_agents && std::env::var_os("PRESENTATOR_PROBE_SHARED_CHAIRMAN").is_some() =>
+        {
+            shared_chairman_probe(
+                &api,
+                &real_agent_ids,
+                &generation,
+                &mut sequence,
+            )?;
+        }
         presentator_core::material::MaterialKind::PowerPoint => {
             if let Some(animation) = std::env::var_os("PRESENTATOR_PROBE_ANIMATION") {
                 let automatic = animation == "auto";

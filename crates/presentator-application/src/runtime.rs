@@ -842,6 +842,9 @@ struct RuntimeState {
     /// Явный StartShow без готовых Agent ждёт только закрытие прежней Fleet
     /// группы; встроенный проигрыватель затем открывается без сетевого флага.
     pending_local_start: Option<u64>,
+    /// Последнее Chairman observation, для которого OOXML correction была
+    /// рассмотрена. Это execution cursor, а не второе authoritative state.
+    chairman_ooxml_sync: Option<(String, u64, u64, u64)>,
     audio: super::audio::AudioService,
     preview: super::preview::PreviewService,
     raster: super::raster::RasterService,
@@ -977,6 +980,7 @@ fn run_runtime(
             cancelled_effects,
         ),
         pending_local_start: None,
+        chairman_ooxml_sync: None,
         audio,
         preview: super::preview::PreviewService::default(),
         raster: super::raster::RasterService::default(),
@@ -1213,9 +1217,17 @@ fn run_runtime(
         }
 
         {
-            let RuntimeState { fleet, show, scene, .. } = &mut runtime;
+            let RuntimeState {
+                fleet,
+                show,
+                scene,
+                playback,
+                chairman_ooxml_sync,
+                ..
+            } = &mut runtime;
             fleet.poll(now, |event, registry| {
                 show.handle_fleet_event(event, registry, now);
+                sync_chairman_ooxml(playback, show, chairman_ooxml_sync, event);
                 scene.handle_fleet_event(event, registry, now);
             });
         }
@@ -2079,6 +2091,107 @@ fn reconcile_auto_participants(
             Err(error) => runtime
                 .participation
                 .note_error(&agent.agent_id, error),
+        }
+    }
+}
+
+fn sync_chairman_ooxml(
+    playback: &mut super::playback_runtime::PlaybackRuntime,
+    show: &ShowRuntime,
+    last_sync: &mut Option<(String, u64, u64, u64)>,
+    event: &presentator_fleet::FleetEvent,
+) {
+    let presentator_fleet::FleetEvent::ChairmanNavigation {
+        agent_id,
+        session_id,
+        event,
+    } = event
+    else {
+        return;
+    };
+    let lifecycle = playback.snapshot();
+    if lifecycle.engine != presentator_engine_api::EngineKind::OoxmlPowerPoint
+        || lifecycle.phase != presentator_engine_api::PlaybackPhase::Active
+    {
+        return;
+    }
+    let snapshot = show.snapshot();
+    let Some(active) = snapshot.active() else { return };
+    let Some(participant) = active.participants.get(agent_id) else { return };
+    if active.closing
+        || snapshot.control_source
+            != super::show_coordinator::ControlSource::Chairman(agent_id.clone())
+        || participant.session_id != *session_id
+        || participant.show_id != event.show_id
+        || snapshot.playback.authority_epoch != event.authority_epoch
+        || snapshot.playback.target_origin != super::playback::TargetOrigin::Chairman
+        || active.target_slide.index() != Some(event.slide)
+        || active.group_id != lifecycle.group_id
+        || !active
+            .material
+            .sha256
+            .eq_ignore_ascii_case(&event.presentation_sha256)
+        || !lifecycle
+            .material_sha256
+            .eq_ignore_ascii_case(&event.presentation_sha256)
+    {
+        return;
+    }
+    let identity = (
+        agent_id.clone(),
+        *session_id,
+        event.authority_epoch,
+        event.sequence,
+    );
+    if last_sync.as_ref() == Some(&identity) {
+        return;
+    }
+    if event.click_index.is_some_and(|click| click > 0)
+        && snapshot
+            .playback
+            .operator_observed
+            .and_then(|position| position.slide)
+            == Some(event.slide)
+    {
+        // Native ClickIndex не является OOXML semantic step. Слайд уже совпадает;
+        // не откатываем текущую OOXML-фазу абсолютным GoTo и не выдумываем шаги.
+        *last_sync = Some(identity);
+        presentator_diagnostics::jlog!(
+            "[Runtime] OOXML_CHAIRMAN_OBSERVATION agent={agent_id} session={session_id} show={} epoch={} sequence={} slide={} click={:?} phase=visual_phase_unknown",
+            event.show_id,
+            event.authority_epoch,
+            event.sequence,
+            event.slide,
+            event.click_index
+        );
+        return;
+    }
+    let effect_id = super::effects::next_effect_id();
+    match playback.step_with_id(
+        effect_id,
+        super::playback::PlaybackNavAction::GoTo(event.slide),
+        &snapshot,
+    ) {
+        Ok(()) => {
+            *last_sync = Some(identity);
+            presentator_diagnostics::jlog!(
+                "[Runtime] OOXML_CHAIRMAN_SYNC agent={agent_id} session={session_id} show={} epoch={} sequence={} slide={} effect={} source=chairman_observation dispatch=none",
+                event.show_id,
+                event.authority_epoch,
+                event.sequence,
+                event.slide,
+                effect_id
+            );
+        }
+        Err(error) => {
+            presentator_diagnostics::jlog!(
+                "[Runtime] OOXML_CHAIRMAN_SYNC_FAILED agent={agent_id} session={session_id} show={} epoch={} sequence={} slide={} effect={} error={error}",
+                event.show_id,
+                event.authority_epoch,
+                event.sequence,
+                event.slide,
+                effect_id
+            );
         }
     }
 }

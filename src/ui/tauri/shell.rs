@@ -249,6 +249,9 @@ impl ShellState {
             }
         };
         if let Some(controller) = controller {
+            if let Some(window) = app.get_webview_window("main") {
+                super::geometry::save_controller_window(&window);
+            }
             controller.prepare_role_switch().map_err(|unconfirmed| {
                 presentator_api::ApiError::new(
                     presentator_api::ApiErrorCode::Unconfirmed,

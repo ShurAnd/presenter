@@ -588,3 +588,18 @@ attempts, `visual_phase_unknown` и `requires_reconciliation`. Совпаден�
 слайда не является подтверждением соответствия OOXML semantic step и PowerPoint
 ClickIndex; `semantic_native_mapping_known=false` делает это ограничение явным.
 Версия Application API остаётся 1, Fleet Protocol 4 не изменён.
+
+## 21. Пакет №13.4 — Shared Chairman и статический PPTX preview
+
+- Operator сохраняет навигацию при активном Chairman; назначение не отзывается
+  Operator actions. `ActiveShowDto` получил optional `chairman_agent_id/status`.
+- Chairman observation синхронизирует OOXML absolute correction без создания
+  второго пользовательского intent. OOXML operation содержит AuthorityEpoch,
+  назначенный при её создании; существующий PlayerInstance сохраняется.
+- `SelectPreviewMaterial` получил optional `slide`: отсутствие поля сохраняет
+  прежний вызов, а явный статический слайд не создаёт Fleet navigation.
+- PreviewService владеет выбранным static slide и generation; PreviewHost
+  подтверждает LARGE только по читаемому cache resource с dimensions.
+- Машинный contract обновлён в `31_APPLICATION_API_CONTRACT.json`; Protocol 4,
+  application version и API version не изменены. Полный отчёт:
+  `42_SHARED_CHAIRMAN_CONTROL.md`.

@@ -248,8 +248,6 @@ struct OperatorPpt {
     suppress_until: Instant,
     last_observed: Option<(u32, Option<i32>)>,
     observed_since: Instant,
-    blocked_notice_at: Option<Instant>,
-    blocked_position: Option<(u32, Option<i32>)>,
     /// Позиция, для которой уже отправлено локальное намерение. Повторные
     /// Click/Pos того же положения не создают циклическую групповую команду.
     intent_sent_for: Option<(u32, Option<i32>)>,
@@ -1754,8 +1752,6 @@ impl App {
             suppress_until: Instant::now(),
             last_observed: None,
             observed_since: Instant::now(),
-            blocked_notice_at: None,
-            blocked_position: None,
             intent_sent_for: None,
             native_action_inflight: VecDeque::new(),
         });
@@ -3524,8 +3520,6 @@ impl App {
         };
         if active.kind != Some(MaterialKind::PowerPoint)
             || active.closing
-            || self.show.control_source()
-                != crate::application::show_coordinator::ControlSource::Operator
             || self.operator_runtime.material.as_ref().is_none_or(|material| {
                 material.group_id != active.group_id
                     || !material.file.sha256.eq_ignore_ascii_case(&active.material.sha256)
@@ -3611,8 +3605,6 @@ impl App {
                     .file
                     .sha256
                     .eq_ignore_ascii_case(&active.material.sha256)
-                || self.show.control_source()
-                    != crate::application::show_coordinator::ControlSource::Operator
             {
                 return false;
             }
@@ -4134,31 +4126,27 @@ impl App {
         }) {
             return;
         }
-        let operator_control = self.show.control_source()
-            == crate::application::show_coordinator::ControlSource::Operator;
         // Политику коррекции определяет Application Runtime. Adapter лишь
         // проверяет собственную очередь команд и исполняет адресную цель.
         let correction = active.playback.correction;
         if !correction.apply {
             return;
         }
-        if operator_control {
-            // Исполнение уже принятых adapter'ом команд не должно
-            // переслаиваться обратной коррекцией.
-            if self.operator_runtime.native_action_wait_seq.is_some()
-                || self.operator_runtime.native_action_wait_since.is_some()
-                || self.operator_runtime.pending_intent.is_some()
+        // Исполнение уже принятых adapter'ом команд не должно
+        // переслаиваться обратной коррекцией ни при одном источнике управления.
+        if self.operator_runtime.native_action_wait_seq.is_some()
+            || self.operator_runtime.native_action_wait_since.is_some()
+            || self.operator_runtime.pending_intent.is_some()
+        {
+            return;
+        }
+        if let Some(ppt) = self.operator_runtime.ppt.as_ref() {
+            if now < ppt.suppress_until
+                || ppt.in_flight.is_some()
+                || ppt.desired.is_some()
+                || !ppt.queued.is_empty()
             {
                 return;
-            }
-            if let Some(ppt) = self.operator_runtime.ppt.as_ref() {
-                if now < ppt.suppress_until
-                    || ppt.in_flight.is_some()
-                    || ppt.desired.is_some()
-                    || !ppt.queued.is_empty()
-                {
-                    return;
-                }
             }
         }
         let Some(slide) = correction.target.slide else { return };
@@ -5049,10 +5037,6 @@ impl App {
                             .eq_ignore_ascii_case(&active.material.sha256)
                 })
         });
-        let chairman = self
-            .show
-            .control_source()
-            != crate::application::show_coordinator::ControlSource::Operator;
         let authority_epoch = self.show.playback.authority_epoch;
         let follow_error = self.operator_runtime.error.is_some();
         let state_allows_intent = matches!(
@@ -5060,8 +5044,6 @@ impl App {
             OperatorRuntimeState::Visible | OperatorRuntimeState::Hidden
         );
         let mut intent = None;
-        let mut blocked = false;
-        let mut blocked_observed = None;
         let mut pump_outcome = PptPumpOutcome::default();
         let mut catch_up_resolved = false;
         if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
@@ -5079,8 +5061,7 @@ impl App {
                 }
             }
             // Пользовательское действие отличается от подтверждения нашей
-            // команды по времени и фактической позиции. В окне председателя
-            // конфликтующее действие не распространяется на группу.
+            // команды по времени и фактической позиции и проходит общий Runtime.
             let observed = ppt.slide.map(|slide| (slide, operator_ppt_click(ppt)));
             if observed.is_some() && observed != ppt.last_observed {
                 ppt.last_observed = observed;
@@ -5132,24 +5113,19 @@ impl App {
                 now,
             );
             if let Some((slide, click)) = candidate {
-                if chairman {
-                    blocked = true;
-                    blocked_observed = observed;
-                } else {
-                    intent = Some(PendingOperatorIntent {
-                        group_id: active.map(|active| active.group_id).unwrap_or(0),
-                        sha256: active
-                            .map(|active| active.material.sha256.clone())
-                            .unwrap_or_default(),
-                        ppt_gen: ppt.gen,
-                        authority_epoch,
-                        group_target: group_target.unwrap_or((0, None)),
-                        slide,
-                        click,
-                        click_count: ppt.click_count,
-                    });
-                    ppt.intent_sent_for = observed;
-                }
+                intent = Some(PendingOperatorIntent {
+                    group_id: active.map(|active| active.group_id).unwrap_or(0),
+                    sha256: active
+                        .map(|active| active.material.sha256.clone())
+                        .unwrap_or_default(),
+                    ppt_gen: ppt.gen,
+                    authority_epoch,
+                    group_target: group_target.unwrap_or((0, None)),
+                    slide,
+                    click,
+                    click_count: ppt.click_count,
+                });
+                ppt.intent_sent_for = observed;
             } else if !differs {
                 ppt.intent_sent_for = None;
             }
@@ -5160,30 +5136,6 @@ impl App {
         }
         if let Some(intent) = intent {
             self.operator_runtime.pending_intent = Some(intent);
-        }
-        if blocked {
-            let already_reasserted = self
-                .operator_runtime
-                .ppt
-                .as_ref()
-                .is_some_and(|ppt| ppt.blocked_position == blocked_observed);
-            if !already_reasserted {
-                self.operator_runtime.notice =
-                    Some("Локальное действие не распространено: управляет председатель".into());
-                jlog!("[OperatorRuntime] OPERATOR_NAV_BLOCKED_BY_CHAIRMAN");
-                if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
-                    ppt.blocked_notice_at = Some(now);
-                    ppt.blocked_position = blocked_observed;
-                    operator_ppt_clear_suppression(ppt);
-                    if let Some((target, target_click)) = group_target {
-                        operator_ppt_set_target(ppt, (target, target_click), now);
-                    }
-                }
-            }
-        } else if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
-            // Вернулись к групповой позиции — следующее отклонение снова
-            // может быть исправлено один раз.
-            ppt.blocked_position = None;
         }
         self.operator_runtime_apply_ppt_outcome(pump_outcome);
     }
@@ -5206,10 +5158,7 @@ impl App {
         let Some(active) = self.show.active() else {
             return;
         };
-        if active.kind != Some(MaterialKind::PowerPoint)
-            || self.show.control_source()
-                != crate::application::show_coordinator::ControlSource::Operator
-        {
+        if active.kind != Some(MaterialKind::PowerPoint) {
             return;
         }
         if self.operator_runtime.material.as_ref().is_none_or(|material| {
@@ -5325,25 +5274,6 @@ impl App {
                 intent.group_id,
                 intent.ppt_gen
             );
-            return;
-        }
-        if self.show.control_source() != crate::application::show_coordinator::ControlSource::Operator {
-            self.operator_runtime.notice =
-                Some("Локальное действие оператора не распространено: управляет председатель".into());
-            jlog!(
-                "[OperatorRuntime] OPERATOR_NAV_BLOCKED_BY_CHAIRMAN slide={} click={}",
-                intent.slide,
-                intent.click
-            );
-            if let Some(ppt) = self.operator_runtime.ppt.as_mut() {
-                if let Some(target) = active.target_slide.index() {
-                    operator_ppt_set_target(
-                        ppt,
-                        (target, active.restore_click.or(active.target_click)),
-                        now,
-                    );
-                }
-            }
             return;
         }
         let occupied = self.operator_runtime.ppt.as_ref().is_some_and(|ppt| {

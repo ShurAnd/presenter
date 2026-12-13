@@ -4,6 +4,19 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## Пакет №13.4 · 14 декабря 2026
+
+- Operator и один назначенный Native Chairman могут поочерёдно управлять PPTX без перехвата;
+  Operator actions сохраняют назначение и распространяются на всю группу. Chairman observation
+  синхронизирует OOXML и остальных Agent без обратного эха; AuthorityEpoch привязан к operations.
+- Static PPTX preview получает явный material/slide target и автоматически заменяет thumbnail
+  читаемым LARGE cache resource; после Close сохраняется подтверждённый текущий слайд.
+- Controller восстанавливает/корректирует геометрию по work area и DPI; native Drag & Drop принимает
+  файлы только через левую панель «Материалы» по фактическим координатам target.
+- Исправлен Offline Skipped reconciliation и подключён ранее неисполнявшийся Chairman test suite.
+- Проверки, реальные traces/screenshots, ограничения Protocol 4 и PENDING:
+  `docs/architecture-v2/42_SHARED_CHAIRMAN_CONTROL.md`.
+
 ## Пакет №13.3 · 13 декабря 2026
 
 - Reconnect/Restore используют актуальный absolute target и индивидуальный lifecycle Agent; старые

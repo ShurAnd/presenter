@@ -2,6 +2,7 @@ pub(crate) mod agent;
 pub(crate) mod agent_ipc;
 pub(crate) mod composition;
 pub(crate) mod events;
+pub(crate) mod geometry;
 pub(crate) mod ipc;
 pub(crate) mod lifecycle;
 pub(crate) mod offline_host;

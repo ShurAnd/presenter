@@ -343,9 +343,16 @@ impl Default for OoxmlCapabilities {
     }
 }
 
+fn default_operation_authority() -> crate::identity::AuthorityEpoch {
+    crate::identity::AuthorityEpoch::from_u64(0)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OoxmlPlayerOperation {
     pub effect_id: EffectId,
+    /// Authority, при которой Controller создал именно эту operation.
+    #[serde(default = "default_operation_authority")]
+    pub authority_epoch: crate::identity::AuthorityEpoch,
     pub action: OoxmlPlayerAction,
     pub engine_generation: GenerationId,
     pub group_id: GroupId,

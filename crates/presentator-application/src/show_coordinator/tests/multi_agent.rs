@@ -674,3 +674,26 @@ fn skipped_agent_remains_in_navigation_result_and_state_is_bounded() {
     }
     assert!(c.active().unwrap().native_intent_participants.len() <= MAX_NAVIGATION_HISTORY);
 }
+
+
+#[test]
+fn offline_skipped_participant_requires_reconciliation_in_aggregate_result() {
+    let (mut c, now) = multi_group();
+    let mut id = 49_000;
+    let mut next = || { id += 1; id };
+    c.on_offline("b", 1);
+    let started = semantic(&mut c, 1951, NavigationOutcome::AnimationStarted, (1, 0, false), (1, 1, true), now, &mut next);
+    assert!(!started.native_actions.iter().any(|command| command.agent_id == "b"));
+    let offline = &c.active().unwrap().participants["b"];
+    assert!(!offline.online);
+    assert!(offline.native_navigation.requires_reconciliation);
+    assert_eq!(offline.native_navigation.last_outcome.as_deref(), Some("skipped"));
+    assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
+    sent(&mut c, &started, now);
+    let operation = started.native_actions.iter().find(|command| command.agent_id == "a").unwrap().operation_id;
+    ack(&mut c, "a", 10, operation, 1, 1, 2, now, &mut next);
+    assert_eq!(
+        c.active().unwrap().last_navigation.as_ref().unwrap().synchronization,
+        NavigationSynchronization::RequiresReconciliation
+    );
+}

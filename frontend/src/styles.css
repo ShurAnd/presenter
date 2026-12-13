@@ -1031,7 +1031,7 @@ main.agent section.agent-card {
 }
 .material-drop-overlay {
   position: fixed;
-  inset: 10px;
+  inset: auto;
   z-index: 900;
   display: grid;
   place-items: center;

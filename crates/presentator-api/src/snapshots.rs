@@ -347,6 +347,11 @@ pub struct ActiveShowDto {
     pub started_elapsed_ms: Option<JsId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform_error: Option<String>,
+    /// Назначенный/активный Chairman; операторское право навигации постоянно.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chairman_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chairman_status: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1232,6 +1237,39 @@ fn application_snapshot_to_dto(snapshot: &ApplicationSnapshot) -> ApplicationSna
             .platform_error
             .clone()
             .or_else(|| show.last_effect_status.clone()),
+        chairman_agent_id: match &show.control_source {
+            presentator_application::show_coordinator::ControlSource::Chairman(agent_id) => {
+                Some(agent_id.clone())
+            }
+            presentator_application::show_coordinator::ControlSource::Operator => show
+                .chairman_transfer
+                .as_ref()
+                .map(|transfer| transfer.candidate.clone()),
+        },
+        chairman_status: match &show.control_source {
+            presentator_application::show_coordinator::ControlSource::Chairman(agent_id) => {
+                show.participants.get(agent_id).map(|participant| {
+                    if !participant.online {
+                        "unavailable"
+                    } else if participant.recovery.is_some() {
+                        "recovering"
+                    } else {
+                        "active"
+                    }
+                    .to_string()
+                })
+            }
+            presentator_application::show_coordinator::ControlSource::Operator => show
+                .chairman_transfer
+                .as_ref()
+                .map(|transfer| match transfer.phase {
+                    presentator_application::show_coordinator::ChairmanTransferPhase::Failed => {
+                        "failed"
+                    }
+                    _ => "assigning",
+                }
+                .to_string()),
+        },
     });
     let playback = playback_to_dto(
         &snapshot.show.playback,

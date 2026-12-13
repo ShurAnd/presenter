@@ -132,6 +132,8 @@ export interface ActiveShow {
   dispatch_failures: number;
   started_elapsed_ms?: JsId;
   platform_error?: string;
+  chairman_agent_id?: string;
+  chairman_status?: string;
 }
 
 export interface PlaybackDto {

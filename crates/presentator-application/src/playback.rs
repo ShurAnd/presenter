@@ -27,7 +27,8 @@ pub struct LocalNavigationOutcome {
     pub observation: NavigationObservation,
 }
 
-/// Who is allowed to change the authoritative desired position.
+/// Policy route for the current target. Chairman is an additional navigation
+/// source; Operator always retains navigation and administrative rights.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlaybackAuthority {
     Operator,

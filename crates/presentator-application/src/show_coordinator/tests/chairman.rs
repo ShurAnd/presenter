@@ -89,13 +89,19 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
             NavigationAvailability { prev: true, next: false }
         );
 
-        // Действующий председатель блокирует кнопки оператора.
+        // Назначение добавляет второй источник навигации и не блокирует оператора.
         let (mut chairman, now) = chairman_group();
-        complete_assignment(&mut chairman, "a", now).unwrap();
+        let epoch = complete_assignment(&mut chairman, "a", now).unwrap();
         assert_eq!(
             chairman.navigation_availability(),
-            NavigationAvailability::default()
+            NavigationAvailability { prev: false, next: true }
         );
+        let mut id = 6990;
+        let plan = chairman.go_to(2, now, &mut || { id += 1; id }).unwrap();
+        assert!(plan.commands.iter().any(|command| command.agent_id == "a"));
+        assert!(plan.commands.iter().any(|command| command.agent_id == "b"));
+        assert_eq!(chairman.control_source(), ControlSource::Chairman("a".into()));
+        assert_eq!(chairman.chairman_state_for_agent("a").unwrap().authority_epoch, epoch);
     }
 
     #[test]
@@ -867,4 +873,50 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
         let transfer = c.chairman_transfer().expect("ppt authority prepared");
         assert_eq!(transfer.kind, MaterialKind::PowerPoint);
         assert!(first_epoch > 0);
+    }
+
+
+    #[test]
+    fn shared_chairman_accepts_operator_native_and_ooxml_navigation() {
+        use presentator_fleet::protocol::NativeAction;
+        let (mut c, now) = chairman_group();
+        c.update_native_action_capability("a", true);
+        let epoch = complete_assignment(&mut c, "a", now).unwrap();
+        let mut id = 8800;
+        let mut next = || { id += 1; id };
+        let plan = c.native_action(NativeAction::Next, now, &mut next).unwrap();
+        assert!(plan.native_actions.iter().all(|action| action.agent_id == "a"));
+        assert_eq!(c.chairman_state_for_agent("a").unwrap().authority_epoch, epoch);
+
+        let active = c.active.as_mut().unwrap();
+        active.local_engine_generation = EngineGeneration(7);
+        active.local_engine_phase = crate::playback::PlaybackPhase::Active;
+        let operation = c.begin_local_navigation(
+            901,
+            crate::playback::PlaybackNavAction::Next,
+            7,
+            now,
+            &mut next,
+        ).unwrap();
+        assert!(operation > 0);
+        assert_eq!(c.active.as_ref().unwrap().local_navigation.len(), 1);
+        assert_eq!(c.control_source(), ControlSource::Chairman("a".into()));
+    }
+
+    #[test]
+    fn cancel_active_chairman_revokes_navigation_without_closing_participant() {
+        let (mut c, now) = chairman_group();
+        let epoch = complete_assignment(&mut c, "a", now).unwrap();
+        c.cancel_chairman_transfer().unwrap();
+        assert_eq!(c.control_source(), ControlSource::Operator);
+        assert!(c.active().unwrap().participants["a"].online);
+        assert!(!c.active().unwrap().closing);
+        let mut next = || 9900;
+        assert!(c.on_chairman_navigation(
+            "a",
+            1,
+            &chairman_event(epoch, 2, 2),
+            now,
+            &mut next,
+        ).is_err());
     }

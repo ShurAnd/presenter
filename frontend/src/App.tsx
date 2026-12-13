@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { SnapshotStore } from './store';
 import type { CommandReceipt, Snapshot } from './types';
+import { isMaterialPanelDrop, type DropRect } from './dragDrop';
 import { client, Context, type DialogName, type Send, Icon, tr, usePref } from './common';
 import { Presentations } from './Presentations';
 import { Player, Vinteo } from './Media';
@@ -32,6 +33,8 @@ export default function App() {
     [notice, report] = useState(''),
     [receipt, record] = useState<CommandReceipt>();
   const [dropActive, setDropActive] = useState(false);
+  const [dropRect, setDropRect] = useState<DropRect | null>(null);
+  const dropTarget = useRef<HTMLElement | null>(null);
   const [theme, change] = usePref('dark', 0),
     [tab, select] = useState(0),
     [dialog, open] = useState<DialogName | null>(null);
@@ -79,18 +82,22 @@ export default function App() {
       .onDragDropEvent((event) => {
         if (disposed) return;
         const payload = event.payload;
-        if (payload.type === 'enter' || payload.type === 'over') {
-          setDropActive(true);
+        if (payload.type === 'enter' || payload.type === 'over' || payload.type === 'drop') {
+          const rect = dropTarget.current?.getBoundingClientRect() ?? null;
+          const inside = isMaterialPanelDrop(payload.position, rect, window.devicePixelRatio);
+          setDropActive(payload.type === 'drop' ? false : inside);
+          setDropRect(payload.type === 'drop' ? null : inside ? rect : null);
+          if (payload.type === 'drop' && inside) {
+            const files = payload.paths.filter((path) => path.trim().length > 0);
+            if (files.length) {
+              void dropSend.current?.('add_materials', {
+                files: files.map((path) => ({ path })),
+              });
+            }
+          }
         } else if (payload.type === 'leave') {
           setDropActive(false);
-        } else if (payload.type === 'drop') {
-          setDropActive(false);
-          const files = payload.paths.filter((path) => path.trim().length > 0);
-          if (files.length) {
-            void dropSend.current?.('add_materials', {
-              files: files.map((path) => ({ path })),
-            });
-          }
+          setDropRect(null);
         }
       })
       .then((stop) => {
@@ -159,14 +166,25 @@ export default function App() {
         toggle: () => change(theme ? 0 : 1),
         confirm,
         receipt,
+        dropTarget,
       }}
     >
       <main className={theme ? 'dark' : ''}>
-        {dropActive && (
-          <div className="material-drop-overlay" role="status" aria-live="polite">
+        {dropActive && dropRect && (
+          <div
+            className="material-drop-overlay"
+            role="status"
+            aria-live="polite"
+            style={{
+              left: dropRect.left,
+              top: dropRect.top,
+              width: dropRect.width,
+              height: dropRect.height,
+            }}
+          >
             <section>
-              <strong>Добавить материалы</strong>
-              <span>Отпустите файлы</span>
+              <strong>Материалы</strong>
+              <span>Отпустите файлы для добавления</span>
             </section>
           </div>
         )}

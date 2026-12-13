@@ -936,8 +936,11 @@ impl AgentShow {
             self.chairman_baseline_click = None;
             return;
         };
-        if self.desired_goto.is_some() || self.goto_in_flight.is_some() {
-            // Результат команды Controller не является самостоятельным выбором.
+        if self.desired_goto.is_some()
+            || self.goto_in_flight.is_some()
+            || !self.native_action_inflight.is_empty()
+        {
+            // Результат GoTo/NativeAction Controller не является самостоятельным выбором.
             self.chairman_baseline = Some(current);
             self.chairman_baseline_click = self.status.click_index;
             return;
