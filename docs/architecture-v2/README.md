@@ -7,13 +7,13 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
 Обязательные правила разработки — [`../../AGENTS.md`](../../AGENTS.md).
 Компактная история — [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
-## Пакет №11.4 · 12 декабря 2026
+## Пакет №12.1 · 13 декабря 2026
 
-[Controller получил единый встроенный проигрыватель](36_EMBEDDED_OPERATOR_PLAYER.md)
-PDF/Image/Video без локального режима и отдельных media windows. Видео использует libmpv/
-MFPlay на дочерней native surface, standalone→group сохраняет generation через LocalRebind.
-Native PPTX сохранён до №12; Agent/Legacy и форматы не изменены. Проверки и физический
-PENDING перечислены в отчёте.
+[Production OOXML Player встроен в центральную область](37_PRODUCTION_OOXML_PLAYER.md).
+PPTX открывается без отдельного operator PowerPoint SlideShow через trusted resource/
+observation bridge и единый Runtime. Agent Native/Raster и COM export/thumbnails сохранены.
+[Close priority и подтверждённое освобождение](38_OOXML_CLOSE_PRIORITY.md) исправлены;
+полная синхронизация — №13, физическая приёмка оборудования PENDING.
 
 ## Состояние пакетов
 
@@ -107,6 +107,14 @@ PENDING перечислены в отчёте.
 - **Пакет №11.4 — единый встроенный Controller player.** Удалён пользовательский local
   mode; PDF/Image/Video работают без Agent, native video surface не передаёт кадры через
   WebView IPC. Lifecycle и handoff: [36_EMBEDDED_OPERATOR_PLAYER.md](36_EMBEDDED_OPERATOR_PLAYER.md).
+- **Пакет №12 — production OOXML Player.** Центральная Tauri область воспроизводит PPTX
+  без operator PowerPoint; trusted raw resources, bounded observations, animation fixes,
+  reload/role switch и LocalRebind проверены реальным WebView2. Handoff №13:
+  [37_PRODUCTION_OOXML_PLAYER.md](37_PRODUCTION_OOXML_PLAYER.md).
+- **Пакет №12.1 — Close priority и подтверждённое освобождение.** Close отменяет
+  навигацию независимо от обычного backlog, outbound строго ограничен 256 с критическим
+  резервом, Closed без подтверждённой операции Close не освобождает ресурсы. Отчёт:
+  [38_OOXML_CLOSE_PRIORITY.md](38_OOXML_CLOSE_PRIORITY.md).
 
 Инварианты: приложение **3.2.0**, Application API **1**, Fleet Protocol **4**, `.fleet` **2**,
 `.presentatorpack` **1**. Полный `cargo test` остаётся отключён решением
@@ -118,10 +126,10 @@ PENDING перечислены в отчёте.
   Tauri 2, React + TypeScript, WebView2.
 - Решение по ChristopherVR/ooxml — **C: контролируемый пилот**. Замена
   операторского PowerPoint сейчас — **NO-GO**.
-- OOXML будет TypeScript-адаптером, а не обязательной зависимостью Rust core.
-  Production Presentator пока не использует прототип.
-- Microsoft PowerPoint остаётся Native-движком Agent и локальной демонстрации.
-  До доказанной миграции не удалять общий COM, Native Agent, Classic и preview.
+- OOXML реализован как TypeScript-адаптер, а не обязательная зависимость Rust core.
+  Production Controller использует проверенный vendored player через trusted bridge.
+- Microsoft PowerPoint остаётся Native-движком Agent, старых `.ppt/.pps` и diagnostic
+  fallback. Общий COM, Native Agent, Classic и preview сохраняются.
 - Raster fallback сохраняется для материалов, где OOXML расходится с PowerPoint.
 - egui/eframe сохраняется для Agent и Classic на переходный период.
 - Прикладной runtime должен работать без GUI tick/repaint. GUI получает

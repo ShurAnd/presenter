@@ -443,6 +443,15 @@ pub trait UserWorkflowAdapter: Send + Sync {
             "thumbnail bytes требует trusted desktop resource adapter",
         ))
     }
+
+    fn ooxml_resource(
+        &self,
+        _resource: &crate::resources::OoxmlResourceRef,
+    ) -> ApiResult<crate::resources::OoxmlResource> {
+        Err(ApiError::unsupported(
+            "PPTX bytes требуют trusted desktop OOXML resource adapter",
+        ))
+    }
 }
 
 pub fn map_user_command(

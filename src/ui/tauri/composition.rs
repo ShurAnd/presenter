@@ -38,6 +38,7 @@ use tauri::Manager;
 use crate::engines::powerpoint::Host as PptHost;
 use crate::ui::tauri::events::EventRegistry;
 use crate::ui::tauri::offline_host::{OfflineHost, RasterReadyMap};
+use crate::ui::tauri::ooxml::OoxmlHost;
 use crate::ui::tauri::preview_host::PreviewHost;
 use crate::ui::tauri::stage::{StageHost, StageSender, VideoSurfaceUpdate};
 
@@ -52,13 +53,14 @@ impl EffectHost {
     pub fn start(
         handle: Arc<ApplicationHandle>,
         stage: Option<StageSender>,
+        ooxml: Option<Arc<OoxmlHost>>,
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = sync_channel::<MaterialJob>(64);
         let material_handle = handle.clone();
         let mut dispatcher = presentator_api::TrustedEffectDispatcher::new(
             handle.clone(),
-            Box::new(TauriPlatformExecutor::new(handle, stage)),
+            Box::new(TauriPlatformExecutor::new(handle, stage, ooxml.clone())),
             Box::new(TauriMaterialExecutor::new(material_handle.clone(), tx)),
         );
         let thread_stop = stop.clone();
@@ -70,6 +72,9 @@ impl EffectHost {
                 let material_workers = start_material_workers(rx, material_handle, thread_stop.clone());
                 while !thread_stop.load(Ordering::SeqCst) {
                     let report = dispatcher.pump(16);
+                    if let Some(ooxml) = &ooxml {
+                        ooxml.flush();
+                    }
                     if report.platform_effects == 0
                         && report.material_effects == 0
                         && report.pending_results == 0
@@ -111,11 +116,16 @@ impl Drop for EffectHost {
 struct TauriPlatformExecutor {
     handle: Arc<ApplicationHandle>,
     stage: Option<StageSender>,
+    ooxml: Option<Arc<OoxmlHost>>,
 }
 
 impl TauriPlatformExecutor {
-    fn new(handle: Arc<ApplicationHandle>, stage: Option<StageSender>) -> Self {
-        Self { handle, stage }
+    fn new(
+        handle: Arc<ApplicationHandle>,
+        stage: Option<StageSender>,
+        ooxml: Option<Arc<OoxmlHost>>,
+    ) -> Self {
+        Self { handle, stage, ooxml }
     }
 
     fn result(
@@ -166,6 +176,22 @@ impl presentator_api::PlatformEffectExecutor for TauriPlatformExecutor {
     fn execute(&mut self, effect: PlatformEffect) -> presentator_api::TrustedExecution {
         let id = effect.id();
         let generation = effect.generation();
+        if let Some(ooxml) = &self.ooxml {
+            if ooxml.owns(&effect) {
+                return match ooxml.apply(&effect) {
+                    Some(Ok(())) => presentator_api::TrustedExecution::deferred(),
+                    Some(Err(error)) => {
+                        self.result(id, generation, EffectStatus::Failed, Some(error))
+                    }
+                    None => self.result(
+                        id,
+                        generation,
+                        EffectStatus::Failed,
+                        Some("OOXML effect identity не принята".into()),
+                    ),
+                };
+            }
+        }
         if matches!(
             &effect,
             PlatformEffect::LocalOpen { .. }
@@ -907,6 +933,89 @@ impl UserWorkflowAdapter for WorkflowAdapter {
             bytes,
         })
     }
+
+    fn ooxml_resource(
+        &self,
+        resource: &presentator_api::OoxmlResourceRef,
+    ) -> ApiResult<presentator_api::OoxmlResource> {
+        let snapshot = self.handle.snapshot();
+        let material = snapshot
+            .materials
+            .materials
+            .iter()
+            .find(|material| {
+                material.id == resource.material_id.to_u64()
+                    && material.kind == presentator_core::material::MaterialKind::PowerPoint
+                    && material.sha256.as_deref().is_some_and(|sha| {
+                        sha.eq_ignore_ascii_case(&resource.material_sha256)
+                    })
+            })
+            .ok_or_else(|| ApiError::new(ApiErrorCode::ResourceNotFound, "PPTX материал не найден"))?;
+        let extension = material
+            .src
+            .extension()
+            .map(|value| value.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(extension.as_str(), "pptx" | "ppsx") {
+            return Err(ApiError::unsupported(
+                "OOXML resource доступен только для .pptx и .ppsx",
+            ));
+        }
+        let metadata = std::fs::metadata(&material.src).map_err(|error| {
+            ApiError::new(ApiErrorCode::ResourceNotFound, format!("PPTX недоступен: {error}"))
+        })?;
+        if metadata.len() == 0
+            || metadata.len() > presentator_api::MAX_OOXML_RESOURCE_BYTES as u64
+        {
+            return Err(ApiError::new(
+                ApiErrorCode::InvalidRequest,
+                "PPTX превышает предел 256 МиБ или пуст",
+            ));
+        }
+        let bytes = std::fs::read(&material.src).map_err(|error| {
+            ApiError::new(ApiErrorCode::InternalError, format!("чтение PPTX: {error}"))
+        })?;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).map_err(|error| {
+            ApiError::new(ApiErrorCode::InvalidRequest, format!("повреждённый PPTX ZIP: {error}"))
+        })?;
+        if archive.len() > 8192 {
+            return Err(ApiError::new(
+                ApiErrorCode::InvalidRequest,
+                "PPTX содержит слишком много ZIP entries",
+            ));
+        }
+        let mut uncompressed = 0u64;
+        for index in 0..archive.len() {
+            let entry = archive.by_index(index).map_err(|error| {
+                ApiError::new(ApiErrorCode::InvalidRequest, format!("PPTX ZIP entry: {error}"))
+            })?;
+            uncompressed = uncompressed.checked_add(entry.size()).ok_or_else(|| {
+                ApiError::new(ApiErrorCode::InvalidRequest, "переполнение размера PPTX")
+            })?;
+            if entry.size() > 512 * 1024 * 1024
+                || (entry.size() > 1024 * 1024
+                    && entry.size() > entry.compressed_size().saturating_mul(300))
+            {
+                return Err(ApiError::new(
+                    ApiErrorCode::InvalidRequest,
+                    "PPTX превышает предел декомпрессии",
+                ));
+            }
+        }
+        if uncompressed > 1024 * 1024 * 1024 {
+            return Err(ApiError::new(
+                ApiErrorCode::InvalidRequest,
+                "PPTX превышает общий предел декомпрессии 1 ГиБ",
+            ));
+        }
+        archive.by_name("ppt/presentation.xml").map_err(|_| {
+            ApiError::new(ApiErrorCode::InvalidRequest, "в PPTX отсутствует presentation.xml")
+        })?;
+        Ok(presentator_api::OoxmlResource {
+            reference: resource.clone(),
+            bytes,
+        })
+    }
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -952,6 +1061,7 @@ pub struct ControllerState {
     pub stage: Mutex<Option<StageHost>>,
     pub preview: Mutex<Option<PreviewHost>>,
     pub offline: Mutex<Option<OfflineHost>>,
+    pub ooxml: Arc<OoxmlHost>,
     pub ppt: Arc<PptHost>,
     _owner: ApplicationRuntimeOwner,
     shutdown_started: AtomicBool,
@@ -1085,7 +1195,8 @@ impl ControllerState {
         let offline = OfflineHost::start(handle.clone(), raster_ready)?;
         cleanup.offline = Some(offline);
         let stage_sender = cleanup.stage.as_ref().map(StageHost::sender);
-        let host = EffectHost::start(handle.clone(), stage_sender)?;
+        let ooxml = OoxmlHost::new(handle.clone());
+        let host = EffectHost::start(handle.clone(), stage_sender, Some(ooxml.clone()))?;
         cleanup.host = Some(host);
         // Operator preview remains independent. Local physical stage is an
         // explicit StartShow intent; preview selection alone never opens it.
@@ -1108,6 +1219,7 @@ impl ControllerState {
             stage: Mutex::new(cleanup.stage.take()),
             preview: Mutex::new(cleanup.preview.take()),
             offline: Mutex::new(cleanup.offline.take()),
+            ooxml,
             ppt: cleanup.ppt.take().expect("PPT host initialized"),
             _owner: owner,
             shutdown_started: AtomicBool::new(false),
@@ -1115,6 +1227,57 @@ impl ControllerState {
             frontend_report: Mutex::new(None),
             wake,
         }))
+    }
+
+    pub fn probe_group_agent(&self, material_id: u64) -> Result<(), String> {
+        let generation = self
+            .handle
+            .snapshot()
+            .materials
+            .get(material_id)
+            .map(|material| material.hash_generation)
+            .ok_or_else(|| "OOXML probe material generation отсутствует".to_string())?;
+        let readiness = std::collections::BTreeMap::from([(
+            "ooxml-probe-agent".to_string(),
+            presentator_application::material_snapshot::AgentReadiness {
+                ready: true,
+                online: true,
+                known: true,
+                recheck: false,
+                error: None,
+            },
+        )]);
+        self.handle
+            .try_submit_material_result(AppCommand::Material(
+                presentator_application::material_runtime::MaterialCommand::UpdateAgentReadiness {
+                    id: material_id,
+                    generation,
+                    agents: readiness,
+                },
+            ))
+            .map(|_| ())
+            .map_err(|(error, _)| error.message)?;
+        self.handle
+            .try_submit(AppCommand::Show(ShowCommand::Start {
+                group_id: 9_012,
+                material_id,
+                seeds: vec![presentator_application::show_coordinator::ParticipantSeed {
+                    agent_id: "ooxml-probe-agent".into(),
+                    session_id: u64::MAX - 12,
+                    show_id: 1,
+                    slide_sync: true,
+                    chairman_control: false,
+                    raster_show: false,
+                    chairman_ack: false,
+                }],
+                modes: std::collections::BTreeMap::from([(
+                    "ooxml-probe-agent".into(),
+                    presentator_core::material::DisplayMode::Native,
+                )]),
+                recovery_hint: None,
+            }))
+            .map(|_| ())
+            .map_err(|error| error.message)
     }
 
     pub fn update_video_surface(&self, request: VideoSurfaceRequest) -> ApiResult<()> {
@@ -1235,6 +1398,39 @@ impl ControllerState {
             .clone()
     }
 
+    pub fn prepare_role_switch(&self) -> Result<(), Vec<String>> {
+        if self.close_ooxml() {
+            Ok(())
+        } else {
+            Err(vec!["OOXML player не подтвердил Close перед сменой роли".into()])
+        }
+    }
+
+    fn close_ooxml(&self) -> bool {
+        if self.ooxml.diagnostics().0 == 0 {
+            return true;
+        }
+        let request_id = format!("ooxml-shutdown-{}", self.handle.instance_id());
+        let receipt = self.api.submit(presentator_api::CommandRequest {
+            api_version: presentator_api::APPLICATION_API_VERSION,
+            runtime_instance_id: self.api.runtime_instance_id(),
+            request_id,
+            frontend_session_id: None,
+            client_sequence: None,
+            command: presentator_api::UserCommand::CloseShow,
+        });
+        if let Err(error) = receipt {
+            presentator_diagnostics::jlog!("[TauriOoxml] shutdown CloseShow rejected: {error}");
+            return false;
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.ooxml.diagnostics().0 > 0 && Instant::now() < deadline {
+            self.ooxml.flush();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.ooxml.diagnostics().0 == 0
+    }
+
     pub fn stop_for_role_switch(&self) -> Result<(), Vec<String>> {
         if self.shutdown_started.swap(true, Ordering::SeqCst) {
             return Err(vec!["Controller shutdown уже инициирован другой операцией".into()]);
@@ -1249,6 +1445,7 @@ impl ControllerState {
 
     fn stop_confirmed(&self) -> Vec<String> {
         let mut unconfirmed = Vec::new();
+        self.close_ooxml();
         if let Ok(mut offline) = self.offline.lock() {
             if let Some(mut offline) = offline.take() {
                 if !offline.stop() {
@@ -1305,6 +1502,10 @@ impl ControllerState {
             }
         }
         let mut adapter_release_confirmed = true;
+        if !self.ooxml.stop() {
+            adapter_release_confirmed = false;
+            unconfirmed.push("OOXML player или operations не подтвердили освобождение".into());
+        }
         if let Ok(mut stage) = self.stage.lock() {
             if let Some(mut stage) = stage.take() {
                 if !stage.stop() {

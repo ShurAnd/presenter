@@ -271,15 +271,152 @@ impl TrustedEffectDispatcher {
     }
 }
 
-/// Ограниченный будущий контракт OOXML player. Он не является UserCommand и
-/// не подключён к production в этом пакете. Каждое наблюдение привязано к
-/// конкретному player/generation/authority и ожидаемой операции.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OoxmlPlayerObservation {
+/// Ограниченный исполнительный контракт OOXML player. JavaScript не получает
+/// AppCommand и не выбирает EffectStatus: trusted bridge сопоставляет observation
+/// с ранее выданной операцией и сам формирует внутренний terminal result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OoxmlPlayerAction {
+    Open,
+    Close,
+    Next,
+    Previous,
+    GoToSlide,
+    Rebind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OoxmlPlayerPhase {
+    Loading,
+    Ready,
+    Playing,
+    Closing,
+    Closed,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OoxmlOperationOutcome {
+    Completed,
+    Failed,
+    Cancelled,
+    Busy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OoxmlCapability {
+    Supported,
+    Partial,
+    Unsupported,
+    NotVerified,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OoxmlCapabilities {
+    pub render: OoxmlCapability,
+    pub basic_navigation: OoxmlCapability,
+    pub animation_playback: OoxmlCapability,
+    pub animation_step_completion: OoxmlCapability,
+    pub previous_step: OoxmlCapability,
+    pub go_to_slide: OoxmlCapability,
+    pub embedded_media: OoxmlCapability,
+    pub internal_hyperlinks: OoxmlCapability,
+    pub triggers: OoxmlCapability,
+}
+
+impl Default for OoxmlCapabilities {
+    fn default() -> Self {
+        Self {
+            render: OoxmlCapability::Supported,
+            basic_navigation: OoxmlCapability::Supported,
+            animation_playback: OoxmlCapability::Supported,
+            animation_step_completion: OoxmlCapability::Supported,
+            previous_step: OoxmlCapability::Partial,
+            go_to_slide: OoxmlCapability::Supported,
+            embedded_media: OoxmlCapability::NotVerified,
+            internal_hyperlinks: OoxmlCapability::Unsupported,
+            triggers: OoxmlCapability::NotVerified,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OoxmlPlayerOperation {
+    pub effect_id: EffectId,
+    pub action: OoxmlPlayerAction,
+    pub engine_generation: GenerationId,
+    pub group_id: GroupId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_group_id: Option<GroupId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_id: Option<crate::identity::MaterialId>,
+    pub material_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_slide: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_click: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standalone: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OoxmlPlayerAttachRequest {
+    pub api_version: u32,
+    pub runtime_instance_id: crate::identity::RuntimeInstanceId,
+    pub engine_generation: GenerationId,
+    pub group_id: GroupId,
+    pub material_id: crate::identity::MaterialId,
+    pub material_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OoxmlPlayerSession {
     pub player_instance: String,
-    pub engine_generation: u64,
-    pub authority_epoch: u64,
-    pub expected_operation: Option<u64>,
-    pub position: presentator_application::playback::PlaybackPosition,
-    pub phase: presentator_application::playback::PlaybackPhase,
+    pub authority_epoch: crate::identity::AuthorityEpoch,
+    pub restore_slide: Option<u32>,
+    pub restore_click: Option<i32>,
+    pub operations: Vec<OoxmlPlayerOperation>,
+    pub capabilities: OoxmlCapabilities,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OoxmlPlayerRequest {
+    pub api_version: u32,
+    pub runtime_instance_id: crate::identity::RuntimeInstanceId,
+    pub player_instance: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OoxmlPlayerObservation {
+    pub api_version: u32,
+    pub runtime_instance_id: crate::identity::RuntimeInstanceId,
+    pub player_instance: String,
+    pub material_id: crate::identity::MaterialId,
+    pub material_sha256: String,
+    pub engine_generation: GenerationId,
+    pub group_id: GroupId,
+    pub authority_epoch: crate::identity::AuthorityEpoch,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_id: Option<EffectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_outcome: Option<OoxmlOperationOutcome>,
+    pub phase: OoxmlPlayerPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_slide: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_slides: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_step: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_count: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animation_running: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }

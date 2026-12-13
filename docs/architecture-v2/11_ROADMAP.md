@@ -320,6 +320,14 @@ legacy ждёт переноса регрессий в №4 и извлечен�
   старый operator PowerPoint ещё сохранён как fallback до завершения №16.
 - **Порядок:** Open/render → state → Next/Previous/GoTo → close/cancel → Fleet source
   intent. Не включать unsupported operations фиктивно.
+- **Статус:** технически реализован в проверенном объёме. Production `.pptx/.ppsx`
+  использует pinned vendored OOXML в центральной Tauri области; trusted raw resource,
+  bounded operations/observations, Open/Close/Cancel, Next/Previous/GoTo, generation/player
+  identity и LocalRebind работают через единый Runtime. Реальные 22-fixture corpus,
+  animation/reload/role-switch/group probes и сборочные проверки выполнены; физические
+  Agent и визуальная приёмка PowerPoint остаются PENDING. Полная синхронизация — №13,
+  расширенные hyperlinks/triggers/media — №14. Документ и handoff:
+  [37_PRODUCTION_OOXML_PLAYER.md](37_PRODUCTION_OOXML_PLAYER.md).
 
 ### 13. Навигация, анимации и Fleet
 

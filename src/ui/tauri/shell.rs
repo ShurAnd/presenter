@@ -241,6 +241,21 @@ impl ShellState {
         }
         let _transition = self.transition.try_lock().map_err(|_| presentator_api::ApiError::busy("смена роли уже выполняется"))?;
         let target = request.target_role.mode();
+        let controller = {
+            let data = self.lock_data();
+            match &data.owner {
+                RoleOwner::ControllerRunning(state) => Some(state.clone()),
+                _ => None,
+            }
+        };
+        if let Some(controller) = controller {
+            controller.prepare_role_switch().map_err(|unconfirmed| {
+                presentator_api::ApiError::new(
+                    presentator_api::ApiErrorCode::Unconfirmed,
+                    unconfirmed.join("; "),
+                )
+            })?;
+        }
         let old_role = {
             let mut data = self.lock_data();
             if data.current_role == target {
@@ -385,6 +400,20 @@ impl ShellState {
     }
 
     fn stop_starting_role(&self) -> Vec<String> {
+        let controller = {
+            let data = self.lock_data();
+            match &data.owner {
+                RoleOwner::ControllerStarting(state) | RoleOwner::ControllerRunning(state) => {
+                    Some(state.clone())
+                }
+                _ => None,
+            }
+        };
+        if let Some(controller) = controller {
+            if let Err(unconfirmed) = controller.prepare_role_switch() {
+                return unconfirmed;
+            }
+        }
         let role = {
             let mut data = self.lock_data();
             // frontend_ready может перевести Starting в Running до этого

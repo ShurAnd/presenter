@@ -4,6 +4,26 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## Пакет №12 · 13 декабря 2026
+
+- `.pptx/.ppsx` воспроизводятся pinned vendored OOXML Player непосредственно в центральной
+  области production Tauri. Обычный StartShow больше не создаёт operator PowerPoint
+  SlideShow; сохранены диагностический Native route, старые `.ppt/.pps`, Agent Native/Raster
+  и COM export/thumbnails.
+- Добавлены trusted OOXML resource/observation contracts и bounded bridge для
+  LocalOpen/LocalStep/LocalClose/LocalRebind. Проверяются RuntimeInstanceId, MaterialId/SHA,
+  group/generation/authority, player instance и EffectId; произвольный EffectResult из JS
+  отсутствует. PPTX передаётся raw bytes с SHA/ZIP limits, без Base64/HTTP server.
+- Next/Previous/GoTo идут через Application API. Сохранены завершение активной/последней
+  animation group, автоматические группы, быстрые Next, standalone→group без пересоздания
+  player, reload и подтверждённый Role Switch. Исправлена групповая локальная навигация
+  через существующий PlaybackCommand::Step.
+- Реальные WebView2 probes: 22-fixture corpus, long/automatic animations, A→B→A,
+  PPTX↔PDF, close during Open, invalid/late identity, blocked external hyperlink,
+  diagnostic group handoff и Controller→Agent PASS. Application API 40/40 Debug;
+  физические Agent и попиксельная приёмка PowerPoint остаются PENDING. Полный отчёт:
+  `docs/architecture-v2/37_PRODUCTION_OOXML_PLAYER.md`.
+
 ## Пакет №11.4 · 12 декабря 2026
 
 - В production Controller один встроенный проигрыватель PDF/Image/Video заменяет

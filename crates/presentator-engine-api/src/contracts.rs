@@ -7,6 +7,7 @@ pub enum EngineKind {
     #[default]
     None,
     NativePowerPoint,
+    OoxmlPowerPoint,
     Pdf,
     Image,
     Video,
@@ -31,6 +32,7 @@ impl EngineKind {
         match self {
             Self::None => "none",
             Self::NativePowerPoint => "native-powerpoint",
+            Self::OoxmlPowerPoint => "ooxml-powerpoint",
             Self::Pdf => "pdf",
             Self::Image => "image",
             Self::Video => "video",
@@ -49,6 +51,15 @@ impl EngineKind {
                 seek: false,
                 mute: false,
                 embedded_media: true,
+                raster: false,
+            },
+            Self::OoxmlPowerPoint => EngineCapabilities {
+                navigation: true,
+                animation_step: true,
+                video_playback: false,
+                seek: false,
+                mute: false,
+                embedded_media: false,
                 raster: false,
             },
             Self::Pdf | Self::Raster => EngineCapabilities {

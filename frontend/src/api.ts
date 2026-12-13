@@ -1,5 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  OoxmlPlayerObservation,
+  OoxmlPlayerOperation,
+  OoxmlPlayerSession,
+  OoxmlResourceRef,
+} from './players/ooxml/types';
+import type {
   CommandReceipt,
   EventBatch,
   FrontendReadyReport,
@@ -131,6 +137,62 @@ export class ApplicationClient {
         api_version: API_VERSION,
         runtime_instance_id: await this.runtimeInstance(),
         command_id: commandId,
+      },
+    });
+  }
+
+  async ooxmlAttach(input: {
+    generation: string;
+    groupId: string;
+    materialId: string;
+    materialSha256: string;
+  }): Promise<OoxmlPlayerSession> {
+    return invoke<OoxmlPlayerSession>('ooxml_player_attach', {
+      request: {
+        api_version: API_VERSION,
+        runtime_instance_id: await this.runtimeInstance(),
+        engine_generation: input.generation,
+        group_id: input.groupId,
+        material_id: input.materialId,
+        material_sha256: input.materialSha256,
+      },
+    });
+  }
+
+  async ooxmlPending(playerInstance: string): Promise<OoxmlPlayerOperation[]> {
+    return invoke<OoxmlPlayerOperation[]>('ooxml_player_pending', {
+      request: {
+        api_version: API_VERSION,
+        runtime_instance_id: await this.runtimeInstance(),
+        player_instance: playerInstance,
+      },
+    });
+  }
+
+  async ooxmlDetach(playerInstance: string): Promise<void> {
+    await invoke('ooxml_player_detach', {
+      request: {
+        api_version: API_VERSION,
+        runtime_instance_id: await this.runtimeInstance(),
+        player_instance: playerInstance,
+      },
+    });
+  }
+
+  async ooxmlObserve(observation: OoxmlPlayerObservation): Promise<void> {
+    await invoke('ooxml_player_observe', { observation });
+  }
+
+  async ooxmlResourceBytes(
+    playerInstance: string,
+    resource: OoxmlResourceRef,
+  ): Promise<ArrayBuffer> {
+    return invoke<ArrayBuffer>('ooxml_resource_bytes', {
+      request: {
+        api_version: API_VERSION,
+        runtime_instance_id: await this.runtimeInstance(),
+        player_instance: playerInstance,
+        resource,
       },
     });
   }

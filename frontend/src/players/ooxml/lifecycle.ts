@@ -1,0 +1,66 @@
+import { API_VERSION } from '../../api';
+import type { AdapterState, OoxmlOperationOutcome, OoxmlPlayerObservation, OoxmlPlayerPhase, OoxmlPlayerSession } from './types';
+
+export function observationFor(
+  runtimeInstanceId: string,
+  session: OoxmlPlayerSession,
+  identity: { materialId: string; materialSha256: string; generation: string; groupId: string },
+  state: AdapterState,
+  phase: OoxmlPlayerPhase,
+  operation?: { effectId?: string; outcome: OoxmlOperationOutcome; error?: string },
+): OoxmlPlayerObservation {
+  const active = phase === 'ready' || phase === 'playing';
+  return {
+    api_version: API_VERSION,
+    runtime_instance_id: runtimeInstanceId,
+    player_instance: session.player_instance,
+    material_id: identity.materialId,
+    material_sha256: identity.materialSha256,
+    engine_generation: identity.generation,
+    group_id: identity.groupId,
+    authority_epoch: session.authority_epoch,
+    ...(operation
+      ? {
+          ...(operation.effectId
+            ? { effect_id: operation.effectId, operation_outcome: operation.outcome }
+            : {}),
+          ...(operation.error ? { error: operation.error.slice(0, 2048) } : {}),
+        }
+      : {}),
+    phase,
+    ...(active
+      ? {
+          observed_slide: state.slideIndex + 1,
+          total_slides: state.slideCount,
+          observed_step: state.stepIndex,
+          ...(state.stepCount === null ? {} : { step_count: state.stepCount }),
+          animation_running: state.animationRunning,
+        }
+      : {}),
+  };
+}
+
+export function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === 'string') return error;
+  if (error && typeof error === 'object') {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === 'string') return message;
+    try {
+      return JSON.stringify(error);
+    } catch {
+      return 'Неизвестная ошибка OOXML';
+    }
+  }
+  return String(error);
+}
+
+export function isStaleObservationError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = (error as { code?: unknown }).code;
+  return code === 'stale_identity' || code === 'cancelled' || code === 'runtime_stopped';
+}
+
+export function isCancellation(error: unknown): boolean {
+  return error instanceof Error && error.name === 'CancelledError';
+}

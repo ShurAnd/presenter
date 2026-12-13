@@ -3,7 +3,7 @@
 //! trusted adapter reads the local cache file.
 
 use presentator_api::{
-    ApiResult, PreviewResourceRequest, ThumbnailResourceRequest,
+    ApiResult, OoxmlResourceRequest, PreviewResourceRequest, ThumbnailResourceRequest,
 };
 
 pub fn preview_bytes(
@@ -19,5 +19,13 @@ pub fn thumbnail_bytes(
     request: ThumbnailResourceRequest,
 ) -> ApiResult<tauri::ipc::Response> {
     let resource = api.thumbnail_resource(request)?;
+    Ok(tauri::ipc::Response::new(resource.bytes))
+}
+
+pub fn ooxml_bytes(
+    api: &presentator_api::ApplicationApi,
+    request: OoxmlResourceRequest,
+) -> ApiResult<tauri::ipc::Response> {
+    let resource = api.ooxml_resource(request)?;
     Ok(tauri::ipc::Response::new(resource.bytes))
 }

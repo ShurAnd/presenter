@@ -20,8 +20,8 @@ use super::effects::{
 };
 use super::material_snapshot::{MaterialSnapshot, MaterialView};
 use super::playback::{
-    EngineGeneration, LocalEngineObservation, PlaybackCommand, PlaybackLifecycleSnapshot,
-    PlaybackPhase, PlaybackPosition, VideoObservation,
+    EngineGeneration, EngineKind, LocalEngineObservation, PlaybackCommand,
+    PlaybackLifecycleSnapshot, PlaybackPhase, PlaybackPosition, VideoObservation,
 };
 use super::show::ShowSnapshot;
 
@@ -68,6 +68,7 @@ struct OpenIntent {
 struct EngineLease {
     identity: EngineIdentity,
     generation: EngineGeneration,
+    engine: EngineKind,
     phase: PlaybackPhase,
     target: PlaybackPosition,
     video: Option<VideoObservation>,
@@ -77,6 +78,7 @@ struct EngineLease {
 struct ClosingLease {
     identity: EngineIdentity,
     generation: EngineGeneration,
+    engine: EngineKind,
     deadline: Instant,
     unconfirmed: bool,
 }
@@ -216,8 +218,15 @@ impl PlaybackRuntime {
                     None,
                 )
             };
+        let engine = self
+            .closing
+            .as_ref()
+            .map(|closing| closing.engine)
+            .or_else(|| self.current.as_ref().map(|current| current.engine))
+            .unwrap_or_default();
         PlaybackLifecycleSnapshot {
             generation,
+            engine,
             material_id,
             enabled: self.enabled,
             phase,
@@ -495,6 +504,7 @@ impl PlaybackRuntime {
         if current.generation != generation {
             return;
         }
+        current.engine = observation.kind;
         if observation.video.is_some() {
             current.video = observation.video;
         }
@@ -987,6 +997,10 @@ impl PlaybackRuntime {
             Err(TrySendError::Disconnected(_)) => {
                 self.pending_open_since = None;
                 self.current = Some(EngineLease {
+                    engine: EngineKind::from_material(
+                        Some(intent.identity.kind),
+                        presentator_core::material::DisplayMode::Native,
+                    ),
                     identity: intent.identity,
                     generation,
                     phase: PlaybackPhase::Failed,
@@ -1001,6 +1015,10 @@ impl PlaybackRuntime {
         }
         self.pending_open_since = None;
         self.current = Some(EngineLease {
+            engine: EngineKind::from_material(
+                Some(intent.identity.kind),
+                presentator_core::material::DisplayMode::Native,
+            ),
             identity: intent.identity,
             generation,
             phase: PlaybackPhase::Opening,
@@ -1089,6 +1107,7 @@ impl PlaybackRuntime {
         }
         self.close_deferred_since = None;
         self.closing = Some(ClosingLease {
+            engine: current.engine,
             identity: current.identity,
             generation: current.generation,
             deadline: now + CLOSE_DEADLINE,

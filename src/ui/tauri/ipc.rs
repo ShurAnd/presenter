@@ -6,7 +6,9 @@ use std::sync::Arc;
 use presentator_api::{
     ApiError, ApiErrorCode, ApiResult, ApplicationSnapshotDto, CancelCommandRequest,
     CancellationReceipt, CommandReceipt, CommandRequest, CommandResultRequest, LifecycleStatusDto,
-    PreviewResourceRequest, SecretCommandRequest, ThumbnailResourceRequest,
+    OoxmlPlayerAttachRequest, OoxmlPlayerObservation, OoxmlPlayerRequest, OoxmlPlayerSession,
+    OoxmlPlayerOperation, OoxmlResourceRequest, PreviewResourceRequest, SecretCommandRequest,
+    ThumbnailResourceRequest,
 };
 use tauri::State;
 
@@ -152,6 +154,51 @@ pub fn update_video_surface(
     request: VideoSurfaceRequest,
 ) -> ApiResult<()> {
     state.controller()?.update_video_surface(request)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn ooxml_player_attach(
+    state: ManagedState<'_>,
+    request: OoxmlPlayerAttachRequest,
+) -> ApiResult<OoxmlPlayerSession> {
+    state.controller()?.ooxml.attach(request)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn ooxml_player_pending(
+    state: ManagedState<'_>,
+    request: OoxmlPlayerRequest,
+) -> ApiResult<Vec<OoxmlPlayerOperation>> {
+    state.controller()?.ooxml.pending(request)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn ooxml_player_detach(
+    state: ManagedState<'_>,
+    request: OoxmlPlayerRequest,
+) -> ApiResult<()> {
+    state.controller()?.ooxml.detach(request)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn ooxml_player_observe(
+    state: ManagedState<'_>,
+    observation: OoxmlPlayerObservation,
+) -> ApiResult<()> {
+    state.controller()?.ooxml.observe(observation)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn ooxml_resource_bytes(
+    state: ManagedState<'_>,
+    request: OoxmlResourceRequest,
+) -> Result<tauri::ipc::Response, ApiError> {
+    let controller = state.controller()?;
+    controller.ooxml.validate_resource(&request)?;
+    let api = controller.api.clone();
+    tauri::async_runtime::spawn_blocking(move || resources::ooxml_bytes(&api, request))
+        .await
+        .map_err(join_error)?
 }
 
 #[tauri::command]

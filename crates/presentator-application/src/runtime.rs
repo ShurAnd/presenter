@@ -2387,11 +2387,43 @@ fn handle_show_command(
             }
         }
         ShowCommand::Next => match runtime.show.next(now, &registry) {
-            Ok(_) => CommandReply::Accepted { operation: None },
+            Ok(_) => {
+                let show = runtime.show.snapshot();
+                let (materials, _) = runtime.materials.snapshot();
+                if runtime.playback.snapshot().phase != presentator_engine_api::PlaybackPhase::Active {
+                    return CommandReply::Accepted { operation: None };
+                }
+                match runtime.playback.command(
+                    super::playback::PlaybackCommand::Step {
+                        action: super::playback::PlaybackNavAction::Next,
+                    },
+                    &show,
+                    &materials,
+                ) {
+                    Ok(()) => CommandReply::Accepted { operation: None },
+                    Err(error) => reject(error),
+                }
+            }
             Err(error) => reject(error),
         },
         ShowCommand::Previous => match runtime.show.prev(now, &registry) {
-            Ok(_) => CommandReply::Accepted { operation: None },
+            Ok(_) => {
+                let show = runtime.show.snapshot();
+                let (materials, _) = runtime.materials.snapshot();
+                if runtime.playback.snapshot().phase != presentator_engine_api::PlaybackPhase::Active {
+                    return CommandReply::Accepted { operation: None };
+                }
+                match runtime.playback.command(
+                    super::playback::PlaybackCommand::Step {
+                        action: super::playback::PlaybackNavAction::Previous,
+                    },
+                    &show,
+                    &materials,
+                ) {
+                    Ok(()) => CommandReply::Accepted { operation: None },
+                    Err(error) => reject(error),
+                }
+            }
             Err(error) => reject(error),
         },
         ShowCommand::GoToSlide(number) => {
@@ -2410,7 +2442,23 @@ fn handle_show_command(
                 };
             }
             match runtime.show.go_to(number, now, &registry) {
-                Ok(_) => CommandReply::Accepted { operation: None },
+                Ok(_) => {
+                    let show = runtime.show.snapshot();
+                    let (materials, _) = runtime.materials.snapshot();
+                    if runtime.playback.snapshot().phase != presentator_engine_api::PlaybackPhase::Active {
+                        return CommandReply::Accepted { operation: None };
+                    }
+                    match runtime.playback.command(
+                        super::playback::PlaybackCommand::Step {
+                            action: super::playback::PlaybackNavAction::GoTo(number),
+                        },
+                        &show,
+                        &materials,
+                    ) {
+                        Ok(()) => CommandReply::Accepted { operation: None },
+                        Err(error) => reject(error),
+                    }
+                }
                 Err(error) => reject(error),
             }
         }

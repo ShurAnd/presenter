@@ -261,7 +261,7 @@ export function Presentations({ active }: { active: boolean }) {
           </>
         )}
         <Preview
-          key={[current?.id, current?.sha256, s.runtime_instance_id, g?.group_id, live].join('/')}
+          key={[current?.id, current?.sha256, s.runtime_instance_id, live].join('/')}
           active={active}
           live={live}
           m={current}

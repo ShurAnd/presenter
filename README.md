@@ -62,7 +62,7 @@ PowerPoint, Vinteo, мониторов и Agent.
 - Next/Previous/GoTo, групповой видеопульт и Seek;
 - Restore, Chairman Lock, Force Finish и Selective Sync;
 - SHA-256 кэш, докачка, офлайн-пакеты и recovery;
-- фон, таймер, часы и выбор монитора Agent; временный Native PPTX и Legacy windows;
+- фон, таймер, часы и выбор монитора Agent; встроенный OOXML PPTX и Legacy diagnostics;
 - ВКС Vinteo ГТ2-1080, включая DPAPI-хранение пароля.
 
 Актуальные ограничения: [`PROJECT.md`](PROJECT.md). Открытый долг:
@@ -70,10 +70,11 @@ PowerPoint, Vinteo, мониторов и Agent.
 
 ## Architecture v2
 
-Пакеты аудита и проверки OOXML/Tauri 2/WebView2 завершены. Изолированный
-прототип находится в `prototypes/ooxml-controller/` и не подключён к production.
-Решение — контролируемый пилот; немедленная замена операторского PowerPoint
-не разрешена результатами проверки.
+Пакет №12 интегрировал проверенный OOXML Player в production центральную область
+Tauri. `.pptx/.ppsx` открываются без отдельного operator PowerPoint SlideShow; Agent
+Native/Raster и COM export сохранены. Архитектура и ограничения:
+[`docs/architecture-v2/37_PRODUCTION_OOXML_PLAYER.md`](docs/architecture-v2/37_PRODUCTION_OOXML_PLAYER.md).
+Изолированный прототип остаётся в `prototypes/ooxml-controller/`.
 
 Пакет №3 удалил доказанно мёртвый старый сетевой GUI и сократил документацию.
 Следующий пакет №4 не начинается без отдельного задания.

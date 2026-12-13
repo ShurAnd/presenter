@@ -30,6 +30,11 @@ pub fn run(mode: presentator_core::AppMode) -> Result<(), String> {
             super::ipc::preview_resource_presented,
             super::ipc::thumbnail_resource_bytes,
             super::ipc::update_video_surface,
+            super::ipc::ooxml_player_attach,
+            super::ipc::ooxml_player_pending,
+            super::ipc::ooxml_player_detach,
+            super::ipc::ooxml_player_observe,
+            super::ipc::ooxml_resource_bytes,
             super::ipc::pick_material_files,
             super::ipc::pick_save_path,
             super::ipc::request_shutdown,
@@ -319,8 +324,8 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let kind = presentator_core::material::MaterialKind::from_name(&name)
-        .filter(|kind| matches!(kind, presentator_core::material::MaterialKind::Pdf | presentator_core::material::MaterialKind::Image | presentator_core::material::MaterialKind::Video))
-        .ok_or_else(|| "embedded probe поддерживает PDF/Image/Video".to_string())?;
+        .filter(|kind| matches!(kind, presentator_core::material::MaterialKind::PowerPoint | presentator_core::material::MaterialKind::Pdf | presentator_core::material::MaterialKind::Image | presentator_core::material::MaterialKind::Video))
+        .ok_or_else(|| "embedded probe поддерживает PPTX/PDF/Image/Video".to_string())?;
     let controller = shell.controller().map_err(|error| error.message)?;
     let api = controller.api.clone();
     embedded_wait(&api, |_| shell.frontend_ready(), "frontend readiness")?;
@@ -334,26 +339,153 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
     )?;
     embedded_wait(&api, |snapshot| {
         snapshot.materials.items.first().is_some_and(|material| {
-            material.status == presentator_api::PreparationStatusDto::Ready
-                && material.sha256.is_some()
+            (material.status == presentator_api::PreparationStatusDto::Ready
+                && material.sha256.is_some())
+                || (std::env::var_os("PRESENTATOR_PROBE_EXPECT_OPEN_FAILURE").is_some()
+                    && material.status == presentator_api::PreparationStatusDto::Error)
         })
     }, "material preparation")?;
+    if api.snapshot().materials.items.first().is_some_and(|material| {
+        material.status == presentator_api::PreparationStatusDto::Error
+    }) {
+        return Ok("EMBEDDED_PLAYER_PROBE OK kind=PowerPoint invalid_preparation=rejected".into());
+    }
     let material_id = api.snapshot().materials.items[0].id.clone();
     let open_started = std::time::Instant::now();
     embedded_submit(
         &api,
-        presentator_api::UserCommand::StartShow { material_id },
+        presentator_api::UserCommand::StartShow { material_id: material_id.clone() },
         &mut sequence,
     )?;
+    if kind == presentator_core::material::MaterialKind::PowerPoint
+        && std::env::var_os("PRESENTATOR_PROBE_CLOSE_DURING_OPEN").is_some()
+    {
+        embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
+        embedded_wait(&api, |snapshot| {
+            snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle
+        }, "OOXML Close during Open")?;
+        let (leases, players, operations) = controller.ooxml.diagnostics();
+        if leases != 0 || players != 0 || operations != 0 {
+            return Err("Close во время OOXML Open оставил pending resources".into());
+        }
+        return Ok("EMBEDDED_PLAYER_PROBE OK kind=PowerPoint close_during_open=true".into());
+    }
     embedded_wait(&api, |snapshot| {
         snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
+            || (kind == presentator_core::material::MaterialKind::PowerPoint
+                && snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Failed)
     }, "embedded Active")?;
-    if kind != presentator_core::material::MaterialKind::Video {
+    if api.snapshot().playback.phase == presentator_api::PlaybackPhaseDto::Failed {
+        if std::env::var_os("PRESENTATOR_PROBE_EXPECT_OPEN_FAILURE").is_none() {
+            return Err(format!("OOXML Open terminal failure: {:?}", api.snapshot().playback.error));
+        }
+        embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
+        embedded_wait(&api, |snapshot| {
+            snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle
+        }, "OOXML Close after Open failure")?;
+        return Ok("EMBEDDED_PLAYER_PROBE OK kind=PowerPoint open_failed=terminal closed=true".into());
+    }
+    if std::env::var_os("PRESENTATOR_PROBE_EXPECT_OPEN_FAILURE").is_some() {
+        return Err("повреждённый PPTX неожиданно открылся".into());
+    }
+    if kind == presentator_core::material::MaterialKind::PowerPoint {
+        if api.snapshot().playback.engine != "ooxml-powerpoint" {
+            return Err("PPTX не использует production OOXML engine".into());
+        }
+        if super::stage::probe_ppt_window_visible() {
+            return Err("OOXML Open создал отдельный PowerPoint SlideShow".into());
+        }
+        let (leases, players, _) = controller.ooxml.diagnostics();
+        if leases != 1 || players != 1 {
+            return Err(format!("OOXML bridge identity leases={leases} players={players}"));
+        }
+        let player_instance = controller
+            .ooxml
+            .last_observation()
+            .map(|observation| observation.player_instance)
+            .ok_or_else(|| "OOXML player observation отсутствует".to_string())?;
+        let playback = api.snapshot().playback;
+        let mut resource = presentator_api::OoxmlResourceRef::new(
+            api.runtime_instance_id(),
+            material_id.clone(),
+            playback.material_sha256.clone(),
+            playback.engine_generation,
+            playback.group_id,
+        );
+        resource.resource_id = "ooxml1:invalid".into();
+        let invalid = presentator_api::OoxmlResourceRequest {
+            api_version: presentator_api::APPLICATION_API_VERSION,
+            runtime_instance_id: api.runtime_instance_id(),
+            player_instance,
+            resource,
+        };
+        if controller.ooxml.validate_resource(&invalid).is_ok() {
+            return Err("invalid OOXML resource identity принята".into());
+        }
+    } else if kind != presentator_core::material::MaterialKind::Video {
         embedded_wait(&api, |snapshot| snapshot.preview.presented, "WebView resource onLoad")?;
     } else {
         embedded_wait(&api, |_| super::stage::probe_video_surface_visible(), "native video surface")?;
     }
     let generation = api.snapshot().playback.engine_generation.to_string();
+    if kind == presentator_core::material::MaterialKind::PowerPoint
+        && std::env::var_os("PRESENTATOR_PROBE_GROUP").is_some()
+    {
+        let player_instance = controller
+            .ooxml
+            .last_observation()
+            .map(|observation| observation.player_instance)
+            .ok_or_else(|| "OOXML player instance отсутствует".to_string())?;
+        controller.probe_group_agent(material_id.to_u64())?;
+        embedded_wait(&api, |snapshot| {
+            !snapshot.playback.standalone
+                && snapshot.playback.engine_generation.to_string() == generation
+                && snapshot.active_show.as_ref().is_some_and(|show| {
+                    show.participants.contains_key("ooxml-probe-agent")
+                })
+        }, "OOXML standalone→group rebind")?;
+        if controller
+            .ooxml
+            .last_observation()
+            .map(|observation| observation.player_instance)
+            != Some(player_instance.clone())
+        {
+            return Err("LocalRebind пересоздал OOXML player".into());
+        }
+        if std::env::var_os("PRESENTATOR_PROBE_GROUP_POLICY").is_some() {
+            embedded_submit(
+                &api,
+                presentator_api::UserCommand::SetAllAgentsShowEnabled { enabled: false },
+                &mut sequence,
+            )?;
+            embedded_wait(&api, |snapshot| {
+                snapshot.active_show.as_ref().is_some_and(|show| show.participants.is_empty())
+                    && snapshot.playback.engine_generation.to_string() == generation
+            }, "OOXML disable all agents")?;
+            embedded_submit(
+                &api,
+                presentator_api::UserCommand::SetAgentShowEnabled {
+                    agent_id: "ooxml-probe-agent".into(),
+                    enabled: true,
+                },
+                &mut sequence,
+            )?;
+            embedded_wait(&api, |snapshot| {
+                snapshot.active_show.as_ref().is_some_and(|show| {
+                    show.participants.contains_key("ooxml-probe-agent")
+                }) && snapshot.playback.engine_generation.to_string() == generation
+            }, "OOXML re-enable agent")?;
+            if controller
+                .ooxml
+                .last_observation()
+                .map(|observation| observation.player_instance)
+                != Some(player_instance)
+            {
+                return Err("disable/re-enable Agent пересоздал OOXML player".into());
+            }
+        }
+        embedded_log("EMBEDDED_PLAYER_PROBE OOXML_GROUP rebind=same_player policy=checked_when_requested");
+    }
     if std::env::var_os("PRESENTATOR_PROBE_RELOAD").is_some() {
         let runtime = shell.runtime_instance_id().ok_or_else(|| "RuntimeInstanceId потерян".to_string())?;
         let session = shell.frontend_session_id();
@@ -371,7 +503,36 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         {
             return Err("reload не восстановил embedded video surface".into());
         }
+        if kind == presentator_core::material::MaterialKind::PowerPoint {
+            embedded_wait(&api, |snapshot| {
+                snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
+                    && snapshot.playback.observed.is_some()
+            }, "OOXML reload presentation")?;
+            let (leases, players, _) = controller.ooxml.diagnostics();
+            if leases != 1 || players != 1 {
+                return Err("reload создал лишний или потерянный OOXML player".into());
+            }
+        }
         embedded_log("EMBEDDED_PLAYER_PROBE RELOAD same_runtime=true surface=restored");
+    }
+    if kind == presentator_core::material::MaterialKind::PowerPoint
+        && std::env::var_os("PRESENTATOR_PROBE_EXTERNAL_LINK").is_some()
+    {
+        app.get_webview_window("main")
+            .ok_or_else(|| "main WebView отсутствует".to_string())?
+            .eval(
+                "(() => { document.querySelectorAll('[data-pptx-hyperlink], [data-pptx-action], a').forEach((link) => link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }))); })()",
+            )
+            .map_err(|error| error.to_string())?;
+        embedded_wait(&api, |_| {
+            controller
+                .ooxml
+                .last_observation()
+                .and_then(|observation| observation.error)
+                .as_deref()
+                == Some("external hyperlink blocked")
+        }, "OOXML blocked external hyperlink")?;
+        embedded_log("EMBEDDED_PLAYER_PROBE OOXML_EXTERNAL_LINK blocked=true");
     }
     embedded_log(&format!(
         "EMBEDDED_PLAYER_PROBE READY kind={kind:?} generation={generation} open_ms={}",
@@ -384,6 +545,114 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             .unwrap_or(1200),
     ));
     match kind {
+        presentator_core::material::MaterialKind::PowerPoint => {
+            if let Some(animation) = std::env::var_os("PRESENTATOR_PROBE_ANIMATION") {
+                let automatic = animation == "auto";
+                let count = if automatic { 2 } else { 3 };
+                let mut observations = Vec::new();
+                for _ in 0..count {
+                    let previous = controller.ooxml.last_observation();
+                    let started = std::time::Instant::now();
+                    embedded_submit(&api, presentator_api::UserCommand::Next, &mut sequence)?;
+                    embedded_wait(&api, |_| {
+                        controller.ooxml.last_observation().is_some_and(|observation| {
+                            Some(observation.clone()) != previous
+                                && observation.effect_id.is_some()
+                                && observation.operation_outcome
+                                    == Some(presentator_api::OoxmlOperationOutcome::Completed)
+                        })
+                    }, "OOXML animation Next terminal")?;
+                    let observation = controller
+                        .ooxml
+                        .last_observation()
+                        .ok_or_else(|| "OOXML animation observation потеряна".to_string())?;
+                    embedded_log(&format!(
+                        "EMBEDDED_PLAYER_PROBE OOXML_NEXT position={:?} animation_running={:?} next_ms={}",
+                        api.snapshot().playback.observed,
+                        observation.animation_running,
+                        started.elapsed().as_millis()
+                    ));
+                    observations.push(observation);
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        std::env::var("PRESENTATOR_PROBE_STEP_HOLD_MS")
+                            .ok()
+                            .and_then(|value| value.parse().ok())
+                            .unwrap_or(0),
+                    ));
+                }
+                if automatic {
+                    if observations[0].observed_slide != Some(1)
+                        || observations[0].animation_running != Some(false)
+                        || observations[1].observed_slide != Some(2)
+                    {
+                        return Err("automatic animation group: Next semantics регрессировали".into());
+                    }
+                } else if observations[0].observed_slide != Some(1)
+                    || observations[0].animation_running != Some(true)
+                    || observations[1].observed_slide != Some(1)
+                    || observations[1].animation_running != Some(false)
+                    || observations[2].observed_slide != Some(2)
+                {
+                    return Err("последняя animation group: Next завершил её со сменой слайда".into());
+                }
+                for _ in 0..3 {
+                    embedded_submit(&api, presentator_api::UserCommand::Next, &mut sequence)?;
+                }
+                embedded_wait(&api, |_| controller.ooxml.diagnostics().2 == 0, "OOXML rapid Next queue")?;
+                if api.snapshot().playback.phase != presentator_api::PlaybackPhaseDto::Active {
+                    return Err("последний слайд завершил OOXML показ произвольно".into());
+                }
+                embedded_submit(&api, presentator_api::UserCommand::Previous, &mut sequence)?;
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                embedded_submit(&api, presentator_api::UserCommand::GoToSlide { slide: 2 }, &mut sequence)?;
+                embedded_wait(&api, |snapshot| {
+                    snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(2)
+                }, "OOXML GoToSlide observation")?;
+                embedded_log("EMBEDDED_PLAYER_PROBE OOXML_NAV animation=verified rapid=bounded previous=observed goto=2");
+            } else {
+                let initial = api.snapshot().playback.observed.clone();
+                let initial_observation = controller.ooxml.last_observation();
+                let next_started = std::time::Instant::now();
+                embedded_submit(&api, presentator_api::UserCommand::Next, &mut sequence)?;
+                embedded_wait(&api, |snapshot| {
+                    let terminal = controller.ooxml.last_observation().is_some_and(|observation| {
+                        Some(observation.clone()) != initial_observation
+                            && observation.effect_id.is_some()
+                            && observation.operation_outcome
+                                == Some(presentator_api::OoxmlOperationOutcome::Completed)
+                    });
+                    (snapshot.playback.observed != initial && snapshot.playback.observed.is_some())
+                        || terminal
+                }, "OOXML first Next observation")?;
+                let after_next = api.snapshot().playback.observed.clone();
+                if after_next == initial
+                    && controller
+                        .ooxml
+                        .last_observation()
+                        .and_then(|observation| observation.animation_running)
+                        != Some(false)
+                {
+                    return Err("Next не подтвердил завершение активной animation group".into());
+                }
+                embedded_log(&format!(
+                    "EMBEDDED_PLAYER_PROBE OOXML_NEXT position={after_next:?} next_ms={}",
+                    next_started.elapsed().as_millis()
+                ));
+                if api.snapshot().navigation.total_slides == Some(1) {
+                    embedded_log("EMBEDDED_PLAYER_PROBE OOXML_NAV single_slide=held external_link=blocked");
+                } else {
+                    embedded_submit(&api, presentator_api::UserCommand::Previous, &mut sequence)?;
+                    embedded_wait(&api, |snapshot| {
+                        snapshot.playback.observed != after_next && snapshot.playback.observed.is_some()
+                    }, "OOXML Previous observation")?;
+                    embedded_submit(&api, presentator_api::UserCommand::GoToSlide { slide: 2 }, &mut sequence)?;
+                    embedded_wait(&api, |snapshot| {
+                        snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(2)
+                    }, "OOXML GoToSlide observation")?;
+                    embedded_log("EMBEDDED_PLAYER_PROBE OOXML_NAV previous=observed goto=2 observed=true");
+                }
+            }
+        }
         presentator_core::material::MaterialKind::Pdf => {
             let next_started = std::time::Instant::now();
             embedded_submit(&api, presentator_api::UserCommand::Next, &mut sequence)?;
@@ -465,10 +734,137 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         }
         _ => {}
     }
+    let late_observation = (kind == presentator_core::material::MaterialKind::PowerPoint)
+        .then(|| controller.ooxml.last_observation())
+        .flatten();
+    if kind == presentator_core::material::MaterialKind::PowerPoint
+        && std::env::var_os("PRESENTATOR_PROBE_ROLE_SWITCH").is_some()
+    {
+        let event_path = std::env::temp_dir().join(format!(
+            "presentator-ooxml-role-{}.json",
+            std::process::id()
+        ));
+        embedded_submit(
+            &api,
+            presentator_api::UserCommand::SaveEventAs { path: event_path },
+            &mut sequence,
+        )?;
+        embedded_wait(&api, |snapshot| !snapshot.event.dirty, "OOXML event save")?;
+        let request = super::role_switch::RoleSwitchRequest {
+            api_version: super::role_switch::ROLE_SWITCH_API_VERSION,
+            frontend_session_id: shell.frontend_session_id(),
+            runtime_instance_id: shell.runtime_instance_id().ok_or_else(|| "RuntimeInstanceId отсутствует".to_string())?,
+            target_role: super::role_switch::RoleSwitchTarget::Agent,
+        };
+        shell.switch_role(app.clone(), request)
+            .map_err(|error| format!("role switch during OOXML: {}", error.message))?;
+        let (leases, players, operations) = controller.ooxml.diagnostics();
+        if shell.role() != "agent" || leases != 0 || players != 0 || operations != 0 {
+            return Err("OOXML resource пережил Controller→Agent".into());
+        }
+        embedded_log("EMBEDDED_PLAYER_PROBE ROLE_SWITCH role=agent ooxml_released=true");
+        return Ok("EMBEDDED_PLAYER_PROBE OK kind=PowerPoint role_switch=agent ooxml_released=true".into());
+    }
+    let close_started = std::time::Instant::now();
     embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
     embedded_wait(&api, |snapshot| snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle, "embedded Close")?;
+    embedded_log(&format!(
+        "EMBEDDED_PLAYER_PROBE CLOSE close_ms={}",
+        close_started.elapsed().as_millis()
+    ));
+    if let Some(observation) = late_observation {
+        if controller.ooxml.observe(observation).is_ok() {
+            return Err("позднее OOXML observation принято после Close".into());
+        }
+    }
+    if let Some(second_path) = std::env::var_os("PRESENTATOR_PROBE_SECOND_FILE").map(PathBuf::from) {
+        if !second_path.is_file() {
+            return Err("второй probe material не существует".into());
+        }
+        let second_name = second_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .ok_or_else(|| "второй probe material без имени".to_string())?;
+        let second_kind = presentator_core::material::MaterialKind::from_name(&second_name)
+            .ok_or_else(|| "второй probe material имеет неизвестный формат".to_string())?;
+        embedded_submit(
+            &api,
+            presentator_api::UserCommand::AddMaterials {
+                files: vec![presentator_api::commands::MaterialFileInput {
+                    path: second_path,
+                    name: Some(second_name.clone()),
+                }],
+            },
+            &mut sequence,
+        )?;
+        embedded_wait(&api, |snapshot| {
+            snapshot.materials.items.iter().any(|material| {
+                material.name == second_name
+                    && material.status == presentator_api::PreparationStatusDto::Ready
+                    && material.sha256.is_some()
+            })
+        }, "second material preparation")?;
+        let second_id = api
+            .snapshot()
+            .materials
+            .items
+            .into_iter()
+            .find(|material| material.name == second_name)
+            .map(|material| material.id)
+            .ok_or_else(|| "второй MaterialId потерян".to_string())?;
+        embedded_submit(
+            &api,
+            presentator_api::UserCommand::StartShow {
+                material_id: second_id,
+            },
+            &mut sequence,
+        )?;
+        embedded_wait(&api, |snapshot| {
+            snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
+        }, "second material Active")?;
+        if second_kind == presentator_core::material::MaterialKind::PowerPoint
+            && api.snapshot().playback.engine != "ooxml-powerpoint"
+        {
+            return Err("второй PPTX не использует OOXML engine".into());
+        }
+        embedded_log(&format!("EMBEDDED_PLAYER_PROBE SECOND_ACTIVE kind={second_kind:?}"));
+        std::thread::sleep(std::time::Duration::from_millis(
+            std::env::var("PRESENTATOR_PROBE_SECOND_HOLD_MS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(2000),
+        ));
+        embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
+        embedded_wait(&api, |snapshot| {
+            snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle
+        }, "second material Close")?;
+        embedded_submit(
+            &api,
+            presentator_api::UserCommand::StartShow { material_id },
+            &mut sequence,
+        )?;
+        embedded_wait(&api, |snapshot| {
+            snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
+        }, "first material reopen")?;
+        embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
+        embedded_wait(&api, |snapshot| {
+            snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle
+        }, "first material second Close")?;
+        embedded_log("EMBEDDED_PLAYER_PROBE MATERIAL_SWITCH A_B_A closed=true");
+    }
     if super::stage::probe_window_visible() || super::stage::probe_video_surface_visible() {
         return Err("после Close осталась видимая native surface".into());
+    }
+    if kind == presentator_core::material::MaterialKind::PowerPoint {
+        if super::stage::probe_ppt_window_visible() {
+            return Err("после OOXML Close остался PowerPoint SlideShow".into());
+        }
+        let (leases, players, operations) = controller.ooxml.diagnostics();
+        if leases != 0 || players != 0 || operations != 0 {
+            return Err(format!(
+                "OOXML Close не освободил bridge leases={leases} players={players} operations={operations}"
+            ));
+        }
     }
     Ok(format!("EMBEDDED_PLAYER_PROBE OK kind={kind:?} generation={generation} closed=true"))
 }
@@ -599,6 +995,7 @@ pub fn executor_probe() -> Result<String, String> {
     let mut effects = super::composition::EffectHost::start(
         handle.clone(),
         Some(stage.sender()),
+        None,
     )?;
 
     handle

@@ -291,8 +291,11 @@ snapshot. HTTP server и произвольный resource path отсутств
 - `UserWorkflowAdapter` — slides root, Fleet composition, Agent offline import,
   Continue Recovery и preview bytes. Default `unsupported` явно обозначает
   неподключённый legacy workflow.
-- `OoxmlPlayerObservation` — будущий ограниченный контракт с player instance,
-  generation, authority и expected operation. OOXML integration не реализована.
+- `OoxmlPlayerObservation` — ограниченный production контракт с player instance,
+  material/group/generation/authority и expected EffectId. JavaScript не передаёт
+  произвольный EffectResult; trusted bridge проверяет операцию и формирует terminal
+  result сам. PPTX bytes идут через `OoxmlResourceRequest` с полной resource identity.
+  Архитектура пакета №12: `37_PRODUCTION_OOXML_PLAYER.md`.
 
 COM ownership, HWND/window ownership, thread affinity и release confirmation не
 переносятся на произвольный async worker. Реальные Windows executors остаются в

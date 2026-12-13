@@ -1,6 +1,7 @@
 use presentator_application::commands::AppCommand;
 use presentator_application::snapshot::ApplicationSnapshot;
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 
 use crate::commands::material_kind_name;
 use crate::error::{ApiError, ApiErrorCode, ApiResult};
@@ -10,6 +11,87 @@ use crate::identity::{
 use crate::submission::ApplicationApi;
 
 pub const MAX_PREVIEW_RESOURCE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_OOXML_RESOURCE_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OoxmlResourceRef {
+    pub resource_id: String,
+    pub runtime_instance_id: RuntimeInstanceId,
+    pub material_id: MaterialId,
+    pub material_sha256: String,
+    pub engine_generation: EngineGeneration,
+    pub group_id: crate::identity::GroupId,
+}
+
+impl OoxmlResourceRef {
+    pub fn new(
+        runtime_instance_id: RuntimeInstanceId,
+        material_id: MaterialId,
+        material_sha256: String,
+        engine_generation: EngineGeneration,
+        group_id: crate::identity::GroupId,
+    ) -> Self {
+        let mut reference = Self {
+            resource_id: String::new(),
+            runtime_instance_id,
+            material_id,
+            material_sha256: material_sha256.to_ascii_lowercase(),
+            engine_generation,
+            group_id,
+        };
+        reference.resource_id = reference.compute_id();
+        reference
+    }
+
+    fn compute_id(&self) -> String {
+        format!(
+            "ooxml1:{}:{}:{}:{}:{}",
+            self.runtime_instance_id,
+            self.material_id,
+            self.material_sha256,
+            self.engine_generation,
+            self.group_id,
+        )
+    }
+
+    pub fn validate(&self) -> ApiResult<()> {
+        if self.resource_id != self.compute_id()
+            || self.material_sha256.len() != 64
+            || !self
+                .material_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(ApiError::invalid("некорректная OOXML resource identity"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OoxmlResourceRequest {
+    pub api_version: u32,
+    pub runtime_instance_id: RuntimeInstanceId,
+    pub player_instance: String,
+    pub resource: OoxmlResourceRef,
+}
+
+#[derive(Clone)]
+pub struct OoxmlResource {
+    pub reference: OoxmlResourceRef,
+    pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for OoxmlResource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OoxmlResource")
+            .field("reference", &self.reference)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -170,6 +252,47 @@ impl std::fmt::Debug for PreviewResource {
 }
 
 impl ApplicationApi {
+    pub fn ooxml_resource(&self, request: OoxmlResourceRequest) -> ApiResult<OoxmlResource> {
+        self.validate(request.api_version, &request.runtime_instance_id)?;
+        request.resource.validate()?;
+        if request.player_instance.is_empty() || request.player_instance.len() > 128 {
+            return Err(ApiError::invalid("некорректная OOXML player identity"));
+        }
+        let snapshot = self.handle.snapshot();
+        let playback = &snapshot.show.playback_lifecycle;
+        if playback.kind != Some(presentator_core::material::MaterialKind::PowerPoint)
+            || playback.material_id != Some(request.resource.material_id.to_u64())
+            || playback.group_id != request.resource.group_id.to_u64()
+            || playback.generation.0 != request.resource.engine_generation.to_u64()
+            || !playback
+                .material_sha256
+                .eq_ignore_ascii_case(&request.resource.material_sha256)
+        {
+            return Err(ApiError::stale(
+                "OOXML resource относится к другому material/group/generation",
+            ));
+        }
+        let resource = self.adapter.ooxml_resource(&request.resource)?;
+        if resource.reference != request.resource
+            || resource.bytes.is_empty()
+            || resource.bytes.len() > MAX_OOXML_RESOURCE_BYTES
+            || !resource.bytes.starts_with(b"PK\x03\x04")
+        {
+            return Err(ApiError::new(
+                ApiErrorCode::InternalError,
+                "OOXML adapter вернул неверную identity, размер или ZIP signature",
+            ));
+        }
+        let actual = format!("{:x}", sha2::Sha256::digest(&resource.bytes));
+        if !actual.eq_ignore_ascii_case(&request.resource.material_sha256) {
+            return Err(ApiError::new(
+                ApiErrorCode::StaleIdentity,
+                "SHA-256 прочитанного PPTX не совпадает с зарегистрированным материалом",
+            ));
+        }
+        Ok(resource)
+    }
+
     pub fn preview_resource(
         &self,
         request: PreviewResourceRequest,

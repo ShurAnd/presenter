@@ -1,5 +1,11 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import path from 'node:path';
+
+const localViewer = path.resolve(
+  __dirname,
+  '../prototypes/ooxml-controller/vendor/pptx-vanilla-viewer/dist/index.js',
+);
 
 export default defineConfig({
   plugins: [react()],
@@ -8,8 +14,26 @@ export default defineConfig({
     port: 1420,
     strictPort: true,
   },
+  resolve: {
+    alias: [
+      { find: /^pptx-vanilla-viewer$/, replacement: localViewer },
+      {
+        find: /^ooxml-ui\/pptx$/,
+        replacement: path.resolve(__dirname, 'src/players/ooxml/vendor.ts'),
+      },
+      {
+        find: /^ooxml-ui\/pptx-upstream$/,
+        replacement: path.resolve(__dirname, 'node_modules/ooxml-ui/dist/pptx/index.mjs'),
+      },
+      {
+        find: /^ooxml-ui\/pptx\/ai\/host$/,
+        replacement: path.resolve(__dirname, 'node_modules/ooxml-ui/dist/pptx/ai/index.mjs'),
+      },
+    ],
+  },
   build: {
     target: 'es2022',
     sourcemap: false,
+    chunkSizeWarningLimit: 9000,
   },
 });

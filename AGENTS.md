@@ -4,20 +4,26 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
-## Пакет №11.4 · 12 декабря 2026
+## Пакет №12.1 · 13 декабря 2026
 
-Production Controller использует один встроенный проигрыватель для PDF, изображений и
-видео без переключателя локального экрана и отдельных top-level media windows. `StartShow`
-не зависит от local playback flag/Fleet; Agent участвуют автоматически. PDF/Image идут через
-identity-checked resources, видео — через существующий libmpv/MFPlay на дочернем HWND
-главного Tauri window, без кадров в JSON/Base64. `LocalRebind` сохраняет decoder/generation
-при standalone→group. Native PowerPoint временно сохранён до №12; Agent и Legacy не
-переписываются. Исправлены Starting→Running race и host/video stop confirmation.
-Архитектура, проверки, физический PENDING и handoff:
-[36_EMBEDDED_OPERATOR_PLAYER.md](docs/architecture-v2/36_EMBEDDED_OPERATOR_PLAYER.md).
-Смена роли — [35_TAURI_ROLE_SWITCH.md](docs/architecture-v2/35_TAURI_ROLE_SWITCH.md).
+OOXML Close имеет приоритет над bounded navigation queue; outbound разделён на обычную
+и критическую FIFO с общим лимитом 256 и резервом 34 для cancellation/Close. Lease и
+Player освобождаются только по Close Completed + Closed с совпадающей operation/resource
+identity. Проверки и ограничения диагностики:
+[38_OOXML_CLOSE_PRIORITY.md](docs/architecture-v2/38_OOXML_CLOSE_PRIORITY.md).
+
+Production Controller воспроизводит `.pptx/.ppsx` через pinned vendored OOXML Player в
+центральной области Tauri, без отдельного operator PowerPoint SlideShow. Сохранены один
+Application Runtime/PlaybackRuntime/ShowRuntime, единый StartShow и Application API
+navigation. Trusted OOXML bridge исполняет LocalOpen/LocalStep/LocalClose/LocalRebind,
+проверяет material/player/generation/operation identity и принимает только ограниченные
+observations. PPTX bytes идут raw resource с SHA/ZIP limits. Agent Native/Raster, COM
+export/thumbnails и старые `.ppt/.pps` сохранены; `.pptx` Native route остаётся только
+явным diagnostic fallback. Полная animation synchronization — №13, hyperlinks/triggers/
+media — №14, их не начинать. Архитектура, проверки, физический PENDING и handoff:
+[37_PRODUCTION_OOXML_PLAYER.md](docs/architecture-v2/37_PRODUCTION_OOXML_PLAYER.md).
+Предыдущий embedded player: [36_EMBEDDED_OPERATOR_PLAYER.md](docs/architecture-v2/36_EMBEDDED_OPERATOR_PLAYER.md).
 Тестовые адаптеры operator_stdio и operator-browser не включать в production.
-Пакет №12 и production OOXML не начинать.
 
 ## Текущее состояние Architecture v2
 
@@ -206,6 +212,15 @@ identity-checked resources, видео — через существующий l
   `LocalRebind` сохраняет playback resource при появлении группы. Native PPTX — временное
   исключение до №12. Проверки и handoff:
   `docs/architecture-v2/36_EMBEDDED_OPERATOR_PLAYER.md`.
+- Пакет №12 интегрировал production OOXML Player в центральную область Tauri. Trusted
+  resource/observation bridge исполняет LocalOpen/LocalStep/LocalClose/LocalRebind,
+  сохраняет player/generation и блокирует внешние ссылки. Agent Native/Raster, COM
+  export/thumbnails и diagnostic Native fallback сохранены. Handoff №13:
+  `docs/architecture-v2/37_PRODUCTION_OOXML_PLAYER.md`.
+- Пакет №12.1 дал LocalClose приоритет над навигацией, ограничил суммарный outbound 256
+  с критическим резервом 34 и запретил освобождение Lease/Player по Closed без
+  подтверждённого Close Completed и совпадающей identity. Отчёт:
+  `docs/architecture-v2/38_OOXML_CLOSE_PRIORITY.md`.
 - Пакет №10.1.2 сделал production Tauri автономным: feature
   `custom-protocol = ["tauri/custom-protocol"]` включается Release-сборкой,
   `build_release.ps1` собирает `frontend/dist` и встраивает его в EXE; Vite/Node
@@ -309,7 +324,7 @@ Classic — локальная функциональность Controller, а �
 | Local time, FileLock, ConfigFileLock, DPAPI, file safety, display, registry, PDFium bundle | `crates/presentator-platform-windows/` |
 | Прикладной runtime, команды, snapshot, recovery | `crates/presentator-application/`, compatibility re-export `src/application/mod.rs` |
 | Стабильный Application API v1, frontend DTO, subscriptions, resources, trusted adapters | `crates/presentator-api/`, handoff `docs/architecture-v2/31_APPLICATION_API.md` |
-| Tauri 2 Controller/Agent shells, единый ShellState/Role Switch API 1, IPC/events/resources, StageHost/PreviewHost/OfflineHost, AgentState, production custom protocol и frontend readiness | `src/ui/tauri/`, `tauri.conf.json`, `capabilities/`, `frontend/`, Agent `AgentApp.tsx`/`agentApi.ts`, handoff `docs/architecture-v2/32_TAURI_PRODUCTION_SHELL.md`, `32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md`, `32B_TAURI_EXECUTION_HOST_STABILIZATION.md`, `32C_TAURI_PRODUCTION_READINESS.md`, `34_TAURI_AGENT_GUI.md`, `35_TAURI_ROLE_SWITCH.md`, `36_EMBEDDED_OPERATOR_PLAYER.md` |
+| Tauri 2 Controller/Agent shells, единый ShellState/Role Switch API 1, IPC/events/resources, StageHost/PreviewHost/OfflineHost, AgentState, production custom protocol и frontend readiness | `src/ui/tauri/`, `src/ui/tauri/ooxml.rs`, `frontend/src/players/ooxml/`, `tauri.conf.json`, `capabilities/`, `frontend/`, Agent `AgentApp.tsx`/`agentApi.ts`, handoff `docs/architecture-v2/32_TAURI_PRODUCTION_SHELL.md`, `32A_TAURI_EXECUTION_HOST_AND_GUI_HANDOFF.md`, `32B_TAURI_EXECUTION_HOST_STABILIZATION.md`, `32C_TAURI_PRODUCTION_READINESS.md`, `34_TAURI_AGENT_GUI.md`, `35_TAURI_ROLE_SWITCH.md`, `36_EMBEDDED_OPERATOR_PLAYER.md`, `37_PRODUCTION_OOXML_PLAYER.md` |
 | Авторитетная политика участия Agent (show_enabled, scoped disable/enable) | `crates/presentator-application/src/participation.rs`, `show_coordinator.rs`, `show_runtime.rs` |
 | Legacy App adapter и desktop application probe | `src/ui/legacy.rs`, `src/diagnostics/application.rs` |
 | Общие GUI-компоненты | `src/ui/common/` |
@@ -387,7 +402,7 @@ python scripts/scan_ui_symbols.py  # после изменения egui GUI
 ```
 
 Для Tauri/Application API дополнительно: frontend `npm ci` + `npm run typecheck` +
-`npm run selftest:store` + `npm run selftest:preview` + `npm run build`,
+`npm run selftest:store` + `npm run selftest:preview` + `npm run selftest:ooxml` + `npm run build`,
 `--application-api-probe`, `--tauri-shell-probe`, `--tauri-executor-probe`,
 `--webview2-check`; для Agent также `--agent-production-probe`,
 `--agent-lifecycle-probe` и `--agent-stage-probe`; после изменения смены роли также
@@ -397,6 +412,8 @@ python scripts/scan_ui_symbols.py  # после изменения egui GUI
 `35_TAURI_ROLE_SWITCH.md`). Для встроенного проигрывателя также
 `--embedded-player-probe` с явным `PRESENTATOR_PROBE_FILE` и
 `scripts/test_embedded_player.ps1` (реальные WebView/native surface и screenshots).
+Для production OOXML дополнительно `scripts/test_ooxml_player.ps1` и animation/
+group/reload/role-switch modes `--embedded-player-probe`.
 `--wipe`/destructive git
 команды и удаление пользовательских артефактов запрещены.
 

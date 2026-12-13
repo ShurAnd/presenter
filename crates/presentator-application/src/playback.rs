@@ -188,6 +188,7 @@ impl Default for PlaybackAuthority {
 #[derive(Clone, Debug, Default)]
 pub struct PlaybackLifecycleSnapshot {
     pub generation: EngineGeneration,
+    pub engine: EngineKind,
     pub material_id: Option<u64>,
     pub enabled: bool,
     pub phase: PlaybackPhase,

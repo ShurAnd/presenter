@@ -1,9 +1,13 @@
-import { useState, useEffect, useRef, useLayoutEffect } from 'react';
+import { useState, useEffect, useRef, useLayoutEffect, lazy, Suspense } from 'react';
 import { usePreviewResource } from './usePreviewResource';
 import { previewResourceKey } from './preview';
 import { Button, client, Slider, tr, useUI } from './common';
 import type { Material } from './types';
 import type { Commands } from './commands';
+
+const OoxmlPlayer = lazy(() =>
+  import('./players/ooxml/OoxmlPlayer').then((module) => ({ default: module.OoxmlPlayer })),
+);
 
 // Only mounted tiles own URLs. Removing a queued tile cancels its job.
 const queue = new Set<() => Promise<void>>();
@@ -309,7 +313,8 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
     [retry, reload] = useState(0);
   const drag = useRef<number[]>([]);
   const video = m?.kind === 'video',
-    slides = m?.kind === 'powerpoint' || m?.kind === 'pdf';
+    slides = m?.kind === 'powerpoint' || m?.kind === 'pdf',
+    ooxml = live && m?.kind === 'powerpoint' && /\.(pptx|ppsx)$/i.test(m.name);
   const total = Math.max(
     1,
     m?.pages || 0,
@@ -324,6 +329,7 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
   const resource =
     m &&
     !video &&
+    !ooxml &&
     p.target_material_id === m.id &&
     p.resource?.material_sha256 === m.sha256 &&
     (!slides || (p.resource?.page ?? 1) === page)
@@ -357,6 +363,9 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
       if (slides && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
         e.preventDefault();
         step(e.key === 'ArrowRight');
+      } else if (slides && live && e.code === 'Space') {
+        e.preventDefault();
+        if (!e.repeat && nav.next.available) step(true);
       } else if (
         live &&
         video &&
@@ -395,8 +404,8 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
           });
       }
     }
-    window.addEventListener('keydown', key);
-    return () => window.removeEventListener('keydown', key);
+    window.addEventListener('keydown', key, true);
+    return () => window.removeEventListener('keydown', key, true);
   });
   function scale(n: number) {
     Z(Math.min(4, Math.max(1, n)));
@@ -420,7 +429,7 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
                   : 'Группа · ожиданий ' + g.pending_confirmations
               : 'Проигрыватель · ' + tr(s.playback.phase)
             : 'Просмотр'}
-          {video && !live ? ' · Миниатюра' : m?.kind === 'powerpoint' ? ' · Статика' : ''}
+          {video && !live ? ' · Миниатюра' : m?.kind === 'powerpoint' && !ooxml ? ' · Статика' : ''}
         </small>
       </div>
       <div
@@ -442,7 +451,16 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
             transform: 'translate(' + offset[0] + 'px,' + offset[1] + 'px) scale(' + zoom + ')',
           }}
         >
-          {video && live ? (
+          {ooxml ? (
+            <Suspense fallback={<span>Загрузка OOXML Player…</span>}>
+              <OoxmlPlayer
+                playback={s.playback}
+                runtimeInstanceId={s.runtime_instance_id}
+                active={active}
+                onNext={() => step(true)}
+              />
+            </Suspense>
+          ) : video && live ? (
             <NativeVideoSurface active={active} />
           ) : resource && valid && preview.url ? (
             <img
@@ -468,7 +486,7 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
           )}
         </div>
       </div>
-      {!video && m?.kind !== 'pdf' && (error || (m && !resource)) && (
+      {!video && !ooxml && m?.kind !== 'pdf' && (error || (m && !resource)) && (
         <small className="cut" title={error || ''}>
           {error ? 'Ошибка превью' : 'Эскиз · полное превью недоступно'}{' '}
           <button

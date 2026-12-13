@@ -22,8 +22,9 @@ pub use events::{EventBatch, EventEnvelope, EventSubscription, FrontendEvent, Op
 pub use identity::*;
 pub use lifecycle::{ApplicationRuntimeOwner, LifecycleStatusDto};
 pub use resources::{
-    ImageFormatDto, PreviewResource, PreviewResourceMetadata, PreviewResourceRef,
-    PreviewResourceRequest, ThumbnailResource, ThumbnailResourceMetadata, ThumbnailResourceRequest,
+    ImageFormatDto, OoxmlResource, OoxmlResourceRef, OoxmlResourceRequest, PreviewResource,
+    PreviewResourceMetadata, PreviewResourceRef, PreviewResourceRequest, ThumbnailResource,
+    ThumbnailResourceMetadata, ThumbnailResourceRequest, MAX_OOXML_RESOURCE_BYTES,
     MAX_PREVIEW_RESOURCE_BYTES,
 };
 pub use secrets::{SecretCommandRequest, SecretString, SecretUserCommand};
@@ -33,8 +34,10 @@ pub use submission::{
     CommandRequest, CommandResultRequest, CommandStatus, ShowDispatchDto,
 };
 pub use trusted::{
-    effect_identity, EffectPumpReport, MaterialEffectExecutor, OoxmlPlayerObservation,
-    PlatformEffectExecutor, TrustedEffectDispatcher, TrustedEffectIdentity, TrustedExecution,
-    TrustedResult,
+    effect_identity, EffectPumpReport, MaterialEffectExecutor, OoxmlCapabilities,
+    OoxmlCapability, OoxmlOperationOutcome, OoxmlPlayerAction, OoxmlPlayerAttachRequest,
+    OoxmlPlayerObservation, OoxmlPlayerOperation, OoxmlPlayerPhase, OoxmlPlayerRequest,
+    OoxmlPlayerSession, PlatformEffectExecutor, TrustedEffectDispatcher, TrustedEffectIdentity,
+    TrustedExecution, TrustedResult,
 };
 pub use version::{ApiVersioned, APPLICATION_API_VERSION};

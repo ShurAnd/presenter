@@ -1,11 +1,12 @@
 # Документация Presentator
 
-## Пакет №11.4 · 12 декабря 2026
+## Пакет №12.1 · 13 декабря 2026
 
-[Controller получил единый встроенный проигрыватель](architecture-v2/36_EMBEDDED_OPERATOR_PLAYER.md)
-PDF/Image/Video без локального режима и отдельных media windows. Видео использует libmpv/
-MFPlay на дочерней native surface; standalone→group сохраняет generation. Native PPTX
-сохранён до №12; физическая приёмка нескольких Agent и DPI PENDING.
+[Production OOXML Player встроен в центральную область](architecture-v2/37_PRODUCTION_OOXML_PLAYER.md).
+PPTX открывается без отдельного operator PowerPoint, использует trusted resource/
+observations и единый Application Runtime. Agent Native/Raster и COM export сохранены.
+[Close priority и подтверждённое освобождение](architecture-v2/38_OOXML_CLOSE_PRIORITY.md)
+исправлены; физическая приёмка оборудования и нескольких Agent PENDING.
 
 ## С чего начать
 
@@ -119,6 +120,11 @@ MFPlay на дочерней native surface; standalone→group сохраняе
 - [`36_EMBEDDED_OPERATOR_PLAYER.md`](architecture-v2/36_EMBEDDED_OPERATOR_PLAYER.md) —
   пакет №11.4, единый встроенный PDF/Image/Video player, native libmpv surface,
   playback/resource identity, standalone→group handoff, проверки и handoff №12.
+- [`37_PRODUCTION_OOXML_PLAYER.md`](architecture-v2/37_PRODUCTION_OOXML_PLAYER.md) —
+  пакет №12, production OOXML resource/player lifecycle, navigation/animations,
+  standalone/group handoff, corpus, Release diagnostics и handoff №13.
+- [`38_OOXML_CLOSE_PRIORITY.md`](architecture-v2/38_OOXML_CLOSE_PRIORITY.md) — пакет
+  №12.1, приоритет Close, bounded outbound, подтверждённое Closed и регрессии.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —
   воспроизводимая сборка изолированного прототипа.
 

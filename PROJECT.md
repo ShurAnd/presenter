@@ -1,15 +1,16 @@
 # Presentator — актуальное описание проекта
 
-## Пакет №11.4 · 12 декабря 2026
+## Пакет №12 · 13 декабря 2026
 
-[Controller получил единый встроенный проигрыватель](docs/architecture-v2/36_EMBEDDED_OPERATOR_PLAYER.md):
-PDF, изображения и видео показываются в большой центральной области без обязательного
-локального режима и отдельных top-level окон. `StartShow` работает без Fleet/Agent;
-готовые Agent участвуют автоматически, а standalone→group сохраняет engine/decoder через
-`LocalRebind`. Видео использует существующий libmpv/MFPlay на дочерней native surface,
-без видеокадров в JSON/Base64. Временный Native PowerPoint operator route сохранён до №12.
-Исправлены Starting→Running race смены роли и подтверждение host/video release.
-Физическая приёмка форматов, нескольких Agent и DPI остаётся PENDING.
+[Production OOXML Player встроен в центральную область Controller](docs/architecture-v2/37_PRODUCTION_OOXML_PLAYER.md).
+Форматы `.pptx/.ppsx` открываются без отдельного operator PowerPoint SlideShow, с едиными
+StartShow/Next/Previous/GoTo, trusted observations и сохранением generation/player при
+standalone→group. PPTX bytes передаются как identity-checked raw resource с SHA-256 и
+ZIP limits. Сохранены один Application/Playback/Show Runtime, Agent Native/Raster, COM
+export/thumbnails, PDF/Image/Video и диагностический Native fallback для старых `.ppt/.pps`.
+Реальные WebView2 probes и 22-fixture corpus PASS; полная синхронизация анимаций — №13,
+расширенные hyperlinks/triggers/media — №14. Физическая приёмка оборудования и нескольких
+Agent остаётся PENDING.
 
 ## Назначение
 
@@ -26,7 +27,8 @@ Presentator — переносимое Windows-приложение для по�
 
 | Тип | Расширения | Локально | Удалённо на Agent |
 |---|---|---|---|
-| PowerPoint | `ppt`, `pptx`, `pps`, `ppsx` | Microsoft PowerPoint через COM | Native PowerPoint или подготовленные PNG (Raster) |
+| PowerPoint | `pptx`, `ppsx` | Встроенный OOXML Player в Tauri | Native PowerPoint или подготовленные PNG (Raster) |
+| PowerPoint (старый бинарный формат) | `ppt`, `pps` | Microsoft PowerPoint через COM (diagnostic/legacy route) | Native PowerPoint или подготовленные PNG (Raster) |
 | PDF | `pdf` | PDFium или Hayro | PDFium/Hayro runtime |
 | Изображения | `png`, `jpg`, `jpeg`, `bmp`, `gif`, `webp` | Есть | Есть; анимированные форматы — первый кадр |
 | Видео | `mp4`, `m4v`, `mov`, `wmv`, `avi`, `mkv`, `mpg`, `mpeg`, `ts`, `m2ts`, `webm`, `3gp` | libmpv/MFPlay | libmpv/MFPlay, групповые команды и Seek |
@@ -34,8 +36,11 @@ Presentator — переносимое Windows-приложение для по�
 
 Классификация и нейтральная позиция находятся в `crates/presentator-core/`;
 прежний path `src/core/material.rs` сохранён как re-export.
-Для PowerPoint доступны шаги Native-анимаций и управление поддерживаемыми
-встроенными медиа. Raster передаёт только номер слайда и не имитирует анимации.
+Для OOXML доступны отображение слайдов, Next/Previous/GoTo и ранее проверенные
+animation semantics; Previous step имеет ограничения, внешние ссылки блокируются,
+внутренние ссылки не поддержаны, media/triggers не заявлены как production capabilities.
+Native PowerPoint на Agent сохраняет шаги анимаций и поддерживаемые встроенные медиа.
+Raster передаёт только номер слайда и не имитирует анимации.
 
 ## Режимы работы
 
@@ -48,8 +53,8 @@ Presentator — переносимое Windows-приложение для по�
 Возможности Controller:
 
 - добавление, упорядочивание, сохранение и восстановление списков материалов;
-- встроенный показ PDF, видео и изображений в центральной области; временный Native
-  PowerPoint operator route до №12 и прежние окна в explicit Legacy;
+- встроенный показ PPTX/PDF/video/image в центральной области; старые `.ppt/.pps`
+  через Native PowerPoint diagnostic route и прежние окна в explicit Legacy;
 - локальный аудиоплеер;
 - встроенное рабочее место оператора и отдельное окно для второго монитора;
 - миниатюры, предпросмотр, PPTX XML-анализ и подготовка Raster;
@@ -141,7 +146,7 @@ frontend session и RuntimeInstanceId. Старые subscriptions очищают
 authorized Agent с `show_enabled` входят в Start plan, ручное отключение точечно
 исключает устройство и сохраняется в рабочей сессии. Windows execution host
 (`StageHost`, `PreviewHost`) подключён к Controller composition: встроенный PDF/image/video
-player, временный Native PPTX, preview/thumbnails нового PPTX, image/video миниатюры и
+player, OOXML PPTX bridge, preview/thumbnails нового PPTX, image/video миниатюры и
 RasterPreparation исполняются реальными existing components. StartShow без Agent
 использует internal standalone playback, а не пустую группу или отдельный GUI mode. Agent PDF/Raster/Image выводятся
 существующими worker через Win32/GDI `WM_PAINT`, PowerPoint и video сохраняют COM/
@@ -169,7 +174,9 @@ libmpv. Документы: `docs/architecture-v2/32_TAURI_PRODUCTION_SHELL.md`,
 
 `src/engines/powerpoint/mod.rs` содержит как действующий Native Agent/Classic, так и старый
 операторский PowerPoint, общий COM/IDispatch, Win32-окна и headless-экспорт.
-Эти части нельзя удалять одним блоком.
+Эти части нельзя удалять одним блоком. Обычный production `.pptx/.ppsx` StartShow идёт
+через `src/ui/tauri/ooxml.rs` и `frontend/src/players/ooxml/`; operator COM SlideShow
+для них не создаётся. COM export/thumbnails/Raster и Native Agent сохранены.
 
 `src/materials/preview.rs`, `preview_app.rs`, `material_prep.rs` и
 `thumbnails.rs` отвечают за идентичность по SHA-256, очереди, безопасные
@@ -257,6 +264,12 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
 
 ### Текущий статус
 
+- Пакет №12 технически реализован в проверенном объёме: production OOXML Player
+  встроен в центральную область, использует trusted resource/observation contracts,
+  поддерживает Open/Close/Cancel, Next/Previous/GoTo, сохранённые animation semantics,
+  standalone/group handoff и Release diagnostics. Полная синхронизация анимаций с Agent
+  не выполнялась и назначена на №13; физическая приёмка PENDING. Отчёт:
+  `docs/architecture-v2/37_PRODUCTION_OOXML_PLAYER.md`.
 - Пакет №1 завершён и принят: текущая архитектура, инвентарь, тесты,
   зависимости, целевой Workspace/Application API, платформа и Roadmap.
 - Пакет №2 завершён с ограничениями: проверены ChristopherVR/ooxml,

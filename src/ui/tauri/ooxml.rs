@@ -1,0 +1,1202 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use presentator_api::{
+    ApiError, ApiErrorCode, ApiResult, OoxmlCapabilities, OoxmlOperationOutcome,
+    OoxmlPlayerAction, OoxmlPlayerAttachRequest, OoxmlPlayerObservation, OoxmlPlayerOperation,
+    OoxmlPlayerPhase, OoxmlPlayerRequest, OoxmlPlayerSession, OoxmlResourceRequest,
+};
+use presentator_application::commands::{AppCommand, ShowCommand};
+use presentator_application::effects::{EffectStatus, PlatformEffect, PlatformEffectResult};
+use presentator_application::playback::{
+    EngineGeneration, LocalEngineObservation, PlaybackNavAction, PlaybackPhase, PlaybackPosition,
+};
+use presentator_application::runtime::ApplicationHandle;
+use presentator_core::material::MaterialKind;
+use presentator_engine_api::EngineKind;
+
+const MAX_OPERATIONS: usize = 32;
+const MAX_OUTBOUND: usize = 256;
+// 32 cancellation results, one Closed observation and one Close terminal result.
+const CLOSE_OUTBOUND_RESERVE: usize = MAX_OPERATIONS + 2;
+const MAX_NORMAL_OUTBOUND: usize = MAX_OUTBOUND - CLOSE_OUTBOUND_RESERVE;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutboundPriority {
+    Normal,
+    Critical,
+}
+
+#[derive(Default)]
+struct OutboundQueue {
+    normal: VecDeque<AppCommand>,
+    critical: VecDeque<AppCommand>,
+}
+
+impl OutboundQueue {
+    fn len(&self) -> usize {
+        self.normal.len() + self.critical.len()
+    }
+
+    fn can_push(&self, count: usize, priority: OutboundPriority) -> bool {
+        self.len() + count <= MAX_OUTBOUND
+            && (priority == OutboundPriority::Critical
+                || self.normal.len() + count <= MAX_NORMAL_OUTBOUND)
+    }
+
+    fn extend(
+        &mut self,
+        commands: Vec<AppCommand>,
+        priority: OutboundPriority,
+    ) -> Result<(), String> {
+        if !self.can_push(commands.len(), priority) {
+            return Err("OOXML outbound queue заполнена".into());
+        }
+        match priority {
+            OutboundPriority::Normal => self.normal.extend(commands),
+            OutboundPriority::Critical => self.critical.extend(commands),
+        }
+        Ok(())
+    }
+
+    fn pop_front(&mut self) -> Option<(AppCommand, OutboundPriority)> {
+        self.critical
+            .pop_front()
+            .map(|command| (command, OutboundPriority::Critical))
+            .or_else(|| {
+                self.normal
+                    .pop_front()
+                    .map(|command| (command, OutboundPriority::Normal))
+            })
+    }
+
+    fn push_front(&mut self, command: AppCommand, priority: OutboundPriority) {
+        match priority {
+            OutboundPriority::Normal => self.normal.push_front(command),
+            OutboundPriority::Critical => self.critical.push_front(command),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Lease {
+    material_id: u64,
+    material_sha256: String,
+    generation: u64,
+    group_id: u64,
+    standalone: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Player {
+    lease: Lease,
+}
+
+#[derive(Clone, Debug)]
+struct PendingOperation {
+    operation: OoxmlPlayerOperation,
+    claimed_by: Option<String>,
+}
+
+#[derive(Default)]
+struct State {
+    leases: BTreeMap<u64, Lease>,
+    retired: BTreeMap<u64, Lease>,
+    players: BTreeMap<String, Player>,
+    operations: VecDeque<PendingOperation>,
+    outbound: OutboundQueue,
+    last_observation: Option<OoxmlPlayerObservation>,
+    next_player: u64,
+    stopped: bool,
+}
+
+pub struct OoxmlHost {
+    handle: Arc<ApplicationHandle>,
+    state: Mutex<State>,
+}
+
+impl OoxmlHost {
+    pub fn new(handle: Arc<ApplicationHandle>) -> Arc<Self> {
+        Arc::new(Self {
+            handle,
+            state: Mutex::new(State::default()),
+        })
+    }
+
+    pub fn owns(&self, effect: &PlatformEffect) -> bool {
+        match effect {
+            PlatformEffect::LocalOpen { kind, source, .. } => {
+                *kind == MaterialKind::PowerPoint && ooxml_extension(source)
+            }
+            PlatformEffect::LocalClose {
+                generation,
+                kind,
+                ..
+            }
+            | PlatformEffect::LocalStep {
+                generation,
+                kind,
+                ..
+            } => {
+                *kind == MaterialKind::PowerPoint && {
+                    let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                    state.leases.contains_key(generation) || state.retired.contains_key(generation)
+                }
+            }
+            PlatformEffect::LocalRebind { generation, .. } => {
+                let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                state.leases.contains_key(generation) || state.retired.contains_key(generation)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn apply(&self, effect: &PlatformEffect) -> Option<Result<(), String>> {
+        if !self.owns(effect) {
+            return None;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.stopped {
+            return Some(Err("OOXML host остановлен".into()));
+        }
+        if let PlatformEffect::LocalClose { id, generation, .. } = effect {
+            let result = apply_close(&mut state, *id, *generation);
+            drop(state);
+            self.flush();
+            return Some(result);
+        }
+        if !state.outbound.can_push(2, OutboundPriority::Normal) {
+            return Some(Err("OOXML outbound queue заполнена".into()));
+        }
+        if state.operations.len() >= MAX_OPERATIONS {
+            return Some(Err(format!("OOXML navigation queue заполнена ({MAX_OPERATIONS})")));
+        }
+        let operation = match effect {
+            PlatformEffect::LocalOpen {
+                id,
+                generation,
+                group_id,
+                material_id,
+                material_sha256,
+                target_slide,
+                target_click,
+                standalone,
+                ..
+            } => {
+                if !state.leases.is_empty() {
+                    return Some(Err("прежний OOXML resource ещё не освобождён".into()));
+                }
+                let Some(material_id) = *material_id else {
+                    return Some(Err("OOXML Open без MaterialId".into()));
+                };
+                let lease = Lease {
+                    material_id,
+                    material_sha256: material_sha256.to_ascii_lowercase(),
+                    generation: *generation,
+                    group_id: *group_id,
+                    standalone: *standalone,
+                };
+                state.leases.insert(*generation, lease);
+                OoxmlPlayerOperation {
+                    effect_id: (*id).into(),
+                    action: OoxmlPlayerAction::Open,
+                    engine_generation: (*generation).into(),
+                    group_id: (*group_id).into(),
+                    from_group_id: None,
+                    material_id: Some(material_id.into()),
+                    material_sha256: material_sha256.to_ascii_lowercase(),
+                    target_slide: *target_slide,
+                    target_click: *target_click,
+                    standalone: Some(*standalone),
+                }
+            }
+            PlatformEffect::LocalStep {
+                id,
+                generation,
+                action,
+                ..
+            } => {
+                let Some(lease) = state.leases.get(generation).cloned() else {
+                    return Some(Err("OOXML step относится к неизвестному resource".into()));
+                };
+                let (action, target_slide) = match action {
+                    PlaybackNavAction::Next => (OoxmlPlayerAction::Next, None),
+                    PlaybackNavAction::Previous => (OoxmlPlayerAction::Previous, None),
+                    PlaybackNavAction::GoTo(slide) => {
+                        (OoxmlPlayerAction::GoToSlide, Some(*slide))
+                    }
+                };
+                operation_from_lease(id, action, &lease, target_slide, None)
+            }
+            PlatformEffect::LocalRebind {
+                id,
+                generation,
+                from_group_id,
+                group_id,
+                standalone,
+                ..
+            } => {
+                let Some(lease) = state.leases.get(generation).cloned() else {
+                    return Some(Err("OOXML Rebind относится к неизвестному resource".into()));
+                };
+                if lease.group_id != *from_group_id {
+                    return Some(Err("OOXML Rebind имеет прежнюю group identity".into()));
+                }
+                let mut operation = operation_from_lease(
+                    id,
+                    OoxmlPlayerAction::Rebind,
+                    &lease,
+                    None,
+                    None,
+                );
+                operation.from_group_id = Some((*from_group_id).into());
+                operation.group_id = (*group_id).into();
+                operation.standalone = Some(*standalone);
+                operation
+            }
+            _ => return None,
+        };
+        state.operations.push_back(PendingOperation {
+            operation,
+            claimed_by: None,
+        });
+        drop(state);
+        self.flush();
+        Some(Ok(()))
+    }
+
+    pub fn attach(&self, request: OoxmlPlayerAttachRequest) -> ApiResult<OoxmlPlayerSession> {
+        validate_version(
+            request.api_version,
+            request.runtime_instance_id.to_u64(),
+            self.handle.instance_id(),
+        )?;
+        validate_sha(&request.material_sha256)?;
+        let snapshot = self.handle.snapshot();
+        let playback = &snapshot.show.playback_lifecycle;
+        if playback.material_id != Some(request.material_id.to_u64())
+            || playback.generation.0 != request.engine_generation.to_u64()
+            || !playback
+                .material_sha256
+                .eq_ignore_ascii_case(&request.material_sha256)
+        {
+            return Err(ApiError::stale("OOXML attach относится к прежнему playback resource"));
+        }
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let lease = state
+            .leases
+            .get(&request.engine_generation.to_u64())
+            .cloned()
+            .ok_or_else(|| ApiError::stale("OOXML resource уже освобождён"))?;
+        if lease.material_id != request.material_id.to_u64()
+            || lease.group_id != request.group_id.to_u64()
+            || !lease
+                .material_sha256
+                .eq_ignore_ascii_case(&request.material_sha256)
+        {
+            return Err(ApiError::stale("OOXML attach identity не совпадает с lease"));
+        }
+        state.next_player = state.next_player.saturating_add(1).max(1);
+        let player_instance = format!(
+            "ooxml-{}-{}",
+            self.handle.instance_id(),
+            state.next_player
+        );
+        state.players.clear();
+        for operation in &mut state.operations {
+            operation.claimed_by = None;
+        }
+        state.players.insert(
+            player_instance.clone(),
+            Player {
+                lease: lease.clone(),
+            },
+        );
+        let operations = claim_operations(&mut state, &player_instance);
+        let position = snapshot
+            .show
+            .playback
+            .operator_observed
+            .unwrap_or(playback.position);
+        Ok(OoxmlPlayerSession {
+            player_instance,
+            authority_epoch: snapshot.show.playback.authority_epoch.into(),
+            restore_slide: position.slide,
+            restore_click: position.click,
+            operations,
+            capabilities: OoxmlCapabilities::default(),
+        })
+    }
+
+    pub fn pending(&self, request: OoxmlPlayerRequest) -> ApiResult<Vec<OoxmlPlayerOperation>> {
+        self.validate_player_request(&request)?;
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        Ok(claim_operations(&mut state, &request.player_instance))
+    }
+
+    pub fn detach(&self, request: OoxmlPlayerRequest) -> ApiResult<()> {
+        self.validate_player_request(&request)?;
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.players.remove(&request.player_instance);
+        for operation in &mut state.operations {
+            if operation.claimed_by.as_deref() == Some(request.player_instance.as_str()) {
+                operation.claimed_by = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_resource(&self, request: &OoxmlResourceRequest) -> ApiResult<()> {
+        validate_version(
+            request.api_version,
+            request.runtime_instance_id.to_u64(),
+            self.handle.instance_id(),
+        )?;
+        request.resource.validate()?;
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let player = state.players.get(&request.player_instance).ok_or_else(|| {
+            ApiError::new(ApiErrorCode::AccessDenied, "OOXML player access отозван")
+        })?;
+        if player.lease.material_id != request.resource.material_id.to_u64()
+            || player.lease.group_id != request.resource.group_id.to_u64()
+            || player.lease.generation != request.resource.engine_generation.to_u64()
+            || !player
+                .lease
+                .material_sha256
+                .eq_ignore_ascii_case(&request.resource.material_sha256)
+        {
+            return Err(ApiError::stale("OOXML resource access относится к другому player"));
+        }
+        Ok(())
+    }
+
+    pub fn observe(&self, observation: OoxmlPlayerObservation) -> ApiResult<()> {
+        validate_version(
+            observation.api_version,
+            observation.runtime_instance_id.to_u64(),
+            self.handle.instance_id(),
+        )?;
+        validate_sha(&observation.material_sha256)?;
+        if observation.error.as_ref().is_some_and(|error| error.len() > 2048) {
+            return Err(ApiError::invalid("OOXML error превышает 2048 байт"));
+        }
+        validate_position(&observation)?;
+        let current_authority = self.handle.snapshot().show.playback.authority_epoch;
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        accept_observation(&mut state, observation, current_authority)?;
+        drop(state);
+        self.flush();
+        Ok(())
+    }
+
+    pub fn flush(&self) {
+        flush_outbound(&self.state, |command| {
+            match self.handle.try_submit_retain(command) {
+                Ok(_) => Ok(()),
+                Err((error, command)) => {
+                    if error.code != "runtime_busy" {
+                        presentator_diagnostics::jlog!(
+                            "[TauriOoxml] observation delivery deferred code={} message={}",
+                            error.code,
+                            error.message
+                        );
+                    }
+                    Err(command)
+                }
+            }
+        });
+    }
+
+    pub fn stop(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.stopped = true;
+        state.players.clear();
+        state.leases.is_empty() && state.operations.is_empty()
+    }
+
+    pub fn diagnostics(&self) -> (usize, usize, usize) {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        (state.leases.len(), state.players.len(), state.operations.len())
+    }
+
+    pub fn last_observation(&self) -> Option<OoxmlPlayerObservation> {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .last_observation
+            .clone()
+    }
+
+    fn validate_player_request(&self, request: &OoxmlPlayerRequest) -> ApiResult<()> {
+        validate_version(
+            request.api_version,
+            request.runtime_instance_id.to_u64(),
+            self.handle.instance_id(),
+        )?;
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if !state.players.contains_key(&request.player_instance) {
+            return Err(ApiError::stale("OOXML player instance не зарегистрирован"));
+        }
+        Ok(())
+    }
+}
+
+fn apply_close(state: &mut State, id: u64, generation: u64) -> Result<(), String> {
+    if state.retired.contains_key(&generation) {
+        return push_result(
+            state,
+            id,
+            generation,
+            EffectStatus::Completed,
+            None,
+            OutboundPriority::Critical,
+        );
+    }
+    let Some(lease) = state.leases.get(&generation).cloned() else {
+        return Err("OOXML Close относится к неизвестному resource".into());
+    };
+    let cancelled: Vec<u64> = state
+        .operations
+        .iter()
+        .filter(|pending| {
+            pending.operation.engine_generation.to_u64() == generation
+                && pending.operation.action != OoxmlPlayerAction::Close
+        })
+        .map(|pending| pending.operation.effect_id.to_u64())
+        .collect();
+    let commands = cancelled
+        .into_iter()
+        .map(|cancelled_id| {
+            result_command(
+                cancelled_id,
+                generation,
+                EffectStatus::Cancelled,
+                Some("операция отменена закрытием OOXML player".into()),
+            )
+        })
+        .collect();
+    state
+        .outbound
+        .extend(commands, OutboundPriority::Critical)?;
+    state.operations.retain(|pending| {
+        pending.operation.engine_generation.to_u64() != generation
+            || pending.operation.action == OoxmlPlayerAction::Close
+    });
+    state.operations.push_back(PendingOperation {
+        operation: operation_from_lease(&id, OoxmlPlayerAction::Close, &lease, None, None),
+        claimed_by: None,
+    });
+    Ok(())
+}
+
+fn accept_observation(
+    state: &mut State,
+    observation: OoxmlPlayerObservation,
+    current_authority: u64,
+) -> ApiResult<()> {
+    if observation.authority_epoch.to_u64() != current_authority {
+        return Err(ApiError::stale(
+            "OOXML observation относится к прежней authority epoch",
+        ));
+    }
+    let player = state
+        .players
+        .get(&observation.player_instance)
+        .cloned()
+        .ok_or_else(|| ApiError::stale("OOXML player instance уже заменён"))?;
+    if player.lease.material_id != observation.material_id.to_u64()
+        || player.lease.generation != observation.engine_generation.to_u64()
+        || player.lease.group_id != observation.group_id.to_u64()
+        || !player
+            .lease
+            .material_sha256
+            .eq_ignore_ascii_case(&observation.material_sha256)
+    {
+        return Err(ApiError::stale(
+            "OOXML observation identity не совпадает с player",
+        ));
+    }
+    let operation = match observation.effect_id {
+        Some(ref id) => {
+            let outcome = observation
+                .operation_outcome
+                .ok_or_else(|| ApiError::invalid("OOXML operation observation без результата"))?;
+            let index = state
+                .operations
+                .iter()
+                .position(|pending| pending.operation.effect_id.to_u64() == id.to_u64())
+                .ok_or_else(|| ApiError::stale("OOXML operation уже завершена или отменена"))?;
+            let pending = &state.operations[index];
+            if pending.claimed_by.as_deref() != Some(observation.player_instance.as_str()) {
+                return Err(ApiError::new(
+                    ApiErrorCode::AccessDenied,
+                    "OOXML operation принадлежит другому player",
+                ));
+            }
+            let operation = pending.operation.clone();
+            let expected_group = if operation.action == OoxmlPlayerAction::Rebind {
+                operation
+                    .from_group_id
+                    .as_ref()
+                    .unwrap_or(&operation.group_id)
+            } else {
+                &operation.group_id
+            };
+            if operation.engine_generation != observation.engine_generation
+                || expected_group != &observation.group_id
+                || operation.material_id.as_ref() != Some(&observation.material_id)
+                || !operation
+                    .material_sha256
+                    .eq_ignore_ascii_case(&observation.material_sha256)
+            {
+                return Err(ApiError::stale("OOXML operation identity не совпадает"));
+            }
+            if observation.phase == OoxmlPlayerPhase::Closed
+                && (operation.action != OoxmlPlayerAction::Close
+                    || outcome != OoxmlOperationOutcome::Completed)
+            {
+                return Err(ApiError::invalid(
+                    "OOXML Closed требует Close Completed с совпадающим EffectId",
+                ));
+            }
+            validate_operation_completion(&operation, outcome, &observation)?;
+            Some((operation, outcome, index))
+        }
+        None => {
+            if observation.operation_outcome.is_some() {
+                return Err(ApiError::invalid("OOXML outcome без EffectId"));
+            }
+            if observation.phase == OoxmlPlayerPhase::Closed {
+                return Err(ApiError::invalid(
+                    "OOXML Closed без EffectId не подтверждает освобождение player",
+                ));
+            }
+            None
+        }
+    };
+
+    let phase = match observation.phase {
+        OoxmlPlayerPhase::Loading => PlaybackPhase::Opening,
+        OoxmlPlayerPhase::Ready | OoxmlPlayerPhase::Playing => PlaybackPhase::Active,
+        OoxmlPlayerPhase::Closing => PlaybackPhase::Closing,
+        OoxmlPlayerPhase::Closed => PlaybackPhase::Idle,
+        OoxmlPlayerPhase::Failed => PlaybackPhase::Failed,
+    };
+    let position = (phase == PlaybackPhase::Active).then(|| PlaybackPosition {
+        slide: observation.observed_slide,
+        click: observation.observed_step,
+        click_count: observation.step_count,
+    });
+    let priority = if operation
+        .as_ref()
+        .is_some_and(|(operation, _, _)| operation.action == OoxmlPlayerAction::Close)
+    {
+        OutboundPriority::Critical
+    } else {
+        OutboundPriority::Normal
+    };
+    let mut commands = vec![AppCommand::Show(ShowCommand::LocalEngine(
+        LocalEngineObservation {
+            group_id: observation.group_id.to_u64(),
+            material_sha256: observation.material_sha256.to_ascii_lowercase(),
+            generation: EngineGeneration(observation.engine_generation.to_u64()),
+            kind: EngineKind::OoxmlPowerPoint,
+            phase,
+            position,
+            video: None,
+            authority_epoch: observation.authority_epoch.to_u64(),
+        },
+    ))];
+    if let Some((operation, outcome, _)) = &operation {
+        let status = match outcome {
+            OoxmlOperationOutcome::Completed => EffectStatus::Completed,
+            OoxmlOperationOutcome::Cancelled => EffectStatus::Cancelled,
+            OoxmlOperationOutcome::Failed | OoxmlOperationOutcome::Busy => EffectStatus::Failed,
+        };
+        let error = observation.error.clone().or_else(|| {
+            (*outcome == OoxmlOperationOutcome::Busy).then(|| "OOXML player busy".into())
+        });
+        commands.push(result_command(
+            operation.effect_id.to_u64(),
+            operation.engine_generation.to_u64(),
+            status,
+            error,
+        ));
+    }
+    state
+        .outbound
+        .extend(commands, priority)
+        .map_err(|_| ApiError::busy("OOXML observation queue заполнена"))?;
+    if let Some((_, _, index)) = &operation {
+        state.operations.remove(*index);
+    }
+    if let Some((operation, outcome, _)) = operation {
+        let generation = operation.engine_generation.to_u64();
+        if outcome == OoxmlOperationOutcome::Completed {
+            match operation.action {
+                OoxmlPlayerAction::Close => {
+                    retire_lease(state, generation);
+                    state
+                        .players
+                        .retain(|_, player| player.lease.generation != generation);
+                }
+                OoxmlPlayerAction::Rebind => {
+                    if let Some(lease) = state.leases.get_mut(&generation) {
+                        lease.group_id = operation.group_id.to_u64();
+                        lease.standalone = operation.standalone.unwrap_or(false);
+                    }
+                    if let Some(player) = state.players.get_mut(&observation.player_instance) {
+                        player.lease.group_id = operation.group_id.to_u64();
+                        player.lease.standalone = operation.standalone.unwrap_or(false);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    state.last_observation = Some(observation);
+    Ok(())
+}
+
+fn flush_outbound(
+    state: &Mutex<State>,
+    mut submit: impl FnMut(AppCommand) -> Result<(), AppCommand>,
+) {
+    for _ in 0..MAX_OUTBOUND {
+        let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+        let Some((command, priority)) = state.outbound.pop_front() else {
+            break;
+        };
+        // Submission is nonblocking; keeping the lock reserves the slot needed
+        // to requeue this command if Runtime is busy.
+        if let Err(command) = submit(command) {
+            state.outbound.push_front(command, priority);
+            break;
+        }
+    }
+}
+
+fn retire_lease(state: &mut State, generation: u64) {
+    if let Some(lease) = state.leases.remove(&generation) {
+        state.retired.insert(generation, lease);
+        while state.retired.len() > 128 {
+            if let Some(oldest) = state.retired.keys().next().copied() {
+                state.retired.remove(&oldest);
+            }
+        }
+    }
+}
+
+fn operation_from_lease(
+    id: &u64,
+    action: OoxmlPlayerAction,
+    lease: &Lease,
+    target_slide: Option<u32>,
+    target_click: Option<i32>,
+) -> OoxmlPlayerOperation {
+    OoxmlPlayerOperation {
+        effect_id: (*id).into(),
+        action,
+        engine_generation: lease.generation.into(),
+        group_id: lease.group_id.into(),
+        from_group_id: None,
+        material_id: Some(lease.material_id.into()),
+        material_sha256: lease.material_sha256.clone(),
+        target_slide,
+        target_click,
+        standalone: Some(lease.standalone),
+    }
+}
+
+fn claim_operations(state: &mut State, player_instance: &str) -> Vec<OoxmlPlayerOperation> {
+    let mut result = Vec::new();
+    for pending in &mut state.operations {
+        if pending.claimed_by.as_deref().is_none_or(|id| id == player_instance) {
+            pending.claimed_by = Some(player_instance.to_string());
+            result.push(pending.operation.clone());
+        }
+    }
+    result
+}
+
+fn push_result(
+    state: &mut State,
+    id: u64,
+    generation: u64,
+    status: EffectStatus,
+    error: Option<String>,
+    priority: OutboundPriority,
+) -> Result<(), String> {
+    state.outbound.extend(
+        vec![result_command(id, generation, status, error)],
+        priority,
+    )
+}
+
+fn result_command(
+    id: u64,
+    generation: u64,
+    status: EffectStatus,
+    error: Option<String>,
+) -> AppCommand {
+    AppCommand::Show(ShowCommand::EffectResult(PlatformEffectResult {
+        id,
+        generation,
+        status,
+        error,
+    }))
+}
+
+fn validate_operation_completion(
+    operation: &OoxmlPlayerOperation,
+    outcome: OoxmlOperationOutcome,
+    observation: &OoxmlPlayerObservation,
+) -> ApiResult<()> {
+    if outcome != OoxmlOperationOutcome::Completed {
+        return Ok(());
+    }
+    match operation.action {
+        OoxmlPlayerAction::Open
+            if !matches!(
+                observation.phase,
+                OoxmlPlayerPhase::Ready | OoxmlPlayerPhase::Playing
+            ) || observation.observed_slide.is_none() =>
+        {
+            Err(ApiError::invalid(
+                "OOXML Open Completed требует фактически отображённый слайд",
+            ))
+        }
+        OoxmlPlayerAction::Close if observation.phase != OoxmlPlayerPhase::Closed => {
+            Err(ApiError::invalid(
+                "OOXML Close Completed требует подтверждённое освобождение player",
+            ))
+        }
+        OoxmlPlayerAction::Next
+        | OoxmlPlayerAction::Previous
+        | OoxmlPlayerAction::GoToSlide
+            if !matches!(
+                observation.phase,
+                OoxmlPlayerPhase::Ready | OoxmlPlayerPhase::Playing
+            ) || observation.observed_slide.is_none() =>
+        {
+            Err(ApiError::invalid(
+                "OOXML navigation Completed требует фактическую позицию",
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_position(observation: &OoxmlPlayerObservation) -> ApiResult<()> {
+    if observation.observed_slide == Some(0)
+        || observation.total_slides == Some(0)
+        || observation.observed_step.is_some_and(|step| step < 0)
+        || observation.step_count.is_some_and(|count| count < 0)
+        || match (observation.observed_slide, observation.total_slides) {
+            (Some(slide), Some(total)) => slide > total,
+            _ => false,
+        }
+        || match (observation.observed_step, observation.step_count) {
+            (Some(step), Some(count)) => step > count,
+            _ => false,
+        }
+    {
+        return Err(ApiError::invalid("некорректная OOXML позиция"));
+    }
+    Ok(())
+}
+
+fn validate_sha(sha: &str) -> ApiResult<()> {
+    if sha.len() != 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ApiError::invalid("некорректный SHA-256 OOXML материала"));
+    }
+    Ok(())
+}
+
+fn validate_version(api_version: u32, actual: u64, expected: u64) -> ApiResult<()> {
+    if api_version != presentator_api::APPLICATION_API_VERSION {
+        return Err(ApiError::new(
+            ApiErrorCode::InvalidVersion,
+            "OOXML player API version",
+        ));
+    }
+    if actual != expected {
+        return Err(ApiError::stale("OOXML player относится к прежнему Runtime"));
+    }
+    Ok(())
+}
+
+fn ooxml_extension(path: &std::path::Path) -> bool {
+    path.extension()
+        .map(|extension| {
+            matches!(
+                extension.to_string_lossy().to_ascii_lowercase().as_str(),
+                "pptx" | "ppsx"
+            )
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GENERATION: u64 = 7;
+    const PLAYER: &str = "player-1";
+    const CLOSE_ID: u64 = 100;
+
+    fn lease() -> Lease {
+        Lease {
+            material_id: 13,
+            material_sha256: "a".repeat(64),
+            generation: GENERATION,
+            group_id: 11,
+            standalone: true,
+        }
+    }
+
+    fn state_with_player() -> State {
+        let lease = lease();
+        let mut state = State::default();
+        state.leases.insert(GENERATION, lease.clone());
+        state.players.insert(PLAYER.into(), Player { lease });
+        state
+    }
+
+    fn add_navigation(state: &mut State, count: usize) {
+        for index in 0..count {
+            let action = match index % 3 {
+                0 => OoxmlPlayerAction::Next,
+                1 => OoxmlPlayerAction::Previous,
+                _ => OoxmlPlayerAction::GoToSlide,
+            };
+            state.operations.push_back(PendingOperation {
+                operation: operation_from_lease(&(index as u64 + 1), action, &lease(), None, None),
+                claimed_by: None,
+            });
+        }
+    }
+
+    fn observation(
+        effect_id: Option<u64>,
+        phase: OoxmlPlayerPhase,
+        outcome: Option<OoxmlOperationOutcome>,
+    ) -> OoxmlPlayerObservation {
+        OoxmlPlayerObservation {
+            api_version: presentator_api::APPLICATION_API_VERSION,
+            runtime_instance_id: 1.into(),
+            player_instance: PLAYER.into(),
+            material_id: 13.into(),
+            material_sha256: "a".repeat(64),
+            engine_generation: GENERATION.into(),
+            group_id: 11.into(),
+            authority_epoch: 3.into(),
+            effect_id: effect_id.map(Into::into),
+            operation_outcome: outcome,
+            phase,
+            observed_slide: Some(1),
+            total_slides: Some(2),
+            observed_step: Some(0),
+            step_count: Some(1),
+            animation_running: Some(false),
+            error: None,
+        }
+    }
+
+    fn close_observation() -> OoxmlPlayerObservation {
+        observation(
+            Some(CLOSE_ID),
+            OoxmlPlayerPhase::Closed,
+            Some(OoxmlOperationOutcome::Completed),
+        )
+    }
+
+    fn claim_close(state: &mut State) {
+        let operations = claim_operations(state, PLAYER);
+        assert_eq!(operations.len(), 1);
+        assert_eq!(operations[0].action, OoxmlPlayerAction::Close);
+        assert_eq!(operations[0].effect_id.to_u64(), CLOSE_ID);
+    }
+
+    fn results(state: &State) -> Vec<(u64, u64, EffectStatus)> {
+        state
+            .outbound
+            .critical
+            .iter()
+            .chain(state.outbound.normal.iter())
+            .filter_map(|command| match command {
+                AppCommand::Show(ShowCommand::EffectResult(result)) => {
+                    Some((result.id, result.generation, result.status))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn command_id(command: &AppCommand) -> u64 {
+        match command {
+            AppCommand::Show(ShowCommand::EffectResult(result)) => result.id,
+            _ => 0,
+        }
+    }
+
+    fn fill_normal(state: &mut State, count: usize) {
+        let commands = (0..count)
+            .map(|index| {
+                result_command(
+                    10_000 + index as u64,
+                    GENERATION,
+                    EffectStatus::Completed,
+                    None,
+                )
+            })
+            .collect();
+        state
+            .outbound
+            .extend(commands, OutboundPriority::Normal)
+            .unwrap();
+    }
+
+    #[test]
+    fn close_accepts_full_navigation_queue() {
+        let mut state = state_with_player();
+        add_navigation(&mut state, MAX_OPERATIONS);
+        assert_eq!(state.operations.len(), MAX_OPERATIONS);
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+        assert_eq!(state.operations.len(), 1);
+        assert!(state.operations.len() <= MAX_OPERATIONS);
+        claim_close(&mut state);
+    }
+
+    #[test]
+    fn close_cancels_pending_navigation_and_executes_only_close() {
+        let mut state = state_with_player();
+        add_navigation(&mut state, MAX_OPERATIONS);
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+        assert_eq!(state.outbound.critical.len(), MAX_OPERATIONS);
+        let operations = claim_operations(&mut state, PLAYER);
+        assert_eq!(operations.len(), 1);
+        assert_eq!(operations[0].action, OoxmlPlayerAction::Close);
+        assert_eq!(state.operations.len(), 1);
+    }
+
+    #[test]
+    fn every_cancelled_operation_has_exactly_one_terminal_result() {
+        let mut state = state_with_player();
+        add_navigation(&mut state, MAX_OPERATIONS);
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+        claim_close(&mut state);
+        let cancelled: Vec<u64> = results(&state)
+            .into_iter()
+            .filter(|(_, generation, status)| {
+                *generation == GENERATION && *status == EffectStatus::Cancelled
+            })
+            .map(|(id, _, _)| id)
+            .collect();
+        assert_eq!(cancelled, (1..=MAX_OPERATIONS as u64).collect::<Vec<_>>());
+        let late = observation(
+            Some(1),
+            OoxmlPlayerPhase::Playing,
+            Some(OoxmlOperationOutcome::Completed),
+        );
+        assert!(accept_observation(&mut state, late, 3).is_err());
+        assert_eq!(results(&state).len(), MAX_OPERATIONS);
+    }
+
+    #[test]
+    fn close_uses_reserved_capacity_with_normal_backlog() {
+        let mut state = state_with_player();
+        fill_normal(&mut state, MAX_NORMAL_OUTBOUND);
+        add_navigation(&mut state, MAX_OPERATIONS);
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+        assert_eq!(state.outbound.len(), MAX_OUTBOUND - 2);
+        claim_close(&mut state);
+        accept_observation(&mut state, close_observation(), 3).unwrap();
+        assert_eq!(state.outbound.len(), MAX_OUTBOUND);
+        assert!(state.leases.is_empty());
+        assert_eq!(state.retired.len(), 1);
+    }
+
+    #[test]
+    fn full_outbound_preserves_strict_limit_and_critical_results() {
+        let mut state = state_with_player();
+        fill_normal(&mut state, MAX_NORMAL_OUTBOUND);
+        let critical = (0..CLOSE_OUTBOUND_RESERVE)
+            .map(|index| {
+                result_command(
+                    20_000 + index as u64,
+                    GENERATION,
+                    EffectStatus::Cancelled,
+                    None,
+                )
+            })
+            .collect();
+        state
+            .outbound
+            .extend(critical, OutboundPriority::Critical)
+            .unwrap();
+        assert_eq!(state.outbound.len(), MAX_OUTBOUND);
+        assert!(state
+            .outbound
+            .extend(
+                vec![result_command(
+                    30_000,
+                    GENERATION,
+                    EffectStatus::Failed,
+                    None
+                )],
+                OutboundPriority::Normal,
+            )
+            .is_err());
+        assert!(state
+            .outbound
+            .extend(
+                vec![result_command(
+                    30_001,
+                    GENERATION,
+                    EffectStatus::Failed,
+                    None
+                )],
+                OutboundPriority::Critical,
+            )
+            .is_err());
+        assert_eq!(state.outbound.len(), MAX_OUTBOUND);
+        let (command, priority) = state.outbound.pop_front().unwrap();
+        assert_eq!(command_id(&command), 20_000);
+        state.outbound.push_front(command, priority);
+        assert_eq!(state.outbound.len(), MAX_OUTBOUND);
+        assert_eq!(state.outbound.critical.len(), CLOSE_OUTBOUND_RESERVE);
+    }
+
+    #[test]
+    fn closed_without_effect_id_does_not_release_resources() {
+        let mut state = state_with_player();
+        let observation = observation(None, OoxmlPlayerPhase::Closed, None);
+        assert!(accept_observation(&mut state, observation, 3).is_err());
+        assert_eq!(state.leases.len(), 1);
+        assert_eq!(state.players.len(), 1);
+        assert!(state.retired.is_empty());
+        assert_eq!(state.outbound.len(), 0);
+    }
+
+    #[test]
+    fn closed_with_wrong_effect_id_does_not_release_resources() {
+        let mut state = state_with_player();
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+        claim_close(&mut state);
+        let observation = observation(
+            Some(CLOSE_ID + 1),
+            OoxmlPlayerPhase::Closed,
+            Some(OoxmlOperationOutcome::Completed),
+        );
+        assert!(accept_observation(&mut state, observation, 3).is_err());
+        assert_eq!(state.leases.len(), 1);
+        assert_eq!(state.players.len(), 1);
+        assert_eq!(state.operations.len(), 1);
+    }
+
+    #[test]
+    fn closed_from_another_player_does_not_release_resources() {
+        let mut state = state_with_player();
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+        claim_close(&mut state);
+        let mut observation = close_observation();
+        observation.player_instance = "player-2".into();
+        assert!(accept_observation(&mut state, observation, 3).is_err());
+        assert_eq!(state.leases.len(), 1);
+        assert_eq!(state.players.len(), 1);
+        assert_eq!(state.operations.len(), 1);
+    }
+
+    #[test]
+    fn closed_with_stale_authority_does_not_release_resources() {
+        let mut state = state_with_player();
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+        claim_close(&mut state);
+        assert!(accept_observation(&mut state, close_observation(), 4).is_err());
+        assert_eq!(state.leases.len(), 1);
+        assert_eq!(state.players.len(), 1);
+        assert_eq!(state.operations.len(), 1);
+    }
+
+    #[test]
+    fn confirmed_close_completed_releases_resources_once() {
+        let mut state = state_with_player();
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+        claim_close(&mut state);
+        accept_observation(&mut state, close_observation(), 3).unwrap();
+        assert!(state.leases.is_empty());
+        assert!(state.players.is_empty());
+        let retired = state.retired.get(&GENERATION).unwrap();
+        assert_eq!(retired.generation, GENERATION);
+        assert_eq!(retired.material_id, 13);
+        assert_eq!(retired.group_id, 11);
+        assert_eq!(retired.material_sha256, "a".repeat(64));
+        assert!(state.operations.is_empty());
+        assert_eq!(
+            results(&state),
+            vec![(CLOSE_ID, GENERATION, EffectStatus::Completed)]
+        );
+        assert!(accept_observation(&mut state, close_observation(), 3).is_err());
+        assert_eq!(results(&state).len(), 1);
+    }
+
+    #[test]
+    fn repeated_close_for_retired_generation_is_idempotent() {
+        let mut state = state_with_player();
+        retire_lease(&mut state, GENERATION);
+        state.players.clear();
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+        assert_eq!(
+            results(&state),
+            vec![(CLOSE_ID, GENERATION, EffectStatus::Completed)]
+        );
+        assert!(state.leases.is_empty());
+        assert!(state.players.is_empty());
+        assert!(state.operations.is_empty());
+    }
+
+    #[test]
+    fn runtime_busy_retains_results_for_later_delivery() {
+        let mut state = state_with_player();
+        state
+            .outbound
+            .extend(
+                vec![
+                    result_command(1, GENERATION, EffectStatus::Completed, None),
+                    result_command(2, GENERATION, EffectStatus::Completed, None),
+                ],
+                OutboundPriority::Normal,
+            )
+            .unwrap();
+        state
+            .outbound
+            .extend(
+                vec![
+                    result_command(3, GENERATION, EffectStatus::Cancelled, None),
+                    result_command(4, GENERATION, EffectStatus::Completed, None),
+                ],
+                OutboundPriority::Critical,
+            )
+            .unwrap();
+        let state = Mutex::new(state);
+        let mut delivered = Vec::new();
+        flush_outbound(&state, |command| {
+            let id = command_id(&command);
+            if id == 4 {
+                Err(command)
+            } else {
+                delivered.push(id);
+                Ok(())
+            }
+        });
+        assert_eq!(delivered, vec![3]);
+        assert_eq!(state.lock().unwrap().outbound.len(), 3);
+        flush_outbound(&state, |command| {
+            delivered.push(command_id(&command));
+            Ok(())
+        });
+        assert_eq!(delivered, vec![3, 4, 1, 2]);
+        assert_eq!(state.lock().unwrap().outbound.len(), 0);
+    }
+}

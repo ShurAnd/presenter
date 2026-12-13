@@ -20,7 +20,10 @@
     "max_pending_results": 128,
     "max_results_per_effect": 16,
     "max_preview_resource_bytes": 16777216,
-    "max_thumbnail_resource_bytes": 16777216
+    "max_thumbnail_resource_bytes": 16777216,
+    "max_ooxml_resource_bytes": 268435456,
+    "max_ooxml_navigation_operations": 32,
+    "max_ooxml_zip_uncompressed_bytes": 1073741824
   },
   "request_identity": {
     "request_id": "1..128 ASCII [A-Za-z0-9-_.:]",
@@ -201,7 +204,7 @@
     "start_requires_local_playback_enabled": false,
     "standalone_pdf_go_to": true,
     "local_video_telemetry": ["position_seconds", "duration_seconds", "playing", "stopped", "muted", "seek_available"],
-    "telemetry_source": "LocalEngineObservation from production StageHost",
+    "telemetry_source": "LocalEngineObservation from production StageHost or identity-checked OoxmlPlayerObservation",
     "position_is_requested_seek": false,
     "periodic_publish_max_hz": 4,
     "publish_on_state_change": true
@@ -222,6 +225,13 @@
       "request": "ThumbnailResourceRequest(material_id, material_sha256, page)",
       "transport": "raw bytes; JSON metadata stays small",
       "inactive_materials_supported": true
+    },
+    "ooxml": {
+      "request": "OoxmlResourceRequest(runtime_instance_id, player_instance, OoxmlResourceRef)",
+      "identity": ["material_id", "material_sha256", "engine_generation", "group_id", "resource_id", "player_instance"],
+      "transport": "raw PPTX bytes via Tauri IPC Response; no Base64 and no HTTP server",
+      "operations": "ooxml_player_attach/pending/detach plus bounded OoxmlPlayerObservation; arbitrary EffectResult is not exposed",
+      "array_buffer_required_by_viewer": true
     }
   },
   "diagnostics": {
@@ -229,7 +239,9 @@
     "application_api_probe": "--application-api-probe",
     "tauri_shell_probe": "--tauri-shell-probe",
     "tauri_executor_probe": "--tauri-executor-probe",
-    "embedded_player_probe": "--embedded-player-probe with explicit PRESENTATOR_PROBE_FILE",
+    "embedded_player_probe": "--embedded-player-probe with explicit PRESENTATOR_PROBE_FILE; PPTX uses the real OOXML renderer",
+    "ooxml_gui_runner": "scripts/test_ooxml_player.ps1",
+    "frontend_ooxml_selftest": "npm run selftest:ooxml",
     "frontend_snapshot_store_selftest": "npm run selftest:store",
     "webview2_check": "--webview2-check",
     "debug_scenarios": 40,

@@ -1348,14 +1348,16 @@ fn playback_to_dto(
             material_id: lifecycle.material_id.map(JsId::from_u64),
             local_playback_enabled: lifecycle.enabled,
             material_sha256: lifecycle.material_sha256.clone(),
-            engine: match lifecycle.kind {
-                Some(presentator_core::material::MaterialKind::Video) => "video",
-                Some(presentator_core::material::MaterialKind::Pdf) => "pdf",
-                Some(presentator_core::material::MaterialKind::Image) => "image",
-                Some(presentator_core::material::MaterialKind::PowerPoint) => "native",
-                _ => "none",
-            }
-            .to_string(),
+            engine: (lifecycle.engine != presentator_engine_api::EngineKind::None)
+                .then(|| lifecycle.engine.label().to_string())
+                .unwrap_or_else(|| match lifecycle.kind {
+                    Some(presentator_core::material::MaterialKind::Video) => "video",
+                    Some(presentator_core::material::MaterialKind::Pdf) => "pdf",
+                    Some(presentator_core::material::MaterialKind::Image) => "image",
+                    Some(presentator_core::material::MaterialKind::PowerPoint) => "native",
+                    _ => "none",
+                }
+                .to_string()),
             engine_generation: EngineGeneration::from_u64(lifecycle.generation.0),
             authority_epoch: AuthorityEpoch::from_u64(0),
             phase: lifecycle.phase.into(),
@@ -1377,7 +1379,9 @@ fn playback_to_dto(
         material_id: lifecycle.material_id.map(JsId::from_u64),
         local_playback_enabled: lifecycle.enabled,
         material_sha256: playback.material_sha256.clone(),
-        engine: playback.engine.label().to_string(),
+        engine: (lifecycle.engine != presentator_engine_api::EngineKind::None)
+            .then(|| lifecycle.engine.label().to_string())
+            .unwrap_or_else(|| playback.engine.label().to_string()),
         engine_generation: if lifecycle.generation.0 != 0 {
             EngineGeneration::from_u64(lifecycle.generation.0)
         } else {
@@ -1422,7 +1426,7 @@ fn navigation_to_dto(snapshot: &ApplicationSnapshot, playback: &PlaybackDto) -> 
     } else if playback.phase == PlaybackPhaseDto::Active
         && (snapshot.show.playback.capabilities.navigation
             || (playback.standalone
-                && matches!(playback.engine.as_str(), "native" | "pdf")))
+                && matches!(playback.engine.as_str(), "native" | "native-powerpoint" | "ooxml-powerpoint" | "pdf")))
     {
         (ReadinessDto::yes(), ReadinessDto::yes())
     } else {
@@ -1436,13 +1440,22 @@ fn navigation_to_dto(snapshot: &ApplicationSnapshot, playback: &PlaybackDto) -> 
         previous,
         go_to: if active.is_some_and(|show| {
             matches!(show.kind, Some(MaterialKind::PowerPoint | MaterialKind::Pdf))
-        }) || (playback.standalone && playback.engine == "pdf")
+        }) || (playback.standalone
+            && matches!(playback.engine.as_str(), "ooxml-powerpoint" | "pdf"))
         {
             ReadinessDto::yes()
         } else {
             ReadinessDto::no(ReadinessReason::Unsupported)
         },
-        total_slides: snapshot.show.total_slides,
+        total_slides: snapshot.show.total_slides.or_else(|| {
+            playback.material_id.as_ref().and_then(|id| {
+                snapshot
+                    .materials
+                    .get(id.to_u64())
+                    .map(|material| u32::try_from(material.pages).unwrap_or(u32::MAX))
+                    .filter(|pages| *pages > 0)
+            })
+        }),
     }
 }
 
