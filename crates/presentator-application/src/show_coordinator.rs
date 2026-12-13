@@ -12,8 +12,8 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::playback::{
-    CorrectionReason, EngineGeneration, EngineKind, LocalNavigationOutcome,
-    NavigationIntentSnapshot, NavigationOutcome, NavigationSynchronization,
+    AgentNavigationPhase, AgentNavigationSnapshot, CorrectionReason, EngineGeneration, EngineKind, LocalNavigationOutcome,
+    NavigationIntentSnapshot, NavigationOutcome, NavigationPosition, NavigationSynchronization,
     PendingPlaybackOperation, PlaybackAuthority, PlaybackCorrection, PlaybackOperationKind,
     PlaybackPosition, PlaybackSnapshot, TargetOrigin,
 };
@@ -22,10 +22,15 @@ pub use presentator_core::material::LOCAL_TARGET;
 /// Ограниченная последовательность прямых Native-действий. Переполнение
 /// отклоняется явно: молча потерять Next/Previous нельзя.
 pub const MAX_NATIVE_ACTIONS: usize = 32;
+pub const MAX_NATIVE_ACTIONS_PER_AGENT: usize = 4;
+const MAX_NATIVE_ACTION_HISTORY: usize = 64;
+const MAX_NATIVE_CORRECTIONS: u8 = 1;
 /// Прямое действие не повторяется автоматически: если подтверждение не
 /// пришло, результат считается неизвестным, а операция освобождает очередь.
 pub const NATIVE_ACTION_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_LOCAL_NAVIGATION_INTENTS: usize = 32;
+pub const MAX_LOCAL_NAVIGATION_INTENTS: usize = 32;
+const LOCAL_NAVIGATION_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_NAVIGATION_HISTORY: usize = 64;
 const SLIDE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 /// Передача PNG может занимать больше времени, чем COM-переход. Ожидание не
 /// считается завершённым переходом и завершается ошибкой только по тайм-ауту.
@@ -364,6 +369,16 @@ pub struct PendingSlide {
     pub force: bool
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct NativeParticipantNavigation {
+    pub inflight: Option<u64>,
+    pub requires_reconciliation: bool,
+    pub visual_phase_unknown: bool,
+    pub correction_attempts: u8,
+    pub last_outcome: Option<String>,
+    pub last_ack_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Participant {
     pub agent_id: String,
@@ -408,6 +423,7 @@ pub struct Participant {
     /// Клавиатурный фокус Agent — отдельное от синхронизации позиции состояние.
     pub focus: PresentationFocus,
     pub state_seq: u64,
+    pub native_navigation: NativeParticipantNavigation,
     pub pending: Option<PendingSlide>,
     /// Последний реально отправленный переход: может ещё изменить позицию.
     pub inflight: Option<(u64, u32)>,
@@ -458,6 +474,7 @@ impl Participant {
             total_slides: None,
             focus: PresentationFocus::NotApplicable,
             state_seq: 0,
+            native_navigation: NativeParticipantNavigation::default(),
             pending: None,
             inflight: None,
             inflight_click: None,
@@ -552,6 +569,22 @@ impl Participant {
             }
         }
         let state = self.state(active.target_slide);
+        if state == SlideSyncState::Synchronized
+            && active.local_ooxml
+            && self.display_mode == DisplayMode::Native
+        {
+            if self.native_navigation.inflight.is_some() {
+                return SlideSyncState::Pending;
+            }
+            if self.native_navigation.requires_reconciliation
+                || self.native_navigation.visual_phase_unknown
+            {
+                return SlideSyncState::OutOfSync;
+            }
+            // Совпадение слайда не доказывает соответствие OOXML semantic step
+            // и PowerPoint ClickIndex. Подробный per-Agent статус публикуется API.
+            return SlideSyncState::Unknown;
+        }
         if state == SlideSyncState::Synchronized
             && active.target_click.is_some()
             && self.animation_sync
@@ -817,19 +850,54 @@ pub struct VideoSeekView {
     pub diagnostic: String
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeActionSendState {
+    Queued,
+    Planned,
+    Sent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeActionResult {
+    ActionCompleted,
+    SlideObserved,
+    AnimationStepObserved,
+    VisualPhaseUnknown,
+    Failed,
+    Cancelled,
+    Unconfirmed,
+}
+
 #[derive(Clone, Debug)]
 pub struct NativeActionTracking {
     pub action: presentator_fleet::protocol::NativeAction,
     pub operation_id: u64,
     pub navigation_intent_id: Option<u64>,
+    /// Фактический получатель. Каждый Agent имеет собственную operation identity.
     pub authority_agent: String,
+    pub session_id: u64,
+    pub show_id: u64,
+    pub group_id: u64,
+    pub material_sha256: String,
+    pub authority_epoch: u64,
+    pub send_state: NativeActionSendState,
     pub baseline_slide: Option<u32>,
     pub baseline_click: Option<i32>,
+    pub observed_slide: Option<u32>,
+    pub observed_click: Option<i32>,
     pub since: Instant,
+    pub sent_at: Option<Instant>,
     pub deadline: Instant,
-    /// Поколение намерения, к которому относится действие. Подтверждение
-    /// старого действия не имеет права менять более новую цель.
     pub intent_seq: u64,
+    pub correction: bool,
+    pub superseded: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct NativeActionTerminal {
+    pub tracking: NativeActionTracking,
+    pub result: NativeActionResult,
+    pub completed_at: Instant,
 }
 
 #[derive(Clone, Debug)]
@@ -841,6 +909,7 @@ struct LocalNavigationIntent {
     before: crate::playback::NavigationPosition,
     requested_at: Instant,
     deadline: Instant,
+    terminal: Option<LocalNavigationOutcome>,
 }
 
 #[derive(Clone, Debug)]
@@ -936,12 +1005,318 @@ pub struct ActiveShow {
     /// действие имеет свой operation id и intent_seq; подтверждения
     /// обрабатываются по идентичности, а не по порядку поступления.
     pub native_actions: VecDeque<NativeActionTracking>,
+    native_action_history: VecDeque<NativeActionTerminal>,
     local_navigation: VecDeque<LocalNavigationIntent>,
     semantic_native_intent: Option<u64>,
+    latest_semantic_native_intent: Option<u64>,
+    local_ooxml: bool,
+    /// Последнее принятое пользовательское намерение и последний применённый
+    /// в FIFO-порядке результат оператора — разные состояния.
+    pub current_navigation: Option<NavigationIntentSnapshot>,
     pub last_navigation: Option<NavigationIntentSnapshot>,
+    navigation_history: VecDeque<NavigationIntentSnapshot>,
     /// Последний terminal outcome прямого действия (таймаут, offline,
     /// смена authority). Позднее подтверждение его не переписывает.
     pub native_action_outcome: Option<String>,
+}
+
+fn native_result_label(result: NativeActionResult) -> &'static str {
+    match result {
+        NativeActionResult::ActionCompleted => "action_completed",
+        NativeActionResult::SlideObserved => "slide_observed",
+        NativeActionResult::AnimationStepObserved => "animation_step_observed",
+        NativeActionResult::VisualPhaseUnknown => "visual_phase_unknown",
+        NativeActionResult::Failed => "failed",
+        NativeActionResult::Cancelled => "cancelled",
+        NativeActionResult::Unconfirmed => "unconfirmed",
+    }
+}
+
+fn finish_native_action(
+    active: &mut ActiveShow,
+    index: usize,
+    result: NativeActionResult,
+    now: Instant,
+) {
+    let tracking = active.native_actions.remove(index).expect("tracking position checked");
+    let elapsed = tracking.sent_at.unwrap_or(tracking.since);
+    if let Some(participant) = active.participants.get_mut(&tracking.authority_agent) {
+        if participant.native_navigation.inflight == Some(tracking.operation_id) {
+            participant.native_navigation.inflight = None;
+        }
+        participant.native_navigation.last_ack_ms = Some(
+            now.saturating_duration_since(elapsed).as_millis().min(u64::MAX as u128) as u64
+        );
+        participant.native_navigation.last_outcome = Some(native_result_label(result).into());
+        participant.native_navigation.visual_phase_unknown = matches!(
+            result,
+            NativeActionResult::VisualPhaseUnknown | NativeActionResult::Unconfirmed
+        );
+        if matches!(result, NativeActionResult::Failed | NativeActionResult::Unconfirmed) {
+            participant.native_navigation.requires_reconciliation = true;
+        }
+    }
+    jlog!(
+        "[ShowCoordinator] NATIVE_ACTION_TERMINAL agent={} operation={} intent={:?} result={} correction={} elapsed_ms={}",
+        tracking.authority_agent,
+        tracking.operation_id,
+        tracking.navigation_intent_id,
+        native_result_label(result),
+        tracking.correction,
+        now.saturating_duration_since(tracking.since).as_millis()
+    );
+    active.native_action_history.push_back(NativeActionTerminal {
+        tracking,
+        result,
+        completed_at: now,
+    });
+    while active.native_action_history.len() > MAX_NATIVE_ACTION_HISTORY {
+        active.native_action_history.pop_front();
+    }
+}
+
+fn pump_native_action(
+    active: &mut ActiveShow,
+    agent_id: &str,
+    now: Instant,
+    plan: &mut NavigationPlan,
+) {
+    let Some(participant) = active.participants.get(agent_id) else { return };
+    if participant.native_navigation.inflight.is_some()
+        || !participant.online
+        || participant.phase != PresentationPhase::Shown
+        || participant.locally_closed
+    {
+        return;
+    }
+    let Some(index) = active.native_actions.iter().position(|tracking| {
+        tracking.authority_agent == agent_id
+            && tracking.send_state == NativeActionSendState::Queued
+            && !tracking.superseded
+    }) else {
+        return;
+    };
+    let command = {
+        let tracking = &mut active.native_actions[index];
+        tracking.send_state = NativeActionSendState::Planned;
+        tracking.sent_at = Some(now);
+        tracking.deadline = now + NATIVE_ACTION_CONFIRM_TIMEOUT;
+        NativeActionCommand {
+            agent_id: agent_id.to_string(),
+            session_id: tracking.session_id,
+            show_id: tracking.show_id,
+            operation_id: tracking.operation_id,
+            action: tracking.action,
+        }
+    };
+    if let Some(participant) = active.participants.get_mut(agent_id) {
+        participant.native_navigation.inflight = Some(command.operation_id);
+        participant.native_navigation.visual_phase_unknown = false;
+    }
+    plan.native_actions.push(command);
+}
+
+fn refresh_navigation_synchronization(active: &mut ActiveShow, navigation_intent_id: u64) {
+    let mut agents = Vec::<String>::new();
+    for tracking in active
+        .native_actions
+        .iter()
+        .map(|tracking| tracking)
+        .chain(active.native_action_history.iter().map(|terminal| &terminal.tracking))
+        .filter(|tracking| tracking.navigation_intent_id == Some(navigation_intent_id))
+    {
+        if !agents.contains(&tracking.authority_agent) {
+            agents.push(tracking.authority_agent.clone());
+        }
+    }
+    let mut pending = 0usize;
+    let mut results = Vec::new();
+    for agent in agents {
+        if active.native_actions.iter().any(|tracking| {
+            tracking.authority_agent == agent
+                && tracking.navigation_intent_id == Some(navigation_intent_id)
+        }) {
+            pending += 1;
+        } else if let Some(terminal) = active.native_action_history.iter().rev().find(|terminal| {
+            terminal.tracking.authority_agent == agent
+                && terminal.tracking.navigation_intent_id == Some(navigation_intent_id)
+        }) {
+            results.push(terminal.result);
+        }
+    }
+    let synchronization = if pending > 0 {
+        NavigationSynchronization::ActionSent
+    } else if results.is_empty() {
+        return;
+    } else if results.iter().any(|result| *result == NativeActionResult::Failed) {
+        NavigationSynchronization::Failed
+    } else if results.iter().any(|result| {
+        matches!(result, NativeActionResult::Unconfirmed | NativeActionResult::Cancelled)
+    }) {
+        NavigationSynchronization::Unconfirmed
+    } else if results
+        .iter()
+        .any(|result| *result == NativeActionResult::VisualPhaseUnknown)
+    {
+        NavigationSynchronization::VisualPhaseUnknown
+    } else if results
+        .iter()
+        .all(|result| *result == NativeActionResult::AnimationStepObserved)
+    {
+        NavigationSynchronization::AnimationStepObserved
+    } else if results
+        .iter()
+        .all(|result| *result == NativeActionResult::SlideObserved)
+    {
+        NavigationSynchronization::SlideObserved
+    } else {
+        NavigationSynchronization::VisualPhaseUnknown
+    };
+    if let Some(last) = active
+        .last_navigation
+        .as_mut()
+        .filter(|last| last.operation_id == navigation_intent_id)
+    {
+        last.synchronization = synchronization;
+    }
+    if let Some(current) = active
+        .current_navigation
+        .as_mut()
+        .filter(|current| current.operation_id == navigation_intent_id)
+    {
+        current.synchronization = synchronization;
+    }
+}
+
+fn cancel_queued_native_actions(
+    active: &mut ActiveShow,
+    agent_id: Option<&str>,
+    now: Instant,
+) {
+    loop {
+        let Some(index) = active.native_actions.iter().position(|tracking| {
+            agent_id.is_none_or(|agent| tracking.authority_agent == agent)
+                && tracking.send_state == NativeActionSendState::Queued
+        }) else {
+            break;
+        };
+        finish_native_action(active, index, NativeActionResult::Cancelled, now);
+    }
+}
+
+fn supersede_stale_corrections(
+    active: &mut ActiveShow,
+    navigation_intent_id: u64,
+    now: Instant,
+) {
+    loop {
+        let Some(index) = active.native_actions.iter().position(|tracking| {
+            tracking.correction
+                && tracking.navigation_intent_id != Some(navigation_intent_id)
+                && tracking.send_state == NativeActionSendState::Queued
+        }) else {
+            break;
+        };
+        finish_native_action(active, index, NativeActionResult::Cancelled, now);
+    }
+    for tracking in &mut active.native_actions {
+        if tracking.correction && tracking.navigation_intent_id != Some(navigation_intent_id) {
+            tracking.superseded = true;
+        }
+    }
+}
+
+fn queue_native_correction(
+    active: &mut ActiveShow,
+    tracking: &NativeActionTracking,
+    status: &PresentationStatus,
+    now: Instant,
+    next_operation: &mut dyn FnMut() -> u64,
+) -> bool {
+    let Some(navigation_intent_id) = tracking.navigation_intent_id else {
+        return false;
+    };
+    let no_progress = tracking.baseline_slide == status.current_slide
+        && tracking.baseline_click.is_some()
+        && tracking.baseline_click == status.click_index;
+    let newer_action = active
+        .native_actions
+        .iter()
+        .any(|pending| pending.authority_agent == tracking.authority_agent);
+    let can_correct = active
+        .last_navigation
+        .as_ref()
+        .is_some_and(|last| last.operation_id == navigation_intent_id
+            && last.outcome == NavigationOutcome::AnimationStarted)
+        && active.latest_semantic_native_intent == Some(navigation_intent_id)
+        && active.target_slide.index() == status.current_slide
+        && active
+            .participants
+            .get(&tracking.authority_agent)
+            .is_some_and(|participant| {
+                participant.animation_sync
+                    && participant.native_navigation.correction_attempts < MAX_NATIVE_CORRECTIONS
+            });
+    if !no_progress
+        || tracking.correction
+        || tracking.superseded
+        || newer_action
+        || !can_correct
+    {
+        return false;
+    }
+    let operation_id = next_operation();
+    if let Some(participant) = active.participants.get_mut(&tracking.authority_agent) {
+        participant.native_navigation.correction_attempts += 1;
+        participant.native_navigation.last_outcome = Some("correction_queued".into());
+    }
+    active.native_actions.push_back(NativeActionTracking {
+        action: presentator_fleet::protocol::NativeAction::Next,
+        operation_id,
+        navigation_intent_id: Some(navigation_intent_id),
+        authority_agent: tracking.authority_agent.clone(),
+        session_id: tracking.session_id,
+        show_id: tracking.show_id,
+        group_id: tracking.group_id,
+        material_sha256: tracking.material_sha256.clone(),
+        authority_epoch: tracking.authority_epoch,
+        send_state: NativeActionSendState::Queued,
+        baseline_slide: status.current_slide,
+        baseline_click: status.click_index,
+        observed_slide: None,
+        observed_click: None,
+        since: now,
+        sent_at: None,
+        deadline: now + LOCAL_NAVIGATION_CONFIRM_TIMEOUT,
+        intent_seq: active.intent_seq,
+        correction: true,
+        superseded: false,
+    });
+    jlog!(
+        "[ShowCoordinator] NATIVE_STEP_CORRECTION_QUEUED agent={} source_operation={} correction_operation={} intent={} baseline={:?}/{:?}",
+        tracking.authority_agent,
+        tracking.operation_id,
+        operation_id,
+        navigation_intent_id,
+        status.current_slide,
+        status.click_index
+    );
+    true
+}
+
+fn record_navigation(active: &mut ActiveShow, snapshot: NavigationIntentSnapshot) {
+    if active
+        .current_navigation
+        .as_ref()
+        .is_some_and(|current| current.operation_id == snapshot.operation_id)
+    {
+        active.current_navigation = Some(snapshot.clone());
+    }
+    active.last_navigation = Some(snapshot.clone());
+    active.navigation_history.push_back(snapshot);
+    while active.navigation_history.len() > MAX_NAVIGATION_HISTORY {
+        active.navigation_history.pop_front();
+    }
 }
 
 /// Прогнозируемый target_click не может быть больше подтверждённого
@@ -1199,6 +1574,100 @@ impl ShowCoordinator {
         } else {
             None
         };
+        let agent_navigation = active
+            .participants
+            .values()
+            .filter(|participant| participant.agent_id != LOCAL_TARGET)
+            .map(|participant| {
+                let tracking = participant
+                    .native_navigation
+                    .inflight
+                    .and_then(|operation_id| {
+                        active.native_actions.iter().find(|tracking| {
+                            tracking.authority_agent == participant.agent_id
+                                && tracking.operation_id == operation_id
+                        })
+                    })
+                    .or_else(|| {
+                        active.native_actions.iter().find(|tracking| {
+                            tracking.authority_agent == participant.agent_id
+                        })
+                    });
+                let terminal = active.native_action_history.iter().rev().find(|terminal| {
+                    terminal.tracking.authority_agent == participant.agent_id
+                });
+                let queue_depth = active
+                    .native_actions
+                    .iter()
+                    .filter(|pending| pending.authority_agent == participant.agent_id)
+                    .count();
+                let phase = if !participant.online {
+                    AgentNavigationPhase::Offline
+                } else if participant.native_navigation.requires_reconciliation {
+                    AgentNavigationPhase::RequiresReconciliation
+                } else if participant.native_navigation.visual_phase_unknown {
+                    AgentNavigationPhase::VisualPhaseUnknown
+                } else if let Some(tracking) = tracking {
+                    match tracking.send_state {
+                        NativeActionSendState::Queued | NativeActionSendState::Planned => {
+                            AgentNavigationPhase::Queued
+                        }
+                        NativeActionSendState::Sent => AgentNavigationPhase::ActionSent,
+                    }
+                } else if let Some(terminal) = terminal {
+                    match terminal.result {
+                        NativeActionResult::ActionCompleted => AgentNavigationPhase::ActionCompleted,
+                        NativeActionResult::SlideObserved => AgentNavigationPhase::SlideObserved,
+                        NativeActionResult::AnimationStepObserved => {
+                            AgentNavigationPhase::AnimationStepObserved
+                        }
+                        NativeActionResult::VisualPhaseUnknown => {
+                            AgentNavigationPhase::VisualPhaseUnknown
+                        }
+                        NativeActionResult::Failed => AgentNavigationPhase::Failed,
+                        NativeActionResult::Cancelled => AgentNavigationPhase::Cancelled,
+                        NativeActionResult::Unconfirmed => AgentNavigationPhase::Unconfirmed,
+                    }
+                } else if queue_depth > 0 {
+                    AgentNavigationPhase::Queued
+                } else {
+                    AgentNavigationPhase::NotRequired
+                };
+                AgentNavigationSnapshot {
+                    agent_id: participant.agent_id.clone(),
+                    session_id: participant.session_id,
+                    show_id: participant.show_id,
+                    operation_id: tracking.map_or_else(
+                        || terminal.map(|terminal| terminal.tracking.operation_id),
+                        |tracking| Some(tracking.operation_id),
+                    ),
+                    navigation_intent_id: tracking.map_or_else(
+                        || terminal.and_then(|terminal| terminal.tracking.navigation_intent_id),
+                        |tracking| tracking.navigation_intent_id,
+                    ),
+                    phase,
+                    queue_depth,
+                    target_slide: active.target_slide.index(),
+                    observed: NavigationPosition {
+                        slide: participant.current_position.and_then(ShowPosition::index),
+                        step: (participant.display_mode == DisplayMode::Native)
+                            .then_some(participant.current_click)
+                            .flatten(),
+                        step_count: (participant.display_mode == DisplayMode::Native)
+                            .then_some(participant.current_click_count)
+                            .flatten(),
+                        animation_running: None,
+                    },
+                    semantic_native_mapping_known: !active.local_ooxml
+                        || participant.display_mode != DisplayMode::Native,
+                    requires_reconciliation: participant.native_navigation.requires_reconciliation,
+                    visual_phase_unknown: participant.native_navigation.visual_phase_unknown,
+                    correction_attempts: participant.native_navigation.correction_attempts,
+                    last_outcome: participant.native_navigation.last_outcome.clone(),
+                    last_ack_ms: participant.native_navigation.last_ack_ms,
+                }
+            })
+            .collect();
         PlaybackSnapshot {
             group_id: active.group_id,
             material_sha256: active.material.sha256.clone(),
@@ -1234,7 +1703,11 @@ impl ShowCoordinator {
             pending_capacity: MAX_NATIVE_ACTIONS,
             last_operation_outcome: active.native_action_outcome.clone(),
             animation_step: (active.target_click, active.target_click_count),
+            current_navigation: active.current_navigation.clone(),
             last_navigation: active.last_navigation.clone(),
+            navigation_history: active.navigation_history.iter().cloned().collect(),
+            pending_local_navigation: active.local_navigation.len(),
+            agent_navigation,
             video,
             intent_seq: active.intent_seq,
             revision,
@@ -2224,6 +2697,7 @@ impl ShowCoordinator {
     pub fn revoke_sessions(&mut self) {
         self.abort_chairman_control("авторизованные сессии отозваны");
         self.authorized.clear();
+        self.cancel_native_actions("fleet sessions revoked", None);
         if let Some(active) = self.active.as_mut() {
             for participant in active.participants.values_mut() {
                 if participant.agent_id != LOCAL_TARGET {
@@ -2254,6 +2728,7 @@ impl ShowCoordinator {
     pub fn exclude_participant(&mut self, agent_id: &str) -> StartPlan {
         let mut plan = StartPlan::default();
         self.restore_operations.remove(agent_id);
+        self.cancel_native_actions("participant excluded", Some(agent_id));
         let Some(active) = self.active.as_mut() else {
             return plan;
         };
@@ -2583,9 +3058,14 @@ impl ShowCoordinator {
             operator_observed_at: None,
             video_seek: None,
             native_actions: VecDeque::new(),
+            native_action_history: VecDeque::new(),
             local_navigation: VecDeque::new(),
             semantic_native_intent: None,
+            latest_semantic_native_intent: None,
+            local_ooxml: false,
+            current_navigation: None,
             last_navigation: None,
+            navigation_history: VecDeque::new(),
             native_action_outcome: None,
         });
         if let Some(agent_id) = preserve {
@@ -3840,6 +4320,7 @@ impl ShowCoordinator {
         let mut plan = StartPlan::default();
         self.restore_operations.clear();
         self.abort_chairman_control("мероприятие завершается");
+        self.cancel_native_actions("show closing", None);
         if let Some(active) = self.active.as_mut() {
             active.closing = true;
             active.intent_seq = active.intent_seq.saturating_add(1);
@@ -5183,12 +5664,13 @@ impl ShowCoordinator {
             action,
             before,
             requested_at: now,
-            deadline: now + NATIVE_ACTION_CONFIRM_TIMEOUT,
+            deadline: now + LOCAL_NAVIGATION_CONFIRM_TIMEOUT,
+            terminal: None,
         });
         active.intent_seq = active.intent_seq.saturating_add(1);
         active.target_origin = TargetOrigin::OperatorCommand;
         active.target_changed_at = Some(now);
-        active.last_navigation = Some(NavigationIntentSnapshot {
+        active.current_navigation = Some(NavigationIntentSnapshot {
             operation_id,
             effect_id,
             engine_generation,
@@ -5203,24 +5685,44 @@ impl ShowCoordinator {
 
     pub fn cancel_local_navigation(&mut self, effect_id: u64, outcome: NavigationOutcome) {
         let Some(active) = self.active.as_mut() else { return };
-        let Some(index) = active
+        let Some(intent) = active
             .local_navigation
-            .iter()
-            .position(|intent| intent.effect_id == effect_id)
+            .iter_mut()
+            .find(|intent| intent.effect_id == effect_id)
         else {
             return;
         };
-        let intent = active.local_navigation.remove(index).expect("position checked");
-        active.last_navigation = Some(NavigationIntentSnapshot {
-            operation_id: intent.operation_id,
-            effect_id,
-            engine_generation: intent.engine_generation,
+        if intent.terminal.is_some() {
+            return;
+        }
+        let observation = crate::playback::NavigationObservation {
             outcome,
             before: intent.before,
             after: intent.before,
-            native_action_count: 0,
-            synchronization: NavigationSynchronization::Unconfirmed,
+            execution_ms: None,
+        };
+        intent.terminal = Some(LocalNavigationOutcome {
+            effect_id,
+            engine_generation: intent.engine_generation,
+            group_id: active.group_id,
+            material_sha256: active.material.sha256.clone(),
+            authority_epoch: self.authority_epoch,
+            action: intent.action,
+            observation,
         });
+        if active.local_navigation.front().is_some_and(|front| front.effect_id == effect_id) {
+            let intent = active.local_navigation.pop_front().expect("front checked");
+            record_navigation(active, NavigationIntentSnapshot {
+                operation_id: intent.operation_id,
+                effect_id,
+                engine_generation: intent.engine_generation,
+                outcome,
+                before: intent.before,
+                after: intent.before,
+                native_action_count: 0,
+                synchronization: NavigationSynchronization::Unconfirmed,
+            });
+        }
     }
 
     pub fn complete_local_navigation(
@@ -5243,22 +5745,68 @@ impl ShowCoordinator {
         {
             return Ok(NavigationPlan::default());
         }
-        let Some(index) = active
+        let Some(intent) = active
             .local_navigation
-            .iter()
-            .position(|intent| {
+            .iter_mut()
+            .find(|intent| {
                 intent.effect_id == outcome.effect_id
                     && intent.engine_generation == outcome.engine_generation
             })
         else {
             return Ok(NavigationPlan::default());
         };
-        let intent = active.local_navigation.remove(index).expect("position checked");
-        if intent.action != outcome.action {
+        if intent.action != outcome.action || intent.terminal.is_some() {
             return Ok(NavigationPlan::default());
         }
+        // Frontend исполняет operations последовательно, но Runtime не полагается
+        // на этот порядок: ранний callback более позднего intent остаётся в той же
+        // bounded FIFO и будет применён только после всех предшественников.
+        intent.terminal = Some(outcome);
+        self.drain_local_navigation(now, next_operation)
+    }
+
+    pub fn local_navigation_ready(&self) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            active
+                .local_navigation
+                .front()
+                .is_some_and(|intent| intent.terminal.is_some())
+        })
+    }
+
+    pub fn drain_local_navigation(
+        &mut self,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<NavigationPlan, String> {
+        let Some(active) = self.active.as_mut() else {
+            return Ok(NavigationPlan::default());
+        };
+        if active
+            .local_navigation
+            .front()
+            .is_none_or(|intent| intent.terminal.is_none())
+        {
+            return Ok(NavigationPlan::default());
+        }
+        let intent = active.local_navigation.pop_front().expect("front checked");
+        let outcome = intent.terminal.clone().expect("terminal checked");
+        // Один intent — один NavigationPlan/dispatch turn. Объединять планы нельзя:
+        // transport группирует команды по типам и мог бы поставить Next следующего
+        // intent перед абсолютным GoTo предыдущего.
+        self.apply_local_navigation_intent(intent, outcome, now, next_operation)
+    }
+
+    fn apply_local_navigation_intent(
+        &mut self,
+        intent: LocalNavigationIntent,
+        outcome: LocalNavigationOutcome,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<NavigationPlan, String> {
+        let active = self.active.as_mut().ok_or("нет активной группы показа")?;
         let semantic = outcome.observation.outcome;
-        active.last_navigation = Some(NavigationIntentSnapshot {
+        let snapshot = NavigationIntentSnapshot {
             operation_id: intent.operation_id,
             effect_id: intent.effect_id,
             engine_generation: intent.engine_generation,
@@ -5275,7 +5823,8 @@ impl ShowCoordinator {
             } else {
                 NavigationSynchronization::Unconfirmed
             },
-        });
+        };
+        record_navigation(active, snapshot);
         jlog!(
             "[ShowCoordinator] OOXML_NAV_OUTCOME intent={} effect={} action={:?} outcome={:?} before={:?}/{:?}/{:?} after={:?}/{:?}/{:?} elapsed_ms={}",
             intent.operation_id,
@@ -5304,7 +5853,7 @@ impl ShowCoordinator {
         };
         let click = outcome.observation.after.step;
         let count = outcome.observation.after.step_count;
-        let mut plan = self.observe_local_native_position(
+        let mut plan = self.observe_ooxml_position(
             slide,
             click,
             count,
@@ -5340,7 +5889,11 @@ impl ShowCoordinator {
                     }
                     match self.native_action(action, now, next_operation) {
                         Ok(native_plan) => {
-                            let count = native_plan.native_actions.len();
+                            let count = self.active.as_ref().map_or(0, |active| {
+                                active.native_actions.iter().filter(|tracking| {
+                                    tracking.navigation_intent_id == Some(intent.operation_id)
+                                }).count()
+                            });
                             plan.native_actions.extend(native_plan.native_actions);
                             if native_plan.notice.is_some() {
                                 plan.notice = native_plan.notice;
@@ -5370,6 +5923,7 @@ impl ShowCoordinator {
                 if semantic == NavigationOutcome::SlideChanged
                     || matches!(intent.action, crate::playback::PlaybackNavAction::GoTo(_)) =>
             {
+                self.supersede_native_animation_actions(now);
                 let native_ids: HashSet<String> = self
                     .active
                     .as_ref()
@@ -5388,8 +5942,8 @@ impl ShowCoordinator {
                 let force = matches!(intent.action, crate::playback::PlaybackNavAction::GoTo(_));
                 let native_plan = self.change_target_inner(
                     slide,
-                    click,
-                    count,
+                    None,
+                    None,
                     false,
                     force,
                     false,
@@ -5420,12 +5974,19 @@ impl ShowCoordinator {
                 }
             }
         }
+        if let Some(active) = self.active.as_mut() {
+            if active.current_navigation.as_ref().is_some_and(|current| {
+                current.operation_id == intent.operation_id
+            }) {
+                active.current_navigation = active.last_navigation.clone();
+            }
+        }
         Ok(plan)
     }
 
     /// 6.6.4: прямое последовательное действие Native PowerPoint. Цель по
-    /// ClickIndex не вычисляется; Agent и локальный операторский PowerPoint
-    /// выполняют штатный Next/Previous самостоятельно.
+    /// ClickIndex не вычисляется; каждый Agent получает собственную bounded FIFO
+    /// и не более одного отправленного действия.
     pub fn native_action(
         &mut self,
         action: presentator_fleet::protocol::NativeAction,
@@ -5435,7 +5996,7 @@ impl ShowCoordinator {
         if self.chairman.is_some() {
             return Err("управление у председателя; действие не распространяется".into());
         }
-        let active = self.active.as_ref().ok_or("нет активной группы показа")?;
+        let active = self.active.as_mut().ok_or("нет активной группы показа")?;
         if active.closing {
             return Err("группа показа закрывается".into());
         }
@@ -5462,8 +6023,6 @@ impl ShowCoordinator {
                 .iter()
                 .all(|participant| !participant.native_action)
         {
-            // Группа только из Raster Agent или старых Native Agent: сохраняем
-            // прежний слайдовый маршрут и явно не выдаём его за новую модель.
             return match action {
                 presentator_fleet::protocol::NativeAction::Next => self.next(now, next_operation),
                 presentator_fleet::protocol::NativeAction::Previous => self.prev(now, next_operation)
@@ -5471,31 +6030,16 @@ impl ShowCoordinator {
         }
 
         let material_sha = active.material.sha256.clone();
-        let authority = online_native
-            .iter()
-            .find(|participant| {
-                participant.native_action
-                    && participant.phase == PresentationPhase::Shown
-                    && participant.actual_show_id == Some(participant.show_id)
-                    && !participant.locally_closed
-                    && participant.actual_material.as_ref().is_some_and(|file| {
-                        file.sha256.eq_ignore_ascii_case(&material_sha)
-                    })
-            })
-            .map(|participant| {
-                (
-                    participant.agent_id.clone(),
-                    participant.current_position.and_then(ShowPosition::index),
-                    participant.current_click
-                )
-            });
-        let Some((authority_agent, baseline_slide, baseline_click)) = authority else {
-            return Err("Native Agent ещё не подтвердил готовность показа".into());
-        };
-
-        let active = self.active.as_mut().expect("active checked");
+        let group_id = active.group_id;
+        let authority_epoch = self.authority_epoch;
+        let navigation_intent_id = active.semantic_native_intent.take();
+        if let Some(intent) = navigation_intent_id {
+            active.latest_semantic_native_intent = Some(intent);
+            supersede_stale_corrections(active, intent, now);
+        }
         active.intent_seq = active.intent_seq.saturating_add(1);
-        let mut plan = NavigationPlan::default();
+        let intent_seq = active.intent_seq;
+        let mut recipients = Vec::new();
         let mut skipped = 0usize;
         for participant in active.participants.values_mut() {
             if participant.agent_id == LOCAL_TARGET
@@ -5520,42 +6064,149 @@ impl ShowCoordinator {
                 skipped += 1;
                 continue;
             }
+            let agent_queue = active
+                .native_actions
+                .iter()
+                .filter(|tracking| tracking.authority_agent == participant.agent_id)
+                .count();
+            if agent_queue >= MAX_NATIVE_ACTIONS_PER_AGENT
+                || active.native_actions.len() >= MAX_NATIVE_ACTIONS
+            {
+                skipped += 1;
+                participant.native_navigation.requires_reconciliation = true;
+                participant.native_navigation.last_outcome = Some(format!(
+                    "Busy: per-Agent navigation queue заполнена ({MAX_NATIVE_ACTIONS_PER_AGENT})"
+                ));
+                continue;
+            }
+            if navigation_intent_id.is_some() {
+                participant.native_navigation.correction_attempts = 0;
+            }
             let operation_id = next_operation();
             participant.error = None;
-            plan.native_actions.push(NativeActionCommand {
-                agent_id: participant.agent_id.clone(),
+            active.native_actions.push_back(NativeActionTracking {
+                action,
+                operation_id,
+                navigation_intent_id,
+                authority_agent: participant.agent_id.clone(),
                 session_id: participant.session_id,
                 show_id: participant.show_id,
-                operation_id,
-                action
+                group_id,
+                material_sha256: material_sha.clone(),
+                authority_epoch,
+                send_state: NativeActionSendState::Queued,
+                baseline_slide: participant.current_position.and_then(ShowPosition::index),
+                baseline_click: participant.current_click,
+                observed_slide: None,
+                observed_click: None,
+                since: now,
+                sent_at: None,
+                deadline: now + LOCAL_NAVIGATION_CONFIRM_TIMEOUT,
+                intent_seq,
+                correction: false,
+                superseded: false,
             });
+            recipients.push(participant.agent_id.clone());
         }
-        if plan.native_actions.is_empty() {
+        if recipients.is_empty() {
             return Err("нет готовых Native Agent для прямого действия".into());
         }
-        let authority_operation = plan
-            .native_actions
-            .iter()
-            .find(|command| command.agent_id == authority_agent)
-            .map_or(0, |command| command.operation_id);
-        active.native_actions.push_back(NativeActionTracking {
-            action,
-            operation_id: authority_operation,
-            navigation_intent_id: active.semantic_native_intent.take(),
-            authority_agent,
-            baseline_slide,
-            baseline_click,
-            since: now,
-            deadline: now + NATIVE_ACTION_CONFIRM_TIMEOUT,
-            intent_seq: active.intent_seq,
-        });
         active.native_action_outcome = None;
+        let mut plan = self.pump_native_actions(None, now);
         if skipped > 0 {
             plan.notice = Some(format!(
-                "Прямое Native-действие пропущено для {skipped} участников без подтверждённой готовности или capability"
+                "Прямое Native-действие пропущено для {skipped} участников без готовности, capability или свободной per-Agent queue"
             ));
         }
         Ok(plan)
+    }
+
+    fn supersede_native_animation_actions(&mut self, now: Instant) {
+        let Some(active) = self.active.as_mut() else { return };
+        active.latest_semantic_native_intent = None;
+        cancel_queued_native_actions(active, None, now);
+        for tracking in &mut active.native_actions {
+            if tracking.navigation_intent_id.is_some() {
+                tracking.superseded = true;
+            }
+        }
+        for participant in active.participants.values_mut() {
+            participant.native_navigation.correction_attempts = 0;
+        }
+    }
+
+    pub fn native_action_dispatch_result(
+        &mut self,
+        agent_id: &str,
+        operation_id: u64,
+        result: Result<(), String>,
+        now: Instant,
+    ) {
+        let Some(active) = self.active.as_mut() else { return };
+        let Some(index) = active.native_actions.iter().position(|tracking| {
+            tracking.authority_agent == agent_id
+                && tracking.operation_id == operation_id
+                && matches!(tracking.send_state, NativeActionSendState::Planned | NativeActionSendState::Sent)
+        }) else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                if active.native_actions[index].send_state != NativeActionSendState::Planned {
+                    return;
+                }
+                let tracking = &mut active.native_actions[index];
+                tracking.send_state = NativeActionSendState::Sent;
+                tracking.sent_at = Some(now);
+                tracking.deadline = now + NATIVE_ACTION_CONFIRM_TIMEOUT;
+                jlog!(
+                    "[ShowCoordinator] NATIVE_ACTION_SENT agent={agent_id} operation={operation_id} intent={:?}",
+                    tracking.navigation_intent_id
+                );
+            }
+            Err(error) => {
+                if let Some(participant) = active.participants.get_mut(agent_id) {
+                    participant.native_navigation.requires_reconciliation = true;
+                    participant.native_navigation.last_outcome = Some(error.clone());
+                }
+                finish_native_action(active, index, NativeActionResult::Failed, now);
+                cancel_queued_native_actions(active, Some(agent_id), now);
+                active.native_action_outcome = Some(format!(
+                    "NativeAction operation={operation_id} agent={agent_id} не отправлено: {error}"
+                ));
+            }
+        }
+    }
+
+    pub fn pump_native_actions(
+        &mut self,
+        agent_id: Option<&str>,
+        now: Instant,
+    ) -> NavigationPlan {
+        let mut plan = NavigationPlan::default();
+        let Some(active) = self.active.as_mut() else { return plan };
+        if active.closing {
+            return plan;
+        }
+        let agents: Vec<String> = active
+            .participants
+            .keys()
+            .filter(|id| agent_id.is_none_or(|agent| agent == id.as_str()))
+            .cloned()
+            .collect();
+        for agent in agents {
+            pump_native_action(active, &agent, now, &mut plan);
+            if active
+                .participants
+                .get(&agent)
+                .is_some_and(|participant| participant.native_navigation.inflight.is_none())
+            {
+                if let Some(participant) = active.participants.get_mut(&agent) {
+                    send_pending(participant, &mut plan);
+                }
+            }
+        }
+        plan
     }
 
     /// Явное локальное действие в операторском PowerPoint, достоверно
@@ -6055,22 +6706,7 @@ impl ShowCoordinator {
                 force
             });
             if participant.phase == PresentationPhase::Shown {
-                if force {
-                    mark_inflight(participant);
-                    plan.commands.push(SlideCommand {
-                        agent_id: participant.agent_id.clone(),
-                        session_id: participant.session_id,
-                        show_id: participant.show_id,
-                        operation_id,
-                        position: ShowPosition::Indexed(number),
-                        click_index: participant_click,
-                        absolute_click: absolute
-                            && participant_click.is_some()
-                            && participant.absolute_click,
-                    });
-                } else {
-                    send_pending(participant, &mut plan);
-                }
+                send_pending(participant, &mut plan);
             }
         }
         Ok(plan)
@@ -6370,6 +7006,29 @@ impl ShowCoordinator {
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64
     ) -> Result<NavigationPlan, String> {
+        self.observe_local_position_inner(slide, click, click_count, true, now, next_operation)
+    }
+
+    fn observe_ooxml_position(
+        &mut self,
+        slide: u32,
+        step: Option<i32>,
+        step_count: Option<i32>,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<NavigationPlan, String> {
+        self.observe_local_position_inner(slide, step, step_count, false, now, next_operation)
+    }
+
+    fn observe_local_position_inner(
+        &mut self,
+        slide: u32,
+        click: Option<i32>,
+        click_count: Option<i32>,
+        native_click: bool,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<NavigationPlan, String> {
         let active = self.active.as_mut().ok_or("нет активной группы показа")?;
         if active.closing {
             return Err("группа показа закрывается".into());
@@ -6383,13 +7042,22 @@ impl ShowCoordinator {
             click_count,
         });
         active.operator_observed_at = Some(now);
+        active.local_ooxml = !native_click;
         active.target_origin = TargetOrigin::LocalObservation;
         active.target_changed_at = Some(now);
         let old_slide = active.target_slide.index();
-        let changed = old_slide != Some(slide) || active.target_click != click;
+        let slide_changed = old_slide != Some(slide);
+        let changed = slide_changed || (native_click && active.target_click != click);
         active.target_slide = ShowPosition::Indexed(slide);
-        active.target_click = click;
-        active.target_click_count = click_count;
+        if native_click {
+            active.target_click = click;
+            active.target_click_count = click_count;
+        } else if slide_changed {
+            // OOXML step — отдельная semantic position. Native target_click не
+            // заполняется из него; SlideChanged использует абсолютный GoToSlide.
+            active.target_click = None;
+            active.target_click_count = None;
+        }
         active.restore_click = None;
         if changed {
             active.intent_seq = active.intent_seq.saturating_add(1);
@@ -6446,9 +7114,8 @@ impl ShowCoordinator {
         Ok(plan)
     }
 
-    /// 6.6.4: прямое действие не строит цель заранее. После подтверждённой
-    /// телеметрии авторитетного Native-участника обновляем цель группы и
-    /// переключаем Raster только при фактической смене слайда.
+    /// Каждое подтверждение сопоставляется с фактическим получателем и его
+    /// operation identity. Телеметрия одного Agent не завершает операцию другого.
     fn native_action_status(
         &mut self,
         agent_id: &str,
@@ -6457,10 +7124,8 @@ impl ShowCoordinator {
         next_operation: &mut dyn FnMut() -> u64
     ) -> NavigationPlan {
         let mut plan = NavigationPlan::default();
-        if let Some(authorized) = self.authorized.get(agent_id) {
-            if *authorized != status.session_id {
-                return plan;
-            }
+        if self.authorized.get(agent_id).is_some_and(|authorized| *authorized != status.session_id) {
+            return plan;
         }
         let Some(active) = self.active.as_mut() else { return plan };
         if active.kind != Some(MaterialKind::PowerPoint) || active.closing {
@@ -6473,93 +7138,155 @@ impl ShowCoordinator {
         }) else {
             return plan;
         };
-        if !status.confirmed || status.phase != PresentationPhase::Shown {
+        if active.native_actions[tracking_index].send_state == NativeActionSendState::Queued {
             return plan;
         }
-        let tracking = active.native_actions[tracking_index].clone();
+        let mut tracking = active.native_actions[tracking_index].clone();
+        if tracking.session_id != status.session_id
+            || tracking.show_id != status.show_id
+            || tracking.group_id != active.group_id
+            || tracking.authority_epoch != self.authority_epoch
+            || !tracking.material_sha256.eq_ignore_ascii_case(&active.material.sha256)
+        {
+            return plan;
+        }
         if now >= tracking.deadline {
-            active.native_actions.remove(tracking_index);
+            finish_native_action(active, tracking_index, NativeActionResult::Unconfirmed, now);
             active.native_action_outcome = Some(format!(
                 "NativeAction {:?} operation={} agent={agent_id} не подтверждено; результат неизвестен",
                 tracking.action, tracking.operation_id
             ));
-            presentator_diagnostics::jlog!(
-                "[ShowCoordinator] NATIVE_NAV_ACTION_LATE_CONFIRMATION_IGNORED action={:?} operation={} authority={agent_id}",
-                tracking.action,
-                tracking.operation_id
-            );
+            if let Some(intent) = tracking.navigation_intent_id {
+                refresh_navigation_synchronization(active, intent);
+            }
             return plan;
         }
         let Some(participant) = active.participants.get(agent_id) else { return plan };
         if participant.session_id != status.session_id
             || status.show_id != participant.show_id
-            || status.state_seq != 0 && participant.state_seq > status.state_seq
         {
             return plan;
         }
-        let material_ok = status.file.as_ref().is_none_or(|file| {
-            file.sha256.eq_ignore_ascii_case(&active.material.sha256)
-        });
-        if !material_ok {
+        let stale_position = status.state_seq != 0 && participant.state_seq > status.state_seq;
+        let current_state_seq = participant.state_seq;
+        if stale_position {
+            finish_native_action(active, tracking_index, NativeActionResult::ActionCompleted, now);
+            if let Some(intent) = tracking.navigation_intent_id {
+                refresh_navigation_synchronization(active, intent);
+            }
+            jlog!(
+                "[ShowCoordinator] NATIVE_ACTION_STALE_POSITION_IGNORED agent={agent_id} operation={} state_seq={} current_seq={}",
+                tracking.operation_id,
+                status.state_seq,
+                current_state_seq
+            );
             return plan;
         }
-        let Some(slide) = status.current_slide else { return plan };
-        let click = status.click_index;
-        if let Some(last) = active.last_navigation.as_mut().filter(|last| {
-            tracking.navigation_intent_id == Some(last.operation_id)
+        if status.file.as_ref().is_some_and(|file| {
+            !file.sha256.eq_ignore_ascii_case(&active.material.sha256)
         }) {
-            last.synchronization = match last.outcome {
-                NavigationOutcome::SlideChanged if last.after.slide == Some(slide) => {
-                    NavigationSynchronization::SlideObserved
-                }
-                NavigationOutcome::AnimationStarted
-                    if tracking.baseline_slide == Some(slide)
-                        && click.zip(tracking.baseline_click).is_some_and(|(after, before)| {
-                            after > before
-                        }) =>
-                {
-                    NavigationSynchronization::AnimationStepObserved
-                }
-                NavigationOutcome::PreviousStep
-                    if tracking.baseline_slide == Some(slide)
-                        && click.zip(tracking.baseline_click).is_some_and(|(after, before)| {
-                            after < before
-                        }) =>
-                {
-                    NavigationSynchronization::AnimationStepObserved
-                }
-                NavigationOutcome::SlideChanged
-                | NavigationOutcome::AnimationStarted
-                | NavigationOutcome::PreviousStep => {
-                    NavigationSynchronization::VisualPhaseUnknown
-                }
-                _ => NavigationSynchronization::VisualPhaseUnknown,
-            };
+            return plan;
         }
-        active.native_actions.remove(tracking_index);
-        let latest = tracking.intent_seq == active.intent_seq;
+        if !status.confirmed {
+            return plan;
+        }
+        let execution_error = status.error.as_ref().filter(|_| {
+            status.focus != PresentationFocus::Unconfirmed
+        });
+        if status.phase != PresentationPhase::Shown || execution_error.is_some() {
+            finish_native_action(active, tracking_index, NativeActionResult::Failed, now);
+            cancel_queued_native_actions(active, Some(agent_id), now);
+            active.native_action_outcome = Some(format!(
+                "NativeAction {:?} operation={} agent={agent_id} failed: {}",
+                tracking.action,
+                tracking.operation_id,
+                execution_error.map(String::as_str).unwrap_or("показ не находится в Shown")
+            ));
+            if let Some(intent) = tracking.navigation_intent_id {
+                refresh_navigation_synchronization(active, intent);
+            }
+            return plan;
+        }
+        let Some(slide) = status.current_slide else {
+            finish_native_action(active, tracking_index, NativeActionResult::VisualPhaseUnknown, now);
+            if let Some(intent) = tracking.navigation_intent_id {
+                refresh_navigation_synchronization(active, intent);
+            }
+            return plan;
+        };
+        let click = status.click_index;
+        tracking.observed_slide = Some(slide);
+        tracking.observed_click = click;
+        active.native_actions[tracking_index].observed_slide = Some(slide);
+        active.native_actions[tracking_index].observed_click = click;
+        let semantic = active.last_navigation.as_ref().filter(|last| {
+            tracking.navigation_intent_id == Some(last.operation_id)
+        }).map(|last| (last.outcome, last.after.slide));
+        let result = match semantic.map(|(outcome, _)| outcome) {
+            Some(NavigationOutcome::SlideChanged) if semantic.and_then(|(_, slide)| slide) == Some(slide) => {
+                NativeActionResult::SlideObserved
+            }
+            Some(NavigationOutcome::AnimationStarted)
+                if tracking.baseline_slide == Some(slide)
+                    && click.zip(tracking.baseline_click).is_some_and(|(after, before)| after > before) =>
+            {
+                NativeActionResult::AnimationStepObserved
+            }
+            Some(NavigationOutcome::PreviousStep)
+                if tracking.baseline_slide == Some(slide)
+                    && click.zip(tracking.baseline_click).is_some_and(|(after, before)| after < before) =>
+            {
+                NativeActionResult::AnimationStepObserved
+            }
+            Some(_) => NativeActionResult::VisualPhaseUnknown,
+            None if active.target_slide == ShowPosition::Indexed(slide) => {
+                NativeActionResult::SlideObserved
+            }
+            None => NativeActionResult::ActionCompleted,
+        };
+        finish_native_action(active, tracking_index, result, now);
+        let unexpected_slide = matches!(
+            semantic.map(|(outcome, _)| outcome),
+            Some(NavigationOutcome::AnimationStarted | NavigationOutcome::PreviousStep)
+        ) && tracking.baseline_slide != Some(slide);
+        if unexpected_slide {
+            cancel_queued_native_actions(active, Some(agent_id), now);
+            if let Some(participant) = active.participants.get_mut(agent_id) {
+                participant.native_navigation.requires_reconciliation = true;
+            }
+        }
+        let correction_queued = if result == NativeActionResult::VisualPhaseUnknown && !unexpected_slide {
+            queue_native_correction(active, &tracking, status, now, next_operation)
+        } else {
+            false
+        };
+        if result == NativeActionResult::VisualPhaseUnknown
+            && !correction_queued
+            && !active.native_actions.iter().any(|pending| pending.authority_agent == agent_id)
+        {
+            if let Some(participant) = active.participants.get_mut(agent_id) {
+                participant.native_navigation.requires_reconciliation = true;
+            }
+        }
+        if let Some(intent) = tracking.navigation_intent_id {
+            refresh_navigation_synchronization(active, intent);
+        }
+
+        let latest = tracking.intent_seq == active.intent_seq && !tracking.superseded;
         let operator_local_authority = self.chairman.is_none()
             && active.operator_observed.is_some()
-            && active.local_engine_phase
-                == crate::playback::PlaybackPhase::Active
+            && active.local_engine_phase == crate::playback::PlaybackPhase::Active
             && matches!(
                 active.target_origin,
-                TargetOrigin::OperatorCommand
-                    | TargetOrigin::LocalObservation
-                    | TargetOrigin::AgentTelemetry
+                TargetOrigin::OperatorCommand | TargetOrigin::LocalObservation | TargetOrigin::AgentTelemetry
             );
-        let may_update_target = latest && !operator_local_authority;
+        let may_update_target = latest
+            && tracking.navigation_intent_id.is_none()
+            && !operator_local_authority;
         let target_changed = active.target_slide != ShowPosition::Indexed(slide)
             || active.target_click != click;
         if target_changed {
             if may_update_target {
-                jlog!(
-                    "[ShowCoordinator] NATIVE_NAV_TELEMETRY_ECHO authority={agent_id} action={:?} baseline={:?}/{:?} actual={slide}/{click:?} elapsed_ms={}",
-                    tracking.action,
-                    tracking.baseline_slide,
-                    tracking.baseline_click,
-                    now.saturating_duration_since(tracking.since).as_millis()
-                );
                 active.target_slide = ShowPosition::Indexed(slide);
                 active.target_click = click;
                 active.target_click_count = status.click_count;
@@ -6569,7 +7296,7 @@ impl ShowCoordinator {
                 active.intent_seq = active.intent_seq.saturating_add(1);
             } else {
                 jlog!(
-                    "[ShowCoordinator] NATIVE_NAV_TELEMETRY_IGNORED authority={agent_id} action={:?} actual={slide}/{click:?} reason={}",
+                    "[ShowCoordinator] NATIVE_NAV_TELEMETRY_IGNORED agent={agent_id} action={:?} actual={slide}/{click:?} reason={}",
                     tracking.action,
                     if latest { "operator-local-authority" } else { "stale-intent" }
                 );
@@ -7702,6 +8429,7 @@ impl ShowCoordinator {
             self.abort_chairman_control("председатель удалён из участников");
         }
         self.authorized.remove(agent_id);
+        self.cancel_native_actions("agent removed", Some(agent_id));
         self.selected_targets.remove(agent_id);
         self.restore_operations.remove(agent_id);
         if let Some(active) = self.active.as_mut() {
@@ -7804,33 +8532,30 @@ impl ShowCoordinator {
     }
 
     fn expire_native_actions(&mut self, now: Instant) {
-        let Some(active) = self.active.as_mut() else { return };
-        let expired: Vec<_> = active
-            .native_actions
-            .iter()
-            .filter(|tracking| now >= tracking.deadline)
-            .map(|tracking| {
-                (
-                    tracking.action,
-                    tracking.operation_id,
-                    tracking.authority_agent.clone(),
-                    tracking.deadline,
-                )
-            })
-            .collect();
-        if expired.is_empty() {
-            return;
-        }
-        active
-            .native_actions
-            .retain(|tracking| now < tracking.deadline);
-        for (action, operation_id, authority_agent, deadline) in &expired {
-            let waited_ms = now.saturating_duration_since(*deadline).as_millis();
+        loop {
+            let Some(active) = self.active.as_mut() else { return };
+            let Some(index) = active
+                .native_actions
+                .iter()
+                .position(|tracking| now >= tracking.deadline)
+            else {
+                return;
+            };
+            let tracking = active.native_actions[index].clone();
+            finish_native_action(active, index, NativeActionResult::Unconfirmed, now);
+            cancel_queued_native_actions(active, Some(&tracking.authority_agent), now);
             active.native_action_outcome = Some(format!(
-                "NativeAction {action:?} operation={operation_id} agent={authority_agent} не подтверждено; результат неизвестен"
+                "NativeAction {:?} operation={} agent={} не подтверждено; результат неизвестен",
+                tracking.action, tracking.operation_id, tracking.authority_agent
             ));
-            presentator_diagnostics::jlog!(
-                "[ShowCoordinator] NATIVE_NAV_ACTION_EXPIRED action={action:?} operation={operation_id} authority={authority_agent} waited_past_deadline_ms={waited_ms} action_repeated=false"
+            if let Some(intent) = tracking.navigation_intent_id {
+                refresh_navigation_synchronization(active, intent);
+            }
+            jlog!(
+                "[ShowCoordinator] NATIVE_NAV_ACTION_EXPIRED action={:?} operation={} agent={} result=unknown action_repeated=false",
+                tracking.action,
+                tracking.operation_id,
+                tracking.authority_agent
             );
         }
     }
@@ -7838,25 +8563,27 @@ impl ShowCoordinator {
     /// Отменить ожидания, которые больше не могут быть подтверждены
     /// (offline/reconnect/authority change). Само действие не повторяется.
     fn cancel_native_actions(&mut self, reason: &str, agent_id: Option<&str>) {
-        let Some(active) = self.active.as_mut() else { return };
-        let cancelled: Vec<_> = active
-            .native_actions
-            .iter()
-            .filter(|tracking| agent_id.is_none_or(|id| tracking.authority_agent == id))
-            .map(|tracking| (tracking.action, tracking.operation_id, tracking.authority_agent.clone()))
-            .collect();
-        if cancelled.is_empty() {
-            return;
-        }
-        active.native_actions.retain(|tracking| {
-            !agent_id.is_none_or(|id| tracking.authority_agent == id)
-        });
-        for (action, operation_id, authority_agent) in &cancelled {
+        loop {
+            let Some(active) = self.active.as_mut() else { return };
+            let Some(index) = active.native_actions.iter().position(|tracking| {
+                agent_id.is_none_or(|id| tracking.authority_agent == id)
+            }) else {
+                return;
+            };
+            let tracking = active.native_actions[index].clone();
+            finish_native_action(active, index, NativeActionResult::Cancelled, Instant::now());
             active.native_action_outcome = Some(format!(
-                "NativeAction {action:?} operation={operation_id} agent={authority_agent} отменено: {reason}"
+                "NativeAction {:?} operation={} agent={} отменено: {reason}",
+                tracking.action, tracking.operation_id, tracking.authority_agent
             ));
-            presentator_diagnostics::jlog!(
-                "[ShowCoordinator] NATIVE_NAV_ACTION_CANCELLED action={action:?} operation={operation_id} authority={authority_agent} reason={reason}"
+            if let Some(intent) = tracking.navigation_intent_id {
+                refresh_navigation_synchronization(active, intent);
+            }
+            jlog!(
+                "[ShowCoordinator] NATIVE_NAV_ACTION_CANCELLED action={:?} operation={} agent={} reason={reason}",
+                tracking.action,
+                tracking.operation_id,
+                tracking.authority_agent
             );
         }
     }
@@ -8288,7 +9015,11 @@ fn mark_inflight(participant: &mut Participant) {
 fn send_pending(participant: &mut Participant, plan: &mut NavigationPlan) {
     let Some(pending) = participant.pending.as_ref() else { return;
     };
-    if pending.sent || participant.phase != PresentationPhase::Shown || !participant.online {
+    if pending.sent
+        || participant.phase != PresentationPhase::Shown
+        || !participant.online
+        || participant.native_navigation.inflight.is_some()
+    {
         return;
     }
     if !pending.force

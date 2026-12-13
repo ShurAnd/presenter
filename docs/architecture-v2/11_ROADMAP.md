@@ -349,6 +349,14 @@ legacy ждёт переноса регрессий в №4 и извлечен�
   попиксельная приёмка PENDING. Документ и handoff №13.2:
   [39_PPTX_NAVIGATION_SEMANTICS.md](39_PPTX_NAVIGATION_SEMANTICS.md). Быстрые серии,
   per-Agent progress/backpressure — №13.2; reconnect/restore — №13.3; Chairman — №13.4.
+- **Статус №13.2:** технически реализованы bounded FIFO и per-Agent synchronization в
+  проверенном объёме. Local outcomes применяются по порядку, каждый Native Agent имеет queue 4
+  и один in-flight, stale ACK не откатывает target, SlideChanged отменяет unsent relative
+  actions. OOXML step отделён от Native ClickIndex; Native/Raster получают absolute GoToSlide.
+  Same-click correction ограничена одной операцией; API публикует per-Agent progress/Unknown.
+  184 Coordinator regressions, реальный Native+Raster WSS Lab и Debug/Release probes PASS; два
+  физических Native Agent и pixel visual sync PENDING. Документ и handoff №13.3:
+  [40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md](40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md).
 
 ### 14. Гиперссылки, триггеры и мультимедиа PPTX
 

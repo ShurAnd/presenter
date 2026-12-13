@@ -353,6 +353,14 @@ impl ShowService {
             .complete_local_navigation(outcome, now, next_operation)
     }
 
+    pub fn drain_local_navigation(
+        &mut self,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<NavigationPlan, String> {
+        self.mutate().drain_local_navigation(now, next_operation)
+    }
+
     pub fn native_action(
         &mut self,
         action: NativeAction,
@@ -360,6 +368,21 @@ impl ShowService {
         next_operation: &mut dyn FnMut() -> u64,
     ) -> Result<NavigationPlan, String> {
         self.mutate().native_action(action, now, next_operation)
+    }
+
+    pub fn native_action_dispatch_result(
+        &mut self,
+        agent_id: &str,
+        operation_id: u64,
+        result: Result<(), String>,
+        now: Instant,
+    ) {
+        self.mutate()
+            .native_action_dispatch_result(agent_id, operation_id, result, now);
+    }
+
+    pub fn pump_native_actions(&mut self, now: Instant) -> NavigationPlan {
+        self.mutate().pump_native_actions(None, now)
     }
 
     pub fn synchronize(
@@ -890,6 +913,12 @@ impl ShowService {
                 }
                 self.mutate()
                     .video_command_rejected(agent_id, *operation_id, error.clone());
+                self.mutate().native_action_dispatch_result(
+                    agent_id,
+                    *operation_id,
+                    Err(error.clone()),
+                    now,
+                );
                 self.mutate()
                     .on_reject(agent_id, *session_id, *operation_id, error.clone());
                 outcome.changed = true;

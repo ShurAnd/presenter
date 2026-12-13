@@ -328,8 +328,47 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         .ok_or_else(|| "embedded probe поддерживает PPTX/PDF/Image/Video".to_string())?;
     let controller = shell.controller().map_err(|error| error.message)?;
     let api = controller.api.clone();
+    let real_agents = std::env::var_os("PRESENTATOR_PROBE_REAL_AGENTS").is_some();
+    let mut real_agent_ids = Vec::new();
     embedded_wait(&api, |_| shell.frontend_ready(), "frontend readiness")?;
     let mut sequence = 0u64;
+    if real_agents {
+        embedded_submit(
+            &api,
+            presentator_api::UserCommand::StartFleet {
+                input: presentator_api::commands::FleetStartInput {
+                    sync: presentator_api::commands::SyncLimits {
+                        max_parallel: 2,
+                        rate_mbit: 0,
+                    },
+                },
+            },
+            &mut sequence,
+        )?;
+        embedded_wait(&api, |snapshot| {
+            snapshot
+                .participation
+                .agents
+                .iter()
+                .filter(|agent| agent.connected && agent.authorized)
+                .count()
+                >= 2
+        }, "real Fleet Agents authorization")?;
+        real_agent_ids = api
+            .snapshot()
+            .participation
+            .agents
+            .into_iter()
+            .filter(|agent| agent.connected && agent.authorized)
+            .map(|agent| agent.agent_id)
+            .take(2)
+            .collect();
+        real_agent_ids.sort();
+        embedded_log(&format!(
+            "EMBEDDED_PLAYER_PROBE REAL_AGENTS native={} raster={}",
+            real_agent_ids[0], real_agent_ids[1]
+        ));
+    }
     embedded_submit(
         &api,
         presentator_api::UserCommand::AddMaterials {
@@ -351,12 +390,35 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         return Ok("EMBEDDED_PLAYER_PROBE OK kind=PowerPoint invalid_preparation=rejected".into());
     }
     let material_id = api.snapshot().materials.items[0].id.clone();
+    if real_agents {
+        embedded_wait(&api, |snapshot| {
+            snapshot.materials.items.first().is_some_and(|material| {
+                material
+                    .agents
+                    .get(&real_agent_ids[0])
+                    .is_some_and(|readiness| readiness.ready)
+            })
+        }, "Native source material readiness")?;
+    }
     let open_started = std::time::Instant::now();
-    embedded_submit(
-        &api,
-        presentator_api::UserCommand::StartShow { material_id: material_id.clone() },
-        &mut sequence,
-    )?;
+    let start_command = if real_agents {
+        presentator_api::UserCommand::StartShowSelected {
+            material_id: material_id.clone(),
+            targets: vec![
+                presentator_api::commands::ShowTarget {
+                    agent_id: real_agent_ids[0].clone(),
+                    display_mode: Some(presentator_api::commands::DisplayModeDto::Native),
+                },
+                presentator_api::commands::ShowTarget {
+                    agent_id: real_agent_ids[1].clone(),
+                    display_mode: Some(presentator_api::commands::DisplayModeDto::Raster),
+                },
+            ],
+        }
+    } else {
+        presentator_api::UserCommand::StartShow { material_id: material_id.clone() }
+    };
+    embedded_submit(&api, start_command, &mut sequence)?;
     if kind == presentator_core::material::MaterialKind::PowerPoint
         && std::env::var_os("PRESENTATOR_PROBE_CLOSE_DURING_OPEN").is_some()
     {
@@ -375,6 +437,18 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             || (kind == presentator_core::material::MaterialKind::PowerPoint
                 && snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Failed)
     }, "embedded Active")?;
+    if real_agents {
+        embedded_wait(&api, |snapshot| {
+            real_agent_ids.iter().all(|agent_id| {
+                snapshot
+                    .participation
+                    .agents
+                    .iter()
+                    .find(|agent| &agent.agent_id == agent_id)
+                    .is_some_and(|agent| agent.showing)
+            })
+        }, "real Native+Raster Shown")?;
+    }
     if api.snapshot().playback.phase == presentator_api::PlaybackPhaseDto::Failed {
         if std::env::var_os("PRESENTATOR_PROBE_EXPECT_OPEN_FAILURE").is_none() {
             return Err(format!("OOXML Open terminal failure: {:?}", api.snapshot().playback.error));
@@ -790,6 +864,47 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         }
         embedded_log("EMBEDDED_PLAYER_PROBE ROLE_SWITCH role=agent ooxml_released=true");
         return Ok("EMBEDDED_PLAYER_PROBE OK kind=PowerPoint role_switch=agent ooxml_released=true".into());
+    }
+    if real_agents {
+        let snapshot = api.snapshot();
+        for agent_id in &real_agent_ids {
+            let navigation = snapshot
+                .playback
+                .agent_navigation
+                .iter()
+                .find(|agent| &agent.agent_id == agent_id)
+                .ok_or_else(|| format!("real Agent navigation projection отсутствует: {agent_id}"))?;
+            embedded_log(&format!(
+                "EMBEDDED_PLAYER_PROBE AGENT_PROGRESS agent={} phase={} queue={} observed={:?}/{:?} operation={:?} intent={:?} correction={} reconciliation={} visual_unknown={} ack_ms={:?}",
+                agent_id,
+                navigation.phase,
+                navigation.queue_depth,
+                navigation.observed.slide,
+                navigation.observed.step,
+                navigation.operation_id,
+                navigation.navigation_intent_id,
+                navigation.correction_attempts,
+                navigation.requires_reconciliation,
+                navigation.visual_phase_unknown,
+                navigation.last_ack_ms,
+            ));
+            if navigation.requires_reconciliation
+                || navigation.last_outcome.as_deref().is_some_and(|outcome| {
+                    outcome.contains("failed") || outcome.contains("unconfirmed")
+                })
+            {
+                return Err(format!("real Agent navigation failed: {agent_id} {navigation:?}"));
+            }
+        }
+        let raster = snapshot
+            .playback
+            .agent_navigation
+            .iter()
+            .find(|agent| agent.agent_id == real_agent_ids[1])
+            .expect("checked");
+        if raster.operation_id.is_some() {
+            return Err("Raster Agent получил NativeAction".into());
+        }
     }
     let close_started = std::time::Instant::now();
     embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;

@@ -230,7 +230,7 @@ SecretProtector, channels и debug mutable state отсутствуют. Instant
 | `event` | мероприятие, dirty/save state и selected material |
 | `active_show` | group/material identity, target, elapsed, participants, session/show ids, modes, actual phase, pending/recovery/errors |
 | `selected_targets` | цели следующего показа, отдельно от участников активного |
-| `playback` | group/material/engine/generation/authority, lifecycle, desired/observed position и pending |
+| `playback` | group/material/engine/generation/authority, lifecycle, desired/observed position, pending, current/last semantic navigation, bounded history и per-Agent navigation progress |
 | `navigation` | next/previous/go_to readiness и total slides |
 | `preview` | selected material, фактический target, generation/page/readiness, thumbnail metadata и optional opaque resource |
 | `fleet` | lifecycle, registry, per-Agent capabilities/session/state; transport handles отсутствуют |
@@ -573,3 +573,18 @@ Push, merge и tag не выполнялись. Пакет остановлен 
 - `40_standalone_group_handoff_preserves_engine` проверяет late join, disable all и
   re-enable без смены generation. Debug probe — 40 сценариев, Release — 38.
 - Машинный contract обновлён в `31_APPLICATION_API_CONTRACT.json`; версия API остаётся 1.
+
+## 20. Пакет №13.2 — multi-Agent navigation projection
+
+`PlaybackDto` получил optional-compatible поля `current_navigation`,
+`last_navigation`, `navigation_history`, `pending_local_navigation` и
+`agent_navigation`. Первое описывает последнее принятое намерение, второе —
+последний применённый в авторитетном FIFO outcome оператора. История ограничена
+64 terminal записями.
+
+`AgentNavigationDto` публикует operation/intent identity, session/show, queue
+depth, observed Native position, ACK latency внутри Controller, correction
+attempts, `visual_phase_unknown` и `requires_reconciliation`. Совпадение номера
+слайда не является подтверждением соответствия OOXML semantic step и PowerPoint
+ClickIndex; `semantic_native_mapping_known=false` делает это ограничение явным.
+Версия Application API остаётся 1, Fleet Protocol 4 не изменён.

@@ -62,6 +62,42 @@ pub enum NavigationSynchronization {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentNavigationPhase {
+    Pending,
+    Queued,
+    ActionSent,
+    ActionCompleted,
+    SlideObserved,
+    AnimationStepObserved,
+    VisualPhaseUnknown,
+    RequiresReconciliation,
+    Unconfirmed,
+    Failed,
+    Cancelled,
+    Offline,
+    NotRequired,
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentNavigationSnapshot {
+    pub agent_id: String,
+    pub session_id: u64,
+    pub show_id: u64,
+    pub operation_id: Option<u64>,
+    pub navigation_intent_id: Option<u64>,
+    pub phase: AgentNavigationPhase,
+    pub queue_depth: usize,
+    pub target_slide: Option<u32>,
+    pub observed: NavigationPosition,
+    pub semantic_native_mapping_known: bool,
+    pub requires_reconciliation: bool,
+    pub visual_phase_unknown: bool,
+    pub correction_attempts: u8,
+    pub last_outcome: Option<String>,
+    pub last_ack_ms: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct NavigationIntentSnapshot {
     pub operation_id: u64,

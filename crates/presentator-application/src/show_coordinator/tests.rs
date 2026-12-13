@@ -399,6 +399,7 @@ use super::*;
     }
 
     mod animations;
+    mod multi_agent;
         mod navigation;
     mod participants;
         mod video;

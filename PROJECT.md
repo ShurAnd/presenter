@@ -1,16 +1,18 @@
 # Presentator — актуальное описание проекта
 
-## Пакет №13.1 · 13 декабря 2026
+## Пакет №13.2 · 13 декабря 2026
 
-[OOXML и Native PowerPoint используют semantic navigation](docs/architecture-v2/39_PPTX_NAVIGATION_SEMANTICS.md).
-Один intent OperationId/EffectId связывает LocalStep, фактический before/after outcome и
-последующее действие Agent. AnimationStarted вызывает один NativeAction, AnimationCompleted
-не вызывает blind Native Next, SlideChanged обновляет Native/Raster абсолютно, Raster не
-получает animation steps. Неизвестная визуальная фаза публикуется как Unknown. Close при
-полном outbound и повторный Close используют bounded intent без повторной физической
-операции; frontend отменяет claimed navigation. Реальные OOXML и Microsoft PowerPoint
-diagnostics PASS в заявленном объёме. Быстрые серии — №13.2, reconnect/Chairman — №13.3–13.4,
-физическая смешанная группа и попиксельная приёмка остаются PENDING.
+[Быстрые команды и multi-Agent synchronization](docs/architecture-v2/40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md)
+используют bounded local FIFO 32 и независимые Native queues по 4 с одним in-flight на Agent.
+Подтверждения коррелируются по AgentId/operation/session/show/group/material/epoch; медленный
+Agent не блокирует оператора и других Agent. Out-of-order semantic outcomes применяются только
+в FIFO, stale ACK не откатывает target. SlideChanged отменяет unsent relative actions и даёт
+absolute GoToSlide после старого in-flight. OOXML step не присваивается Native ClickIndex,
+AnimationCompleted не вызывает blind Next, same-click correction ограничена одной операцией.
+API публикует current/last navigation, bounded history и per-Agent progress/Unknown/
+RequiresReconciliation. 184 Coordinator regressions, реальный Native+Raster WSS Lab и Debug/Release
+probes PASS; два физических Native Agent и pixel visual sync PENDING. Reconnect/restore —
+№13.3, Chairman — №13.4.
 
 ## Назначение
 
@@ -264,6 +266,13 @@ powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
 
 ### Текущий статус
 
+- Пакет №13.2 технически реализован в проверенном объёме: bounded FIFO быстрых команд,
+  независимый per-Agent tracking/backpressure, ordered semantic outcomes, SlideChanged
+  boundary и ограниченная correction. OOXML step не используется как Native ClickIndex;
+  current/last navigation и per-Agent Unknown/RequiresReconciliation доступны в API.
+  Реальный Tauri OOXML + Native+Raster WSS Lab PASS; два физических Native Agent и полная
+  визуальная эквивалентность PENDING. Документ и handoff №13.3:
+  `docs/architecture-v2/40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md`.
 - Пакет №13.1 технически реализован в проверенном объёме: neutral NavigationOutcome,
   local-first OOXML→Native/Raster synchronization, один intent OperationId/EffectId,
   честные synchronization statuses и bounded Close/cancel fixes. Последняя активная

@@ -612,7 +612,29 @@ impl ShowRuntime {
             plan.commands.len(),
             started.elapsed().as_micros()
         );
+        self.drain_local_navigation(now, registry);
         Ok(plan)
+    }
+
+    fn drain_local_navigation(&mut self, now: Instant, registry: &AgentRegistry) {
+        let mut next = || next_presentation_id();
+        while self.service.local_navigation_ready() {
+            match self.service.drain_local_navigation(now, &mut next) {
+                Ok(plan) if plan.commands.is_empty()
+                    && plan.native_actions.is_empty()
+                    && plan.open.is_empty()
+                    && plan.close.is_empty()
+                    && plan.video.is_empty()
+                    && plan.media.is_empty()
+                    && plan.notice.is_none() => {}
+                Ok(plan) => self.dispatch_plan(plan, registry, now, &mut next),
+                Err(error) => {
+                    self.last_effect_error = Some(error);
+                    break;
+                }
+            }
+        }
+        self.dirty = true;
     }
 
     pub fn native_action(
@@ -1147,6 +1169,12 @@ impl ShowRuntime {
         registry: &AgentRegistry,
     ) {
         self.service.expire(now);
+        self.drain_local_navigation(now, registry);
+        let mut next = || next_presentation_id();
+        let native_plan = self.service.pump_native_actions(now);
+        if !native_plan.native_actions.is_empty() || !native_plan.commands.is_empty() {
+            self.dispatch_plan(native_plan, registry, now, &mut next);
+        }
         self.service.expire_transitions(now);
         self.service.restore_tick(now);
         let _ = self.service.validate_chairman();
@@ -1453,6 +1481,25 @@ impl ShowRuntime {
             sink,
             &mut raster,
         );
+        for command in &plan.native_actions {
+            let dispatch = if view.ppt_closing {
+                Err("показ закрывается до отправки NativeAction".to_string())
+            } else if let Some(failure) = result.failures.iter().find(|failure| {
+                failure.kind == "native"
+                    && failure.agent_id == command.agent_id
+                    && failure.operation_id == command.operation_id
+            }) {
+                Err(failure.error.clone())
+            } else {
+                Ok(())
+            };
+            self.service.native_action_dispatch_result(
+                &command.agent_id,
+                command.operation_id,
+                dispatch,
+                now,
+            );
+        }
         if !plan.close.is_empty() {
             for command in &plan.close {
                 if result.failures.iter().any(|failure| {

@@ -205,6 +205,13 @@
     "standalone_pdf_go_to": true,
     "local_video_telemetry": ["position_seconds", "duration_seconds", "playing", "stopped", "muted", "seek_available"],
     "telemetry_source": "LocalEngineObservation from production StageHost or identity-checked OoxmlPlayerObservation",
+    "navigation_projection": ["current_navigation", "last_navigation", "navigation_history", "pending_local_navigation", "agent_navigation"],
+    "agent_navigation_fields": ["agent_id", "session_id", "show_id", "operation_id", "navigation_intent_id", "phase", "queue_depth", "target_slide", "observed", "semantic_native_mapping_known", "requires_reconciliation", "visual_phase_unknown", "correction_attempts", "last_outcome", "last_ack_ms"],
+    "local_navigation_queue_limit": 32,
+    "native_action_global_limit": 32,
+    "native_action_per_agent_limit": 4,
+    "navigation_terminal_history_limit": 64,
+    "ooxml_step_is_native_click_index": false,
     "position_is_requested_seek": false,
     "periodic_publish_max_hz": 4,
     "publish_on_state_change": true

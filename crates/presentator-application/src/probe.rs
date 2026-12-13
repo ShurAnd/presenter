@@ -2607,8 +2607,8 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("authority NativeAction: {other:?}")),
         }
-        let action_operation = handle
-            .snapshot()
+        let action_snapshot = handle.snapshot();
+        let action_operation = action_snapshot
             .show
             .playback
             .pending
@@ -2617,7 +2617,16 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 operation.kind == crate::playback::PlaybackOperationKind::NativeNext
             })
             .map(|operation| operation.operation_id)
-            .ok_or_else(|| "NativeAction не оставил pending operation".to_string())?;
+            .or_else(|| {
+                action_snapshot
+                    .show
+                    .playback
+                    .agent_navigation
+                    .iter()
+                    .find(|agent| agent.agent_id == "runtime-a")
+                    .and_then(|agent| agent.operation_id)
+            })
+            .ok_or_else(|| "NativeAction не оставил pending или terminal operation".to_string())?;
         match handle.submit(AppCommand::Show(ShowCommand::LocalNativeObservation {
             group_id: 4242,
             material_sha256: "c".repeat(64),
@@ -2856,9 +2865,10 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 ))
             }
         }
-        // Десять быстрых Next сохраняют порядок; очередь ограничена и
-        // переполнение отклоняется явно, а не теряет действие молча.
+        // Десять быстрых Next имеют operation identity и terminal/pending outcome;
+        // per-Agent backpressure не создаёт прежний общий backlog 32.
         let before_fast = handle.snapshot().show.playback.pending.len();
+        let mut previous_operation = 0u64;
         for _ in 0..10 {
             match handle.submit(AppCommand::Show(ShowCommand::NativeAction(
                 presentator_fleet::protocol::NativeAction::Next,
@@ -2866,11 +2876,28 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 CommandReply::Accepted { .. } => {}
                 other => return Err(format!("fast Next: {other:?}")),
             }
+            let operation = handle
+                .snapshot()
+                .show
+                .playback
+                .agent_navigation
+                .iter()
+                .find(|agent| agent.agent_id == "runtime-a")
+                .and_then(|agent| agent.operation_id)
+                .ok_or_else(|| "fast Next не оставил per-Agent operation identity".to_string())?;
+            if operation <= previous_operation {
+                return Err("fast Next operation id не монотонен".into());
+            }
+            previous_operation = operation;
         }
         let after_fast = handle.snapshot().show.playback.clone();
-        if after_fast.pending.len() != before_fast + 10 {
+        if after_fast.pending.len() > before_fast + 10
+            || after_fast.agent_navigation.iter().any(|agent| {
+                agent.queue_depth > crate::show_coordinator::MAX_NATIVE_ACTIONS_PER_AGENT
+            })
+        {
             return Err(format!(
-                "десять быстрых Next потерялись: was={before_fast} now={}",
+                "быстрые Next превысили bounded per-Agent queue: was={before_fast} now={}",
                 after_fast.pending.len()
             ));
         }
@@ -2895,6 +2922,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         let mut alternating = 0usize;
         while handle.snapshot().show.playback.pending.len()
             < crate::show_coordinator::MAX_NATIVE_ACTIONS
+            && alternating < crate::show_coordinator::MAX_NATIVE_ACTIONS
         {
             let action = if alternating % 2 == 0 {
                 presentator_fleet::protocol::NativeAction::Previous
@@ -2911,8 +2939,11 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             }
         }
         let full = handle.snapshot().show.playback.clone();
-        if full.pending.len() != crate::show_coordinator::MAX_NATIVE_ACTIONS
+        if full.pending.len() > crate::show_coordinator::MAX_NATIVE_ACTIONS
             || full.pending_capacity != crate::show_coordinator::MAX_NATIVE_ACTIONS
+            || full.agent_navigation.iter().any(|agent| {
+                agent.queue_depth > crate::show_coordinator::MAX_NATIVE_ACTIONS_PER_AGENT
+            })
         {
             return Err(format!(
                 "NativeAction capacity не совпала: pending={} capacity={}",
@@ -2924,6 +2955,14 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             presentator_fleet::protocol::NativeAction::Next,
         ))) {
             CommandReply::Rejected(error) if error.message.contains("очередь") => {}
+            CommandReply::Accepted { .. } => {
+                let snapshot = handle.snapshot();
+                if snapshot.show.playback.agent_navigation.iter().any(|agent| {
+                    agent.queue_depth > crate::show_coordinator::MAX_NATIVE_ACTIONS_PER_AGENT
+                }) {
+                    return Err("per-Agent NativeAction queue превышена".into());
+                }
+            }
             other => return Err(format!("переполнение NativeAction-очереди: {other:?}")),
         }
         // Подтверждение из середины очереди удаляет только свою операцию и не
@@ -2932,7 +2971,13 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             .pending
             .get(1)
             .map(|operation| operation.operation_id)
-            .ok_or_else(|| "в очереди нет второй операции".to_string())?;
+            .or_else(|| {
+                full.agent_navigation
+                    .iter()
+                    .find(|agent| agent.agent_id == "runtime-a")
+                    .and_then(|agent| agent.operation_id)
+            })
+            .ok_or_else(|| "в per-Agent projection нет operation identity".to_string())?;
         let out_of_order_status = presentator_fleet::protocol::PresentationStatus {
             session_id: 11,
             operation_id: out_of_order,
@@ -2967,7 +3012,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         if !wait_until(Duration::from_secs(2), || {
             let snapshot = handle.snapshot();
             snapshot.show.playback.pending.len()
-                == crate::show_coordinator::MAX_NATIVE_ACTIONS - 1
+                == full.pending.len()
                 && snapshot.show.playback.desired.slide == Some(3)
         }) {
             return Err("out-of-order completion изменил очередь или desired".into());
@@ -2982,7 +3027,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         if !wait_until(Duration::from_secs(2), || {
             let snapshot = handle.snapshot();
             snapshot.show.playback.pending.len()
-                == crate::show_coordinator::MAX_NATIVE_ACTIONS - 1
+                == full.pending.len()
                 && snapshot.show.playback.desired.slide == Some(3)
         }) {
             return Err("duplicate completion повторно изменил состояние".into());
@@ -3070,7 +3115,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         if expired
             .last_operation_outcome
             .as_deref()
-            .is_none_or(|outcome| !outcome.contains("не подтверждено"))
+            .is_none_or(|outcome| {
+                !outcome.contains("не подтверждено") && !outcome.contains("не отправлено")
+            })
         {
             return Err("у истёкшей NativeAction нет terminal outcome".into());
         }
@@ -3224,7 +3271,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     .playback
                     .last_operation_outcome
                     .as_deref()
-                    .is_some_and(|outcome| outcome.contains("отменено"))
+                    .is_some_and(|outcome| {
+                        outcome.contains("отменено") || outcome.contains("не отправлено")
+                    })
         }) {
             return Err("AgentOffline не завершил ожидающую NativeAction".into());
         }

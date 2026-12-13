@@ -10,9 +10,10 @@ use std::time::Instant;
 use presentator_core::material::{DisplayMode, MaterialKind};
 
 pub use presentator_engine_api::{
-    EngineCapabilities, EngineGeneration, EngineKind, EngineObservation as LocalEngineObservation,
-    NavigationIntentSnapshot, NavigationObservation, NavigationOutcome, NavigationPosition,
-    NavigationSynchronization, PlaybackPhase, PlaybackPosition, VideoObservation,
+    AgentNavigationPhase, AgentNavigationSnapshot, EngineCapabilities, EngineGeneration, EngineKind,
+    EngineObservation as LocalEngineObservation, NavigationIntentSnapshot, NavigationObservation,
+    NavigationOutcome, NavigationPosition, NavigationSynchronization, PlaybackPhase,
+    PlaybackPosition, VideoObservation,
 };
 
 #[derive(Clone, Debug)]
@@ -182,7 +183,11 @@ pub struct PlaybackSnapshot {
     pub pending_capacity: usize,
     pub last_operation_outcome: Option<String>,
     pub animation_step: (Option<i32>, Option<i32>),
+    pub current_navigation: Option<NavigationIntentSnapshot>,
     pub last_navigation: Option<NavigationIntentSnapshot>,
+    pub navigation_history: Vec<NavigationIntentSnapshot>,
+    pub pending_local_navigation: usize,
+    pub agent_navigation: Vec<AgentNavigationSnapshot>,
     /// Авторитетное состояние группового видео, выбранное Application
     /// Runtime. Adapter только применяет изменение и не выбирает участника.
     pub video: Option<presentator_fleet::protocol::VideoStatus>,

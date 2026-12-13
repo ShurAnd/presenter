@@ -1,12 +1,12 @@
 # Документация Presentator
 
-## Пакет №13.1 · 13 декабря 2026
+## Пакет №13.2 · 13 декабря 2026
 
-[Семантическая навигация OOXML и Native PowerPoint](architecture-v2/39_PPTX_NAVIGATION_SEMANTICS.md)
-использует local-first outcome и один intent OperationId/EffectId. AnimationCompleted не
-вызывает blind Native Next; Raster получает только смену слайда. Реальные OOXML и Microsoft
-PowerPoint diagnostics PASS в заявленном объёме; физическая смешанная группа и быстрые серии
-остаются PENDING/№13.2.
+[Быстрые команды и multi-Agent synchronization](architecture-v2/40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md)
+используют bounded local FIFO и per-Agent queues/ACK. Медленный Agent не блокирует оператора,
+stale outcomes не откатывают target, OOXML step не присваивается Native ClickIndex, correction
+ограничена одной операцией. Реальный Native+Raster WSS Lab PASS; два физических Native Agent и
+pixel visual sync PENDING. Reconnect/restore — №13.3.
 
 ## С чего начать
 
@@ -128,6 +128,9 @@ PowerPoint diagnostics PASS в заявленном объёме; физичес
 - [`39_PPTX_NAVIGATION_SEMANTICS.md`](architecture-v2/39_PPTX_NAVIGATION_SEMANTICS.md) —
   пакет №13.1, semantic outcome, local-first Native/Raster synchronization, реальные
   PowerPoint traces, Close/cancel регрессии и handoff №13.2.
+- [`40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md`](architecture-v2/40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md) —
+  пакет №13.2, bounded FIFO, per-Agent tracking/backpressure, correction, реальный mixed Lab,
+  метрики и handoff №13.3.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —
   воспроизводимая сборка изолированного прототипа.
 

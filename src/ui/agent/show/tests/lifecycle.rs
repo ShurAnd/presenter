@@ -302,7 +302,7 @@ use super::*;
             crate::fleet::protocol::NativeAction::Next,
             &agent,
         );
-        assert_eq!(show.status.operation_id, 5);
+        assert_eq!(show.status.operation_id, 0, "dispatch не является NativeActionCompleted");
         assert_eq!(
             show.current
                 .as_ref()
@@ -321,6 +321,14 @@ use super::*;
             &agent,
         );
         assert_eq!(show.native_action_inflight, request);
+        show.native_action_completed(
+            10,
+            request[0].request_id,
+            ppt::NavAction::Next,
+            true,
+            Ok(()),
+        );
+        assert_eq!(show.status.operation_id, 5);
 
         show.native_action(
             1,
@@ -328,6 +336,15 @@ use super::*;
             10,
             crate::fleet::protocol::NativeAction::Previous,
             &agent,
+        );
+        assert_eq!(show.status.operation_id, 5, "второй dispatch не подменяет terminal первой операции");
+        let second_request = show.native_action_inflight.back().unwrap().request_id;
+        show.native_action_completed(
+            10,
+            second_request,
+            ppt::NavAction::Previous,
+            true,
+            Ok(()),
         );
         assert_eq!(show.status.operation_id, 6);
         assert_eq!(

@@ -410,6 +410,30 @@ pub struct NavigationOutcomeDto {
     pub synchronization: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentNavigationDto {
+    pub agent_id: String,
+    pub session_id: JsId,
+    pub show_id: JsId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<JsId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation_intent_id: Option<JsId>,
+    pub phase: String,
+    pub queue_depth: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_slide: Option<u32>,
+    pub observed: NavigationPositionDto,
+    pub semantic_native_mapping_known: bool,
+    pub requires_reconciliation: bool,
+    pub visual_phase_unknown: bool,
+    pub correction_attempts: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ack_ms: Option<JsId>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlaybackDto {
     pub group_id: GroupId,
@@ -435,7 +459,15 @@ pub struct PlaybackDto {
     pub observed_elapsed_ms: Option<JsId>,
     pub pending_operations: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_local_navigation: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_navigation: Option<NavigationOutcomeDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_navigation: Option<NavigationOutcomeDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub navigation_history: Vec<NavigationOutcomeDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_navigation: Vec<AgentNavigationDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -1411,6 +1443,49 @@ fn navigation_outcome_dto(
     }
 }
 
+fn agent_navigation_dto(
+    navigation: &presentator_engine_api::AgentNavigationSnapshot,
+) -> AgentNavigationDto {
+    use presentator_engine_api::AgentNavigationPhase;
+    AgentNavigationDto {
+        agent_id: navigation.agent_id.clone(),
+        session_id: JsId::from_u64(navigation.session_id),
+        show_id: JsId::from_u64(navigation.show_id),
+        operation_id: navigation.operation_id.map(JsId::from_u64),
+        navigation_intent_id: navigation.navigation_intent_id.map(JsId::from_u64),
+        phase: match navigation.phase {
+            AgentNavigationPhase::Pending => "pending",
+            AgentNavigationPhase::Queued => "queued",
+            AgentNavigationPhase::ActionSent => "action_sent",
+            AgentNavigationPhase::ActionCompleted => "action_completed",
+            AgentNavigationPhase::SlideObserved => "slide_observed",
+            AgentNavigationPhase::AnimationStepObserved => "animation_step_observed",
+            AgentNavigationPhase::VisualPhaseUnknown => "visual_phase_unknown",
+            AgentNavigationPhase::RequiresReconciliation => "requires_reconciliation",
+            AgentNavigationPhase::Unconfirmed => "unconfirmed",
+            AgentNavigationPhase::Failed => "failed",
+            AgentNavigationPhase::Cancelled => "cancelled",
+            AgentNavigationPhase::Offline => "offline",
+            AgentNavigationPhase::NotRequired => "not_required",
+        }
+        .into(),
+        queue_depth: navigation.queue_depth,
+        target_slide: navigation.target_slide,
+        observed: NavigationPositionDto {
+            slide: navigation.observed.slide,
+            step: navigation.observed.step,
+            step_count: navigation.observed.step_count,
+            animation_running: navigation.observed.animation_running,
+        },
+        semantic_native_mapping_known: navigation.semantic_native_mapping_known,
+        requires_reconciliation: navigation.requires_reconciliation,
+        visual_phase_unknown: navigation.visual_phase_unknown,
+        correction_attempts: navigation.correction_attempts,
+        last_outcome: navigation.last_outcome.clone(),
+        last_ack_ms: navigation.last_ack_ms.map(JsId::from_u64),
+    }
+}
+
 fn playback_to_dto(
     playback: &PlaybackSnapshot,
     lifecycle: &PlaybackLifecycleSnapshot,
@@ -1445,7 +1520,11 @@ fn playback_to_dto(
             video: video_to_dto(lifecycle.video),
             observed_elapsed_ms: None,
             pending_operations: playback.pending.len(),
+            pending_local_navigation: Some(playback.pending_local_navigation),
+            current_navigation: None,
             last_navigation: None,
+            navigation_history: Vec::new(),
+            agent_navigation: Vec::new(),
             error: lifecycle.error.clone(),
         };
     }
@@ -1475,7 +1554,11 @@ fn playback_to_dto(
             JsId::from_u64(duration_ms(now.saturating_duration_since(at)))
         }),
         pending_operations: playback.pending.len(),
+        pending_local_navigation: Some(playback.pending_local_navigation),
+        current_navigation: playback.current_navigation.as_ref().map(navigation_outcome_dto),
         last_navigation: playback.last_navigation.as_ref().map(navigation_outcome_dto),
+        navigation_history: playback.navigation_history.iter().map(navigation_outcome_dto).collect(),
+        agent_navigation: playback.agent_navigation.iter().map(agent_navigation_dto).collect(),
         error: lifecycle
             .error
             .clone()

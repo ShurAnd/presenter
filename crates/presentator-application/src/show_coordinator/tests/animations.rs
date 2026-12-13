@@ -269,22 +269,27 @@ use super::*;
             .operation_id;
         assert_ne!(op_a, op_b);
 
-        // Новое действие с тем же ClickIndex не становится Noop и снова
-        // формирует отдельные команды.
+        // Второе действие принято в per-Agent FIFO, но не отправляется до ACK первого.
         let second = c.native_action(NativeAction::Next, now, &mut next).unwrap();
-        assert_eq!(second.native_actions.len(), 2);
-        assert_ne!(second.native_actions[0].operation_id, op_a);
-        assert_ne!(second.native_actions[1].operation_id, op_b);
+        assert!(second.native_actions.is_empty());
+        assert_eq!(c.active().unwrap().native_actions.len(), 4);
+        let second_ops: Vec<u64> = c.active().unwrap().native_actions.iter()
+            .filter(|tracking| tracking.send_state == NativeActionSendState::Queued)
+            .map(|tracking| tracking.operation_id).collect();
+        assert_eq!(second_ops.len(), 2);
+        assert!(second_ops.iter().all(|operation| *operation != op_a && *operation != op_b));
 
-        // Фактическая телеметрия авторитетного Native-участника обновляет
-        // групповую цель; это не является новой командой.
-        let mut actual = status(10, 2, op_b, 2);
-        actual.operation_id = second
-            .native_actions
-            .iter()
-            .find(|command| command.agent_id == "a")
-            .unwrap()
-            .operation_id;
+        c.on_status("a", &status_click(10, 1, 2, 3, op_a, 2), now);
+        c.on_status("b", &status_click(20, 1, 2, 3, op_b, 2), now);
+        let sent_a = c.pump_native_actions(Some("a"), now);
+        let sent_b = c.pump_native_actions(Some("b"), now);
+        assert_eq!(sent_a.native_actions.len(), 1);
+        assert_eq!(sent_b.native_actions.len(), 1);
+
+        // Только ACK конкретного второго action Agent A обновляет его позицию;
+        // это не является подтверждением Agent B.
+        let second_a = sent_a.native_actions[0].operation_id;
+        let mut actual = status(10, 2, second_a, 3);
         actual.click_index = Some(0);
         actual.click_count = Some(2);
         c.on_status("a", &actual, now);
@@ -633,6 +638,11 @@ use super::*;
         ).unwrap();
         assert_eq!(started.native_actions.len(), 1);
         assert!(started.commands.is_empty(), "Raster не получает animation start");
+        c.on_status(
+            "native",
+            &status_click(10, 1, 1, 1, started.native_actions[0].operation_id, 2),
+            now,
+        );
 
         c.begin_local_navigation(102, crate::playback::PlaybackNavAction::Next, 7, now, &mut next)
             .unwrap();
@@ -859,7 +869,7 @@ use super::*;
         let mut next = || { id += 1; id };
         c.begin_local_navigation(501, crate::playback::PlaybackNavAction::Next, 7, now, &mut next)
             .unwrap();
-        c.complete_local_navigation(
+        let started = c.complete_local_navigation(
             semantic_outcome(
                 501,
                 crate::playback::PlaybackNavAction::Next,
@@ -870,6 +880,11 @@ use super::*;
             now,
             &mut next,
         ).unwrap();
+        c.on_status(
+            "native",
+            &status_click(10, 1, 1, 1, started.native_actions[0].operation_id, 2),
+            now,
+        );
         c.begin_local_navigation(
             502,
             crate::playback::PlaybackNavAction::GoTo(2),

@@ -100,6 +100,11 @@ use super::*;
             assert!(plan.commands.is_empty());
             assert_eq!(plan.native_actions[0].action, action);
             operations.push(plan.native_actions[0].operation_id);
+            c.on_status(
+                "a",
+                &status(10, 1, plan.native_actions[0].operation_id, operations.len() as u64 + 1),
+                now,
+            );
         }
         assert_eq!(operations.len(), 4);
         assert!(operations.windows(2).all(|pair| pair[0] < pair[1]));

@@ -12,6 +12,7 @@ function Device({ a, m }: { a: ParticipationAgent; m?: Material }) {
   const { s, send, confirm } = useUI(),
     id = a.agent_id,
     p = s.active_show?.participants[id],
+    n = s.playback.agent_navigation?.find((navigation) => navigation.agent_id === id),
     f = s.fleet.agents.find((x) => x.agent_id === id);
   const status = a.close_unconfirmed
     ? 'Закрытие не подтверждено'
@@ -31,9 +32,19 @@ function Device({ a, m }: { a: ParticipationAgent; m?: Material }) {
                   ? 'Факт неизвестен'
                   : !a.connected
                     ? 'Нет связи'
-                    : a.showing
-                      ? 'Показ подтверждён'
-                      : tr(a.phase);
+                    : n?.requires_reconciliation
+                      ? 'Требуется синхронизация'
+                      : n?.phase === 'unconfirmed' || n?.phase === 'failed'
+                        ? 'Навигация не подтверждена'
+                        : n?.visual_phase_unknown
+                          ? 'Визуальная фаза неизвестна'
+                          : n && n.queue_depth > 0
+                            ? `Навигация: очередь ${n.queue_depth}`
+                            : a.showing && n?.semantic_native_mapping_known === false
+                              ? 'Слайд подтверждён; фаза неизвестна'
+                              : a.showing
+                                ? 'Показ подтверждён'
+                                : tr(a.phase);
   const err = a.error || p?.error || f?.last_error;
   const [name, set] = useState(a.name);
   return (
@@ -62,6 +73,11 @@ function Device({ a, m }: { a: ParticipationAgent; m?: Material }) {
           {a.ready ? 'Готово' : tr(a.readiness_state)}
         </span>
         <b>{status}</b>
+        {n && (
+          <small>
+            Очередь {n.queue_depth} · ACK {n.last_ack_ms ?? '—'} мс · Коррекции {n.correction_attempts}
+          </small>
+        )}
         <small>
           {a.participating ? 'Участник' : 'Не участвует'} ·{' '}
           {a.authorized ? 'Авторизован' : 'Авторизация не подтверждена'}

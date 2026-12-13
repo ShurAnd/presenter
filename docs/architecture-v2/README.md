@@ -7,14 +7,14 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
 Обязательные правила разработки — [`../../AGENTS.md`](../../AGENTS.md).
 Компактная история — [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
-## Пакет №13.1 · 13 декабря 2026
+## Пакет №13.2 · 13 декабря 2026
 
-[Семантическая навигация OOXML и Native PowerPoint](39_PPTX_NAVIGATION_SEMANTICS.md)
-связывает один intent с фактическим local-first outcome. AnimationCompleted не вызывает
-blind Native Next; Raster получает только смену слайда, неизвестная визуальная фаза не
-выдаётся за confirmed sync. Close работает при полном outbound без повторной физической
-операции. Реальные OOXML/Native diagnostics PASS в заявленном объёме; физическая
-смешанная группа и быстрые серии — PENDING/№13.2.
+[Быстрые команды и multi-Agent synchronization](40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md)
+используют bounded local FIFO и независимые per-Agent Native queues/ACK. Медленный Agent не
+блокирует оператора, stale outcomes не откатывают target, SlideChanged отменяет unsent relative
+actions, OOXML step не присваивается Native ClickIndex. Correction ограничена одной операцией;
+API публикует current/last navigation и per-Agent progress. Реальный Native+Raster WSS Lab PASS;
+два физических Native Agent и pixel visual sync PENDING. Handoff №13.3 — в отчёте.
 
 ## Состояние пакетов
 
@@ -122,6 +122,13 @@ blind Native Next; Raster получает только смену слайда,
   подменяется confirmed. Close при полном outbound и frontend cancellation стабилизированы.
   Реальные Native COM diagnostics PASS; физическая смешанная группа PENDING. Отчёт и
   handoff №13.2: [39_PPTX_NAVIGATION_SEMANTICS.md](39_PPTX_NAVIGATION_SEMANTICS.md).
+- **Пакет №13.2 — rapid multi-Agent synchronization.** Bounded local FIFO 32 и per-Agent
+  queues 4 с одним in-flight исключают неограниченный backlog и подтверждение одним Agent за
+  другого. Ordered outcomes, stale identity guards, SlideChanged boundary и одна same-click
+  correction реализованы; OOXML step отделён от Native ClickIndex. 184 Coordinator regressions,
+  реальный Native+Raster WSS Lab и Debug/Release probes PASS; два физических Native Agent и
+  pixel visual sync PENDING. Отчёт и handoff №13.3:
+  [40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md](40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md).
 
 Инварианты: приложение **3.2.0**, Application API **1**, Fleet Protocol **4**, `.fleet` **2**,
 `.presentatorpack` **1**. Полный `cargo test` остаётся отключён решением

@@ -4,6 +4,25 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## Пакет №13.2 · 13 декабря 2026
+
+- Локальные navigation intents образуют bounded FIFO 32; out-of-order outcomes буферизуются
+  внутри очереди и применяются в авторитетном порядке. Current/last navigation и terminal
+  history разделены.
+- Каждый Native Agent получил собственную operation identity, queue 4 и один in-flight.
+  Медленный/offline Agent не блокирует OOXML и быстрых Agent; transport rejection, timeout,
+  Agent OFF и stale ACK дают явный terminal без повторного неопределённого Next.
+- SlideChanged отменяет unsent relative actions и выполняет absolute GoToSlide после sent
+  terminal. OOXML semantic step больше не присваивается Native ClickIndex; Raster получает
+  только актуальный slide. AnimationCompleted по-прежнему не вызывает blind Next.
+- Подтверждённое same-click отставание получает не более одной correction актуального intent;
+  остальные неизвестные фазы публикуются как Unknown/RequiresReconciliation. API и существующий
+  список устройств показывают per-Agent queue/progress/ACK/correction.
+- 184 Coordinator regressions, 16 OOXML Host regressions, реальные Native COM diagnostics,
+  Debug/Release probes и смешанный Tauri OOXML + Native+Raster WSS Lab PASS. Два физических Native
+  Agent, pixel visual sync, reconnect/restore и Chairman остаются PENDING/№13.3–13.4.
+  Подробности и метрики: `docs/architecture-v2/40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md`.
+
 ## Пакет №13.1 · 13 декабря 2026
 
 - Введены нейтральные NavigationOutcome и before/after observations с одним intent

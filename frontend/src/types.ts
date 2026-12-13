@@ -152,7 +152,11 @@ export interface PlaybackDto {
   video?: VideoTelemetryDto;
   observed_elapsed_ms?: JsId;
   pending_operations: number;
+  pending_local_navigation?: number;
+  current_navigation?: NavigationOutcomeDto;
   last_navigation?: NavigationOutcomeDto;
+  navigation_history?: NavigationOutcomeDto[];
+  agent_navigation?: AgentNavigationDto[];
   error?: string;
 }
 
@@ -175,6 +179,24 @@ export interface NavigationOutcomeDto {
   };
   native_action_count: number;
   synchronization: string;
+}
+
+export interface AgentNavigationDto {
+  agent_id: string;
+  session_id: JsId;
+  show_id: JsId;
+  operation_id?: JsId;
+  navigation_intent_id?: JsId;
+  phase: string;
+  queue_depth: number;
+  target_slide?: number;
+  observed: NavigationOutcomeDto['before'];
+  semantic_native_mapping_known: boolean;
+  requires_reconciliation: boolean;
+  visual_phase_unknown: boolean;
+  correction_attempts: number;
+  last_outcome?: string;
+  last_ack_ms?: JsId;
 }
 
 export interface VideoTelemetryDto {

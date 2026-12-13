@@ -4,6 +4,19 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
+## Пакет №13.2 · 13 декабря 2026
+
+Быстрая OOXML navigation использует bounded FIFO 32 с применением semantic outcomes только
+в авторитетном порядке. Каждый Native Agent имеет собственную operation/session/show/group/
+material/epoch identity, bounded queue 4 и один in-flight; медленный Agent не блокирует
+оператора и других Agent. SlideChanged отменяет unsent relative actions и выполняет absolute
+GoToSlide после terminal старого in-flight. OOXML step не присваивается Native ClickIndex.
+AnimationCompleted не вызывает Native Next; same-click correction ограничена одной операцией
+актуального intent. API разделяет current/last navigation, bounded history и per-Agent
+progress/Unknown/RequiresReconciliation. Реальный Native+Raster Lab PASS; два физических
+Native Agent и pixel visual sync PENDING. Архитектура, traces, метрики и handoff №13.3:
+[40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md](docs/architecture-v2/40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md).
+
 ## Пакет №13.1 · 13 декабря 2026
 
 OOXML group navigation использует local-first semantic outcome с одним intent OperationId
@@ -239,6 +252,14 @@ export/thumbnails и старые `.ppt/.pps` сохранены; `.pptx` Native
   diagnostics PASS; физическая смешанная группа, быстрые серии и reconnect/Chairman —
   последующие подпакеты/PENDING. Отчёт и handoff №13.2:
   `docs/architecture-v2/39_PPTX_NAVIGATION_SEMANTICS.md`.
+- Пакет №13.2 ввёл bounded local FIFO и per-Agent Native tracking/backpressure. Медленный
+  Agent не блокирует OOXML и быстрых Agent, stale outcomes не откатывают target, SlideChanged
+  отменяет unsent relative actions. OOXML semantic step отделён от Native ClickIndex; Native
+  SlideChanged использует GoToSlide, Raster — только slide. Same-click correction ограничена
+  одной операцией, AnimationCompleted по-прежнему не вызывает Next. API публикует current/last
+  navigation и per-Agent progress. 184 Coordinator regressions, реальный Native+Raster Lab и
+  Debug/Release probes PASS; два физических Native Agent/pixel visual sync PENDING. Отчёт и handoff
+  №13.3: `docs/architecture-v2/40_PPTX_MULTI_AGENT_SYNCHRONIZATION.md`.
 - Пакет №10.1.2 сделал production Tauri автономным: feature
   `custom-protocol = ["tauri/custom-protocol"]` включается Release-сборкой,
   `build_release.ps1` собирает `frontend/dist` и встраивает его в EXE; Vite/Node
