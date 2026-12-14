@@ -371,6 +371,13 @@ legacy ждёт переноса регрессий в №4 и извлечен�
   сохранены. Static PPTX preview получает выбранный LARGE resource без показа/Fleet; окно Controller
   и Drop target панели материалов исправлены. Проверки и физические PENDING:
   [42_SHARED_CHAIRMAN_CONTROL.md](42_SHARED_CHAIRMAN_CONTROL.md). Hyperlinks/triggers/media — №14.
+- **Статус FIX №13.4.1:** OOXML sync принимает typed accepted outcome текущего события; stale/
+  duplicate/deferred не создают operations. Correction использует существующий FIFO без feedback,
+  поддерживает доказанные same-slide Next/Previous и публикует Unknown для остальных. Реальные
+  Tauri-only alternating/animation/Native recovery Labs и адресные Debug/Release проверки PASS. Полный
+  одновременный input остаётся Protocol 4 ограничением; несколько физических Agent, Chairman
+  reconnect stress и pixel sync — PENDING. Drag & Drop production OWNER PASS, automated runner P2.
+  Отчёт и handoff №14: [43_SHARED_CHAIRMAN_CORRECTNESS.md](43_SHARED_CHAIRMAN_CORRECTNESS.md).
 
 ### 14. Гиперссылки, триггеры и мультимедиа PPTX
 

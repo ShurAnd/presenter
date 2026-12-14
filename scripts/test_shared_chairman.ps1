@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory = $true)][string]$File,
     [ValidateRange(1, 65535)][int]$Port = 16134,
     [ValidateRange(60, 240)][int]$TimeoutSeconds = 150,
-    [switch]$DeferPhysical
+    [switch]$DeferPhysical,
+    [switch]$Animation
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -12,6 +13,7 @@ $ExePath = (Resolve-Path -LiteralPath $ExePath).Path
 $File = (Resolve-Path -LiteralPath $File).Path
 if (-not [Environment]::UserInteractive) { throw 'Interactive desktop required' }
 Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName UIAutomationClient
 Add-Type @'
 using System;
 using System.Text;
@@ -23,7 +25,6 @@ public static class SharedChairmanWindow {
     [DllImport("user32.dll")] public static extern IntPtr SetActiveWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
-    [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd, int command);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
@@ -45,7 +46,7 @@ public static class SharedChairmanWindow {
 }
 '@
 $stamp = Get-Date -Format 'HHmmss'
-$controllerProfile = "shared134-$stamp-$PID"
+$controllerProfile = "shared1341-$stamp-$PID"
 $profileRoot = Join-Path $env:APPDATA 'presenter\profiles'
 $controllerLog = Join-Path $profileRoot "$controllerProfile\presentator.log"
 $agentProfiles = @("$controllerProfile-lab-agent-01", "$controllerProfile-lab-agent-02")
@@ -75,24 +76,60 @@ function Close-Owned([System.Diagnostics.Process]$process) {
         $process.WaitForExit(5000) | Out-Null
     }
 }
+function Invoke-NativePrevious([IntPtr]$hwnd) {
+    [SharedChairmanWindow]::mouse_event(0x08, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 80
+    [SharedChairmanWindow]::mouse_event(0x10, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 300
+    $condition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::MenuItem
+    )
+    $items = [System.Windows.Automation.AutomationElement]::RootElement.FindAll(
+        [System.Windows.Automation.TreeScope]::Descendants,
+        $condition
+    )
+    $names = @()
+    foreach ($item in $items) {
+        $name = $item.Current.Name
+        $names += $name
+        if ($name -match '^(Previous|Предыдущ|Назад)') {
+            $pattern = $item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+            $pattern.Invoke()
+            Write-Host "SHARED_CHAIRMAN_PREVIOUS_MENU name=$name invoke=true"
+            return 2
+        }
+    }
+    if ($items.Count -ge 2) {
+        $item = $items[1]
+        $pattern = $item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+        $pattern.Invoke()
+        Write-Host "SHARED_CHAIRMAN_PREVIOUS_MENU index=1 invoke=true"
+        return 2
+    }
+    Write-Output "SHARED_CHAIRMAN_PREVIOUS_MENU items=$($names -join '|')"
+    return 0
+}
 $env:PRESENTATOR_PROBE_FILE = $File
 $env:PRESENTATOR_PROBE_REAL_AGENTS = '1'
 $env:PRESENTATOR_PROBE_SHARED_CHAIRMAN = '1'
 $env:PRESENTATOR_PROBE_CHAIRMAN_READY = $ready
 $env:PRESENTATOR_PROBE_CHAIRMAN_DONE = $done
 if ($DeferPhysical) { $env:PRESENTATOR_PROBE_DEFER_PHYSICAL = '1' }
+if ($Animation) { $env:PRESENTATOR_PROBE_CHAIRMAN_ANIMATION = '1' }
 $env:PRESENTATOR_PROBE_HOLD_MS = '300'
 try {
     $prepare = Start-Process -FilePath $ExePath -ArgumentList @(
-        '--mode', 'controller', '--ui', 'legacy', '--profile', $controllerProfile,
-        '--lab', '--lab-agents', '2', '--lab-port', "$Port"
+        '--mode', 'controller', '--profile', $controllerProfile,
+        '--lab', '--lab-agents', '2', '--lab-port', "$Port", '--lab-prepare-only'
     ) -PassThru
-    Wait-Until {
-        $log = Read-Log $controllerLog
-        ([regex]::Matches($log, 'AGENT_ONLINE')).Count -ge 2 -and
-            ([regex]::Matches($log, 'FLEET_LAB_SPAWN')).Count -ge 2
-    } $TimeoutSeconds 'Lab preparation did not register two Agents'
-    Close-Owned $prepare
+    if (-not $prepare.WaitForExit($TimeoutSeconds * 1000)) {
+        throw 'Headless Lab profile preparation timeout'
+    }
+    if ($prepare.ExitCode -ne 0) {
+        throw "Headless Lab profile preparation failed with exit code $($prepare.ExitCode)"
+    }
+    Write-Output "SHARED_CHAIRMAN_PREPARE gui=none agents=2"
     $prepare = $null
     $controller = Start-Process -FilePath $ExePath -ArgumentList @(
         '--mode', 'controller', '--profile', $controllerProfile, '--embedded-player-probe'
@@ -104,12 +141,21 @@ try {
         ) -PassThru
         $processes += $agent
     }
-    $physicalInputs = if ($DeferPhysical) { @() } else { @(1, 2) }
-    foreach ($inputNumber in $physicalInputs) {
+    $physicalInputs = if ($DeferPhysical) {
+        @()
+    } elseif ($Animation) {
+        @('1:next', '2:next')
+    } else {
+        @('1:next', '2:previous', '3:next')
+    }
+    foreach ($physicalInput in $physicalInputs) {
+        $parts = $physicalInput.Split(':')
+        $inputNumber = [int]$parts[0]
+        $action = $parts[1]
         Wait-Until {
             (Test-Path -LiteralPath $ready -PathType Leaf) -and
-                (Get-Content -LiteralPath $ready -Raw -Encoding ASCII).Trim() -eq "next=$inputNumber"
-        } $TimeoutSeconds "Chairman input $inputNumber was not requested by the probe"
+                (Get-Content -LiteralPath $ready -Raw -Encoding ASCII).Trim() -eq $physicalInput
+        } $TimeoutSeconds "Chairman input $physicalInput was not requested by the probe"
         $nativeProfile = if ((Read-Log (Join-Path $profileRoot "$($agentProfiles[0])\presentator.log")) -match 'COM_OPEN') {
             $agentProfiles[0]
         } else {
@@ -130,26 +176,35 @@ try {
         [SharedChairmanWindow]::SetCursorPos(940, 520) | Out-Null
         Start-Sleep -Milliseconds 60
         [SharedChairmanWindow]::SetCursorPos(960, 540) | Out-Null
-        [SharedChairmanWindow]::keybd_event(0x27, 0, 0, [UIntPtr]::Zero)
-        Start-Sleep -Milliseconds 80
-        [SharedChairmanWindow]::keybd_event(0x27, 0, 2, [UIntPtr]::Zero)
-        Set-Content -LiteralPath $done -Value "$inputNumber" -Encoding ASCII
-        Write-Output "SHARED_CHAIRMAN_INPUT input=$inputNumber pid=$pptPid hwnd=$hwnd foreground=$([SharedChairmanWindow]::GetForegroundWindow()) action=vk_right"
+        $key = if ($action -eq 'previous') { 0x25 } else { 0x27 }
+        if ($action -eq 'next') {
+            [SharedChairmanWindow]::mouse_event(0x02, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 80
+            [SharedChairmanWindow]::mouse_event(0x04, 0, 0, 0, [UIntPtr]::Zero)
+            $sent = 2
+        } else {
+            $sent = Invoke-NativePrevious $hwnd
+        }
+        if ($sent -ne 2) { throw "Native input failed for ${physicalInput}: events=$sent" }
+        Set-Content -LiteralPath $done -Value $physicalInput -Encoding ASCII
+        Write-Output "SHARED_CHAIRMAN_INPUT input=$inputNumber pid=$pptPid hwnd=$hwnd foreground=$([SharedChairmanWindow]::GetForegroundWindow()) action=$action key=$key events=$sent"
     }
     if (-not $controller.WaitForExit($TimeoutSeconds * 1000)) {
         throw "Shared Chairman probe timeout. Log: $controllerLog"
     }
     $log = Read-Log $controllerLog
     $markers = ($log -split "`r?`n" | Where-Object {
-        $_ -match 'SHARED_CHAIRMAN|CHAIRMAN_NAV|OOXML_CHAIRMAN|OOXML_NAV_(INTENT|OUTCOME)'
+        $_ -match 'SHARED_CHAIRMAN|CHAIRMAN_NAV|OOXML_CHAIRMAN|OOXML_NAV_(INTENT|OUTCOME)|NATIVE_NAV_(ACTION|SYNC)'
     }) -join "`n"
     Write-Output $markers
     if ($controller.ExitCode -ne 0 -or $log -notmatch 'EMBEDDED_PLAYER_PROBE OK') {
         throw "Shared Chairman probe failed with exit code $($controller.ExitCode)"
     }
     $syncCount = [regex]::Matches($log, 'OOXML_CHAIRMAN_SYNC ').Count
-    if (-not $DeferPhysical -and $syncCount -ne 2) { throw "Expected two OOXML Chairman corrections, got $syncCount" }
-    Write-Output "SHARED_CHAIRMAN_LAB OK profile=$controllerProfile agents=2 physical_inputs=$($physicalInputs.Count) physical_deferred=$DeferPhysical ooxml_corrections=$syncCount"
+    if (-not $DeferPhysical -and $syncCount -ne $physicalInputs.Count) {
+        throw "Expected $($physicalInputs.Count) OOXML Chairman corrections, got $syncCount"
+    }
+    Write-Output "SHARED_CHAIRMAN_LAB OK profile=$controllerProfile agents=2 physical_inputs=$($physicalInputs.Count) physical_deferred=$DeferPhysical animation=$Animation ooxml_corrections=$syncCount"
 } finally {
     if ($null -ne $controller) { Close-Owned $controller }
     foreach ($process in $processes) { Close-Owned $process }
@@ -160,6 +215,7 @@ try {
     Remove-Item Env:PRESENTATOR_PROBE_CHAIRMAN_READY -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_CHAIRMAN_DONE -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_DEFER_PHYSICAL -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_CHAIRMAN_ANIMATION -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $done -Force -ErrorAction SilentlyContinue
 }

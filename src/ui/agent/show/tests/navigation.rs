@@ -742,3 +742,42 @@ use super::*;
         show.update_position(10, 3, 10);
         assert_eq!(show.chairman_navigation().map(|event| event.slide), Some(3));
     }
+
+
+    #[test]
+    fn chairman_native_inflight_does_not_claim_to_distinguish_simultaneous_input() {
+        let mut show = empty_show();
+        let file = file("a.pptx", 'a');
+        show.current = Some(current(1, 10, file.clone()));
+        show.status.show_id = 10;
+        show.status.file = Some(file.clone());
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(1);
+        show.status.click_index = Some(0);
+        show.status.click_count = Some(3);
+        show.apply_chairman_update(1, Some(ChairmanAuthorityState {
+            show_id: 10,
+            presentation_sha256: file.sha256,
+            authority_epoch: 5,
+        }));
+        show.native_action_inflight.push_back(AgentNativeActionFlight {
+            request_id: 1,
+            operation_id: 42,
+            deadline: Instant::now() + Duration::from_secs(1),
+        });
+        show.update_click(10, 1, Some(1), Some(3));
+        assert!(
+            show.chairman_navigation().is_none(),
+            "Protocol 4 observation в NativeAction window не доказывает отдельный пользовательский Next"
+        );
+        show.native_action_inflight.clear();
+        show.update_click(10, 1, Some(1), Some(3));
+        assert!(
+            show.chairman_navigation().is_none(),
+            "baseline обновлён; задержанный feedback не становится новым intent"
+        );
+        show.update_click(10, 1, Some(2), Some(3));
+        let event = show.chairman_navigation().expect("следующее независимое изменение");
+        assert_eq!(event.click_index, Some(2));
+        assert_eq!(event.sequence, 1);
+    }

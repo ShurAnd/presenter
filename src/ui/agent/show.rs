@@ -940,9 +940,20 @@ impl AgentShow {
             || self.goto_in_flight.is_some()
             || !self.native_action_inflight.is_empty()
         {
-            // Результат GoTo/NativeAction Controller не является самостоятельным выбором.
+            // COM observation не сообщает источник изменения. В окне Controller
+            // operation нельзя отличить ожидаемый ACK от одновременного ввода;
+            // подавление предотвращает echo, а такой одновременный ввод остаётся
+            // документированным ограничением Protocol 4.
+            let click = self.status.click_index;
+            if self.chairman_baseline != Some(current)
+                || self.chairman_baseline_click != click
+            {
+                jlog!(
+                    "[AgentShow] CHAIRMAN_OBSERVATION_SUPPRESSED slide={current} click={click:?} cause=controller_operation_ambiguous"
+                );
+            }
             self.chairman_baseline = Some(current);
-            self.chairman_baseline_click = self.status.click_index;
+            self.chairman_baseline_click = click;
             return;
         }
         if self.chairman_suppress_slide == Some(current) {

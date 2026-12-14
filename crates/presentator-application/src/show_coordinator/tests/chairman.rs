@@ -920,3 +920,317 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
             &mut next,
         ).is_err());
     }
+
+
+    fn prepare_ooxml_chairman(c: &mut ShowCoordinator, step: i32, count: i32) {
+        let active = c.active.as_mut().unwrap();
+        active.local_ooxml = true;
+        active.local_engine_generation = EngineGeneration(7);
+        active.local_engine_phase = crate::playback::PlaybackPhase::Active;
+        active.target_click = Some(step);
+        active.target_click_count = Some(count);
+        active.operator_observed = Some(PlaybackPosition {
+            slide: active.target_slide.index(),
+            click: Some(step),
+            click_count: Some(count),
+        });
+    }
+
+    fn correction_outcome(
+        c: &ShowCoordinator,
+        effect_id: u64,
+        action: crate::playback::PlaybackNavAction,
+        before: i32,
+        after: i32,
+        outcome: NavigationOutcome,
+    ) -> crate::playback::LocalNavigationOutcome {
+        let active = c.active().unwrap();
+        crate::playback::LocalNavigationOutcome {
+            effect_id,
+            engine_generation: 7,
+            group_id: active.group_id,
+            material_sha256: active.material.sha256.clone(),
+            authority_epoch: c.authority_epoch,
+            action,
+            observation: crate::playback::NavigationObservation {
+                outcome,
+                before: crate::playback::NavigationPosition {
+                    slide: active.target_slide.index(),
+                    step: Some(before),
+                    step_count: Some(3),
+                    animation_running: Some(false),
+                },
+                after: crate::playback::NavigationPosition {
+                    slide: active.target_slide.index(),
+                    step: Some(after),
+                    step_count: Some(3),
+                    animation_running: Some(false),
+                },
+                execution_ms: Some(1),
+            },
+        }
+    }
+
+    #[test]
+    fn chairman_sequence_outcomes_reject_duplicates_and_late_events() {
+        let (mut c, now) = chairman_group();
+        let epoch = complete_assignment(&mut c, "a", now).unwrap();
+        let mut id = 10_000;
+        let next = &mut || { id += 1; id };
+        for sequence in [1, 2] {
+            let plan = c
+                .on_chairman_navigation("a", 1, &chairman_event(epoch, sequence, sequence as u32 + 1), now, next)
+                .unwrap();
+            assert_eq!(plan.chairman_navigation.unwrap().disposition, ChairmanNavigationDisposition::Accepted);
+        }
+        let target = c.active().unwrap().target_slide;
+        let duplicate = c
+            .on_chairman_navigation("a", 1, &chairman_event(epoch, 2, 9), now, next)
+            .unwrap();
+        assert_eq!(duplicate.chairman_navigation.unwrap().disposition, ChairmanNavigationDisposition::Duplicate);
+        assert!(duplicate.commands.is_empty());
+        let late = c
+            .on_chairman_navigation("a", 1, &chairman_event(epoch, 1, 8), now, next)
+            .unwrap();
+        assert_eq!(late.chairman_navigation.unwrap().disposition, ChairmanNavigationDisposition::Stale);
+        assert!(late.commands.is_empty());
+        assert_eq!(c.active().unwrap().target_slide, target);
+        let newest = c
+            .on_chairman_navigation("a", 1, &chairman_event(epoch, 9, 9), now, next)
+            .unwrap();
+        assert_eq!(newest.chairman_navigation.unwrap().disposition, ChairmanNavigationDisposition::Accepted);
+        let late = c
+            .on_chairman_navigation("a", 1, &chairman_event(epoch, 8, 2), now, next)
+            .unwrap();
+        assert_eq!(late.chairman_navigation.unwrap().disposition, ChairmanNavigationDisposition::Stale);
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(9));
+    }
+
+    #[test]
+    fn chairman_supported_animation_uses_fifo_without_feedback_or_user_intent() {
+        let (mut c, now) = chairman_group();
+        let epoch = complete_assignment(&mut c, "a", now).unwrap();
+        prepare_ooxml_chairman(&mut c, 0, 3);
+        let mut id = 11_000;
+        let next = &mut || { id += 1; id };
+        let mut click = chairman_event(epoch, 1, 1);
+        click.click_index = Some(1);
+        click.click_count = Some(3);
+        let plan = c.on_chairman_navigation("a", 1, &click, now, next).unwrap();
+        let accepted = plan.chairman_navigation.clone().unwrap();
+        assert_eq!(accepted.disposition, ChairmanNavigationDisposition::Accepted);
+        assert_eq!(accepted.ooxml_action, Some(crate::playback::PlaybackNavAction::Next));
+        assert!(plan.commands.iter().all(|command| command.agent_id != "a"));
+        let history = c.active().unwrap().navigation_history.len();
+        c.begin_chairman_navigation(901, crate::playback::PlaybackNavAction::Next, 7, &accepted, now, next)
+            .unwrap();
+        assert_eq!(c.active().unwrap().local_navigation.len(), 1);
+        let feedback = c.complete_local_navigation(
+            correction_outcome(&c, 901, crate::playback::PlaybackNavAction::Next, 0, 1, NavigationOutcome::AnimationStarted),
+            now,
+            next,
+        ).unwrap();
+        assert!(feedback.commands.is_empty() && feedback.native_actions.is_empty());
+        assert_eq!(c.active().unwrap().operator_observed.unwrap().click, Some(1));
+        assert_eq!(c.active().unwrap().navigation_history.len(), history);
+        assert!(c.active().unwrap().current_navigation.is_none());
+
+        c.begin_local_navigation(902, crate::playback::PlaybackNavAction::Next, 7, now, next).unwrap();
+        c.complete_local_navigation(
+            correction_outcome(&c, 902, crate::playback::PlaybackNavAction::Next, 1, 2, NavigationOutcome::AnimationStarted),
+            now,
+            next,
+        ).unwrap();
+        assert_eq!(c.active().unwrap().navigation_history.len(), history + 1);
+        assert_eq!(c.active().unwrap().target_click, Some(1));
+        assert_eq!(c.active().unwrap().operator_observed.unwrap().click, Some(2));
+        click.sequence = 2;
+        click.click_index = Some(2);
+        let plan = c.on_chairman_navigation("a", 1, &click, now, next).unwrap();
+        let already_applied = plan.chairman_navigation.clone().unwrap();
+        assert_eq!(already_applied.disposition, ChairmanNavigationDisposition::Accepted);
+        assert_eq!(already_applied.ooxml_action, None);
+        click.sequence = 3;
+        click.click_index = Some(3);
+        let plan = c.on_chairman_navigation("a", 1, &click, now, next).unwrap();
+        let accepted = plan.chairman_navigation.clone().unwrap();
+        assert_eq!(accepted.ooxml_action, Some(crate::playback::PlaybackNavAction::Next));
+        c.begin_chairman_navigation(903, crate::playback::PlaybackNavAction::Next, 7, &accepted, now, next)
+            .unwrap();
+        c.complete_local_navigation(
+            correction_outcome(&c, 903, crate::playback::PlaybackNavAction::Next, 2, 3, NavigationOutcome::AnimationStarted),
+            now,
+            next,
+        ).unwrap();
+        click.sequence = 4;
+        click.click_index = Some(2);
+        let plan = c.on_chairman_navigation("a", 1, &click, now, next).unwrap();
+        let accepted = plan.chairman_navigation.clone().unwrap();
+        assert_eq!(accepted.ooxml_action, Some(crate::playback::PlaybackNavAction::Previous));
+        c.begin_chairman_navigation(904, crate::playback::PlaybackNavAction::Previous, 7, &accepted, now, next)
+            .unwrap();
+        let feedback = c.complete_local_navigation(
+            correction_outcome(&c, 904, crate::playback::PlaybackNavAction::Previous, 3, 2, NavigationOutcome::PreviousStep),
+            now,
+            next,
+        ).unwrap();
+        assert!(feedback.commands.is_empty() && feedback.native_actions.is_empty());
+        assert_eq!(c.active().unwrap().navigation_history.len(), history + 1);
+        assert_eq!(c.chairman_state_for_agent("a").unwrap().authority_epoch, epoch);
+    }
+
+    #[test]
+    fn chairman_coalesced_or_cross_slide_animation_requires_reconciliation() {
+        let (mut c, now) = chairman_group();
+        let epoch = complete_assignment(&mut c, "a", now).unwrap();
+        prepare_ooxml_chairman(&mut c, 0, 3);
+        let next = &mut || 12_000;
+        let mut coalesced = chairman_event(epoch, 7, 1);
+        coalesced.click_index = Some(2);
+        coalesced.click_count = Some(3);
+        let plan = c.on_chairman_navigation("a", 1, &coalesced, now, next).unwrap();
+        let outcome = plan.chairman_navigation.unwrap();
+        assert_eq!(outcome.disposition, ChairmanNavigationDisposition::RequiresReconciliation);
+        assert_eq!(outcome.ooxml_action, None);
+        assert!(c.active().unwrap().participants["a"].native_navigation.requires_reconciliation);
+        assert!(c.active().unwrap().participants["a"].native_navigation.visual_phase_unknown);
+        prepare_ooxml_chairman(&mut c, 0, 3);
+        let mut cross_slide = chairman_event(epoch, 9, 2);
+        cross_slide.click_index = Some(1);
+        cross_slide.click_count = Some(2);
+        let plan = c.on_chairman_navigation("a", 1, &cross_slide, now, next).unwrap();
+        assert_eq!(plan.chairman_navigation.unwrap().disposition, ChairmanNavigationDisposition::RequiresReconciliation);
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(2));
+        assert_eq!(c.active().unwrap().local_navigation.len(), 0);
+    }
+
+    #[test]
+    fn deferred_chairman_event_is_bounded_duplicate_safe_and_revalidated() {
+        let (mut c, now) = chairman_group();
+        let epoch = complete_assignment(&mut c, "a", now).unwrap();
+        prepare_ooxml_chairman(&mut c, 0, 3);
+        c.update_native_action_capability("a", true);
+        let mut id = 13_000;
+        let next = &mut || { id += 1; id };
+        let native = c.native_action(presentator_fleet::protocol::NativeAction::Next, now, next).unwrap();
+        let operation = native.native_actions[0].operation_id;
+        let mut event = chairman_event(epoch, 5, 1);
+        event.click_index = Some(1);
+        event.click_count = Some(3);
+        let deferred = c.on_chairman_navigation("a", 1, &event, now, next).unwrap();
+        assert_eq!(deferred.chairman_navigation.unwrap().disposition, ChairmanNavigationDisposition::Deferred);
+        assert_eq!(c.active().unwrap().target_click, Some(0));
+        let duplicate = c.on_chairman_navigation("a", 1, &event, now, next).unwrap();
+        assert_eq!(duplicate.chairman_navigation.unwrap().disposition, ChairmanNavigationDisposition::Duplicate);
+        let stale = c.on_chairman_navigation("a", 1, &chairman_event(epoch, 4, 8), now, next).unwrap();
+        assert_eq!(stale.chairman_navigation.unwrap().disposition, ChairmanNavigationDisposition::Stale);
+        c.on_status("a", &status_click(10, 1, 0, 3, operation, 20), now);
+        let accepted = c.drain_deferred_chairman_navigation(now, next).unwrap();
+        assert_eq!(accepted.chairman_navigation.unwrap().disposition, ChairmanNavigationDisposition::Accepted);
+        assert_eq!(c.active().unwrap().target_click, Some(1));
+        assert!(c.active().unwrap().local_navigation.is_empty());
+        assert!(c.chairman.as_ref().unwrap().deferred_navigation.is_none());
+    }
+
+    #[test]
+    fn deferred_event_cannot_roll_back_completed_operator_intent() {
+        let (mut c, now) = chairman_group();
+        let epoch = complete_assignment(&mut c, "a", now).unwrap();
+        prepare_ooxml_chairman(&mut c, 0, 3);
+        let mut id = 14_000;
+        let next = &mut || { id += 1; id };
+        c.begin_local_navigation(990, crate::playback::PlaybackNavAction::Next, 7, now, next).unwrap();
+        let event = chairman_event(epoch, 1, 2);
+        let deferred = c.on_chairman_navigation("a", 1, &event, now, next).unwrap();
+        assert_eq!(deferred.chairman_navigation.unwrap().disposition, ChairmanNavigationDisposition::Deferred);
+        c.complete_local_navigation(
+            crate::playback::LocalNavigationOutcome {
+                effect_id: 990,
+                engine_generation: 7,
+                group_id: 1,
+                material_sha256: file().sha256,
+                authority_epoch: epoch,
+                action: crate::playback::PlaybackNavAction::Next,
+                observation: crate::playback::NavigationObservation {
+                    outcome: NavigationOutcome::SlideChanged,
+                    before: crate::playback::NavigationPosition { slide: Some(1), step: Some(0), step_count: Some(3), animation_running: Some(false) },
+                    after: crate::playback::NavigationPosition { slide: Some(2), step: Some(0), step_count: Some(0), animation_running: Some(false) },
+                    execution_ms: Some(1),
+                },
+            },
+            now,
+            next,
+        ).unwrap();
+        let before = c.active().unwrap().target_slide;
+        let drained = c.drain_deferred_chairman_navigation(now, next).unwrap();
+        assert_eq!(drained.chairman_navigation.unwrap().disposition, ChairmanNavigationDisposition::Stale);
+        assert!(drained.commands.is_empty());
+        assert_eq!(c.active().unwrap().target_slide, before);
+    }
+
+
+    #[test]
+    fn chairman_animation_uses_ack_baseline_and_correlated_native_ack() {
+        let (mut c, now) = chairman_group();
+        c.on_status("a", &status_click(10, 1, 0, 3, 0, 2), now);
+        let epoch = complete_assignment(&mut c, "a", now).unwrap();
+        prepare_ooxml_chairman(&mut c, 0, 3);
+        c.active.as_mut().unwrap().target_click = None;
+        c.active.as_mut().unwrap().target_click_count = None;
+        c.active.as_mut().unwrap().local_ooxml = false;
+        c.observe_local_engine(crate::playback::LocalEngineObservation {
+            group_id: 1,
+            material_sha256: file().sha256,
+            generation: EngineGeneration(7),
+            kind: EngineKind::OoxmlPowerPoint,
+            phase: crate::playback::PlaybackPhase::Active,
+            position: Some(PlaybackPosition { slide: Some(1), click: Some(0), click_count: Some(3) }),
+            video: None,
+            authority_epoch: epoch,
+        }, now);
+        assert!(c.active().unwrap().local_ooxml);
+        let mut id = 15_000;
+        let next = &mut || { id += 1; id };
+        let mut event = chairman_event(epoch, 1, 1);
+        event.click_index = Some(1);
+        event.click_count = Some(3);
+        let plan = c.on_chairman_navigation("a", 1, &event, now, next).unwrap();
+        assert_eq!(plan.chairman_navigation.unwrap().ooxml_action, Some(crate::playback::PlaybackNavAction::Next));
+        assert_eq!(c.chairman.as_ref().unwrap().last_click_index, Some(1));
+
+        c.update_native_action_capability("a", true);
+        let native = c.native_action(presentator_fleet::protocol::NativeAction::Next, now, next).unwrap();
+        let operation = native.native_actions[0].operation_id;
+        c.on_status("a", &status_click(10, 1, 2, 3, operation, 3), now);
+        assert_eq!(c.chairman.as_ref().unwrap().last_click_index, Some(2));
+        c.active.as_mut().unwrap().operator_observed = Some(PlaybackPosition {
+            slide: Some(1),
+            click: Some(2),
+            click_count: Some(3),
+        });
+        event.sequence = 2;
+        event.click_index = Some(3);
+        let plan = c.on_chairman_navigation("a", 1, &event, now, next).unwrap();
+        assert_eq!(plan.chairman_navigation.unwrap().ooxml_action, Some(crate::playback::PlaybackNavAction::Next));
+    }
+
+
+    #[test]
+    fn new_chairman_epoch_accepts_new_sequence_without_restoring_old_authority() {
+        let (mut c, now) = chairman_group();
+        let first_epoch = complete_assignment(&mut c, "a", now).unwrap();
+        let mut id = 16_000;
+        let next = &mut || { id += 1; id };
+        c.on_chairman_navigation("a", 1, &chairman_event(first_epoch, 7, 7), now, next).unwrap();
+        c.cancel_chairman_transfer().unwrap();
+        let old = c.on_chairman_navigation("a", 1, &chairman_event(first_epoch, 8, 8), now, next);
+        assert!(old.is_err());
+        let second_epoch = complete_assignment(&mut c, "a", now).unwrap();
+        assert!(second_epoch > first_epoch);
+        let plan = c.on_chairman_navigation("a", 1, &chairman_event(second_epoch, 1, 2), now, next).unwrap();
+        assert_eq!(plan.chairman_navigation.unwrap().disposition, ChairmanNavigationDisposition::Accepted);
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(2));
+        let stale = c.on_chairman_navigation("a", 1, &chairman_event(first_epoch, 9, 9), now, next);
+        assert!(stale.is_err());
+        assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(2));
+    }

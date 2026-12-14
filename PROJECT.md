@@ -1,5 +1,15 @@
 # Presentator — актуальное описание проекта
 
+## FIX №13.4.1 · 14 декабря 2026
+
+[Shared Chairman correctness](docs/architecture-v2/43_SHARED_CHAIRMAN_CORRECTNESS.md)
+исключает OOXML operations из duplicate/stale/deferred/rejected observations: Runtime получает
+typed accepted outcome текущего Fleet handling. Correction использует существующий FIFO и не
+создаёт второй intent/feedback. Поддержаны поочерёдные slides и доказанные same-slide animation
+steps; одновременный ввод/coalescing честно ограничены Protocol 4. Добавлены реальные Tauri-only
+alternating/animation/recovery Labs, исправлен React static preview source. Production Drag & Drop
+принят владельцем; automated Explorer runner — неблокирующий P2. Capability matrix и PENDING — в отчёте.
+
 ## Пакет №13.4 · 14 декабря 2026
 
 [Shared Chairman Control](docs/architecture-v2/42_SHARED_CHAIRMAN_CONTROL.md)

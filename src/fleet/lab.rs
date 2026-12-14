@@ -399,6 +399,44 @@ pub fn open_profile_folder(dir: &PathBuf) {
     let _ = Command::new("explorer").arg(dir).spawn();
 }
 
+/// Подготовить существующие TLS/trust/DPAPI profiles без GUI и без запуска
+/// процессов. Используется диагностическим `--lab-prepare-only`; production
+/// Controller и Agent после этого запускаются обычным Tauri-маршрутом.
+pub fn prepare_profiles(
+    requests: &[SpawnRequest],
+    port: Option<u16>,
+) -> Result<usize, String> {
+    let paths = profile::paths();
+    paths.ensure()?;
+    let identity = super::tls::load_or_create(
+        &paths.fleet_identity(),
+        "Presentator Controller",
+        0,
+        &presentator_platform_windows::DpapiSecretProtector,
+    )?;
+    if !paths.fleet_trust().exists() {
+        super::trust::SecurityStore::create_empty(
+            &paths.fleet_trust(),
+            &identity.info.controller_id,
+            &presentator_platform_windows::WindowsFileLockProvider,
+        )?;
+    }
+    let security = Arc::new(super::trust::SecurityStore::load(
+        &paths.fleet_trust(),
+        &identity.info.controller_id,
+        Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+    )?);
+    let mut config = fleet_config::load_from(&paths.fleet_settings());
+    apply_lab_controller_defaults(&mut config.controller, port);
+    fleet_config::save_to(&paths.fleet_settings(), &config)?;
+    let running = std::collections::HashSet::new();
+    for request in requests {
+        let _ = prepare_profile(request, &running, &identity, &security)?;
+    }
+    Ok(requests.len())
+}
+
 /// Подготовка профиля лабораторного агента. Вынесено из GUI-потока.
 pub fn prepare_profile(
     req: &SpawnRequest,

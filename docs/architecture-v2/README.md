@@ -7,6 +7,13 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
 Обязательные правила разработки — [`../../AGENTS.md`](../../AGENTS.md).
 Компактная история — [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
+## FIX №13.4.1 · 14 декабря 2026
+
+[Shared Chairman correctness](43_SHARED_CHAIRMAN_CORRECTNESS.md) устраняет OOXML actions из
+rejected/stale/duplicate observations, вводит bounded deferred revalidation и supported animation
+mapping без второго intent. Содержит реальные Tauri-only Labs, preview fix, capability matrix,
+известные Protocol 4 ограничения, PENDING и handoff №14.
+
 ## Пакет №13.4 · 14 декабря 2026
 
 [Shared Chairman Control](42_SHARED_CHAIRMAN_CONTROL.md) добавляет назначенного Native Chairman
@@ -142,6 +149,11 @@ RestoreDevice подтверждён реальным Lab без пересоз�
   regressions и реальный Native restart PASS; перекрытый same-host Raster paint и физический
   Drag & Drop PENDING. Отчёт и handoff №13.4:
   [41_PPTX_RECOVERY_AND_RESTORE.md](41_PPTX_RECOVERY_AND_RESTORE.md).
+- **Пакет №13.4 и FIX №13.4.1 — Shared Chairman.** Один Native Chairman добавляет навигацию
+  без блокировки Operator. FIX связывает OOXML sync с accepted outcome, сохраняет anti-echo,
+  bounded deferred/FIFO и поддерживает доказанные animation steps. Отчёты:
+  [42_SHARED_CHAIRMAN_CONTROL.md](42_SHARED_CHAIRMAN_CONTROL.md) и
+  [43_SHARED_CHAIRMAN_CORRECTNESS.md](43_SHARED_CHAIRMAN_CORRECTNESS.md).
 
 Инварианты: приложение **3.2.0**, Application API **1**, Fleet Protocol **4**, `.fleet` **2**,
 `.presentatorpack` **1**. Полный `cargo test` остаётся отключён решением

@@ -51,6 +51,7 @@ fn message_box(text: &str, error: bool) {
 fn automated_launch(args: &[String]) -> bool {
     args.iter().any(|arg| {
         arg == "--lab"
+            || arg == "--lab-prepare-only"
             || arg == "--webview2-check"
             || arg == "--tauri-auto-close"
             || arg == "--agent-auto-close"
@@ -247,6 +248,41 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) => {
                 jlog!("TAURI_SHELL_PROBE FAIL: {error}");
                 eprintln!("TAURI_SHELL_PROBE FAIL: {error}");
+                std::process::exit(2);
+            }
+        }
+        return Ok(());
+    }
+    if args.iter().any(|arg| arg == "--lab-prepare-only") {
+        let result = (|| {
+            let cli = profile::cli();
+            if !cli.lab {
+                return Err("--lab-prepare-only требует --lab".to_string());
+            }
+            let count = cli
+                .lab_agents
+                .ok_or_else(|| "--lab-prepare-only требует --lab-agents".to_string())?;
+            let port = cli.lab_port.unwrap_or(fleet::protocol::DEFAULT_PORT);
+            let requests = (1..=count)
+                .map(|index| fleet::lab::SpawnRequest {
+                    index,
+                    controller_profile: profile::name().map(str::to_string),
+                    server: "127.0.0.1".into(),
+                    port,
+                    lab_disconnect_after: None,
+                })
+                .collect::<Vec<_>>();
+            fleet::lab::prepare_profiles(&requests, cli.lab_port)
+        })();
+        match result {
+            Ok(count) => {
+                let message = format!("FLEET_LAB_PREPARE_ONLY OK agents={count} gui=none");
+                jlog!("{message}");
+                println!("{message}");
+            }
+            Err(error) => {
+                jlog!("FLEET_LAB_PREPARE_ONLY FAIL: {error}");
+                eprintln!("FLEET_LAB_PREPARE_ONLY FAIL: {error}");
                 std::process::exit(2);
             }
         }

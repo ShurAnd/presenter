@@ -50,16 +50,16 @@ $env:PRESENTATOR_PROBE_RECOVERY_SIGNAL = $signal
 $env:PRESENTATOR_PROBE_RECOVERY_ACK = $ack
 try {
     $prepareArgs = @(
-        '--mode', 'controller', '--ui', 'legacy', '--profile', $controllerProfile,
-        '--lab', '--lab-agents', '2', '--lab-port', "$Port"
+        '--mode', 'controller', '--profile', $controllerProfile,
+        '--lab', '--lab-agents', '2', '--lab-port', "$Port", '--lab-prepare-only'
     )
     $prepare = Start-Process -FilePath $ExePath -ArgumentList $prepareArgs -PassThru
-    Wait-Until {
-        $log = Read-Log $controllerLog
-        ([regex]::Matches($log, 'AGENT_ONLINE')).Count -ge 2 -and
-            ([regex]::Matches($log, 'FLEET_LAB_SPAWN')).Count -ge 2
-    } $TimeoutSeconds 'Lab profile preparation did not register two Agents'
-    Close-Owned $prepare
+    if (-not $prepare.WaitForExit($TimeoutSeconds * 1000)) {
+        throw 'Headless Lab profile preparation timeout'
+    }
+    if ($prepare.ExitCode -ne 0) {
+        throw "Headless Lab profile preparation failed with exit code $($prepare.ExitCode)"
+    }
     $prepare = $null
 
     $controller = Start-Process -FilePath $ExePath -ArgumentList @(

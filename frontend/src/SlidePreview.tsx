@@ -327,7 +327,10 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
     ? (s.playback.observed?.slide ??
       (p.target_material_id === m?.id ? p.page : undefined) ??
       1)
-    : Math.min(browse, total);
+    : Math.min(
+        m && p.target_material_id === m.id ? (p.page ?? browse) : browse,
+        total,
+      );
   const resource =
     m &&
     !video &&

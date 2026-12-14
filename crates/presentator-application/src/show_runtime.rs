@@ -19,7 +19,7 @@ use presentator_recovery::{
 use presentator_fleet::{AgentRegistry, ControllerHandle};
 use presentator_core::material::{DisplayMode, MaterialKind, ShowPosition};
 use crate::show_coordinator::{
-    NavigationPlan, OpenCommand, ParticipantSeed, SlideCommand, StartPlan,
+    ChairmanNavigationOutcome, NavigationPlan, OpenCommand, ParticipantSeed, SlideCommand, StartPlan,
 };
 
 use super::commands::{ShowDispatch, ShowRecoveryHint};
@@ -582,6 +582,27 @@ impl ShowRuntime {
         Ok(operation)
     }
 
+    pub fn begin_chairman_navigation(
+        &mut self,
+        effect_id: u64,
+        action: crate::playback::PlaybackNavAction,
+        engine_generation: u64,
+        outcome: &ChairmanNavigationOutcome,
+        now: Instant,
+    ) -> Result<u64, String> {
+        let mut next = || next_presentation_id();
+        let operation = self.service.begin_chairman_navigation(
+            effect_id,
+            action,
+            engine_generation,
+            outcome,
+            now,
+            &mut next,
+        )?;
+        self.dirty = true;
+        Ok(operation)
+    }
+
     pub fn cancel_local_navigation(
         &mut self,
         effect_id: u64,
@@ -1106,11 +1127,12 @@ impl ShowRuntime {
         event: &presentator_fleet::FleetEvent,
         registry: &AgentRegistry,
         now: Instant,
-    ) {
+    ) -> Option<ChairmanNavigationOutcome> {
         let mut next = || next_presentation_id();
         let outcome = self.service.handle_fleet_event(event, registry, now, &mut next);
         let changed = outcome.changed;
         let local_video = outcome.local_video;
+        let chairman_navigation = outcome.chairman_navigation.clone();
         for plan in outcome.plans {
             self.dispatch_plan(plan, registry, now, &mut next);
         }
@@ -1158,13 +1180,14 @@ impl ShowRuntime {
         if changed {
             self.dirty = true;
         }
+        chairman_navigation
     }
 
     pub fn tick(
         &mut self,
         now: Instant,
         registry: &AgentRegistry,
-    ) {
+    ) -> Option<ChairmanNavigationOutcome> {
         self.service.expire(now);
         self.drain_local_navigation(now, registry);
         let mut next = || next_presentation_id();
@@ -1175,6 +1198,20 @@ impl ShowRuntime {
         self.service.expire_transitions(now);
         self.service.restore_tick(now);
         let _ = self.service.validate_chairman();
+        let chairman_navigation = match self
+            .service
+            .drain_deferred_chairman_navigation(now, &mut next)
+        {
+            Ok(plan) => {
+                let outcome = plan.chairman_navigation.clone();
+                self.dispatch_plan(plan, registry, now, &mut next);
+                outcome
+            }
+            Err(error) => {
+                self.last_effect_error = Some(format!("отложенная навигация председателя: {error}"));
+                None
+            }
+        };
         if self.service.chairman_transfer().is_none() {
             self.last_chairman_send = None;
         }
@@ -1245,6 +1282,7 @@ impl ShowRuntime {
         self.expire_pending(registry, now);
         self.expire_effects(now);
         self.dirty = true;
+        chairman_navigation
     }
 
     fn expire_effects(&mut self, now: Instant) {

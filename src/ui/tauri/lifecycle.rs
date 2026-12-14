@@ -317,6 +317,121 @@ fn embedded_player_probe_run(shell: Arc<ShellState>, app: tauri::AppHandle) {
     }
 }
 
+fn shared_wait_position(
+    api: &Arc<presentator_api::ApplicationApi>,
+    agent_ids: &[String],
+    native_id: &str,
+    slide: u32,
+    click: Option<i32>,
+    message: &str,
+) -> Result<(), String> {
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.observed.as_ref().is_some_and(|position| {
+            position.slide == Some(slide)
+                && click.is_none_or(|click| position.click == Some(click))
+        })
+            && agent_ids.iter().all(|agent_id| {
+                snapshot.participation.agents.iter().any(|agent| {
+                    &agent.agent_id == agent_id && agent.current_slide == Some(slide)
+                })
+            })
+            && click.is_none_or(|click| {
+                snapshot.participation.agents.iter().any(|agent| {
+                    agent.agent_id == native_id
+                        && agent.current_position.as_ref().is_some_and(|position| {
+                            position.click == Some(click)
+                        })
+                })
+            })
+    }, message)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shared_operator_action(
+    api: &Arc<presentator_api::ApplicationApi>,
+    agent_ids: &[String],
+    native_id: &str,
+    generation: &str,
+    sequence: &mut u64,
+    command: presentator_api::UserCommand,
+    slide: u32,
+    click: Option<i32>,
+    label: &str,
+) -> Result<(), String> {
+    if std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_ANIMATION").is_some() {
+        // Fixture использует эффекты по 0,5 с. Ожидание относится только к
+        // тестовому сценарию: следующий Next должен запустить новую группу,
+        // а не завершить предыдущую активную анимацию.
+        std::thread::sleep(std::time::Duration::from_millis(750));
+    }
+    let started = std::time::Instant::now();
+    embedded_submit(api, command, sequence)?;
+    shared_wait_position(api, agent_ids, native_id, slide, click, "Shared Chairman operator navigation")?;
+    if api.snapshot().active_show.as_ref().and_then(|show| show.chairman_agent_id.as_deref())
+        != Some(native_id)
+    {
+        return Err("Operator action отменило назначение Chairman".into());
+    }
+    if api.snapshot().playback.engine_generation.to_string() != generation {
+        return Err("Operator action пересоздало OOXML Player".into());
+    }
+    embedded_log(&format!(
+        "SHARED_CHAIRMAN {label} slide={slide} click={click:?} outcome_ms={} chairman_preserved=true",
+        started.elapsed().as_millis()
+    ));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shared_physical_action(
+    api: &Arc<presentator_api::ApplicationApi>,
+    agent_ids: &[String],
+    native_id: &str,
+    generation: &str,
+    ready: &PathBuf,
+    done: &PathBuf,
+    input: u32,
+    action: &str,
+    slide: u32,
+    click: Option<i32>,
+) -> Result<(), String> {
+    let history = api.snapshot().playback.navigation_history.len();
+    let before = api.snapshot().playback.observed.clone();
+    let marker = format!("{input}:{action}");
+    std::fs::write(ready, format!("{marker}\n")).map_err(|error| error.to_string())?;
+    embedded_wait(api, |_| {
+        std::fs::read_to_string(done).is_ok_and(|value| value.trim() == marker)
+    }, "physical Chairman keyboard input")?;
+    let started = std::time::Instant::now();
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.observed != before
+    }, "new OOXML observation after physical Chairman input")?;
+    shared_wait_position(
+        api,
+        agent_ids,
+        native_id,
+        slide,
+        click,
+        "Chairman observation to OOXML and group",
+    )?;
+    if api.snapshot().playback.navigation_history.len() != history {
+        return Err("OOXML correction стала повторным пользовательским navigation intent".into());
+    }
+    if api.snapshot().playback.engine_generation.to_string() != generation {
+        return Err("Chairman correction пересоздала OOXML Player".into());
+    }
+    if api.snapshot().active_show.as_ref().and_then(|show| show.chairman_agent_id.as_deref())
+        != Some(native_id)
+    {
+        return Err("Chairman action отменило собственное назначение".into());
+    }
+    embedded_log(&format!(
+        "SHARED_CHAIRMAN chairman_{action} input={input} slide={slide} click={click:?} sync_ms={} echo_suppressed=true",
+        started.elapsed().as_millis()
+    ));
+    Ok(())
+}
+
 fn shared_chairman_probe(
     api: &Arc<presentator_api::ApplicationApi>,
     agent_ids: &[String],
@@ -343,77 +458,33 @@ fn shared_chairman_probe(
         "SHARED_CHAIRMAN ASSIGN agent={native_id} assignment_ms={}",
         assignment_started.elapsed().as_millis()
     ));
-    for (label, command, slide) in [
-        ("operator_next", presentator_api::UserCommand::Next, 2),
-        ("operator_goto", presentator_api::UserCommand::GoToSlide { slide: 4 }, 4),
-    ] {
-        let started = std::time::Instant::now();
-        embedded_submit(api, command, sequence)?;
-        embedded_wait(api, |snapshot| {
-            snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(slide)
-                && agent_ids.iter().all(|agent_id| {
-                    snapshot.participation.agents.iter().any(|agent| {
-                        &agent.agent_id == agent_id && agent.current_slide == Some(slide)
-                    })
-                })
-        }, "Shared Chairman operator navigation")?;
-        if api.snapshot().active_show.as_ref().and_then(|show| show.chairman_agent_id.as_deref())
-            != Some(native_id.as_str())
-        {
-            return Err("Operator action отменило назначение Chairman".into());
-        }
-        if api.snapshot().playback.engine_generation.to_string() != generation {
-            return Err("Operator action пересоздало OOXML Player".into());
-        }
-        embedded_log(&format!(
-            "SHARED_CHAIRMAN {label} slide={slide} outcome_ms={} chairman_preserved=true",
-            started.elapsed().as_millis()
-        ));
-    }
-    if std::env::var_os("PRESENTATOR_PROBE_DEFER_PHYSICAL").is_some() {
+    let deferred = std::env::var_os("PRESENTATOR_PROBE_DEFER_PHYSICAL").is_some();
+    let animation = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_ANIMATION").is_some();
+    if deferred {
+        shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::Next, 2, None, "operator_next")?;
+        shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::GoToSlide { slide: 4 }, 4, None, "operator_goto")?;
         embedded_log("SHARED_CHAIRMAN PHYSICAL_INPUT PENDING external_native_input_not_requested");
     } else {
-    let ready = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_READY")
-        .map(PathBuf::from)
-        .ok_or_else(|| "PRESENTATOR_PROBE_CHAIRMAN_READY не задан".to_string())?;
-    let done = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_DONE")
-        .map(PathBuf::from)
-        .ok_or_else(|| "PRESENTATOR_PROBE_CHAIRMAN_DONE не задан".to_string())?;
-    for input in 1..=2 {
-        let history = api.snapshot().playback.navigation_history.len();
-        std::fs::write(&ready, format!("next={input}\n")).map_err(|error| error.to_string())?;
-        embedded_wait(api, |_| {
-            std::fs::read_to_string(&done).is_ok_and(|value| value.trim() == input.to_string())
-        }, "physical Chairman keyboard input")?;
-        let started = std::time::Instant::now();
-        embedded_wait(api, |snapshot| {
-            snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(5)
-                && agent_ids.iter().all(|agent_id| {
-                    snapshot.participation.agents.iter().any(|agent| {
-                        &agent.agent_id == agent_id && agent.current_slide == Some(5)
-                    })
-                })
-        }, "Chairman observation to OOXML and group")?;
-        if api.snapshot().playback.navigation_history.len() != history {
-            return Err("OOXML correction стала повторным пользовательским navigation intent".into());
+        let ready = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_READY")
+            .map(PathBuf::from)
+            .ok_or_else(|| "PRESENTATOR_PROBE_CHAIRMAN_READY не задан".to_string())?;
+        let done = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_DONE")
+            .map(PathBuf::from)
+            .ok_or_else(|| "PRESENTATOR_PROBE_CHAIRMAN_DONE не задан".to_string())?;
+        if animation {
+            shared_physical_action(api, agent_ids, &native_id, generation, &ready, &done, 1, "next", 1, Some(1))?;
+            shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::Next, 1, Some(2), "operator_next_animation")?;
+            shared_physical_action(api, agent_ids, &native_id, generation, &ready, &done, 2, "next", 1, Some(3))?;
+            shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::Next, 2, Some(0), "operator_next_slide")?;
+        } else {
+            shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::Next, 2, None, "operator_next_before_series")?;
+            shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::GoToSlide { slide: 1 }, 1, None, "operator_goto_before_series")?;
+            shared_physical_action(api, agent_ids, &native_id, generation, &ready, &done, 1, "next", 2, Some(0))?;
+            shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::Next, 3, Some(0), "operator_next")?;
+            shared_physical_action(api, agent_ids, &native_id, generation, &ready, &done, 2, "previous", 2, Some(0))?;
+            shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::Next, 3, Some(0), "operator_next_after_chairman_previous")?;
+            shared_physical_action(api, agent_ids, &native_id, generation, &ready, &done, 3, "next", 4, Some(0))?;
         }
-        embedded_log(&format!(
-            "SHARED_CHAIRMAN chairman_next input={input} slide=5 sync_ms={} echo_suppressed=true",
-            started.elapsed().as_millis()
-        ));
-        if input == 1 {
-            embedded_submit(api, presentator_api::UserCommand::Previous, sequence)?;
-            embedded_wait(api, |snapshot| {
-                snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(4)
-                    && agent_ids.iter().all(|agent_id| {
-                        snapshot.participation.agents.iter().any(|agent| {
-                            &agent.agent_id == agent_id && agent.current_slide == Some(4)
-                        })
-                    })
-            }, "Operator Previous after Chairman")?;
-            embedded_log("SHARED_CHAIRMAN operator_previous slide=4 chairman_preserved=true");
-        }
-    }
     }
     let revoke_started = std::time::Instant::now();
     embedded_submit(api, presentator_api::UserCommand::CancelChairman, sequence)?;
@@ -425,21 +496,111 @@ fn shared_chairman_probe(
     }) {
         return Err("Снятие Chairman закрыло обычное участие Agent".into());
     }
-    let final_slide = if std::env::var_os("PRESENTATOR_PROBE_DEFER_PHYSICAL").is_some() { 5 } else { 6 };
-    embedded_submit(api, presentator_api::UserCommand::Next, sequence)?;
-    embedded_wait(api, |snapshot| {
-        snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(final_slide)
-            && agent_ids.iter().all(|agent_id| {
-                snapshot.participation.agents.iter().any(|agent| {
-                    &agent.agent_id == agent_id && agent.current_slide == Some(final_slide)
-                })
-            })
-    }, "Operator navigation after Chairman revoke")?;
+    if !animation {
+        embedded_submit(api, presentator_api::UserCommand::Next, sequence)?;
+        shared_wait_position(api, agent_ids, &native_id, 5, Some(0), "Operator navigation after Chairman revoke")?;
+        if api.snapshot().playback.engine_generation.to_string() != generation {
+            return Err("Operator action после revoke пересоздало OOXML Player".into());
+        }
+        embedded_log("SHARED_CHAIRMAN operator_next_after_revoke slide=5 click=Some(0)");
+    }
     embedded_log(&format!(
-        "SHARED_CHAIRMAN REVOKE revoke_ms={} participant_preserved=true operator_next={final_slide}",
+        "SHARED_CHAIRMAN REVOKE revoke_ms={} participant_preserved=true animation={animation}",
         revoke_started.elapsed().as_millis()
     ));
     Ok(())
+}
+
+fn static_preview_slide(
+    api: &Arc<presentator_api::ApplicationApi>,
+    material_id: &presentator_api::JsId,
+    sequence: &mut u64,
+    slide: u32,
+) -> Result<(u32, u32), String> {
+    embedded_submit(
+        api,
+        presentator_api::UserCommand::SelectPreviewMaterial {
+            material_id: Some(material_id.clone()),
+            slide: Some(slide),
+        },
+        sequence,
+    )?;
+    embedded_wait(api, |snapshot| {
+        snapshot.preview.page == Some(slide)
+            && snapshot.preview.presented
+            && snapshot.preview.resource.as_ref().is_some_and(|resource| resource.page == Some(slide))
+    }, "static PPTX preview presentation")?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    loop {
+        let snapshot = api.snapshot();
+        let Some(resource) = snapshot.preview.resource.clone() else {
+            return Err("static preview resource отсутствует".into());
+        };
+        if let Ok(response) = api.preview_resource(presentator_api::PreviewResourceRequest {
+            api_version: presentator_api::APPLICATION_API_VERSION,
+            runtime_instance_id: api.runtime_instance_id(),
+            resource,
+        }) {
+            if response.metadata.width > 320 && response.metadata.height > 180 {
+                embedded_log(&format!(
+                    "STATIC_PPTX_PREVIEW slide={slide} dimensions={}x{} bytes={}",
+                    response.metadata.width,
+                    response.metadata.height,
+                    response.bytes.len()
+                ));
+                return Ok((response.metadata.width, response.metadata.height));
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("LARGE preview для слайда {slide} не подтверждён"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn static_preview_close(
+    api: &Arc<presentator_api::ApplicationApi>,
+    sequence: &mut u64,
+) -> Result<(), String> {
+    embedded_submit(api, presentator_api::UserCommand::CloseShow, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle
+    }, "static preview Close")
+}
+
+fn static_pptx_preview_probe(
+    api: &Arc<presentator_api::ApplicationApi>,
+    material_id: &presentator_api::JsId,
+    sequence: &mut u64,
+) -> Result<String, String> {
+    for slide in [1, 2, 3] {
+        static_preview_slide(api, material_id, sequence, slide)?;
+    }
+    for reopen in 0..2 {
+        embedded_submit(
+            api,
+            presentator_api::UserCommand::StartShow { material_id: material_id.clone() },
+            sequence,
+        )?;
+        embedded_wait(api, |snapshot| {
+            snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
+                && snapshot.playback.observed.as_ref().is_some_and(|position| position.slide == Some(1))
+        }, "static preview Open/Reopen")?;
+        if reopen == 0 {
+            for slide in [2, 3] {
+                embedded_submit(api, presentator_api::UserCommand::Next, sequence)?;
+                embedded_wait(api, |snapshot| {
+                    snapshot.playback.observed.as_ref().is_some_and(|position| position.slide == Some(slide))
+                }, "static preview active Next")?;
+            }
+        }
+        static_preview_close(api, sequence)?;
+        if reopen == 0 {
+            static_preview_slide(api, material_id, sequence, 4)?;
+        }
+    }
+    embedded_log("STATIC_PPTX_PREVIEW LIFECYCLE OK slides=1,2,3 close_next=4 reopen=2 cache=large");
+    Ok("EMBEDDED_PLAYER_PROBE OK kind=PowerPoint static_preview=large close_next=4 reopen=2".into())
 }
 
 fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Result<String, String> {
@@ -520,6 +681,11 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         return Ok("EMBEDDED_PLAYER_PROBE OK kind=PowerPoint invalid_preparation=rejected".into());
     }
     let material_id = api.snapshot().materials.items[0].id.clone();
+    if kind == presentator_core::material::MaterialKind::PowerPoint
+        && std::env::var_os("PRESENTATOR_PROBE_STATIC_PREVIEW").is_some()
+    {
+        return static_pptx_preview_probe(&api, &material_id, &mut sequence);
+    }
     if real_agents {
         embedded_wait(&api, |snapshot| {
             snapshot.materials.items.first().is_some_and(|material| {

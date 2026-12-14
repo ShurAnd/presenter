@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict';
-import { makeOoxmlResourceRef } from '../src/players/ooxml/resources';
-import { observationFor } from '../src/players/ooxml/lifecycle';
 import type { PlaybackDto } from '../src/types';
 import type { AdapterState, OoxmlPlayerSession } from '../src/players/ooxml/types';
+
+const values = new Map<string, string>();
+Object.defineProperty(globalThis, 'sessionStorage', {
+  value: {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+  },
+});
+const { makeOoxmlResourceRef } = await import('../src/players/ooxml/resources');
+const { observationFor } = await import('../src/players/ooxml/lifecycle');
 
 const playback = {
   material_id: '18446744073709551615',

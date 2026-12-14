@@ -26,7 +26,7 @@ parser limitation. Full report:
   patches, committed build and build instructions.
 - `vendor/pptx-viewer-locales/` — upstream locale bundle needed for the build.
 - `fixtures/` — evidence corpus, including long-animation, 35/105-slide,
-  Wheel, trigger, media and internal-link decks.
+  Wheel, trigger, media, internal-link и Shared Chairman three-Appear decks.
 - `scripts/` — reproducible PowerPoint COM fixture generators (development only).
 - `licenses/`, `THIRD_PARTY.md` — upstream and dependency licences.
 

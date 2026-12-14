@@ -125,6 +125,13 @@ pub enum ControlSource {
 }
 
 #[derive(Clone, Debug)]
+struct DeferredChairmanNavigation {
+    event: ChairmanNavigationEvent,
+    pending_operation: Option<u64>,
+    local_intent_seq: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
 pub struct ChairmanAuthority {
     pub agent_id: String,
     pub session_id: u64,
@@ -137,7 +144,14 @@ pub struct ChairmanAuthority {
     /// Отдельная последовательность команд видео.
     pub last_video_sequence: u64,
     /// Отдельная последовательность команд встроенному медиа PowerPoint.
-    pub last_media_sequence: u64
+    pub last_media_sequence: u64,
+    /// Последняя принятая Native позиция председателя. Это не OOXML step и
+    /// используется только как before-state для доказанного относительного mapping.
+    last_click_index: Option<i32>,
+    last_click_count: Option<i32>,
+    /// Не более одного отложенного observation. Более новое заменяет прежнее;
+    /// повторное применение проходит все актуальные identity/pending проверки.
+    deferred_navigation: Option<DeferredChairmanNavigation>
 }
 
 /// Этап автоматической подготовки председателя. Назначение устройства,
@@ -911,12 +925,24 @@ enum NativeIntentParticipantState {
     Terminal(NativeActionResult),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LocalNavigationSource {
+    Operator,
+    Chairman {
+        agent_id: String,
+        session_id: u64,
+        authority_epoch: u64,
+        sequence: u64,
+    },
+}
+
 #[derive(Clone, Debug)]
 struct LocalNavigationIntent {
     operation_id: u64,
     effect_id: u64,
     engine_generation: u64,
     action: crate::playback::PlaybackNavAction,
+    source: LocalNavigationSource,
     before: crate::playback::NavigationPosition,
     requested_at: Instant,
     deadline: Instant,
@@ -950,6 +976,56 @@ enum AnimationStepState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChairmanNavigationDisposition {
+    Accepted,
+    Duplicate,
+    Stale,
+    Deferred,
+    SamePosition,
+    RequiresReconciliation,
+    Rejected,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChairmanNavigationOutcome {
+    pub agent_id: String,
+    pub session_id: u64,
+    pub show_id: u64,
+    pub material_sha256: String,
+    pub authority_epoch: u64,
+    pub sequence: u64,
+    pub slide: u32,
+    pub click_index: Option<i32>,
+    pub click_count: Option<i32>,
+    pub disposition: ChairmanNavigationDisposition,
+    pub ooxml_action: Option<crate::playback::PlaybackNavAction>,
+}
+
+impl ChairmanNavigationOutcome {
+    pub(crate) fn new(
+        agent_id: &str,
+        session_id: u64,
+        event: &ChairmanNavigationEvent,
+        disposition: ChairmanNavigationDisposition,
+        ooxml_action: Option<crate::playback::PlaybackNavAction>,
+    ) -> Self {
+        Self {
+            agent_id: agent_id.to_string(),
+            session_id,
+            show_id: event.show_id,
+            material_sha256: event.presentation_sha256.clone(),
+            authority_epoch: event.authority_epoch,
+            sequence: event.sequence,
+            slide: event.slide,
+            click_index: event.click_index,
+            click_count: event.click_count,
+            disposition,
+            ooxml_action,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct NavigationPlan {
     pub commands: Vec<SlideCommand>,
@@ -964,7 +1040,10 @@ pub struct NavigationPlan {
     /// Абсолютные команды видео для Agent.
     pub video: Vec<VideoGroupCommand>,
     /// Явное ограничение навигации, которое оператор должен увидеть.
-    pub notice: Option<String>
+    pub notice: Option<String>,
+    /// Результат принятия именно текущего Chairman observation. Не является
+    /// сетевой командой и не исполняется dispatcher'ом.
+    pub chairman_navigation: Option<ChairmanNavigationOutcome>
 }
 
 #[derive(Clone, Debug)]
@@ -1543,6 +1622,7 @@ impl ShowCoordinator {
         }
         active.local_engine_generation = observation.generation;
         active.local_engine_phase = observation.phase;
+        active.local_ooxml = observation.kind == EngineKind::OoxmlPowerPoint;
         active.local_engine_error = (observation.phase
             == crate::playback::PlaybackPhase::Failed)
             .then(|| "локальный движок сообщил об ошибке".to_string());
@@ -2341,6 +2421,12 @@ impl ShowCoordinator {
 
     fn activate_chairman(&mut self, transfer: &ChairmanTransfer, last_sequence: u64) {
         self.cancel_native_actions("chairman authority activated", None);
+        let (last_click_index, last_click_count) = self
+            .active
+            .as_ref()
+            .and_then(|active| active.participants.get(&transfer.candidate))
+            .map(|participant| (participant.current_click, participant.current_click_count))
+            .unwrap_or((None, None));
         self.chairman = Some(ChairmanAuthority {
             agent_id: transfer.candidate.clone(),
             session_id: transfer.session_id,
@@ -2350,7 +2436,10 @@ impl ShowCoordinator {
             authority_epoch: transfer.authority_epoch,
             last_sequence,
             last_video_sequence: 0,
-            last_media_sequence: 0
+            last_media_sequence: 0,
+            last_click_index,
+            last_click_count,
+            deferred_navigation: None
         });
         self.chairman_transfer = None;
         jlog!(
@@ -5742,6 +5831,61 @@ impl ShowCoordinator {
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64,
     ) -> Result<u64, String> {
+        self.begin_local_navigation_inner(
+            effect_id,
+            action,
+            engine_generation,
+            LocalNavigationSource::Operator,
+            now,
+            next_operation,
+        )
+    }
+
+    pub fn begin_chairman_navigation(
+        &mut self,
+        effect_id: u64,
+        action: crate::playback::PlaybackNavAction,
+        engine_generation: u64,
+        outcome: &ChairmanNavigationOutcome,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<u64, String> {
+        let chairman = self.chairman.as_ref().ok_or("председатель не назначен")?;
+        if outcome.disposition != ChairmanNavigationDisposition::Accepted
+            || outcome.ooxml_action != Some(action)
+            || chairman.agent_id != outcome.agent_id
+            || chairman.session_id != outcome.session_id
+            || chairman.show_id != outcome.show_id
+            || chairman.authority_epoch != outcome.authority_epoch
+            || chairman.last_sequence != outcome.sequence
+            || !chairman.material_sha256.eq_ignore_ascii_case(&outcome.material_sha256)
+        {
+            return Err("Chairman correction не соответствует принятому authority outcome".into());
+        }
+        self.begin_local_navigation_inner(
+            effect_id,
+            action,
+            engine_generation,
+            LocalNavigationSource::Chairman {
+                agent_id: outcome.agent_id.clone(),
+                session_id: outcome.session_id,
+                authority_epoch: outcome.authority_epoch,
+                sequence: outcome.sequence,
+            },
+            now,
+            next_operation,
+        )
+    }
+
+    fn begin_local_navigation_inner(
+        &mut self,
+        effect_id: u64,
+        action: crate::playback::PlaybackNavAction,
+        engine_generation: u64,
+        source: LocalNavigationSource,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<u64, String> {
         let active = self.active.as_mut().ok_or("нет активной группы показа")?;
         if active.closing {
             return Err("группа показа закрывается".into());
@@ -5775,29 +5919,33 @@ impl ShowCoordinator {
                 animation_running: None,
             },
         );
+        let operator_intent = matches!(&source, LocalNavigationSource::Operator);
         active.local_navigation.push_back(LocalNavigationIntent {
             operation_id,
             effect_id,
             engine_generation,
             action,
+            source,
             before,
             requested_at: now,
             deadline: now + LOCAL_NAVIGATION_CONFIRM_TIMEOUT,
             terminal: None,
         });
-        active.intent_seq = active.intent_seq.saturating_add(1);
-        active.target_origin = TargetOrigin::OperatorCommand;
-        active.target_changed_at = Some(now);
-        active.current_navigation = Some(NavigationIntentSnapshot {
-            operation_id,
-            effect_id,
-            engine_generation,
-            outcome: NavigationOutcome::Unconfirmed,
-            before,
-            after: before,
-            native_action_count: 0,
-            synchronization: NavigationSynchronization::Pending,
-        });
+        if operator_intent {
+            active.intent_seq = active.intent_seq.saturating_add(1);
+            active.target_origin = TargetOrigin::OperatorCommand;
+            active.target_changed_at = Some(now);
+            active.current_navigation = Some(NavigationIntentSnapshot {
+                operation_id,
+                effect_id,
+                engine_generation,
+                outcome: NavigationOutcome::Unconfirmed,
+                before,
+                after: before,
+                native_action_count: 0,
+                synchronization: NavigationSynchronization::Pending,
+            });
+        }
         Ok(operation_id)
     }
 
@@ -5830,16 +5978,18 @@ impl ShowCoordinator {
         });
         if active.local_navigation.front().is_some_and(|front| front.effect_id == effect_id) {
             let intent = active.local_navigation.pop_front().expect("front checked");
-            record_navigation(active, NavigationIntentSnapshot {
-                operation_id: intent.operation_id,
-                effect_id,
-                engine_generation: intent.engine_generation,
-                outcome,
-                before: intent.before,
-                after: intent.before,
-                native_action_count: 0,
-                synchronization: NavigationSynchronization::Unconfirmed,
-            });
+            if matches!(&intent.source, LocalNavigationSource::Operator) {
+                record_navigation(active, NavigationIntentSnapshot {
+                    operation_id: intent.operation_id,
+                    effect_id,
+                    engine_generation: intent.engine_generation,
+                    outcome,
+                    before: intent.before,
+                    after: intent.before,
+                    native_action_count: 0,
+                    synchronization: NavigationSynchronization::Unconfirmed,
+                });
+            }
         }
     }
 
@@ -5924,6 +6074,35 @@ impl ShowCoordinator {
     ) -> Result<NavigationPlan, String> {
         let active = self.active.as_mut().ok_or("нет активной группы показа")?;
         let semantic = outcome.observation.outcome;
+        if let LocalNavigationSource::Chairman {
+            agent_id,
+            session_id,
+            authority_epoch,
+            sequence,
+        } = &intent.source
+        {
+            jlog!(
+                "[ShowCoordinator] OOXML_CHAIRMAN_OUTCOME agent={agent_id} session={session_id} epoch={authority_epoch} seq={sequence} intent={} effect={} action={:?} outcome={:?} after={:?}/{:?} elapsed_ms={} dispatch=none",
+                intent.operation_id,
+                intent.effect_id,
+                intent.action,
+                semantic,
+                outcome.observation.after.slide,
+                outcome.observation.after.step,
+                now.saturating_duration_since(intent.requested_at).as_millis()
+            );
+            if semantic.is_confirmed_action() {
+                if let Some(slide) = outcome.observation.after.slide.filter(|slide| *slide > 0) {
+                    self.observe_ooxml_correction(
+                        slide,
+                        outcome.observation.after.step,
+                        outcome.observation.after.step_count,
+                        now,
+                    )?;
+                }
+            }
+            return Ok(NavigationPlan::default());
+        }
         let snapshot = NavigationIntentSnapshot {
             operation_id: intent.operation_id,
             effect_id: intent.effect_id,
@@ -7050,15 +7229,43 @@ impl ShowCoordinator {
         {
             return Err("шаг анимации председателя вне диапазона".into());
         }
-        if event.sequence <= chairman.last_sequence {
-            // Повтор или запоздавшее событие прежнего наблюдения.
-            return Ok(NavigationPlan::default());
+        let outcome = |disposition, ooxml_action| NavigationPlan {
+            chairman_navigation: Some(ChairmanNavigationOutcome::new(
+                agent_id,
+                session_id,
+                event,
+                disposition,
+                ooxml_action,
+            )),
+            ..NavigationPlan::default()
+        };
+        if event.sequence < chairman.last_sequence
+            || chairman
+                .deferred_navigation
+                .as_ref()
+                .is_some_and(|deferred| event.sequence < deferred.event.sequence)
+        {
+            return Ok(outcome(ChairmanNavigationDisposition::Stale, None));
+        }
+        if event.sequence == chairman.last_sequence
+            || chairman
+                .deferred_navigation
+                .as_ref()
+                .is_some_and(|deferred| event.sequence == deferred.event.sequence)
+        {
+            return Ok(outcome(ChairmanNavigationDisposition::Duplicate, None));
         }
         let sequence = event.sequence;
         let slide = event.slide;
         let target_slide = active.target_slide;
         let target_click = active.target_click;
         let target_click_count = active.target_click_count;
+        let chairman_click = chairman.last_click_index;
+        let chairman_click_count = chairman.last_click_count;
+        let effective_target_click = chairman_click.or(target_click);
+        let effective_target_click_count = chairman_click_count.or(target_click_count);
+        let local_ooxml = active.local_ooxml;
+        let operator_observed = active.operator_observed;
         let pending_op = active.participants.get(agent_id).and_then(|participant| {
             participant
                 .pending
@@ -7066,20 +7273,31 @@ impl ShowCoordinator {
                 .map(|pending| pending.operation_id)
                 .or_else(|| participant.inflight.map(|(operation_id, _)| operation_id))
         });
-        if let Some(operation_id) = pending_op {
-            if event.goto_operation_id != operation_id {
-                // Событие могло быть создано до прихода GoTo Controller.
-                // Принять его как новую цель нельзя: команда ещё может
-                // изменить фактический слайд.
-                if let Some(chairman) = self.chairman.as_mut() {
-                    chairman.last_sequence = sequence;
-                }
-                jlog!(
-                    "[ShowCoordinator] CHAIRMAN_NAV_DEFERRED agent={agent_id} slide={slide} seq={sequence} pending_op={operation_id} event_op={}",
-                    event.goto_operation_id
-                );
-                return Ok(NavigationPlan::default());
+        let native_action_pending = active
+            .native_actions
+            .iter()
+            .any(|action| action.authority_agent == agent_id);
+        let local_navigation_pending = !active.local_navigation.is_empty();
+        if local_navigation_pending
+            || native_action_pending
+            || pending_op.is_some_and(|operation_id| event.goto_operation_id != operation_id)
+        {
+            if let Some(chairman) = self.chairman.as_mut() {
+                chairman.deferred_navigation = Some(DeferredChairmanNavigation {
+                    event: event.clone(),
+                    pending_operation: pending_op.filter(|operation_id| {
+                        event.goto_operation_id != *operation_id
+                    }),
+                    local_intent_seq: local_navigation_pending.then_some(active.intent_seq),
+                });
             }
+            jlog!(
+                "[ShowCoordinator] CHAIRMAN_NAV_DEFERRED agent={agent_id} slide={slide} seq={sequence} pending_op={pending_op:?} event_op={} native_pending={native_action_pending} local_pending={local_navigation_pending}",
+                event.goto_operation_id
+            );
+            return Ok(outcome(ChairmanNavigationDisposition::Deferred, None));
+        }
+        if let Some(operation_id) = pending_op {
             // Agent подтвердил, что событие наблюдено уже после завершения
             // команды Controller. Это самостоятельный переход, а не её эхо.
             if let Some(active) = self.active.as_mut() {
@@ -7088,13 +7306,16 @@ impl ShowCoordinator {
                     participant.inflight = None;
                 }
             }
+            jlog!(
+                "[ShowCoordinator] CHAIRMAN_NAV_AFTER_GOTO agent={agent_id} slide={slide} seq={sequence} operation={operation_id}"
+            );
         }
         let same_position = target_slide == ShowPosition::Indexed(slide)
             && match event.click_index {
                 None => true,
                 Some(click) => {
-                    target_click == Some(click)
-                        && target_click_count
+                    effective_target_click == Some(click)
+                        && effective_target_click_count
                             .zip(event.click_count)
                             .is_none_or(|(current, observed)| current == observed)
                 }
@@ -7102,27 +7323,86 @@ impl ShowCoordinator {
         if same_position {
             if let Some(chairman) = self.chairman.as_mut() {
                 chairman.last_sequence = sequence;
+                chairman.last_click_index = event.click_index.or(chairman.last_click_index);
+                chairman.last_click_count = event.click_count.or(chairman.last_click_count);
+                chairman.deferred_navigation = None;
             }
-            return Ok(NavigationPlan::default());
+            return Ok(outcome(ChairmanNavigationDisposition::SamePosition, None));
         }
+        let ooxml_already_applied = local_ooxml
+            && target_slide == ShowPosition::Indexed(slide)
+            && operator_observed.is_some_and(|observed| {
+                observed.slide == Some(slide) && observed.click == event.click_index
+            });
+        let ooxml_action = if local_ooxml {
+            if target_slide != ShowPosition::Indexed(slide) {
+                (event.click_index.is_none_or(|click| click == 0))
+                    .then_some(crate::playback::PlaybackNavAction::GoTo(slide))
+            } else if let Some(click) = event.click_index {
+                let previous = effective_target_click.filter(|click| *click >= 0);
+                let already_observed = operator_observed.is_some_and(|observed| {
+                    observed.slide == Some(slide) && observed.click == Some(click)
+                });
+                let operator_matches = operator_observed.is_some_and(|observed| {
+                    observed.slide == Some(slide) && observed.click == previous
+                });
+                let count_matches = operator_observed
+                    .and_then(|observed| observed.click_count)
+                    .zip(event.click_count)
+                    .is_none_or(|(current, observed)| current == observed);
+                if already_observed {
+                    None
+                } else {
+                    previous.and_then(|previous| {
+                        (operator_matches && count_matches)
+                            .then_some(())
+                            .and_then(|()| {
+                                if click == previous.saturating_add(1) {
+                                    Some(crate::playback::PlaybackNavAction::Next)
+                                } else if click.saturating_add(1) == previous {
+                                    Some(crate::playback::PlaybackNavAction::Previous)
+                                } else {
+                                    None
+                                }
+                            })
+                    })
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let disposition = if local_ooxml && ooxml_action.is_none() && !ooxml_already_applied {
+            ChairmanNavigationDisposition::RequiresReconciliation
+        } else {
+            ChairmanNavigationDisposition::Accepted
+        };
         if let Some(chairman) = self.chairman.as_mut() {
             chairman.last_sequence = sequence;
+            chairman.last_click_index = event.click_index;
+            chairman.last_click_count = event.click_count;
+            chairman.deferred_navigation = None;
         }
         if let Some(active) = self.active.as_mut() {
             if let Some(participant) = active.participants.get_mut(agent_id) {
                 participant.current_position = Some(ShowPosition::Indexed(slide));
                 participant.current_click = event.click_index;
                 participant.current_click_count = event.click_count;
+                participant.native_navigation.requires_reconciliation =
+                    disposition == ChairmanNavigationDisposition::RequiresReconciliation;
+                participant.native_navigation.visual_phase_unknown =
+                    disposition == ChairmanNavigationDisposition::RequiresReconciliation;
             }
         }
         jlog!(
-            "[ShowCoordinator] CHAIRMAN_NAV agent={agent_id} slide={slide} click={:?} count={:?} epoch={} seq={sequence}",
+            "[ShowCoordinator] CHAIRMAN_NAV agent={agent_id} slide={slide} click={:?} count={:?} epoch={} seq={sequence} disposition={disposition:?} ooxml_action={ooxml_action:?}",
             event.click_index,
             event.click_count,
             event.authority_epoch
         );
-        if let Some(click) = event.click_index {
-            let mut plan = self.change_target_click(
+        let mut plan = if let Some(click) = event.click_index {
+            self.change_target_click(
                 slide,
                 click,
                 event.click_count,
@@ -7133,11 +7413,9 @@ impl ShowCoordinator {
                 next_operation,
                 Some(agent_id),
                 TargetOrigin::Chairman,
-            )?;
-            self.append_animation_limit(&mut plan);
-            Ok(plan)
+            )?
         } else {
-            let mut plan = self.change_target(
+            self.change_target(
                 slide,
                 false,
                 false,
@@ -7145,10 +7423,78 @@ impl ShowCoordinator {
                 next_operation,
                 Some(agent_id),
                 TargetOrigin::Chairman,
-            )?;
-            self.append_animation_limit(&mut plan);
-            Ok(plan)
+            )?
+        };
+        self.append_animation_limit(&mut plan);
+        plan.chairman_navigation = Some(ChairmanNavigationOutcome::new(
+            agent_id,
+            session_id,
+            event,
+            disposition,
+            ooxml_action,
+        ));
+        Ok(plan)
+    }
+
+    pub fn drain_deferred_chairman_navigation(
+        &mut self,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<NavigationPlan, String> {
+        let Some((agent_id, session_id, deferred)) = self.chairman.as_ref().and_then(|chairman| {
+            chairman.deferred_navigation.clone().map(|deferred| {
+                (chairman.agent_id.clone(), chairman.session_id, deferred)
+            })
+        }) else {
+            return Ok(NavigationPlan::default());
+        };
+        let event = deferred.event;
+        let active = self.active.as_ref().ok_or("мероприятие завершено")?;
+        let pending_matches = active.participants.get(&agent_id).is_some_and(|participant| {
+            participant
+                .pending
+                .as_ref()
+                .map(|pending| pending.operation_id)
+                .or_else(|| participant.inflight.map(|(operation_id, _)| operation_id))
+                == deferred.pending_operation
+        });
+        let stale = deferred
+            .local_intent_seq
+            .is_some_and(|intent_seq| active.intent_seq != intent_seq)
+            || (deferred.pending_operation.is_some() && !pending_matches);
+        if stale {
+            if let Some(chairman) = self.chairman.as_mut() {
+                chairman.deferred_navigation = None;
+                chairman.last_sequence = chairman.last_sequence.max(event.sequence);
+            }
+            jlog!(
+                "[ShowCoordinator] CHAIRMAN_NAV_DEFERRED_STALE agent={agent_id} slide={} seq={} intent_seq={:?} current_intent={}",
+                event.slide,
+                event.sequence,
+                deferred.local_intent_seq,
+                active.intent_seq
+            );
+            return Ok(NavigationPlan {
+                chairman_navigation: Some(ChairmanNavigationOutcome::new(
+                    &agent_id,
+                    session_id,
+                    &event,
+                    ChairmanNavigationDisposition::Stale,
+                    None,
+                )),
+                ..NavigationPlan::default()
+            });
         }
+        if let Some(chairman) = self.chairman.as_mut() {
+            chairman.deferred_navigation = None;
+        }
+        self.on_chairman_navigation(
+            &agent_id,
+            session_id,
+            &event,
+            now,
+            next_operation,
+        )
     }
 
     #[cfg(any(test, debug_assertions))]
@@ -7179,6 +7525,27 @@ impl ShowCoordinator {
         next_operation: &mut dyn FnMut() -> u64,
     ) -> Result<NavigationPlan, String> {
         self.observe_local_position_inner(slide, step, step_count, false, now, next_operation)
+    }
+
+    fn observe_ooxml_correction(
+        &mut self,
+        slide: u32,
+        step: Option<i32>,
+        step_count: Option<i32>,
+        now: Instant,
+    ) -> Result<(), String> {
+        let active = self.active.as_mut().ok_or("нет активной группы показа")?;
+        if active.closing || active.kind != Some(MaterialKind::PowerPoint) {
+            return Err("Chairman correction относится к завершённому или другому показу".into());
+        }
+        active.operator_observed = Some(PlaybackPosition {
+            slide: Some(slide),
+            click: step,
+            click_count: step_count,
+        });
+        active.operator_observed_at = Some(now);
+        active.local_ooxml = true;
+        Ok(())
     }
 
     fn observe_local_position_inner(
@@ -7398,6 +7765,17 @@ impl ShowCoordinator {
             }
             None => NativeActionResult::ActionCompleted,
         };
+        if self.chairman.as_ref().is_some_and(|chairman| {
+            chairman.agent_id == agent_id
+                && chairman.session_id == status.session_id
+                && chairman.show_id == status.show_id
+                && chairman.authority_epoch == tracking.authority_epoch
+        }) {
+            if let Some(chairman) = self.chairman.as_mut() {
+                chairman.last_click_index = click;
+                chairman.last_click_count = status.click_count;
+            }
+        }
         finish_native_action(active, tracking_index, result, now);
         let unexpected_slide = matches!(
             semantic.map(|(outcome, _)| outcome),

@@ -17,9 +17,9 @@ use presentator_fleet::protocol::{
 use presentator_fleet::{AgentRegistry, FleetEvent};
 use presentator_core::material::{DisplayMode, MaterialKind, NavigationAvailability, ShowPosition};
 use crate::show_coordinator::{
-    CloseSummary, ControlSource, DisplayTransitionPhase, NavigationPlan, OpenCommand, Participant,
-    RecoveryPhase, RestoreResult, RetiredShow, ShowCoordinator, SlideCommand, SlideSyncState,
-    StartPlan, VideoSeekView,
+    ChairmanNavigationDisposition, ChairmanNavigationOutcome, CloseSummary, ControlSource,
+    DisplayTransitionPhase, NavigationPlan, OpenCommand, Participant, RecoveryPhase, RestoreResult,
+    RetiredShow, ShowCoordinator, SlideCommand, SlideSyncState, StartPlan, VideoSeekView,
 };
 
 static NEXT_PRESENTATION_ID: AtomicU64 = AtomicU64::new(1);
@@ -218,6 +218,7 @@ pub struct ShowEventOutcome {
     pub error: Option<String>,
     pub local_video: Option<VideoControl>,
     pub changed: bool,
+    pub chairman_navigation: Option<ChairmanNavigationOutcome>,
 }
 
 #[derive(Clone, Debug)]
@@ -335,6 +336,25 @@ impl ShowService {
         )
     }
 
+    pub fn begin_chairman_navigation(
+        &mut self,
+        effect_id: u64,
+        action: crate::playback::PlaybackNavAction,
+        engine_generation: u64,
+        outcome: &ChairmanNavigationOutcome,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<u64, String> {
+        self.mutate().begin_chairman_navigation(
+            effect_id,
+            action,
+            engine_generation,
+            outcome,
+            now,
+            next_operation,
+        )
+    }
+
     pub fn cancel_local_navigation(
         &mut self,
         effect_id: u64,
@@ -359,6 +379,15 @@ impl ShowService {
         next_operation: &mut dyn FnMut() -> u64,
     ) -> Result<NavigationPlan, String> {
         self.mutate().drain_local_navigation(now, next_operation)
+    }
+
+    pub fn drain_deferred_chairman_navigation(
+        &mut self,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<NavigationPlan, String> {
+        self.mutate()
+            .drain_deferred_chairman_navigation(now, next_operation)
     }
 
     pub fn native_action(
@@ -964,12 +993,39 @@ impl ShowService {
                     now,
                     next_operation,
                 ) {
-                    Ok(plan) => {
+                    Ok(mut plan) => {
+                        let navigation = plan.chairman_navigation.take().unwrap_or_else(|| {
+                            ChairmanNavigationOutcome::new(
+                                agent_id,
+                                *session_id,
+                                event,
+                                ChairmanNavigationDisposition::Rejected,
+                                None,
+                            )
+                        });
+                        outcome.changed = !matches!(
+                            navigation.disposition,
+                            ChairmanNavigationDisposition::Duplicate
+                                | ChairmanNavigationDisposition::Stale
+                        );
+                        if matches!(
+                            navigation.disposition,
+                            ChairmanNavigationDisposition::Accepted
+                                | ChairmanNavigationDisposition::RequiresReconciliation
+                        ) {
+                            outcome.notice = Some(format!("Председатель: слайд {}", event.slide));
+                        }
+                        outcome.chairman_navigation = Some(navigation);
                         outcome.plan(plan);
-                        outcome.notice = Some(format!("Председатель: слайд {}", event.slide));
-                        outcome.changed = true;
                     }
                     Err(error) => {
+                        outcome.chairman_navigation = Some(ChairmanNavigationOutcome::new(
+                            agent_id,
+                            *session_id,
+                            event,
+                            ChairmanNavigationDisposition::Rejected,
+                            None,
+                        ));
                         outcome.error = Some(format!("Навигация председателя отклонена: {error}"));
                     }
                 }

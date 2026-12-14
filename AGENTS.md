@@ -4,6 +4,19 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
+## FIX №13.4.1 · 14 декабря 2026
+
+Shared Chairman OOXML synchronization теперь использует typed accepted outcome текущего
+Fleet handling вместо повторной интерпретации raw event. Duplicate/stale/deferred не
+запускают operations; один bounded deferred slot повторно проверяет identity/intent.
+Chairman corrections входят в существующий local FIFO без второго пользовательского
+intent или feedback dispatch. Поддержан доказанный same-slide Native↔OOXML Next/Previous
+mapping; coalescing/одновременный ввод остаются честным Protocol 4 ограничением.
+Добавлены Tauri-only Lab preparation, реальные alternating/animation/recovery traces и
+исправление React static preview page. Production Drag & Drop — OWNER PASS; automated
+Explorer runner остаётся неблокирующим P2. Проверки, capability matrix, PENDING и
+handoff №14: [43_SHARED_CHAIRMAN_CORRECTNESS.md](docs/architecture-v2/43_SHARED_CHAIRMAN_CORRECTNESS.md).
+
 ## Пакет №13.4 · 14 декабря 2026
 
 Shared Chairman сохраняет постоянное право Operator на навигацию и добавляет один назначенный

@@ -4,6 +4,18 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## FIX №13.4.1 · 14 декабря 2026
+
+- OOXML Chairman sync использует accepted outcome текущего Fleet handling; duplicate/stale/
+  deferred/rejected не создают operations. Deferred slot повторно проверяет актуальность.
+- Chairman corrections входят в local FIFO без второго intent/feedback; добавлен доказанный
+  same-slide animation mapping и честный Unknown для неподдерживаемых/coalesced фаз.
+- Реальные Tauri-only Labs проверяют перемежающиеся Next/Previous, три Appear и Native recovery;
+  React static preview больше не возвращает старый `browse` после внешнего SelectSlide.
+- Production Drag & Drop — OWNER PASS; прежний automated Explorer FAIL остаётся P2 без изменения
+  production implementation. Проверки, метрики, PENDING и handoff №14:
+  `docs/architecture-v2/43_SHARED_CHAIRMAN_CORRECTNESS.md`.
+
 ## Пакет №13.4 · 14 декабря 2026
 
 - Operator и один назначенный Native Chairman могут поочерёдно управлять PPTX без перехвата;

@@ -1,5 +1,12 @@
 # Документация Presentator
 
+## FIX №13.4.1 · 14 декабря 2026
+
+[Shared Chairman correctness](architecture-v2/43_SHARED_CHAIRMAN_CORRECTNESS.md) связывает OOXML
+sync с typed accepted outcome, сохраняет anti-echo/FIFO и добавляет поддерживаемые animation steps.
+Отчёт содержит реальные Tauri-only Labs, static preview regression, capability matrix, Protocol 4
+limitations, PENDING и handoff №14. Production Drag & Drop принят владельцем; automated runner — P2.
+
 ## Пакет №13.4 · 14 декабря 2026
 
 [Shared Chairman Control и пользовательские исправления](architecture-v2/42_SHARED_CHAIRMAN_CONTROL.md)
@@ -143,6 +150,10 @@ NativeAction baseline/timeout/projection, генерация профилей, p
 - [`41_PPTX_RECOVERY_AND_RESTORE.md`](architecture-v2/41_PPTX_RECOVERY_AND_RESTORE.md) —
   пакет №13.3, reconnect/RestoreDevice/RestoreAll, Native animation policy, профили,
   progressive preview, Drag & Drop, реальные traces и handoff №13.4.
+- [`42_SHARED_CHAIRMAN_CONTROL.md`](architecture-v2/42_SHARED_CHAIRMAN_CONTROL.md) —
+  Shared Chairman, static PPTX LARGE preview, геометрия и принятый production Drag & Drop.
+- [`43_SHARED_CHAIRMAN_CORRECTNESS.md`](architecture-v2/43_SHARED_CHAIRMAN_CORRECTNESS.md) —
+  accepted/rejected/deferred lifecycle, supported animations, реальные Labs и handoff №14.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —
   воспроизводимая сборка изолированного прототипа.
 
