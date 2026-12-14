@@ -4,6 +4,20 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## Пакет №14.0 · 14 декабря 2026
+
+- Fleet Protocol 4 расширен через двусторонние capabilities: typed `InteractiveIntent`
+  для Next/Previous/GoToSlide, отдельные wire/input/action flags и typed admission ACK.
+- Operator и Chairman Explicit используют единый Runtime/Coordinator/FIFO с раздельными
+  IntentId, source sequence, Controller sequence, target revision и OperationId; bounded
+  dedup/rate/ACK lifecycle и observation fallback сохранены.
+- Native Chairman получил scoped Right/Left/PageUp/PageDown route до самостоятельного
+  PowerPoint action. Реальные alternating/animation/burst/concurrent Labs и mixed
+  baseline/new EXE observation fallback PASS; Native recovery и новый authority PASS.
+- Cross-slide Unknown animation phase обновляет OOXML absolute slide без выдумывания
+  step. Проверки, метрики, PENDING и handoff №14.1:
+  `docs/architecture-v2/44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md`.
+
 ## FIX №13.4.1 · 14 декабря 2026
 
 - OOXML Chairman sync использует accepted outcome текущего Fleet handling; duplicate/stale/

@@ -1222,8 +1222,25 @@ fn run_runtime(
                 ..
             } = &mut runtime;
             fleet.poll(now, |event, registry| {
-                let chairman = show.handle_fleet_event(event, registry, now);
-                sync_chairman_ooxml(playback, show, chairman, now);
+                if let presentator_fleet::FleetEvent::InteractiveIntent {
+                    agent_id,
+                    session_id,
+                    intent,
+                } = event
+                {
+                    handle_explicit_interactive_intent(
+                        playback,
+                        show,
+                        registry,
+                        agent_id,
+                        *session_id,
+                        intent,
+                        now,
+                    );
+                } else {
+                    let chairman = show.handle_fleet_event(event, registry, now);
+                    sync_chairman_ooxml(playback, show, chairman, now);
+                }
                 scene.handle_fleet_event(event, registry, now);
             });
         }
@@ -2094,7 +2111,11 @@ fn reconcile_auto_participants(
 fn accepted_chairman_ooxml_action(
     outcome: &super::show_coordinator::ChairmanNavigationOutcome,
 ) -> Option<super::playback::PlaybackNavAction> {
-    (outcome.disposition == super::show_coordinator::ChairmanNavigationDisposition::Accepted)
+    matches!(
+        outcome.disposition,
+        super::show_coordinator::ChairmanNavigationDisposition::Accepted
+            | super::show_coordinator::ChairmanNavigationDisposition::RequiresReconciliation
+    )
         .then_some(outcome.ooxml_action)
         .flatten()
 }
@@ -2110,6 +2131,7 @@ fn sync_chairman_ooxml(
     let session_id = outcome.session_id;
     if outcome.disposition
         == super::show_coordinator::ChairmanNavigationDisposition::RequiresReconciliation
+        && outcome.ooxml_action.is_none()
     {
         presentator_diagnostics::jlog!(
             "[Runtime] OOXML_CHAIRMAN_OBSERVATION agent={agent_id} session={session_id} show={} epoch={} sequence={} slide={} click={:?} phase=visual_phase_unknown reason=unproven_semantic_mapping",
@@ -2140,6 +2162,10 @@ fn sync_chairman_ooxml(
     let snapshot = show.snapshot();
     let Some(active) = snapshot.active() else { return };
     let Some(participant) = active.participants.get(agent_id) else { return };
+    let cross_slide_absolute = outcome.disposition
+        == super::show_coordinator::ChairmanNavigationDisposition::RequiresReconciliation
+        && matches!(action, super::playback::PlaybackNavAction::GoTo(_))
+        && active.target_slide.index() == Some(outcome.slide);
     if active.closing
         || snapshot.control_source
             != super::show_coordinator::ControlSource::Chairman(agent_id.to_string())
@@ -2148,7 +2174,8 @@ fn sync_chairman_ooxml(
         || snapshot.playback.authority_epoch != outcome.authority_epoch
         || snapshot.playback.target_origin != super::playback::TargetOrigin::Chairman
         || active.target_slide.index() != Some(outcome.slide)
-        || outcome.click_index.is_some_and(|click| active.target_click != Some(click))
+        || (!cross_slide_absolute
+            && outcome.click_index.is_some_and(|click| active.target_click != Some(click)))
         || active.group_id != lifecycle.group_id
         || !active
             .material
@@ -2206,6 +2233,82 @@ fn sync_chairman_ooxml(
         outcome.click_index,
         effect_id
     );
+}
+
+fn handle_explicit_interactive_intent(
+    playback: &mut super::playback_runtime::PlaybackRuntime,
+    show: &mut ShowRuntime,
+    registry: &presentator_fleet::AgentRegistry,
+    agent_id: &str,
+    session_id: u64,
+    intent: &presentator_fleet::protocol::InteractiveIntent,
+    now: Instant,
+) {
+    use presentator_fleet::protocol::InteractiveIntentOutcome;
+    let started = Instant::now();
+    let compatible = registry.get(agent_id).is_some_and(|record| {
+        record.session_id == session_id
+            && record.state == presentator_fleet::registry::AgentConnectionState::Online
+            && record.capabilities.supports_interactive_intent()
+            && record.capabilities.supports_interactive_action(&intent.action)
+    });
+    if !compatible {
+        let ack = super::show_coordinator::interactive_intent_ack(
+            intent,
+            InteractiveIntentOutcome::Rejected,
+            Some("отправитель, session или action capability не подтверждены".into()),
+        );
+        show.send_interactive_intent_ack(agent_id, session_id, &ack);
+        return;
+    }
+    let lifecycle = playback.snapshot();
+    if lifecycle.engine != presentator_engine_api::EngineKind::OoxmlPowerPoint
+        || lifecycle.phase != presentator_engine_api::PlaybackPhase::Active
+    {
+        let ack = super::show_coordinator::interactive_intent_ack(
+            intent,
+            InteractiveIntentOutcome::Unsupported,
+            Some("explicit group navigation требует активный OOXML Controller".into()),
+        );
+        show.send_interactive_intent_ack(agent_id, session_id, &ack);
+        return;
+    }
+    let effect_id = super::effects::next_effect_id();
+    let mut decision = show.begin_explicit_chairman_navigation(
+        agent_id,
+        session_id,
+        intent,
+        effect_id,
+        lifecycle.generation.0,
+        now,
+    );
+    if let Some(action) = decision.action {
+        let snapshot = show.snapshot();
+        if let Err(error) = playback.step_with_id(effect_id, action, &snapshot) {
+            show.cancel_local_navigation(
+                effect_id,
+                super::playback::NavigationOutcome::Cancelled,
+            );
+            decision.ack.outcome = InteractiveIntentOutcome::Cancelled;
+            decision.ack.reason = Some(error.clone());
+            show.fail_explicit_chairman_navigation(
+                intent.intent_id,
+                InteractiveIntentOutcome::Cancelled,
+                error,
+            );
+        }
+    }
+    presentator_diagnostics::jlog!(
+        "[Runtime] INTERACTIVE_INTENT_ADMISSION agent={agent_id} session={session_id} intent={} source_seq={} outcome={:?} controller_seq={} target_revision={} operation={:?} elapsed_us={}",
+        intent.intent_id,
+        intent.source_sequence,
+        decision.ack.outcome,
+        decision.ack.controller_sequence,
+        decision.ack.target_revision,
+        decision.ack.operation_id,
+        started.elapsed().as_micros()
+    );
+    show.send_interactive_intent_ack(agent_id, session_id, &decision.ack);
 }
 
 fn begin_ooxml_navigation(

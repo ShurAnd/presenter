@@ -332,3 +332,22 @@ pending-запросы. Политика берётся из текущих на
   отдельной приёмки; автоматические тесты используют управляемые состояния.
 - 100 одновременных физических планшетов не испытывались; тест 100 агентов
   проверяет протокол и лимит, а не производительность показа.
+
+
+## Explicit Chairman intents (пакет №14.0)
+
+Explicit intent обрабатывается только внутри существующей авторизованной WSS session.
+Controller связывает отправителя с AgentId session и не доверяет AgentId/роли из payload.
+Проверяются назначение Chairman, участие в показе, SessionId, ShowId, Material SHA-256,
+AuthorityEpoch, negotiated action capability и closing state. Обычный Agent не получает
+право групповой навигации; административные права Chairman не расширяются.
+
+IntentId/source sequence дедуплицируются ограниченным состоянием. Старые session/show/
+authority и поздние ACK отклоняются. После offline/reconnect старые relative intents не
+повторяются, authority выдаётся заново. Потерянный ACK означает Unconfirmed, а не
+автоматический повтор неопределённого Next/Previous.
+
+Windows capture ограничен четырьмя navigation keys текущего управляемого slideshow и
+снимается при Close/revoke/shutdown. Глобальный low-level keyboard/mouse hook не
+используется; произвольные клавиши и пользовательский ввод в журнал не записываются.
+Секреты, credentials и platform handles отсутствуют в intent/ACK и snapshots.

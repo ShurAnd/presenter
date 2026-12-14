@@ -476,7 +476,7 @@ impl App {
                         }
                     }
                 }
-                FleetEvent::ChairmanAuthorityAck { agent_id, session_id, ack } => {
+                FleetEvent::ChairmanAuthorityAck { agent_id, session_id, ack, .. } => {
                     let current = self
                         .fleet
                         .registry
@@ -551,6 +551,7 @@ impl App {
                         );
                     }
                 }
+                FleetEvent::InteractiveIntent { .. } => {}
                 FleetEvent::ControlResult { op_id, agent_id, action, ok, message } => {
                     jlog!("[FleetController] CONTROL_RESULT op={op_id} action={action} agent={agent_id} ok={ok}");
                     self.fleet_apply_control_result(&agent_id, &action, ok, message);

@@ -312,3 +312,21 @@ powershell -ExecutionPolicy Bypass -File .\scripts\test_fleet_stage5.ps1
 - Окна агентов не раскладываются автоматически.
 - Журналы, профили, `fleet_identity.json`, `fleet_trust.json` и `.fleet`-файлы
   являются чувствительными; их нельзя добавлять в Git/архивы ревью.
+
+
+## Explicit Chairman Lab (пакет №14.0)
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_shared_chairman.ps1 `
+  -File .\prototypes\ooxml-controller\fixtures\many-slides.pptx -Explicit
+# Добавить -Animation с shared-chairman-animations.pptx, -Burst или -Concurrent.
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_multi_agent_recovery.ps1 `
+  -File .\prototypes\ooxml-controller\fixtures\many-slides.pptx -ExplicitChairman
+```
+
+Runner использует реальные Tauri Controller/Agent, WSS и фактическое PowerPoint
+`screenClass`; `keybd_event` отправляет Right/Left в окно показа. Проверяются negotiated
+Explicit mode, IntentId/Controller ordering, OOXML/Native/Raster outcomes, отсутствие
+observation correction/double execution и снятие hotkeys. `-AgentExePath` позволяет
+проверить baseline/new mixed EXE observation fallback. Аппаратный пульт, отдельные
+физические устройства и pixel visual sync этим one-host Lab не подтверждаются.

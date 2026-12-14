@@ -5,8 +5,8 @@ use std::path::Path;
 use fleet::AgentHandle;
 use material::{DisplayMode, MaterialKind};
 use fleet::protocol::{
-    ChairmanAuthorityAck, ChairmanAuthorityState, ChairmanNavigationEvent, ChairmanVideoCommand,
-    ChairmanMediaCommand,
+    ChairmanAuthorityAck, ChairmanAuthorityState, ChairmanInputMode, ChairmanNavigationEvent, ChairmanVideoCommand,
+    ChairmanMediaCommand, InteractiveAction, InteractiveIntent, InteractiveIntentAck, InteractiveIntentOutcome,
     ChairmanVideoControl, FileMeta, MediaControl, MediaObjectStatus, MediaPlaybackState,
     PresentationCommand, PresentationFocus, PresentationPhase, PresentationStatus, SceneKind,
     SceneState,
@@ -40,6 +40,9 @@ const VIDEO_POSITION_PUBLISH_INTERVAL: Duration = Duration::from_millis(350);
 /// завершённым переходом, а по истечении срока остаётся ручная синхронизация.
 const RASTER_GOTO_TIMEOUT: Duration = Duration::from_secs(30);
 const RASTER_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_EXPLICIT_INTENTS: usize = 32;
+const EXPLICIT_INTENT_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const EXPLICIT_INPUT_PREPARE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// После неудачного запуска сцена остаётся только если она уже была показана
 /// (или её удерживает сцена/председатель). Иначе фон не выдумываем: основное
@@ -51,6 +54,25 @@ fn keep_background_after_failure(keep_stage: bool, scene: bool, stage_ready: boo
 enum AgentShowEvent {
     Ppt(u64, ppt::PptEvent),
     Esc,
+    ChairmanNavigation(ppt::NavAction),
+}
+
+#[derive(Clone, Debug)]
+struct PendingInteractiveIntent {
+    intent: InteractiveIntent,
+    queued_at: Instant,
+    sent_at: Option<Instant>,
+}
+
+fn next_interactive_intent_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_micros() as u64)
+        .unwrap_or(1);
+    NEXT.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .max(now)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -478,6 +500,14 @@ pub(crate) struct AgentShow {
     chairman_pending: Option<ChairmanNavigationEvent>,
     chairman_receipt: u64,
     chairman_ack: Option<ChairmanAuthorityAck>,
+    chairman_ack_input_mode: ChairmanInputMode,
+    explicit_input_enabled: bool,
+    chairman_input_mode: ChairmanInputMode,
+    chairman_explicit_since: Option<Instant>,
+    explicit_capture_latched: bool,
+    interactive_sequence: u64,
+    interactive_pending: VecDeque<PendingInteractiveIntent>,
+    interactive_last_ack: Option<InteractiveIntentAck>,
     /// Отдельная последовательность команд видео; не смешивается с навигацией.
     chairman_video_sequence: u64,
     /// Команда, введённая в окне показа. Agent передаёт её Controller, который
@@ -649,6 +679,21 @@ impl AgentShow {
 impl AgentShow {
     /// Применить новую доставку права. Подтверждение отправляется только после
     /// проверки точного Native runtime и установки базовой позиции.
+    pub(crate) fn set_explicit_input_enabled(&mut self, enabled: bool) {
+        self.explicit_input_enabled = enabled;
+    }
+
+    fn cancel_interactive_intents(&mut self, reason: &str) {
+        let cancelled = std::mem::take(&mut self.interactive_pending);
+        for pending in cancelled {
+            jlog!(
+                "[AgentShow] INTERACTIVE_INTENT_UNCONFIRMED intent={} source_seq={} reason={reason}",
+                pending.intent.intent_id,
+                pending.intent.source_sequence
+            );
+        }
+    }
+
     pub(crate) fn apply_chairman_update(
         &mut self,
         receipt: u64,
@@ -663,6 +708,10 @@ impl AgentShow {
             // и ещё не отправленный самостоятельный переход, но подтверждаем
             // получение заново.
             let state = authority.expect("checked");
+            if self.chairman_explicit_since.is_some() {
+                return;
+            }
+            self.chairman_ack_input_mode = self.chairman_input_mode;
             if self.chairman_runtime_matches(&state) {
                 self.chairman_ack = Some(ChairmanAuthorityAck {
                     state: Some(state),
@@ -673,6 +722,10 @@ impl AgentShow {
                 });
             } else {
                 self.chairman_authority = None;
+                self.chairman_input_mode = ChairmanInputMode::Observation;
+                self.explicit_capture_latched = false;
+                self.chairman_explicit_since = None;
+                self.cancel_interactive_intents("native runtime identity changed");
                 self.chairman_baseline = None;
                 self.chairman_baseline_click = None;
                 self.chairman_ack = Some(ChairmanAuthorityAck {
@@ -692,6 +745,11 @@ impl AgentShow {
         self.chairman_suppress_slide = None;
         self.chairman_last_goto = 0;
         self.chairman_pending = None;
+        self.chairman_input_mode = ChairmanInputMode::Observation;
+        self.chairman_ack_input_mode = ChairmanInputMode::Observation;
+        self.chairman_explicit_since = None;
+        self.explicit_capture_latched = false;
+        self.cancel_interactive_intents("authority changed");
         self.chairman_video_sequence = 0;
         self.chairman_media_sequence = 0;
         match authority {
@@ -713,13 +771,25 @@ impl AgentShow {
                     self.chairman_baseline = slide;
                     self.chairman_baseline_click = self.status.click_index;
                     self.chairman_authority = Some(state.clone());
-                    self.chairman_ack = Some(ChairmanAuthorityAck {
-                        state: Some(state),
-                        applied: true,
-                        slide,
-                        sequence: 0,
-                        error: None
-                    });
+                    if !is_video && self.explicit_input_enabled {
+                        self.chairman_explicit_since = Some(Instant::now());
+                        self.explicit_capture_latched = true;
+                        ppt::grab_chairman_navigation(true);
+                        jlog!(
+                            "[AgentShow] CHAIRMAN_INPUT_PREPARING show={} epoch={} route=register_hotkey",
+                            state.show_id,
+                            state.authority_epoch
+                        );
+                    } else {
+                        self.chairman_ack_input_mode = ChairmanInputMode::Observation;
+                        self.chairman_ack = Some(ChairmanAuthorityAck {
+                            state: Some(state),
+                            applied: true,
+                            slide,
+                            sequence: 0,
+                            error: None
+                        });
+                    }
                 } else {
                     self.chairman_ack = Some(ChairmanAuthorityAck {
                         state: Some(state),
@@ -744,6 +814,9 @@ impl AgentShow {
         self.chairman_suppress_slide = None;
         self.chairman_last_goto = 0;
         self.chairman_pending = None;
+        self.chairman_input_mode = ChairmanInputMode::Observation;
+        self.chairman_explicit_since = None;
+        self.cancel_interactive_intents("fleet session unavailable");
         self.chairman_ack = None;
         self.chairman_receipt = 0;
         self.chairman_video_sequence = 0;
@@ -752,6 +825,40 @@ impl AgentShow {
 
     pub(crate) fn take_chairman_ack(&mut self) -> Option<ChairmanAuthorityAck> {
         self.chairman_ack.take()
+    }
+
+    pub(crate) fn take_chairman_ack_with_mode(
+        &mut self,
+    ) -> Option<(ChairmanAuthorityAck, ChairmanInputMode)> {
+        self.take_chairman_ack()
+            .map(|ack| (ack, self.chairman_ack_input_mode))
+    }
+
+    pub(crate) fn chairman_input_status(&self) -> String {
+        if self.chairman_input_mode == ChairmanInputMode::Explicit
+            && self.chairman_authority.is_some()
+        {
+            "explicit".into()
+        } else if self.chairman_explicit_since.is_some() {
+            "preparing".into()
+        } else if self.explicit_capture_latched && self.chairman_authority.is_none() {
+            "unavailable".into()
+        } else {
+            "observation".into()
+        }
+    }
+
+    pub(crate) fn interactive_pending_count(&self) -> usize {
+        self.interactive_pending.len()
+    }
+
+    pub(crate) fn interactive_last_result(&self) -> Option<String> {
+        self.interactive_last_ack.as_ref().map(|ack| {
+            format!(
+                "{}:{}:{:?}",
+                ack.intent_id, ack.controller_sequence, ack.outcome
+            )
+        })
     }
 
     pub(crate) fn chairman_authority(&self) -> Option<ChairmanAuthorityState> {
@@ -771,6 +878,183 @@ impl AgentShow {
             .is_some_and(|event| event.sequence == sequence)
         {
             self.chairman_pending = None;
+        }
+    }
+
+    fn poll_chairman_input(&mut self) {
+        let Some(since) = self.chairman_explicit_since else { return };
+        let Some(authority) = self.chairman_authority.clone() else {
+            self.chairman_explicit_since = None;
+            return;
+        };
+        if !self.chairman_runtime_matches(&authority) {
+            self.chairman_explicit_since = None;
+            return;
+        }
+        if ppt::chairman_navigation_ready() {
+            self.chairman_input_mode = ChairmanInputMode::Explicit;
+            self.chairman_ack_input_mode = ChairmanInputMode::Explicit;
+            self.chairman_explicit_since = None;
+            self.chairman_ack = Some(ChairmanAuthorityAck {
+                state: Some(authority.clone()),
+                applied: true,
+                slide: self.chairman_ack_slide(),
+                sequence: self.chairman_sequence,
+                error: None,
+            });
+            jlog!(
+                "[AgentShow] CHAIRMAN_INPUT_READY show={} epoch={} mode=explicit keys=right,left,pagedown,pageup",
+                authority.show_id,
+                authority.authority_epoch
+            );
+        } else if since.elapsed() >= EXPLICIT_INPUT_PREPARE_TIMEOUT {
+            self.chairman_input_mode = ChairmanInputMode::Observation;
+            self.chairman_ack_input_mode = ChairmanInputMode::Observation;
+            self.chairman_explicit_since = None;
+            self.explicit_capture_latched = false;
+            ppt::grab_chairman_navigation(false);
+            self.chairman_ack = Some(ChairmanAuthorityAck {
+                state: Some(authority.clone()),
+                applied: true,
+                slide: self.chairman_ack_slide(),
+                sequence: self.chairman_sequence,
+                error: Some("explicit input hotkeys недоступны; observation fallback".into()),
+            });
+            jlog!(
+                "[AgentShow] CHAIRMAN_INPUT_FALLBACK show={} epoch={} reason=hotkey_registration_timeout",
+                authority.show_id,
+                authority.authority_epoch
+            );
+        }
+    }
+
+    fn queue_chairman_explicit_action(&mut self, action: ppt::NavAction) {
+        if self.chairman_input_mode != ChairmanInputMode::Explicit {
+            jlog!("[AgentShow] INTERACTIVE_INPUT_UNAVAILABLE reason=authority_or_controller_offline");
+            return;
+        }
+        let Some(authority) = self.chairman_authority.clone() else { return };
+        if self.last_command_session == 0
+            || !self.chairman_runtime_matches(&authority)
+            || self.current.as_ref().is_none_or(|current| {
+                current.kind != MaterialKind::PowerPoint
+                    || current.display_mode != DisplayMode::Native
+            })
+        {
+            jlog!("[AgentShow] INTERACTIVE_INPUT_REJECTED reason=runtime_identity");
+            return;
+        }
+        if self.interactive_pending.len() >= MAX_EXPLICIT_INTENTS {
+            jlog!(
+                "[AgentShow] INTERACTIVE_INTENT_BUSY source_seq={} limit={MAX_EXPLICIT_INTENTS}",
+                self.interactive_sequence.saturating_add(1)
+            );
+            return;
+        }
+        self.interactive_sequence = self.interactive_sequence.saturating_add(1).max(1);
+        let action = match action {
+            ppt::NavAction::Next => InteractiveAction::Next,
+            ppt::NavAction::Previous => InteractiveAction::Previous,
+        };
+        let intent = InteractiveIntent {
+            intent_id: next_interactive_intent_id(),
+            source_sequence: self.interactive_sequence,
+            session_id: self.last_command_session,
+            show_id: authority.show_id,
+            presentation_sha256: authority.presentation_sha256,
+            authority_epoch: authority.authority_epoch,
+            action,
+        };
+        jlog!(
+            "[AgentShow] INTERACTIVE_INTENT_QUEUED intent={} source_seq={} action={action:?} pending={}",
+            intent.intent_id,
+            intent.source_sequence,
+            self.interactive_pending.len() + 1
+        );
+        self.interactive_pending.push_back(PendingInteractiveIntent {
+            intent,
+            queued_at: Instant::now(),
+            sent_at: None,
+        });
+    }
+
+    pub(crate) fn next_interactive_intent(&self) -> Option<InteractiveIntent> {
+        self.interactive_pending
+            .iter()
+            .find(|pending| pending.sent_at.is_none())
+            .map(|pending| pending.intent.clone())
+    }
+
+    pub(crate) fn confirm_interactive_intent_sent(&mut self, intent_id: u64) {
+        if let Some(pending) = self
+            .interactive_pending
+            .iter_mut()
+            .find(|pending| pending.intent.intent_id == intent_id)
+        {
+            pending.sent_at = Some(Instant::now());
+        }
+    }
+
+    pub(crate) fn apply_interactive_ack(&mut self, ack: InteractiveIntentAck) {
+        let Some(index) = self
+            .interactive_pending
+            .iter()
+            .position(|pending| pending.intent.intent_id == ack.intent_id)
+        else {
+            jlog!(
+                "[AgentShow] INTERACTIVE_ACK_LATE intent={} outcome={:?}",
+                ack.intent_id,
+                ack.outcome
+            );
+            return;
+        };
+        let matches = self.interactive_pending[index].intent.source_sequence == ack.source_sequence
+            && self.interactive_pending[index].intent.show_id == ack.show_id
+            && self.interactive_pending[index].intent.authority_epoch == ack.authority_epoch;
+        if !matches {
+            return;
+        }
+        self.interactive_pending.remove(index);
+        jlog!(
+            "[AgentShow] INTERACTIVE_ACK intent={} source_seq={} controller_seq={} target_revision={} operation={:?} outcome={:?} reason={:?}",
+            ack.intent_id,
+            ack.source_sequence,
+            ack.controller_sequence,
+            ack.target_revision,
+            ack.operation_id,
+            ack.outcome,
+            ack.reason
+        );
+        self.interactive_last_ack = Some(ack);
+    }
+
+    fn expire_interactive_intents(&mut self, now: Instant) {
+        let mut expired_intents = Vec::new();
+        self.interactive_pending.retain(|pending| {
+            let age = pending.sent_at.unwrap_or(pending.queued_at);
+            let is_expired = now.saturating_duration_since(age) >= EXPLICIT_INTENT_ACK_TIMEOUT;
+            if is_expired {
+                expired_intents.push(pending.intent.clone());
+            }
+            !is_expired
+        });
+        for intent in expired_intents {
+            jlog!(
+                "[AgentShow] INTERACTIVE_INTENT_UNCONFIRMED intent={} source_seq={} reason=ack_timeout",
+                intent.intent_id,
+                intent.source_sequence
+            );
+            self.interactive_last_ack = Some(InteractiveIntentAck {
+                intent_id: intent.intent_id,
+                source_sequence: intent.source_sequence,
+                show_id: intent.show_id,
+                authority_epoch: intent.authority_epoch,
+                controller_sequence: 0,
+                target_revision: 0,
+                operation_id: None,
+                outcome: InteractiveIntentOutcome::Unconfirmed,
+                reason: Some("ACK не получен; relative action не повторяется".into()),
+            });
         }
     }
 
@@ -936,6 +1220,11 @@ impl AgentShow {
             self.chairman_baseline_click = None;
             return;
         };
+        if self.chairman_explicit_since.is_some() {
+            self.chairman_baseline = Some(current);
+            self.chairman_baseline_click = self.status.click_index;
+            return;
+        }
         if self.desired_goto.is_some()
             || self.goto_in_flight.is_some()
             || !self.native_action_inflight.is_empty()
@@ -1018,6 +1307,10 @@ impl AgentShow {
         ppt::install_esc_hook(move || {
             let _ = esc_tx.send(AgentShowEvent::Esc);
         });
+        let navigation_tx = tx.clone();
+        ppt::install_chairman_navigation_hook(move |action| {
+            let _ = navigation_tx.send(AgentShowEvent::ChairmanNavigation(action));
+        });
         let (bg_tx, bg_rx) = channel();
         Self {
             host,
@@ -1076,6 +1369,14 @@ impl AgentShow {
             chairman_pending: None,
             chairman_receipt: 0,
             chairman_ack: None,
+            chairman_ack_input_mode: ChairmanInputMode::Observation,
+            explicit_input_enabled: false,
+            chairman_input_mode: ChairmanInputMode::Observation,
+            chairman_explicit_since: None,
+            explicit_capture_latched: false,
+            interactive_sequence: 0,
+            interactive_pending: VecDeque::new(),
+            interactive_last_ack: None,
             chairman_video_sequence: 0,
             chairman_media_sequence: 0,
             chairman_video_action: None,
@@ -3109,6 +3410,9 @@ impl AgentShow {
             match event {
                 AgentShowEvent::Ppt(gen, event) => self.ppt_event(gen, event),
                 AgentShowEvent::Esc => self.esc(),
+                AgentShowEvent::ChairmanNavigation(action) => {
+                    self.queue_chairman_explicit_action(action)
+                }
             }
         }
         self.poll_pdf();
@@ -3120,12 +3424,24 @@ impl AgentShow {
         self.poll_raster_release();
         self.poll_video_release();
         self.promote_queued();
+        self.poll_chairman_input();
+        self.expire_interactive_intents(Instant::now());
         if !self.stopping {
             self.tick();
         }
         self.stage_window();
         self.hold_show_windows();
         ppt::grab_esc(self.current.is_some() || self.background_scene_active());
+        if self.current.is_none() {
+            self.explicit_capture_latched = false;
+        }
+        let capture = self.explicit_capture_latched
+            && self.current.as_ref().is_some_and(|current| {
+                current.kind == MaterialKind::PowerPoint
+                    && current.display_mode == DisplayMode::Native
+                    && !current.closing
+            });
+        ppt::grab_chairman_navigation(capture);
     }
 
     fn poll_resolve(&mut self) {
@@ -5264,6 +5580,7 @@ impl AgentShow {
         self.stage_visible = false;
         self.native_stage.destroy();
         ppt::grab_esc(false);
+        ppt::grab_chairman_navigation(false);
         ppt::install_esc_hook(|| {});
         let mut pending = Vec::new();
         if let Some(done) = self.host.stop_async() {
@@ -5325,6 +5642,7 @@ impl AgentShow {
 impl Drop for AgentShow {
     fn drop(&mut self) {
         ppt::grab_esc(false);
+        ppt::grab_chairman_navigation(false);
         ppt::install_esc_hook(|| {});
     }
 }

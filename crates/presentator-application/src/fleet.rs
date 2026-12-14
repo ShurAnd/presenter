@@ -394,6 +394,7 @@ impl FleetService {
             | FleetEvent::ChairmanMediaCommand { .. }
             | FleetEvent::ChairmanAuthorityDelivery { .. }
             | FleetEvent::ChairmanAuthorityAck { .. }
+            | FleetEvent::InteractiveIntent { .. }
             | FleetEvent::PresentationRejected { .. }
             | FleetEvent::ControlResult { .. } => {}
         }

@@ -2054,11 +2054,16 @@ pub fn stage_topmost(on: bool) {
 /// антивирусы такое не любят.
 #[cfg(windows)]
 mod esc_hook {
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use super::NavAction;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
 
     type Callback = Arc<dyn Fn() + Send + Sync>;
+    type NavigationCallback = Arc<dyn Fn(NavAction) + Send + Sync>;
     static CALLBACK: OnceLock<Mutex<Option<Callback>>> = OnceLock::new();
+    static NAVIGATION_CALLBACK: OnceLock<Mutex<Option<NavigationCallback>>> = OnceLock::new();
+    static NAVIGATION_GRAB: AtomicBool = AtomicBool::new(false);
+    static NAVIGATION_REGISTERED: AtomicU32 = AtomicU32::new(0);
     static STARTED: OnceLock<()> = OnceLock::new();
     static ESC_DOWN: AtomicBool = AtomicBool::new(false);
     pub static GRAB: AtomicBool = AtomicBool::new(false);
@@ -2076,6 +2081,13 @@ mod esc_hook {
     const PM_REMOVE: u32 = 1;
     const QS_ALLINPUT: u32 = 0x04FF;
     const HOTKEY_ID: i32 = 1;
+    const NAVIGATION_HOTKEYS: [(i32, u32, NavAction); 4] = [
+        (2, 0x27, NavAction::Next),     // Right
+        (3, 0x25, NavAction::Previous), // Left
+        (4, 0x22, NavAction::Next),     // PageDown
+        (5, 0x21, NavAction::Previous), // PageUp
+    ];
+    const NAVIGATION_ALL: u32 = 0b1111;
 
     #[repr(C)]
     struct Msg {
@@ -2161,12 +2173,53 @@ mod esc_hook {
         )
     }
 
+    fn navigation_belongs_to_show(
+        show: isize,
+        show_pid: u32,
+        foreground: isize,
+        foreground_pid: u32,
+        foreground_root: isize,
+    ) -> bool {
+        show != 0
+            && show_pid != 0
+            && foreground_pid == show_pid
+            && (foreground == show || foreground_root == show)
+    }
+
+    unsafe fn navigation_show_in_front() -> bool {
+        let foreground = GetForegroundWindow();
+        if foreground == 0 {
+            return false;
+        }
+        let show = SHOW.load(Ordering::SeqCst);
+        let mut foreground_pid = 0;
+        let mut show_pid = 0;
+        GetWindowThreadProcessId(foreground, &mut foreground_pid);
+        GetWindowThreadProcessId(show, &mut show_pid);
+        let foreground_root = GetAncestor(foreground, GA_ROOT);
+        navigation_belongs_to_show(show, show_pid, foreground, foreground_pid, foreground_root)
+    }
+
     pub fn set_show(hwnd: isize) {
         SHOW.store(hwnd, Ordering::SeqCst);
     }
 
     pub fn set_operator_focus(focused: bool) {
         OPERATOR_FOCUSED.store(focused, Ordering::SeqCst);
+    }
+
+    pub fn install_navigation(cb: NavigationCallback) {
+        let slot = NAVIGATION_CALLBACK.get_or_init(|| Mutex::new(None));
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    }
+
+    pub fn grab_navigation(on: bool) {
+        NAVIGATION_GRAB.store(on, Ordering::SeqCst);
+    }
+
+    pub fn navigation_ready() -> bool {
+        NAVIGATION_GRAB.load(Ordering::SeqCst)
+            && NAVIGATION_REGISTERED.load(Ordering::SeqCst) == NAVIGATION_ALL
     }
 
     pub fn install(cb: Callback) {
@@ -2178,6 +2231,7 @@ mod esc_hook {
         // Горячая клавиша приходит сообщением в очередь потока, который её занял.
         std::thread::spawn(|| unsafe {
             let mut registered = false;
+            let mut navigation_mask = 0u32;
             let mut msg: Msg = std::mem::zeroed();
             loop {
                 while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
@@ -2192,6 +2246,18 @@ mod esc_hook {
                                 .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone());
                             if let Some(cb) = cb {
                                 cb();
+                            }
+                        }
+                    } else if msg.message == WM_HOTKEY && NAVIGATION_GRAB.load(Ordering::SeqCst) {
+                        if let Some((_, _, action)) = NAVIGATION_HOTKEYS
+                            .iter()
+                            .find(|(id, _, _)| *id as usize == msg.wparam)
+                        {
+                            let cb = NAVIGATION_CALLBACK
+                                .get()
+                                .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                            if let Some(cb) = cb {
+                                cb(*action);
                             }
                         }
                     }
@@ -2215,15 +2281,34 @@ mod esc_hook {
                     registered = false;
                     crate::jlog!("[PptEsc] UnregisterHotKey ok={} error={}", ok != 0, GetLastError());
                 }
+                let navigation_grab = NAVIGATION_GRAB.load(Ordering::SeqCst);
+                let navigation_want = navigation_grab && navigation_show_in_front();
+                for (id, key, _) in NAVIGATION_HOTKEYS {
+                    let bit = 1u32 << (id - 2);
+                    if navigation_want && navigation_mask & bit == 0 {
+                        if RegisterHotKey(0, id, MOD_NOREPEAT, key) != 0 {
+                            navigation_mask |= bit;
+                        }
+                    } else if !navigation_want && navigation_mask & bit != 0 {
+                        if UnregisterHotKey(0, id) != 0 {
+                            navigation_mask &= !bit;
+                        }
+                    }
+                }
+                if NAVIGATION_REGISTERED.swap(navigation_mask, Ordering::SeqCst) != navigation_mask {
+                    crate::jlog!(
+                        "[PptChairmanInput] HOTKEY_REGISTRATION mask={navigation_mask} grab={navigation_grab} active={navigation_want}"
+                    );
+                }
                 // Ждём сообщения или следующей проверки: пока показа нет — реже.
-                MsgWaitForMultipleObjects(0, std::ptr::null(), 0, if grab { 50 } else { 250 }, QS_ALLINPUT);
+                MsgWaitForMultipleObjects(0, std::ptr::null(), 0, if grab || navigation_grab { 50 } else { 250 }, QS_ALLINPUT);
             }
         });
     }
 
     #[cfg(test)]
     mod tests {
-        use super::esc_belongs_to_show;
+        use super::{esc_belongs_to_show, navigation_belongs_to_show};
         use super::super::focus_is_confirmed;
 
         const SHOW: isize = 0x1000;
@@ -2284,6 +2369,14 @@ mod esc_hook {
             );
             assert!(!esc_belongs_to_show(false, SHOW, PPT_PID, PPT_PID, SHOW, true, true));
         }
+        #[test]
+        fn chairman_navigation_hotkey_requires_exact_managed_foreground_show() {
+            assert!(navigation_belongs_to_show(SHOW, PPT_PID, SHOW, PPT_PID, SHOW));
+            assert!(navigation_belongs_to_show(SHOW, PPT_PID, 0x2000, PPT_PID, SHOW));
+            assert!(!navigation_belongs_to_show(0, 0, SHOW, PPT_PID, SHOW));
+            assert!(!navigation_belongs_to_show(SHOW, PPT_PID, SHOW, 99, SHOW));
+            assert!(!navigation_belongs_to_show(SHOW, PPT_PID, 0x2000, PPT_PID, 0x3000));
+        }
     }
 }
 
@@ -2301,6 +2394,30 @@ pub fn grab_esc(on: bool) {
     esc_hook::GRAB.store(on, std::sync::atomic::Ordering::SeqCst);
     #[cfg(not(windows))]
     let _ = on;
+}
+
+/// Включить явный Chairman input только для активного Native slideshow.
+pub fn install_chairman_navigation_hook(
+    on_navigation: impl Fn(NavAction) + Send + Sync + 'static,
+) {
+    #[cfg(windows)]
+    esc_hook::install_navigation(std::sync::Arc::new(on_navigation));
+    #[cfg(not(windows))]
+    let _ = on_navigation;
+}
+
+pub fn grab_chairman_navigation(on: bool) {
+    #[cfg(windows)]
+    esc_hook::grab_navigation(on);
+    #[cfg(not(windows))]
+    let _ = on;
+}
+
+pub fn chairman_navigation_ready() -> bool {
+    #[cfg(windows)]
+    return esc_hook::navigation_ready();
+    #[cfg(not(windows))]
+    false
 }
 
 /// Запомнить HWND текущего слайд-шоу: по нему горячая клавиша отличает наш

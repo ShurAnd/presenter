@@ -1,6 +1,7 @@
 use presentator_diagnostics::jlog;
 use presentator_fleet::protocol::{
-    ChairmanAuthorityAck, ChairmanAuthorityState, ChairmanNavigationEvent, FileMeta,
+    ChairmanAuthorityAck, ChairmanAuthorityState, ChairmanInputMode, ChairmanNavigationEvent, FileMeta,
+    InteractiveAction, InteractiveIntent, InteractiveIntentAck, InteractiveIntentOutcome,
     MediaControl, MediaObjectStatus, PresentationFocus, PresentationPhase, PresentationStatus,
     ShowReturnPhase, ShowReturnState
 };
@@ -31,6 +32,7 @@ pub const NATIVE_ACTION_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_LOCAL_NAVIGATION_INTENTS: usize = 32;
 const LOCAL_NAVIGATION_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_NAVIGATION_HISTORY: usize = 64;
+const MAX_INTERACTIVE_INTENT_HISTORY: usize = 128;
 const SLIDE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 /// Передача PNG может занимать больше времени, чем COM-переход. Ожидание не
 /// считается завершённым переходом и завершается ошибкой только по тайм-ауту.
@@ -132,6 +134,12 @@ struct DeferredChairmanNavigation {
 }
 
 #[derive(Clone, Debug)]
+struct InteractiveIntentRecord {
+    intent: InteractiveIntent,
+    ack: InteractiveIntentAck,
+}
+
+#[derive(Clone, Debug)]
 pub struct ChairmanAuthority {
     pub agent_id: String,
     pub session_id: u64,
@@ -141,6 +149,9 @@ pub struct ChairmanAuthority {
     pub authority_epoch: u64,
     /// Последняя последовательность навигации PowerPoint.
     pub last_sequence: u64,
+    pub input_mode: ChairmanInputMode,
+    last_explicit_sequence: u64,
+    interactive_history: VecDeque<InteractiveIntentRecord>,
     /// Отдельная последовательность команд видео.
     pub last_video_sequence: u64,
     /// Отдельная последовательность команд встроенному медиа PowerPoint.
@@ -408,6 +419,11 @@ pub struct Participant {
     pub raster_show: bool,
     /// Agent подтверждает применение полномочий.
     pub chairman_ack: bool,
+    pub interactive_intent: bool,
+    pub chairman_explicit_input: bool,
+    pub interactive_next: bool,
+    pub interactive_previous: bool,
+    pub interactive_go_to_slide: bool,
     /// Agent поддерживает полномочия председателя для группового видео.
     pub chairman_video: bool,
     /// Agent принимает абсолютную групповую перемотку видео.
@@ -475,6 +491,11 @@ impl Participant {
             video_seek: false,
             raster_show: seed.raster_show,
             chairman_ack: seed.chairman_ack,
+            interactive_intent: false,
+            chairman_explicit_input: false,
+            interactive_next: false,
+            interactive_previous: false,
+            interactive_go_to_slide: false,
             display_mode,
             actual_display_mode: None,
             display_transition: None,
@@ -928,6 +949,13 @@ enum NativeIntentParticipantState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LocalNavigationSource {
     Operator,
+    ChairmanExplicit {
+        agent_id: String,
+        session_id: u64,
+        authority_epoch: u64,
+        intent_id: u64,
+        source_sequence: u64,
+    },
     Chairman {
         agent_id: String,
         session_id: u64,
@@ -941,12 +969,30 @@ struct LocalNavigationIntent {
     operation_id: u64,
     effect_id: u64,
     engine_generation: u64,
+    controller_sequence: u64,
+    target_revision: u64,
     action: crate::playback::PlaybackNavAction,
     source: LocalNavigationSource,
     before: crate::playback::NavigationPosition,
     requested_at: Instant,
     deadline: Instant,
     terminal: Option<LocalNavigationOutcome>,
+}
+
+fn navigation_intent_source(source: &LocalNavigationSource) -> presentator_engine_api::NavigationIntentSource {
+    match source {
+        LocalNavigationSource::ChairmanExplicit {
+            agent_id,
+            intent_id,
+            source_sequence,
+            ..
+        } => presentator_engine_api::NavigationIntentSource::ChairmanExplicit {
+            agent_id: agent_id.clone(),
+            intent_id: *intent_id,
+            source_sequence: *source_sequence,
+        },
+        _ => presentator_engine_api::NavigationIntentSource::Operator,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1026,6 +1072,31 @@ impl ChairmanNavigationOutcome {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct InteractiveIntentDecision {
+    pub ack: InteractiveIntentAck,
+    pub action: Option<crate::playback::PlaybackNavAction>,
+    pub effect_id: u64,
+}
+
+pub fn interactive_intent_ack(
+    intent: &InteractiveIntent,
+    outcome: InteractiveIntentOutcome,
+    reason: Option<String>,
+) -> InteractiveIntentAck {
+    InteractiveIntentAck {
+        intent_id: intent.intent_id,
+        source_sequence: intent.source_sequence,
+        show_id: intent.show_id,
+        authority_epoch: intent.authority_epoch,
+        controller_sequence: 0,
+        target_revision: 0,
+        operation_id: None,
+        outcome,
+        reason,
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct NavigationPlan {
     pub commands: Vec<SlideCommand>,
@@ -1072,6 +1143,8 @@ pub struct ActiveShow {
     pub closing: bool,
     /// Поколение последнего намерения оператора, а не фактического статуса Agent.
     pub intent_seq: u64,
+    /// Общий Controller order явных Operator/Chairman intentions.
+    controller_order: u64,
     /// Источник текущей цели. Локальное наблюдение оператора является фактом,
     /// а не разрешением двигать его окно назад.
     pub target_origin: TargetOrigin,
@@ -2302,7 +2375,7 @@ impl ShowCoordinator {
                 return Ok(None);
             }
             if transfer.delivered {
-                self.activate_chairman(&transfer, 0);
+                self.activate_chairman(&transfer, 0, ChairmanInputMode::Observation);
                 return Ok(None);
             }
             if now < transfer.deadline {
@@ -2419,7 +2492,12 @@ impl ShowCoordinator {
         Ok(())
     }
 
-    fn activate_chairman(&mut self, transfer: &ChairmanTransfer, last_sequence: u64) {
+    fn activate_chairman(
+        &mut self,
+        transfer: &ChairmanTransfer,
+        last_sequence: u64,
+        input_mode: ChairmanInputMode,
+    ) {
         self.cancel_native_actions("chairman authority activated", None);
         let (last_click_index, last_click_count) = self
             .active
@@ -2435,6 +2513,9 @@ impl ShowCoordinator {
             kind: transfer.kind,
             authority_epoch: transfer.authority_epoch,
             last_sequence,
+            input_mode,
+            last_explicit_sequence: 0,
+            interactive_history: VecDeque::new(),
             last_video_sequence: 0,
             last_media_sequence: 0,
             last_click_index,
@@ -2443,7 +2524,7 @@ impl ShowCoordinator {
         });
         self.chairman_transfer = None;
         jlog!(
-            "[ShowCoordinator] CHAIRMAN_ACTIVE agent={} show={} epoch={} seq={last_sequence}",
+            "[ShowCoordinator] CHAIRMAN_ACTIVE agent={} show={} epoch={} seq={last_sequence} input_mode={input_mode:?}",
             transfer.candidate,
             transfer.show_id,
             transfer.authority_epoch
@@ -2517,6 +2598,25 @@ impl ShowCoordinator {
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64
     ) -> Result<(bool, NavigationPlan), String> {
+        self.on_chairman_ack_reconciled_with_mode(
+            agent_id,
+            session_id,
+            ack,
+            ChairmanInputMode::Observation,
+            now,
+            next_operation,
+        )
+    }
+
+    pub fn on_chairman_ack_reconciled_with_mode(
+        &mut self,
+        agent_id: &str,
+        session_id: u64,
+        ack: &ChairmanAuthorityAck,
+        input_mode: ChairmanInputMode,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> Result<(bool, NavigationPlan), String> {
         let Some(mut transfer) = self.chairman_transfer.clone() else {
             // Поздний ack после активации/отзыва не меняет текущее состояние.
             return Ok((false, NavigationPlan::default()));
@@ -2559,6 +2659,13 @@ impl ShowCoordinator {
             };
             if !participant.online || participant.session_id != session_id {
                 return Err("сессия кандидата больше не активна".into());
+            }
+            if input_mode == ChairmanInputMode::Explicit
+                && !(participant.chairman_explicit_input
+                    && participant.interactive_next
+                    && participant.interactive_previous)
+            {
+                return Err("Agent заявил explicit input без согласованных capabilities".into());
             }
             if participant.recovery.is_some() || participant.display_transition.is_some() {
                 transfer.phase = ChairmanTransferPhase::AwaitingPosition;
@@ -2636,7 +2743,7 @@ impl ShowCoordinator {
             {
                 return Err("подтверждение относится к другому видео".into());
             }
-            self.activate_chairman(&transfer, 0);
+            self.activate_chairman(&transfer, 0, ChairmanInputMode::Observation);
             return Ok((true, NavigationPlan::default()));
         }
         let total = self.active.as_ref().and_then(|active| active.total_slides);
@@ -2659,7 +2766,7 @@ impl ShowCoordinator {
                     && participant.inflight.is_none()
             });
         if current_ok && ack.slide == target {
-            self.activate_chairman(&transfer, ack.sequence);
+            self.activate_chairman(&transfer, ack.sequence, input_mode);
             return Ok((true, NavigationPlan::default()));
         }
         if same_intent {
@@ -2673,7 +2780,7 @@ impl ShowCoordinator {
                         participant.inflight = None;
                     }
                 }
-                self.activate_chairman(&transfer, ack.sequence);
+                self.activate_chairman(&transfer, ack.sequence, input_mode);
                 let plan = self.change_target(
                     slide,
                     false,
@@ -3241,6 +3348,7 @@ impl ShowCoordinator {
             started_at: None,
             closing: false,
             intent_seq: group_id,
+            controller_order: 0,
             target_origin: TargetOrigin::OperatorCommand,
             target_changed_at: None,
             local_engine_generation: EngineGeneration(0),
@@ -4092,6 +4200,27 @@ impl ShowCoordinator {
             .and_then(|active| active.participants.get_mut(agent_id))
         {
             participant.native_action = supported;
+        }
+    }
+
+    pub fn update_interactive_capabilities(
+        &mut self,
+        agent_id: &str,
+        capabilities: &presentator_fleet::protocol::AgentCapabilities,
+    ) {
+        if let Some(participant) = self
+            .active
+            .as_mut()
+            .and_then(|active| active.participants.get_mut(agent_id))
+        {
+            participant.interactive_intent = capabilities.supports_interactive_intent();
+            participant.chairman_explicit_input = capabilities.supports_chairman_explicit_input();
+            participant.interactive_next = capabilities
+                .supports_interactive_action(&InteractiveAction::Next);
+            participant.interactive_previous = capabilities
+                .supports_interactive_action(&InteractiveAction::Previous);
+            participant.interactive_go_to_slide = capabilities
+                .supports_interactive_action(&InteractiveAction::GoToSlide { slide_number: 1 });
         }
     }
 
@@ -5851,7 +5980,10 @@ impl ShowCoordinator {
         next_operation: &mut dyn FnMut() -> u64,
     ) -> Result<u64, String> {
         let chairman = self.chairman.as_ref().ok_or("председатель не назначен")?;
-        if outcome.disposition != ChairmanNavigationDisposition::Accepted
+        let valid_disposition = outcome.disposition == ChairmanNavigationDisposition::Accepted
+            || (outcome.disposition == ChairmanNavigationDisposition::RequiresReconciliation
+                && matches!(action, crate::playback::PlaybackNavAction::GoTo(_)));
+        if !valid_disposition
             || outcome.ooxml_action != Some(action)
             || chairman.agent_id != outcome.agent_id
             || chairman.session_id != outcome.session_id
@@ -5875,6 +6007,208 @@ impl ShowCoordinator {
             now,
             next_operation,
         )
+    }
+
+    fn remember_interactive_intent(&mut self, intent: &InteractiveIntent, ack: InteractiveIntentAck) {
+        let Some(chairman) = self.chairman.as_mut() else { return };
+        chairman.last_explicit_sequence = chairman.last_explicit_sequence.max(intent.source_sequence);
+        chairman.interactive_history.push_back(InteractiveIntentRecord {
+            intent: intent.clone(),
+            ack,
+        });
+        while chairman.interactive_history.len() > MAX_INTERACTIVE_INTENT_HISTORY {
+            chairman.interactive_history.pop_front();
+        }
+    }
+
+    pub fn begin_explicit_chairman_navigation(
+        &mut self,
+        agent_id: &str,
+        session_id: u64,
+        intent: &InteractiveIntent,
+        effect_id: u64,
+        engine_generation: u64,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> InteractiveIntentDecision {
+        let decision = |ack, action| InteractiveIntentDecision { ack, action, effect_id };
+        if let Some(record) = self.chairman.as_ref().and_then(|chairman| {
+            chairman.interactive_history.iter().find(|record| {
+                record.intent.intent_id == intent.intent_id
+            })
+        }) {
+            if &record.intent != intent {
+                return decision(
+                    interactive_intent_ack(
+                        intent,
+                        InteractiveIntentOutcome::Rejected,
+                        Some("IntentId уже использован для другого действия".into()),
+                    ),
+                    None,
+                );
+            }
+            let mut ack = record.ack.clone();
+            if ack.outcome == InteractiveIntentOutcome::Accepted {
+                ack.outcome = InteractiveIntentOutcome::Duplicate;
+                ack.reason = Some("повторная доставка; операция не повторена".into());
+            }
+            return decision(ack, None);
+        }
+        let valid_identity = self.authorized.get(agent_id) == Some(&session_id)
+            && self.chairman.as_ref().is_some_and(|chairman| {
+                chairman.agent_id == agent_id
+                    && chairman.session_id == session_id
+                    && chairman.input_mode == ChairmanInputMode::Explicit
+                    && chairman.show_id == intent.show_id
+                    && chairman.authority_epoch == intent.authority_epoch
+                    && chairman.material_sha256.eq_ignore_ascii_case(&intent.presentation_sha256)
+            })
+            && self.active.as_ref().is_some_and(|active| {
+                !active.closing
+                    && active.kind == Some(MaterialKind::PowerPoint)
+                    && active.material.sha256.eq_ignore_ascii_case(&intent.presentation_sha256)
+                    && active.participants.get(agent_id).is_some_and(|participant| {
+                        participant.online
+                            && participant.session_id == session_id
+                            && participant.show_id == intent.show_id
+                            && participant.phase == PresentationPhase::Shown
+                    })
+            });
+        if !valid_identity || intent.session_id != session_id {
+            return decision(
+                interactive_intent_ack(
+                    intent,
+                    InteractiveIntentOutcome::Stale,
+                    Some("intent не соответствует активной session/show/material/authority".into()),
+                ),
+                None,
+            );
+        }
+        if intent.intent_id == 0 || intent.source_sequence == 0 {
+            return decision(
+                interactive_intent_ack(
+                    intent,
+                    InteractiveIntentOutcome::Rejected,
+                    Some("IntentId и source sequence должны быть ненулевыми".into()),
+                ),
+                None,
+            );
+        }
+        let last_sequence = self.chairman.as_ref().map_or(0, |chairman| {
+            chairman.last_explicit_sequence
+        });
+        if intent.source_sequence < last_sequence {
+            let ack = interactive_intent_ack(
+                intent,
+                InteractiveIntentOutcome::Stale,
+                Some("source sequence устарела".into()),
+            );
+            self.remember_interactive_intent(intent, ack.clone());
+            return decision(ack, None);
+        }
+        if intent.source_sequence == last_sequence {
+            let ack = interactive_intent_ack(
+                intent,
+                InteractiveIntentOutcome::Duplicate,
+                Some("source sequence уже обработана".into()),
+            );
+            self.remember_interactive_intent(intent, ack.clone());
+            return decision(ack, None);
+        }
+        let action = match intent.action {
+            InteractiveAction::Next => crate::playback::PlaybackNavAction::Next,
+            InteractiveAction::Previous => crate::playback::PlaybackNavAction::Previous,
+            InteractiveAction::GoToSlide { slide_number } => {
+                crate::playback::PlaybackNavAction::GoTo(slide_number)
+            }
+        };
+        let supported = self.active.as_ref().and_then(|active| {
+            active.participants.get(agent_id)
+        }).is_some_and(|participant| {
+            participant.interactive_intent
+                && participant.chairman_explicit_input
+                && match intent.action {
+                    InteractiveAction::Next => participant.interactive_next,
+                    InteractiveAction::Previous => participant.interactive_previous,
+                    InteractiveAction::GoToSlide { slide_number } => {
+                        participant.interactive_go_to_slide
+                            && slide_number > 0
+                            && self.active.as_ref().is_some_and(|active| {
+                                active.total_slides.is_none_or(|total| slide_number <= total)
+                            })
+                    }
+                }
+        });
+        if !supported {
+            let ack = interactive_intent_ack(
+                intent,
+                InteractiveIntentOutcome::Unsupported,
+                Some("действие не подтверждено capability или номер слайда вне диапазона".into()),
+            );
+            self.remember_interactive_intent(intent, ack.clone());
+            return decision(ack, None);
+        }
+        let source = LocalNavigationSource::ChairmanExplicit {
+            agent_id: agent_id.to_string(),
+            session_id,
+            authority_epoch: intent.authority_epoch,
+            intent_id: intent.intent_id,
+            source_sequence: intent.source_sequence,
+        };
+        let operation = match self.begin_local_navigation_inner(
+            effect_id,
+            action,
+            engine_generation,
+            source,
+            now,
+            next_operation,
+        ) {
+            Ok(operation) => operation,
+            Err(error) => {
+                let outcome = if error.contains("очередь") {
+                    InteractiveIntentOutcome::Busy
+                } else {
+                    InteractiveIntentOutcome::Unsupported
+                };
+                let ack = interactive_intent_ack(intent, outcome, Some(error));
+                self.remember_interactive_intent(intent, ack.clone());
+                return decision(ack, None);
+            }
+        };
+        let (controller_sequence, target_revision) = self.active.as_ref().and_then(|active| {
+            active.local_navigation.iter().find(|current| current.operation_id == operation)
+        }).map_or((0, 0), |current| {
+            (current.controller_sequence, current.target_revision)
+        });
+        let ack = InteractiveIntentAck {
+            operation_id: Some(operation),
+            controller_sequence,
+            target_revision,
+            ..interactive_intent_ack(intent, InteractiveIntentOutcome::Accepted, None)
+        };
+        self.remember_interactive_intent(intent, ack.clone());
+        jlog!(
+            "[ShowCoordinator] INTERACTIVE_INTENT_ACCEPTED agent={agent_id} session={session_id} intent={} source_seq={} controller_seq={controller_sequence} target_revision={target_revision} operation={operation} action={action:?}",
+            intent.intent_id,
+            intent.source_sequence
+        );
+        decision(ack, Some(action))
+    }
+
+    pub fn fail_explicit_chairman_navigation(
+        &mut self,
+        intent_id: u64,
+        outcome: InteractiveIntentOutcome,
+        reason: String,
+    ) {
+        if let Some(record) = self.chairman.as_mut().and_then(|chairman| {
+            chairman.interactive_history.iter_mut().find(|record| {
+                record.intent.intent_id == intent_id
+            })
+        }) {
+            record.ack.outcome = outcome;
+            record.ack.reason = Some(reason);
+        }
     }
 
     fn begin_local_navigation_inner(
@@ -5919,11 +6253,26 @@ impl ShowCoordinator {
                 animation_running: None,
             },
         );
-        let operator_intent = matches!(&source, LocalNavigationSource::Operator);
+        let user_intent = !matches!(&source, LocalNavigationSource::Chairman { .. });
+        let snapshot_source = navigation_intent_source(&source);
+        if user_intent {
+            active.controller_order = active.controller_order.saturating_add(1).max(1);
+            active.intent_seq = active.intent_seq.saturating_add(1);
+            active.target_origin = if matches!(&source, LocalNavigationSource::ChairmanExplicit { .. }) {
+                TargetOrigin::Chairman
+            } else {
+                TargetOrigin::OperatorCommand
+            };
+            active.target_changed_at = Some(now);
+        }
+        let controller_sequence = user_intent.then_some(active.controller_order).unwrap_or(0);
+        let target_revision = active.intent_seq;
         active.local_navigation.push_back(LocalNavigationIntent {
             operation_id,
             effect_id,
             engine_generation,
+            controller_sequence,
+            target_revision,
             action,
             source,
             before,
@@ -5931,10 +6280,7 @@ impl ShowCoordinator {
             deadline: now + LOCAL_NAVIGATION_CONFIRM_TIMEOUT,
             terminal: None,
         });
-        if operator_intent {
-            active.intent_seq = active.intent_seq.saturating_add(1);
-            active.target_origin = TargetOrigin::OperatorCommand;
-            active.target_changed_at = Some(now);
+        if user_intent {
             active.current_navigation = Some(NavigationIntentSnapshot {
                 operation_id,
                 effect_id,
@@ -5944,6 +6290,9 @@ impl ShowCoordinator {
                 after: before,
                 native_action_count: 0,
                 synchronization: NavigationSynchronization::Pending,
+                source: snapshot_source,
+                controller_sequence,
+                target_revision,
             });
         }
         Ok(operation_id)
@@ -5978,7 +6327,7 @@ impl ShowCoordinator {
         });
         if active.local_navigation.front().is_some_and(|front| front.effect_id == effect_id) {
             let intent = active.local_navigation.pop_front().expect("front checked");
-            if matches!(&intent.source, LocalNavigationSource::Operator) {
+            if !matches!(&intent.source, LocalNavigationSource::Chairman { .. }) {
                 record_navigation(active, NavigationIntentSnapshot {
                     operation_id: intent.operation_id,
                     effect_id,
@@ -5988,6 +6337,9 @@ impl ShowCoordinator {
                     after: intent.before,
                     native_action_count: 0,
                     synchronization: NavigationSynchronization::Unconfirmed,
+                    source: navigation_intent_source(&intent.source),
+                    controller_sequence: intent.controller_sequence,
+                    target_revision: intent.target_revision,
                 });
             }
         }
@@ -6120,6 +6472,9 @@ impl ShowCoordinator {
             } else {
                 NavigationSynchronization::Unconfirmed
             },
+            source: navigation_intent_source(&intent.source),
+            controller_sequence: intent.controller_sequence,
+            target_revision: intent.target_revision,
         };
         record_navigation(active, snapshot);
         jlog!(
@@ -7334,10 +7689,12 @@ impl ShowCoordinator {
             && operator_observed.is_some_and(|observed| {
                 observed.slide == Some(slide) && observed.click == event.click_index
             });
+        let cross_slide_unknown = local_ooxml
+            && target_slide != ShowPosition::Indexed(slide)
+            && event.click_index.is_some_and(|click| click > 0);
         let ooxml_action = if local_ooxml {
             if target_slide != ShowPosition::Indexed(slide) {
-                (event.click_index.is_none_or(|click| click == 0))
-                    .then_some(crate::playback::PlaybackNavAction::GoTo(slide))
+                Some(crate::playback::PlaybackNavAction::GoTo(slide))
             } else if let Some(click) = event.click_index {
                 let previous = effective_target_click.filter(|click| *click >= 0);
                 let already_observed = operator_observed.is_some_and(|observed| {
@@ -7373,7 +7730,9 @@ impl ShowCoordinator {
         } else {
             None
         };
-        let disposition = if local_ooxml && ooxml_action.is_none() && !ooxml_already_applied {
+        let disposition = if cross_slide_unknown
+            || (local_ooxml && ooxml_action.is_none() && !ooxml_already_applied)
+        {
             ChairmanNavigationDisposition::RequiresReconciliation
         } else {
             ChairmanNavigationDisposition::Accepted
@@ -7401,7 +7760,17 @@ impl ShowCoordinator {
             event.click_count,
             event.authority_epoch
         );
-        let mut plan = if let Some(click) = event.click_index {
+        let mut plan = if cross_slide_unknown {
+            self.change_target(
+                slide,
+                false,
+                false,
+                now,
+                next_operation,
+                Some(agent_id),
+                TargetOrigin::Chairman,
+            )?
+        } else if let Some(click) = event.click_index {
             self.change_target_click(
                 slide,
                 click,

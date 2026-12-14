@@ -68,7 +68,7 @@ fn chairman_authority_roundtrips_real_agent_session() {
     };
     agent.send_chairman_authority_ack(ack.clone()).unwrap();
     match wait_controller(&events, 5.0, |event| matches!(event, FleetEvent::ChairmanAuthorityAck { .. })) {
-        Some(FleetEvent::ChairmanAuthorityAck { agent_id, session_id, ack: received }) => {
+        Some(FleetEvent::ChairmanAuthorityAck { agent_id, session_id, ack: received, .. }) => {
             assert_eq!(agent_id, "chair-agent");
             assert_eq!(session_id, record.session_id);
             assert_eq!(received, ack);
@@ -269,4 +269,123 @@ fn legacy_classic_config_migrates_to_controller_without_losing_settings() {
     assert!(a.mode == AppMode::Controller);
     assert_eq!(a.ui.tab, crate::Tab::List, "открывается привычный список презентаций");
     assert!(a.fleet.controller.handle.is_none(), "Fleet запускается только вручную");
+}
+
+
+#[test]
+fn explicit_intent_and_ack_roundtrip_real_authorized_session() {
+    let root = std::env::temp_dir().join(format!(
+        "presentator_explicit_intent_{}",
+        crate::network::net::unique_prefix()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let cache = Arc::new(Mutex::new(crate::fleet::transfer::Cache::open(
+        &root.join("cache"),
+        std::sync::Arc::new(presentator_platform_windows::WindowsFileSafety),
+    ).unwrap()));
+    let (controller, events, addr, _security) = start_controller_sync(0, None);
+    let port = addr_port(&addr);
+    let cfg = agent_settings(port, "explicit-agent", "Explicit Agent", false);
+    let (agent, _agent_events) = start_agent_cached_with_platform(
+        cfg,
+        SECRET,
+        cache,
+        crate::fleet::agent::AgentPlatformInfo {
+            capabilities: AgentCapabilities {
+                powerpoint: crate::fleet::protocol::Capability::Detected,
+                remote_show: true,
+                slide_sync: true,
+                native_action: true,
+                chairman_control: true,
+                chairman_ack: true,
+                interactive_intent: true,
+                chairman_explicit_input: true,
+                interactive_next: true,
+                interactive_previous: true,
+                interactive_go_to_slide: true,
+                ..AgentCapabilities::default()
+            },
+            ..crate::fleet::agent::AgentPlatformInfo::default()
+        },
+    );
+    let record = match wait_controller(&events, 10.0, |event| {
+        matches!(event, FleetEvent::AgentUpsert(_))
+    }) {
+        Some(FleetEvent::AgentUpsert(record)) => record,
+        _ => panic!("Agent не зарегистрировался"),
+    };
+    assert!(record.capabilities.supports_interactive_intent());
+    let session_ready = Instant::now() + Duration::from_secs(5);
+    while agent.current_session() != record.session_id && Instant::now() < session_ready {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(agent.current_session(), record.session_id);
+    let intent = crate::fleet::protocol::InteractiveIntent {
+        intent_id: 71,
+        source_sequence: 2,
+        session_id: record.session_id,
+        show_id: 44,
+        presentation_sha256: "a".repeat(64),
+        authority_epoch: 9,
+        action: crate::fleet::protocol::InteractiveAction::GoToSlide { slide_number: 3 },
+    };
+    agent.send_interactive_intent(intent.clone()).unwrap();
+    match wait_controller(&events, 5.0, |event| {
+        matches!(event, FleetEvent::InteractiveIntent { .. })
+    }) {
+        Some(FleetEvent::InteractiveIntent { agent_id, session_id, intent: received }) => {
+            assert_eq!(agent_id, "explicit-agent");
+            assert_eq!(session_id, record.session_id);
+            assert_eq!(received, intent);
+        }
+        _ => panic!("Controller не получил explicit intent"),
+    }
+    let ack = crate::fleet::protocol::InteractiveIntentAck {
+        intent_id: intent.intent_id,
+        source_sequence: intent.source_sequence,
+        show_id: intent.show_id,
+        authority_epoch: intent.authority_epoch,
+        controller_sequence: 5,
+        target_revision: 8,
+        operation_id: Some(90),
+        outcome: crate::fleet::protocol::InteractiveIntentOutcome::Accepted,
+        reason: None,
+    };
+    controller
+        .send_interactive_intent_ack(record.agent_id, record.session_id, ack.clone())
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut received = Vec::new();
+    while received.is_empty() && Instant::now() < end {
+        received = agent.drain_interactive_acks();
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(received, vec![ack]);
+    let mut stale = intent;
+    stale.session_id = record.session_id.saturating_add(1);
+    assert!(agent.send_interactive_intent(stale).is_err());
+
+    for sequence in 3..=40 {
+        agent.send_interactive_intent(crate::fleet::protocol::InteractiveIntent {
+            intent_id: 1000 + sequence,
+            source_sequence: sequence,
+            session_id: record.session_id,
+            show_id: 44,
+            presentation_sha256: "a".repeat(64),
+            authority_epoch: 9,
+            action: crate::fleet::protocol::InteractiveAction::Next,
+        })
+        .unwrap();
+    }
+    let rate_deadline = Instant::now() + Duration::from_secs(5);
+    let mut busy = false;
+    while !busy && Instant::now() < rate_deadline {
+        for ack in agent.drain_interactive_acks() {
+            busy |= ack.outcome == crate::fleet::protocol::InteractiveIntentOutcome::Busy
+                && ack.reason.as_deref().is_some_and(|reason| reason.contains("rate"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(busy, "превышение 32 intents/s не получило typed Busy");
+    assert_eq!(agent.current_session(), record.session_id);
 }

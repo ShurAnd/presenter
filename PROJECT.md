@@ -1,12 +1,22 @@
 # Presentator — актуальное описание проекта
 
+## Пакет №14.0 · 14 декабря 2026
+
+[Fleet Interactive Control Extension](docs/architecture-v2/44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md)
+добавляет typed explicit Next/Previous/GoToSlide поверх Protocol 4 с двусторонними
+capabilities. Operator/Chairman используют единый Runtime/Coordinator и Controller ordering;
+IntentId dedup, bounded ACK/rate queues и observation fallback сохранены. Native Chairman
+перехватывает только navigation keys текущего slideshow до PowerPoint action. Реальные
+alternating/animation/burst/concurrent, mixed-version и Native recovery Labs PASS; сложные
+animation phases, отдельные физические устройства и pixel sync остаются PENDING.
+
 ## FIX №13.4.1 · 14 декабря 2026
 
 [Shared Chairman correctness](docs/architecture-v2/43_SHARED_CHAIRMAN_CORRECTNESS.md)
 исключает OOXML operations из duplicate/stale/deferred/rejected observations: Runtime получает
 typed accepted outcome текущего Fleet handling. Correction использует существующий FIFO и не
 создаёт второй intent/feedback. Поддержаны поочерёдные slides и доказанные same-slide animation
-steps; одновременный ввод/coalescing честно ограничены Protocol 4. Добавлены реальные Tauri-only
+steps; на момент FIX одновременный ввод/coalescing были ограничены Protocol 4 до №14.0. Добавлены реальные Tauri-only
 alternating/animation/recovery Labs, исправлен React static preview source. Production Drag & Drop
 принят владельцем; automated Explorer runner — неблокирующий P2. Capability matrix и PENDING — в отчёте.
 
@@ -222,7 +232,9 @@ libmpv. Документы: `docs/architecture-v2/32_TAURI_PRODUCTION_SHELL.md`,
 ### Fleet и данные
 
 Fleet Protocol 4 использует JSON-сообщения ограниченного размера и бинарные
-блоки для файлов. Production-реализация находится в `crates/presentator-fleet/`,
+блоки для файлов. Пакет №14.0 добавляет optional capability-gated explicit
+intents без изменения существующих message semantics; старые Agent остаются на
+observation fallback. Production-реализация находится в `crates/presentator-fleet/`,
 а durable ActiveShowStore — в `crates/presentator-recovery/`; desktop сохраняет
 composition, legacy UI и Lab. Доверие включает сертификат Controller, pinning,
 отдельный HMAC-секрет Agent и приглашения. Передачи привязаны к `session_id` и

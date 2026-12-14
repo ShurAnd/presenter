@@ -99,6 +99,16 @@ pub struct AgentNavigationSnapshot {
     pub last_ack_ms: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NavigationIntentSource {
+    Operator,
+    ChairmanExplicit {
+        agent_id: String,
+        intent_id: u64,
+        source_sequence: u64,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct NavigationIntentSnapshot {
     pub operation_id: u64,
@@ -109,4 +119,7 @@ pub struct NavigationIntentSnapshot {
     pub after: NavigationPosition,
     pub native_action_count: usize,
     pub synchronization: NavigationSynchronization,
+    pub source: NavigationIntentSource,
+    pub controller_sequence: u64,
+    pub target_revision: u64,
 }

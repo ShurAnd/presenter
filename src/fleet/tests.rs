@@ -270,9 +270,18 @@ fn start_agent(mut settings: AgentSettings, secret: &str) -> (AgentHandle, Recei
 }
 
 fn start_agent_cached(
+    settings: AgentSettings,
+    secret: &str,
+    cache: crate::fleet::transfer::SharedCache,
+) -> (AgentHandle, Receiver<AgentEvent>) {
+    start_agent_cached_with_platform(settings, secret, cache, Default::default())
+}
+
+fn start_agent_cached_with_platform(
     mut settings: AgentSettings,
     secret: &str,
     cache: crate::fleet::transfer::SharedCache,
+    platform: crate::fleet::agent::AgentPlatformInfo,
 ) -> (AgentHandle, Receiver<AgentEvent>) {
     if settings.enrollment_token_blob.is_none() {
         let store = test_security(settings.port);
@@ -288,7 +297,7 @@ fn start_agent_cached(
         Some(cache),
         Arc::new(presentator_platform_windows::DpapiSecretProtector),
         Arc::new(presentator_platform_windows::WindowsFileLockProvider),
-        Default::default(),
+        platform,
     );
     (h, rx)
 }

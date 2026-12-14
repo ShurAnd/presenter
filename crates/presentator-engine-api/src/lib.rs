@@ -14,6 +14,6 @@ pub use contracts::{
 pub use image::{AlphaRepresentation, ImageBuffer, ImageBufferError, PixelFormat};
 pub use lifecycle::{EngineObservationQueue, EngineResourceLedger, EngineResourceState};
 pub use navigation::{
-    AgentNavigationPhase, AgentNavigationSnapshot, NavigationIntentSnapshot, NavigationObservation,
-    NavigationOutcome, NavigationPosition, NavigationSynchronization,
+    AgentNavigationPhase, AgentNavigationSnapshot, NavigationIntentSnapshot, NavigationIntentSource,
+    NavigationObservation, NavigationOutcome, NavigationPosition, NavigationSynchronization,
 };

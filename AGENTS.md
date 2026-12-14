@@ -4,6 +4,19 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
+## Пакет №14.0 · 14 декабря 2026
+
+Fleet Protocol 4 расширен capability-gated `InteractiveIntent` для Next/Previous/GoToSlide.
+Operator и Chairman Explicit используют единый Runtime/Coordinator/FIFO; IntentId, source
+sequence, Controller sequence, target revision и OperationId разделены. Добавлены bounded
+dedup/ACK/rate lifecycle, session/show/SHA/epoch guards и observation fallback. Native
+Chairman использует scoped Right/Left/PageUp/PageDown hotkeys текущего slideshow до
+самостоятельного PowerPoint action; Close/revoke снимают capture. Реальные alternating/
+animation/burst/concurrent и mixed baseline/new EXE Labs PASS; Native restart/RestoreDevice
+и новый Explicit Chairman после reconnect PASS. Сложные animation phases, два отдельных
+физических Agent, pixel sync и same-host Raster RestoreAll остаются PENDING. Проверки,
+метрики и handoff №14.1: [44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md](docs/architecture-v2/44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md).
+
 ## FIX №13.4.1 · 14 декабря 2026
 
 Shared Chairman OOXML synchronization теперь использует typed accepted outcome текущего
@@ -11,7 +24,8 @@ Fleet handling вместо повторной интерпретации raw ev
 запускают operations; один bounded deferred slot повторно проверяет identity/intent.
 Chairman corrections входят в существующий local FIFO без второго пользовательского
 intent или feedback dispatch. Поддержан доказанный same-slide Native↔OOXML Next/Previous
-mapping; coalescing/одновременный ввод остаются честным Protocol 4 ограничением.
+mapping; на момент FIX coalescing/одновременный ввод оставались Protocol 4 ограничением,
+для которого пакет №14.0 добавил explicit intent contract.
 Добавлены Tauri-only Lab preparation, реальные alternating/animation/recovery traces и
 исправление React static preview page. Production Drag & Drop — OWNER PASS; automated
 Explorer runner остаётся неблокирующим P2. Проверки, capability matrix, PENDING и

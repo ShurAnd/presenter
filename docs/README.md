@@ -1,5 +1,13 @@
 # Документация Presentator
 
+## Пакет №14.0 · 14 декабря 2026
+
+[Fleet Interactive Control Extension](architecture-v2/44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md)
+добавляет capability-negotiated explicit user intents для Next/Previous/GoToSlide, реальный
+Native Chairman keyboard route, Controller ordering/dedup/ACK и observation fallback.
+Protocol 4 сохранён; реальные mixed-version, animation, burst/concurrent и recovery Labs,
+ограничения и handoff №14.1 приведены в отчёте.
+
 ## FIX №13.4.1 · 14 декабря 2026
 
 [Shared Chairman correctness](architecture-v2/43_SHARED_CHAIRMAN_CORRECTNESS.md) связывает OOXML
@@ -154,6 +162,8 @@ NativeAction baseline/timeout/projection, генерация профилей, p
   Shared Chairman, static PPTX LARGE preview, геометрия и принятый production Drag & Drop.
 - [`43_SHARED_CHAIRMAN_CORRECTNESS.md`](architecture-v2/43_SHARED_CHAIRMAN_CORRECTNESS.md) —
   accepted/rejected/deferred lifecycle, supported animations, реальные Labs и handoff №14.
+- [`44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md`](architecture-v2/44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md) —
+  explicit interactive intents, capabilities, Windows input, compatibility/recovery и handoff №14.1.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —
   воспроизводимая сборка изолированного прототипа.
 

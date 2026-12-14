@@ -181,6 +181,12 @@ export interface NavigationOutcomeDto {
   };
   native_action_count: number;
   synchronization: string;
+  source?: 'operator' | 'chairman_explicit' | string;
+  source_agent_id?: string;
+  intent_id?: JsId;
+  source_sequence?: JsId;
+  controller_sequence?: JsId;
+  target_revision?: JsId;
 }
 
 export interface AgentNavigationDto {

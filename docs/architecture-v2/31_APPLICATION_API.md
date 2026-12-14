@@ -603,3 +603,17 @@ ClickIndex; `semantic_native_mapping_known=false` делает это огран
 - Машинный contract обновлён в `31_APPLICATION_API_CONTRACT.json`; Protocol 4,
   application version и API version не изменены. Полный отчёт:
   `42_SHARED_CHAIRMAN_CONTROL.md`.
+
+
+## 22. Пакет №14.0 — explicit interactive intent projection
+
+- Application API остаётся версией **1**. `NavigationOutcomeDto` получил optional-compatible
+  поля `source`, `source_agent_id`, `intent_id`, `source_sequence`, `controller_sequence`
+  и `target_revision`; все u64 по-прежнему сериализуются как decimal strings.
+- Operator и Chairman Explicit используют существующий semantic navigation lifecycle и
+  `ShowCoordinator`. Сетевой ACK означает admission, а не физический результат участников.
+- Agent API 1 проецирует фактический `chairman.input_mode`, bounded `pending_intents` и
+  последний публичный intent result без клавиш, credentials или platform handles.
+- Fleet остаётся Protocol 4 с двусторонне согласованными capabilities. Подробный wire contract,
+  compatibility matrix, проверки и ограничения:
+  `44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md`.

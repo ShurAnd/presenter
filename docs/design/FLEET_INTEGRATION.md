@@ -941,3 +941,29 @@ LabManager. Подробная инструкция — `docs/testing/FLEET_LAB.
 этапы могут добавить удалённый PDF/видео, мониторы и более полную сверку после
 reconnect. Controller остаётся авторитетным источником желаемого состояния,
 Agent — источником фактического состояния показа.
+
+
+## Пакет №14.0: explicit interactive intents
+
+Protocol 4 сохранён через optional capabilities в AgentCapabilities, HelloAck и Registered:
+`interactive_intent`, `chairman_explicit_input`, `interactive_next`,
+`interactive_previous`, `interactive_go_to_slide`. Новые message variants отправляются
+только после двустороннего согласования; старые узлы остаются в observation mode.
+
+`AgentToController::InteractiveIntent` содержит IntentId, source sequence, SessionId,
+ShowId, Material SHA-256, AuthorityEpoch и typed Next/Previous/GoToSlide. AgentId и роль
+источника назначаются из авторизованной session. `ControllerToAgent::InteractiveIntentAck`
+различает Accepted/Rejected/Duplicate/Stale/Busy/Unsupported/Cancelled/Unconfirmed/
+RequiresReconciliation и отдельно передаёт Controller sequence, target revision и
+OperationId. Accepted не является физическим Applied/Observed.
+
+Controller проверяет назначенного Chairman, участие, актуальные session/show/SHA/epoch,
+action capability и bounded dedup history 128. Agent pending ограничен 32, rate — 32
+intents/с, admission ACK queue — 32. Старые relative intents после reconnect не replay.
+Существующие PresentationCommand/PresentationStatus подтверждают исполнение участников.
+
+Native Chairman использует scoped Win32 hotkeys Right/Left/PageUp/PageDown только для
+foreground HWND текущего slideshow. Перехваченная клавиша не исполняется PowerPoint
+самостоятельно; при недоступности маршрута используется ChairmanNavigationEvent fallback.
+Подробная архитектура, compatibility matrix, проверки и handoff:
+`../architecture-v2/44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md`.

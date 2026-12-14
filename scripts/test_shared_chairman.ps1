@@ -1,15 +1,21 @@
 param(
     [string]$ExePath = '',
+    [string]$AgentExePath = '',
     [Parameter(Mandatory = $true)][string]$File,
     [ValidateRange(1, 65535)][int]$Port = 16134,
     [ValidateRange(60, 240)][int]$TimeoutSeconds = 150,
     [switch]$DeferPhysical,
-    [switch]$Animation
+    [switch]$Animation,
+    [switch]$Explicit,
+    [switch]$Concurrent,
+    [switch]$Burst
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $ExePath) { $ExePath = Join-Path $root 'target\debug\presentator.exe' }
 $ExePath = (Resolve-Path -LiteralPath $ExePath).Path
+$agentExe = if ($AgentExePath) { (Resolve-Path -LiteralPath $AgentExePath).Path } else { $ExePath }
+if ($Concurrent -or $Burst) { $Explicit = $true }
 $File = (Resolve-Path -LiteralPath $File).Path
 if (-not [Environment]::UserInteractive) { throw 'Interactive desktop required' }
 Add-Type -AssemblyName System.Windows.Forms
@@ -25,6 +31,7 @@ public static class SharedChairmanWindow {
     [DllImport("user32.dll")] public static extern IntPtr SetActiveWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd, int command);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
@@ -64,7 +71,7 @@ function Wait-Until([scriptblock]$condition, [int]$seconds, [string]$message) {
     while ((Get-Date) -lt $deadline) {
         if (& $condition) { return }
         if ($null -ne $controller -and $controller.HasExited) { throw "Controller exited before condition: $message" }
-        Start-Sleep -Milliseconds 200
+        Start-Sleep -Milliseconds 20
     }
     throw $message
 }
@@ -117,6 +124,9 @@ $env:PRESENTATOR_PROBE_CHAIRMAN_READY = $ready
 $env:PRESENTATOR_PROBE_CHAIRMAN_DONE = $done
 if ($DeferPhysical) { $env:PRESENTATOR_PROBE_DEFER_PHYSICAL = '1' }
 if ($Animation) { $env:PRESENTATOR_PROBE_CHAIRMAN_ANIMATION = '1' }
+if ($Explicit) { $env:PRESENTATOR_PROBE_CHAIRMAN_EXPLICIT = '1' }
+if ($Concurrent) { $env:PRESENTATOR_PROBE_CHAIRMAN_CONCURRENT = '1' }
+if ($Burst) { $env:PRESENTATOR_PROBE_CHAIRMAN_BURST = '1' }
 $env:PRESENTATOR_PROBE_HOLD_MS = '300'
 try {
     $prepare = Start-Process -FilePath $ExePath -ArgumentList @(
@@ -136,13 +146,17 @@ try {
     ) -PassThru
     Start-Sleep -Milliseconds 700
     foreach ($profile in $agentProfiles) {
-        $agent = Start-Process -FilePath $ExePath -ArgumentList @(
+        $agent = Start-Process -FilePath $agentExe -ArgumentList @(
             '--mode', 'agent', '--profile', $profile, '--auto-connect', '--lab'
         ) -PassThru
         $processes += $agent
     }
     $physicalInputs = if ($DeferPhysical) {
         @()
+    } elseif ($Burst) {
+        @('1:burst')
+    } elseif ($Concurrent) {
+        @('1:next')
     } elseif ($Animation) {
         @('1:next', '2:next')
     } else {
@@ -152,6 +166,32 @@ try {
         $parts = $physicalInput.Split(':')
         $inputNumber = [int]$parts[0]
         $action = $parts[1]
+        if ($Concurrent) {
+            Wait-Until {
+                $first = Read-Log (Join-Path $profileRoot "$($agentProfiles[0])\presentator.log")
+                $second = Read-Log (Join-Path $profileRoot "$($agentProfiles[1])\presentator.log")
+                ($first -match 'PowerPoint[^\r\n]*\(\D*\d+\)') -or ($second -match 'PowerPoint[^\r\n]*\(\D*\d+\)')
+            } 30 'Native PowerPoint PID was not published before concurrent input'
+            $nativeProfile = if ((Read-Log (Join-Path $profileRoot "$($agentProfiles[0])\presentator.log")) -match 'COM_OPEN') {
+                $agentProfiles[0]
+            } else {
+                $agentProfiles[1]
+            }
+            $nativeLog = Read-Log (Join-Path $profileRoot "$nativeProfile\presentator.log")
+            $pidMatches = [regex]::Matches($nativeLog, 'PowerPoint[^\r\n]*\(\D*(\d+)\)')
+            if ($pidMatches.Count -eq 0) { throw 'Native PowerPoint PID is missing before concurrent input' }
+            $pptPid = [uint32]$pidMatches[$pidMatches.Count - 1].Groups[1].Value
+            Wait-Until {
+                [SharedChairmanWindow]::FindSlideShow($pptPid) -ne [IntPtr]::Zero
+            } 30 'Native slideshow HWND was not published before concurrent input'
+            $hwnd = [SharedChairmanWindow]::FindSlideShow($pptPid)
+            if ($hwnd -eq [IntPtr]::Zero) { throw 'Native slideshow HWND is missing before concurrent input' }
+            [SharedChairmanWindow]::ShowWindowAsync($hwnd, 9) | Out-Null
+            [SharedChairmanWindow]::BringWindowToTop($hwnd) | Out-Null
+            [SharedChairmanWindow]::SetForegroundWindow($hwnd) | Out-Null
+            [SharedChairmanWindow]::SetActiveWindow($hwnd) | Out-Null
+            Start-Sleep -Milliseconds 50
+        }
         Wait-Until {
             (Test-Path -LiteralPath $ready -PathType Leaf) -and
                 (Get-Content -LiteralPath $ready -Raw -Encoding ASCII).Trim() -eq $physicalInput
@@ -168,16 +208,31 @@ try {
         $pptPid = [uint32]$pidMatches[$pidMatches.Count - 1].Groups[1].Value
         $hwnd = [SharedChairmanWindow]::FindSlideShow($pptPid)
         if ($hwnd -eq [IntPtr]::Zero) { throw "Native PowerPoint screenClass was not found for PID $pptPid" }
-        [SharedChairmanWindow]::ShowWindowAsync($hwnd, 9) | Out-Null
-        [SharedChairmanWindow]::BringWindowToTop($hwnd) | Out-Null
-        [SharedChairmanWindow]::SetForegroundWindow($hwnd) | Out-Null
-        [SharedChairmanWindow]::SetActiveWindow($hwnd) | Out-Null
-        Start-Sleep -Milliseconds 350
-        [SharedChairmanWindow]::SetCursorPos(940, 520) | Out-Null
-        Start-Sleep -Milliseconds 60
-        [SharedChairmanWindow]::SetCursorPos(960, 540) | Out-Null
+        if (-not $Concurrent) {
+            [SharedChairmanWindow]::ShowWindowAsync($hwnd, 9) | Out-Null
+            [SharedChairmanWindow]::BringWindowToTop($hwnd) | Out-Null
+            [SharedChairmanWindow]::SetForegroundWindow($hwnd) | Out-Null
+            [SharedChairmanWindow]::SetActiveWindow($hwnd) | Out-Null
+            Start-Sleep -Milliseconds 350
+            [SharedChairmanWindow]::SetCursorPos(940, 520) | Out-Null
+            Start-Sleep -Milliseconds 60
+            [SharedChairmanWindow]::SetCursorPos(960, 540) | Out-Null
+        }
         $key = if ($action -eq 'previous') { 0x25 } else { 0x27 }
-        if ($action -eq 'next') {
+        if ($action -eq 'burst') {
+            foreach ($index in 1..2) {
+                [SharedChairmanWindow]::keybd_event([byte]$key, 0, 0, [UIntPtr]::Zero)
+                Start-Sleep -Milliseconds 50
+                [SharedChairmanWindow]::keybd_event([byte]$key, 0, 2, [UIntPtr]::Zero)
+                Start-Sleep -Milliseconds 50
+            }
+            $sent = 4
+        } elseif ($Explicit) {
+            [SharedChairmanWindow]::keybd_event([byte]$key, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 80
+            [SharedChairmanWindow]::keybd_event([byte]$key, 0, 2, [UIntPtr]::Zero)
+            $sent = 2
+        } elseif ($action -eq 'next') {
             [SharedChairmanWindow]::mouse_event(0x02, 0, 0, 0, [UIntPtr]::Zero)
             Start-Sleep -Milliseconds 80
             [SharedChairmanWindow]::mouse_event(0x04, 0, 0, 0, [UIntPtr]::Zero)
@@ -185,7 +240,8 @@ try {
         } else {
             $sent = Invoke-NativePrevious $hwnd
         }
-        if ($sent -ne 2) { throw "Native input failed for ${physicalInput}: events=$sent" }
+        $expectedEvents = if ($action -eq 'burst') { 4 } else { 2 }
+        if ($sent -ne $expectedEvents) { throw "Native input failed for ${physicalInput}: events=$sent" }
         Set-Content -LiteralPath $done -Value $physicalInput -Encoding ASCII
         Write-Output "SHARED_CHAIRMAN_INPUT input=$inputNumber pid=$pptPid hwnd=$hwnd foreground=$([SharedChairmanWindow]::GetForegroundWindow()) action=$action key=$key events=$sent"
     }
@@ -201,10 +257,27 @@ try {
         throw "Shared Chairman probe failed with exit code $($controller.ExitCode)"
     }
     $syncCount = [regex]::Matches($log, 'OOXML_CHAIRMAN_SYNC ').Count
-    if (-not $DeferPhysical -and $syncCount -ne $physicalInputs.Count) {
+    if ($Explicit) {
+        $acceptedCount = [regex]::Matches($log, 'INTERACTIVE_INTENT_ACCEPTED ').Count
+        $admissionCount = [regex]::Matches($log, 'INTERACTIVE_INTENT_ADMISSION[^\r\n]*outcome=Accepted').Count
+        $nativeLog = Read-Log (Join-Path $profileRoot "$nativeProfile\presentator.log")
+        $expectedIntents = if ($Burst) { 2 } else { $physicalInputs.Count }
+        if ($acceptedCount -ne $expectedIntents -or $admissionCount -ne $expectedIntents) {
+            throw "Expected $expectedIntents accepted explicit intents, got coordinator=$acceptedCount admission=$admissionCount"
+        }
+        if ($nativeLog -notmatch 'CHAIRMAN_INPUT_READY' -or $nativeLog -match 'CHAIRMAN_INPUT_FALLBACK') {
+            throw 'Native Agent did not confirm explicit hotkey input mode'
+        }
+        if ($nativeLog -notmatch 'HOTKEY_REGISTRATION mask=0 grab=false active=false') {
+            throw 'Native Chairman hotkeys were not unregistered at show close'
+        }
+        if ([regex]::Matches($nativeLog, 'INTERACTIVE_INTENT_QUEUED ').Count -ne $expectedIntents) {
+            throw 'Native explicit input count does not match physical inputs'
+        }
+    } elseif (-not $DeferPhysical -and $syncCount -ne $physicalInputs.Count) {
         throw "Expected $($physicalInputs.Count) OOXML Chairman corrections, got $syncCount"
     }
-    Write-Output "SHARED_CHAIRMAN_LAB OK profile=$controllerProfile agents=2 physical_inputs=$($physicalInputs.Count) physical_deferred=$DeferPhysical animation=$Animation ooxml_corrections=$syncCount"
+    Write-Output "SHARED_CHAIRMAN_LAB OK profile=$controllerProfile agents=2 physical_inputs=$($physicalInputs.Count) physical_deferred=$DeferPhysical animation=$Animation explicit=$Explicit concurrent=$Concurrent burst=$Burst ooxml_corrections=$syncCount"
 } finally {
     if ($null -ne $controller) { Close-Owned $controller }
     foreach ($process in $processes) { Close-Owned $process }
@@ -216,6 +289,9 @@ try {
     Remove-Item Env:PRESENTATOR_PROBE_CHAIRMAN_DONE -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_DEFER_PHYSICAL -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_CHAIRMAN_ANIMATION -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_CHAIRMAN_EXPLICIT -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_CHAIRMAN_CONCURRENT -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_CHAIRMAN_BURST -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $done -Force -ErrorAction SilentlyContinue
 }

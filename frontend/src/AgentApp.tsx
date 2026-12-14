@@ -297,6 +297,17 @@ export default function AgentApp() {
             <small>{s.scene.ready ? 'Фактически показана' : 'Ожидание подтверждения'}</small>
           </section>}
 
+          {(s.chairman.authority || s.chairman.input_mode === 'unavailable') && <section className="agent-card compact-card">
+            <strong>Председатель</strong>
+            <small>{({
+              explicit: 'Управление доступно: Right/Left и PageUp/PageDown',
+              preparing: 'Подготовка управления…',
+              unavailable: 'Нет связи с Controller; перехваченные команды не выполняются локально',
+              observation: 'Ограниченное управление: режим наблюдения',
+            } as Record<string, string>)[s.chairman.input_mode] ?? 'Требуется синхронизация'}</small>
+            {s.chairman.pending_intents > 0 && <small>Ожидает подтверждения: {s.chairman.pending_intents}</small>}
+          </section>}
+
           {s.chairman.video_ready && video && <section className="agent-card">
             <strong>Председатель · видео</strong>
             <p>Локальные клавиши на сцене: Space — запуск/пауза, S — стоп, R — с начала.</p>

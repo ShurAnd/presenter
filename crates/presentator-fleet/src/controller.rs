@@ -4,8 +4,8 @@
 use super::auth;
 use super::protocol::{
     encode, AgentToController, AuthRejectCode, ChairmanAuthorityAck, ChairmanAuthorityState,
-    ChairmanNavigationEvent, ChairmanVideoCommand, ChairmanMediaCommand, CommandOutcome, ControllerToAgent,
-    DisconnectReason, FileMeta, FleetCommand, PresentationCommand, PresentationStatus, SceneState,
+    ChairmanInputMode, ChairmanNavigationEvent, ChairmanVideoCommand, ChairmanMediaCommand, CommandOutcome, ControllerToAgent,
+    DisconnectReason, FileMeta, FleetCommand, InteractiveIntent, InteractiveIntentAck, PresentationCommand, PresentationStatus, SceneState,
     FLEET_PROTOCOL_VERSION,
     COMMAND_TIMEOUT_SECS, HANDSHAKE_TIMEOUT_SECS, HEARTBEAT_SECS, INACTIVITY_TIMEOUT_SECS,
     MAX_MESSAGE_BYTES,
@@ -64,6 +64,8 @@ const CONTROL_QUEUE: usize = 64;
 const CONTROL_RESULTS: usize = 256;
 /// Heartbeat-активность можно терять при переполнении — это не критическое событие.
 const ACTIVITY_QUEUE: usize = 256;
+const INTERACTIVE_INTENT_RATE_LIMIT: usize = 32;
+const INTERACTIVE_INTENT_RATE_WINDOW: Duration = Duration::from_secs(1);
 
 /// События сервера → GUI.
 #[allow(clippy::large_enum_variant)]
@@ -117,7 +119,14 @@ pub enum FleetEvent {
     ChairmanAuthorityAck {
         agent_id: String,
         session_id: u64,
-        ack: ChairmanAuthorityAck
+        ack: ChairmanAuthorityAck,
+        input_mode: ChairmanInputMode,
+    },
+    /// 14.0: отправитель определён авторизованной session, а не payload.
+    InteractiveIntent {
+        agent_id: String,
+        session_id: u64,
+        intent: InteractiveIntent,
     },
     /// Команда показа отклонена до/вместо изменения физического состояния.
     PresentationRejected {
@@ -439,6 +448,7 @@ enum ControllerReq {
     Scene { targets: Vec<(String, u64)>, operation_id: u64, scene: SceneState },
     ShowReturn { agent_id: String, session_id: u64, state: Option<super::protocol::ShowReturnState> },
     ChairmanAuthority { agent_id: String, session_id: u64, state: Option<ChairmanAuthorityState> },
+    InteractiveAck { agent_id: String, session_id: u64, ack: InteractiveIntentAck },
     Disconnect { op_id: u64, agent_id: String, reply: Option<oneshot::Sender<Result<(), String>>> },
     Remove { op_id: u64, agent_id: String, reply: Option<oneshot::Sender<Result<(), String>>> },
     Rename {
@@ -632,6 +642,20 @@ impl ControllerHandle {
             return Err("сервер остановлен".into());
         }
         self.req.try_send(ControllerReq::ChairmanAuthority { agent_id, session_id, state })
+            .map_err(|_| "очередь сервера заполнена".to_string())
+    }
+
+    pub fn send_interactive_intent_ack(
+        &self,
+        agent_id: String,
+        session_id: u64,
+        ack: InteractiveIntentAck,
+    ) -> Result<(), String> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err("сервер остановлен".into());
+        }
+        self.req
+            .try_send(ControllerReq::InteractiveAck { agent_id, session_id, ack })
             .map_err(|_| "очередь сервера заполнена".to_string())
     }
 
@@ -858,6 +882,7 @@ enum Internal {
         record: Record,
         generation: u64,
         tx: mpsc::Sender<ControllerToAgent>,
+        ack_tx: mpsc::Sender<ControllerToAgent>,
         kick: oneshot::Sender<DisconnectReason>,
         reply: oneshot::Sender<Result<u64, (AuthRejectCode, String)>>,
     },
@@ -894,7 +919,14 @@ enum Internal {
     ChairmanAuthorityAck {
         agent_id: String,
         session_id: u64,
-        ack: ChairmanAuthorityAck
+        ack: ChairmanAuthorityAck,
+        input_mode: ChairmanInputMode,
+    },
+    /// 14.0: отправитель определён авторизованной session, а не payload.
+    InteractiveIntent {
+        agent_id: String,
+        session_id: u64,
+        intent: InteractiveIntent,
     },
     PresentationRejected { agent_id: String, session_id: u64, operation_id: u64, show_id: u64, error: String },
     Rejected { agent_id: String, name: String, address: String, reason: String, incompatible: bool },
@@ -903,6 +935,8 @@ enum Internal {
 struct Session {
     session_id: u64,
     tx: mpsc::Sender<ControllerToAgent>,
+    /// Admission ACK не занимает очередь presentation/Close команд.
+    ack_tx: mpsc::Sender<ControllerToAgent>,
     kick: Option<oneshot::Sender<DisconnectReason>>,
 }
 
@@ -1189,7 +1223,7 @@ async fn run_server(
             }
             Some(internal) = internal_rx.recv() => {
                 match internal {
-                    Internal::Register { mut record, generation, tx, kick, reply } => {
+                    Internal::Register { mut record, generation, tx, ack_tx, kick, reply } => {
                         if sessions.contains_key(&record.agent_id) {
                             let reason = "этот AgentId уже подключён активной сессией".to_string();
                             emit(&ev, &wake, FleetEvent::AgentRejected {
@@ -1242,7 +1276,7 @@ async fn run_server(
                         record.connected_at = Some(Instant::now());
                         record.last_seen = Some(Instant::now());
                         record.last_heartbeat = Some(Instant::now());
-                        sessions.insert(record.agent_id.clone(), Session { session_id: sid, tx, kick: Some(kick) });
+                        sessions.insert(record.agent_id.clone(), Session { session_id: sid, tx, ack_tx, kick: Some(kick) });
                         snapshot_upsert(&snapshot, record.clone());
                         jlog!("[FleetController] Агент зарегистрирован: {} ({})", record.agent_id, record.address);
                         jlog!("[FleetController] AGENT_ONLINE id={} addr={} session={}", record.agent_id, record.address, sid);
@@ -1399,9 +1433,14 @@ async fn run_server(
                             agent_id, session_id, command,
                         });
                     }
-                    Internal::ChairmanAuthorityAck { agent_id, session_id, ack } => {
+                    Internal::ChairmanAuthorityAck { agent_id, session_id, ack, input_mode } => {
                         emit(&ev, &wake, FleetEvent::ChairmanAuthorityAck {
-                            agent_id, session_id, ack,
+                            agent_id, session_id, ack, input_mode,
+                        });
+                    }
+                    Internal::InteractiveIntent { agent_id, session_id, intent } => {
+                        emit(&ev, &wake, FleetEvent::InteractiveIntent {
+                            agent_id, session_id, intent,
                         });
                     }
                     Internal::PresentationRejected { agent_id, session_id, operation_id, show_id, error } => {
@@ -1645,6 +1684,19 @@ async fn run_server(
                                 session_id,
                                 state,
                             });
+                        }
+                    }
+                    ControllerReq::InteractiveAck { agent_id, session_id, ack } => {
+                        if let Some(session) = sessions.get(&agent_id) {
+                            if session.session_id == session_id {
+                                if let Err(error) = session.ack_tx.try_send(
+                                    ControllerToAgent::InteractiveIntentAck { session_id, ack },
+                                ) {
+                                    jlog!(
+                                        "[FleetController] INTERACTIVE_ACK_DROPPED agent={agent_id} session={session_id} reason={error}"
+                                    );
+                                }
+                            }
                         }
                     }
                     ControllerReq::ChairmanAuthority { agent_id, session_id, state } => {
@@ -1988,7 +2040,7 @@ async fn handle_conn(
         establish(stream, &address, ip, acceptor, &security, &internal, &snapshot, manual_policy, &limiter, &auth_gate, sync.is_some()),
     )
     .await;
-    let (hello, session, ws, out_rx, out_tx, lease, kick_rx) = match established {
+    let (hello, session, ws, out_rx, out_tx, ack_rx, lease, kick_rx) = match established {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => return Err(e),
         Err(_) => {
@@ -1999,7 +2051,7 @@ async fn handle_conn(
     // Авторизованная сессия больше не занимает слот неавторизованных.
     drop(permit);
     drop(ip_slot);
-    session_loop(hello, session, ws, out_rx, out_tx, internal, activity, lease, kick_rx, suppress_heartbeat_ack, sync).await
+    session_loop(hello, session, ws, out_rx, out_tx, ack_rx, internal, activity, lease, kick_rx, suppress_heartbeat_ack, sync).await
 }
 
 fn auth_reject_for(check: &AuthCheck) -> Option<(AuthRejectCode, String)> {
@@ -2051,6 +2103,7 @@ async fn establish(
         ServerWs,
         mpsc::Receiver<ControllerToAgent>,
         mpsc::Sender<ControllerToAgent>,
+        mpsc::Receiver<ControllerToAgent>,
         SessionLease,
         oneshot::Receiver<DisconnectReason>,
     ),
@@ -2106,7 +2159,7 @@ async fn establish(
         return Err(reason);
     }
     let challenge = auth::hex(&auth::random_bytes(32));
-    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, slide_animations: true, embedded_media: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true, chairman_video: true, resume_transfer: true, absolute_click: true, scene_control: true };
+    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, slide_animations: true, embedded_media: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true, chairman_video: true, resume_transfer: true, absolute_click: true, scene_control: true, interactive_intent: true, chairman_explicit_input: true, interactive_next: true, interactive_previous: true, interactive_go_to_slide: true };
     send_msg(&mut ws, &ack).await?;
 
     let text = recv_text(&mut ws).await?;
@@ -2310,6 +2363,7 @@ async fn establish(
 
     // Регистрация сетевой сессии.
     let (out_tx, out_rx) = mpsc::channel::<ControllerToAgent>(32);
+    let (ack_tx, ack_rx) = mpsc::channel::<ControllerToAgent>(32);
     let (kick_tx, kick_rx) = oneshot::channel();
     let trusted_generation = trusted_info.as_ref().map(|(_, g)| *g).unwrap_or(0);
     // Актуальное имя Agent обновляется при каждом успешном подключении, но
@@ -2340,6 +2394,7 @@ async fn establish(
             record,
             generation: trusted_generation,
             tx: out_tx.clone(),
+            ack_tx,
             kick: kick_tx,
             reply: reply_tx,
         })
@@ -2376,7 +2431,7 @@ async fn establish(
         lease.disarm();
         return Err(e);
     }
-    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, slide_animations: true, embedded_media: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true, chairman_video: true, resume_transfer: true, absolute_click: true, scene_control: true }).await {
+    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, slide_animations: true, embedded_media: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true, chairman_video: true, resume_transfer: true, absolute_click: true, scene_control: true, interactive_intent: true, chairman_explicit_input: true, interactive_next: true, interactive_previous: true, interactive_go_to_slide: true }).await {
         lease.set_reason("не удалось отправить Registered");
         lease.mark_offline();
         let _ = internal.send(Internal::Closed {
@@ -2386,7 +2441,7 @@ async fn establish(
         return Err(e);
     }
     jlog!("[FleetController] SESSION_OPEN id={} session={session}", hello.agent_id);
-    Ok((hello, session, ws, out_rx, out_tx, lease, kick_rx))
+    Ok((hello, session, ws, out_rx, out_tx, ack_rx, lease, kick_rx))
 }
 
 /// Ограниченный набор отменённых transfer_id текущей сессии. Нужен, чтобы
@@ -2456,6 +2511,7 @@ async fn session_loop(
     ws: ServerWs,
     mut out_rx: mpsc::Receiver<ControllerToAgent>,
     out_tx: mpsc::Sender<ControllerToAgent>,
+    mut ack_rx: mpsc::Receiver<ControllerToAgent>,
     internal: mpsc::Sender<Internal>,
     activity: mpsc::Sender<Internal>,
     mut lease: SessionLease,
@@ -2488,6 +2544,8 @@ async fn session_loop(
     }
     let mut last_seen = Instant::now();
     let mut last_activity_sent: Option<Instant> = None;
+    let mut interactive_window = Instant::now();
+    let mut interactive_count = 0usize;
     let mut interval = tokio::time::interval(Duration::from_millis(500));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let result = loop {
@@ -2506,6 +2564,13 @@ async fn session_loop(
             }
             Some(()) = reset_rx.recv() => {
                 break Err("сессия сброшена: отмена не подтверждена Agent".to_string());
+            }
+            Some(ack) = ack_rx.recv() => {
+                if let Ok(text) = encode(&ack) {
+                    if let Err(e) = sink_send(&mut sink, Message::Text(text.into())).await {
+                        break Err(format!("не удалось отправить interactive ACK: {e}"));
+                    }
+                }
             }
             incoming = stream.next() => {
                 match incoming {
@@ -2576,6 +2641,52 @@ async fn session_loop(
                                     }
                                 }
                             }
+                            Ok(AgentToController::InteractiveIntent { session_id, intent }) => {
+                                if session_id != session || intent.session_id != session {
+                                    continue;
+                                }
+                                if !hello.capabilities.supports_interactive_intent() {
+                                    continue;
+                                }
+                                let now = Instant::now();
+                                if now.saturating_duration_since(interactive_window) >= INTERACTIVE_INTENT_RATE_WINDOW {
+                                    interactive_window = now;
+                                    interactive_count = 0;
+                                }
+                                interactive_count = interactive_count.saturating_add(1);
+                                if interactive_count > INTERACTIVE_INTENT_RATE_LIMIT {
+                                    let ack = InteractiveIntentAck {
+                                        intent_id: intent.intent_id,
+                                        source_sequence: intent.source_sequence,
+                                        show_id: intent.show_id,
+                                        authority_epoch: intent.authority_epoch,
+                                        controller_sequence: 0,
+                                        target_revision: 0,
+                                        operation_id: None,
+                                        outcome: super::protocol::InteractiveIntentOutcome::Busy,
+                                        reason: Some("превышен bounded rate explicit intents".into()),
+                                    };
+                                    let message = ControllerToAgent::InteractiveIntentAck { session_id, ack };
+                                    if let Ok(text) = encode(&message) {
+                                        if sink_send(&mut sink, Message::Text(text.into())).await.is_err() {
+                                            break Err("не удалось отклонить чрезмерный explicit intent".into());
+                                        }
+                                    }
+                                    continue;
+                                }
+                                jlog!(
+                                    "[FleetController] INTERACTIVE_INTENT_RECEIVED agent={} session={session} intent={} source_seq={} action={:?}",
+                                    hello.agent_id,
+                                    intent.intent_id,
+                                    intent.source_sequence,
+                                    intent.action
+                                );
+                                if internal.send(Internal::InteractiveIntent {
+                                    agent_id: hello.agent_id.clone(), session_id, intent,
+                                }).await.is_err() {
+                                    break Err("сервер остановлен".to_string());
+                                }
+                            }
                             Ok(AgentToController::ChairmanVideoCommand { session_id, command }) => {
                                 if session_id == session && hello.capabilities.supports_video_chairman() {
                                     if internal.send(Internal::ChairmanVideoCommand {
@@ -2597,10 +2708,10 @@ async fn session_loop(
                                     }
                                 }
                             }
-                            Ok(AgentToController::ChairmanAuthorityAck { session_id, ack }) => {
+                            Ok(AgentToController::ChairmanAuthorityAck { session_id, ack, input_mode }) => {
                                 if session_id == session && hello.capabilities.supports_chairman_ack() {
                                     if internal.send(Internal::ChairmanAuthorityAck {
-                                        agent_id: hello.agent_id.clone(), session_id, ack,
+                                        agent_id: hello.agent_id.clone(), session_id, ack, input_mode,
                                     }).await.is_err() {
                                         break Err("сервер остановлен".to_string());
                                     }

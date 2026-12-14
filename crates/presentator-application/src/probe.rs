@@ -2831,6 +2831,20 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             other => return Err(format!("runtime Next: неожиданный ответ {other:?}")),
         }
         let next_snapshot = handle.snapshot();
+        if next_snapshot
+            .show
+            .participants
+            .get("runtime-a")
+            .is_none_or(|participant| {
+                !participant.interactive_intent
+                    || !participant.chairman_explicit_input
+                    || !participant.interactive_next
+                    || !participant.interactive_previous
+                    || !participant.interactive_go_to_slide
+            })
+        {
+            return Err("Start participant не получил negotiated interactive capabilities".into());
+        }
         // animation_sync направляет Next как шаг текущего слайда; окончательная
         // позиция подтверждается Agent telemetry, а не выдумывается GUI.
         if next_snapshot.show.target_slide.index() != Some(1)
@@ -3165,6 +3179,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     sequence: 1,
                     error: None,
                 },
+                input_mode: presentator_fleet::protocol::ChairmanInputMode::Observation,
             })
             .map_err(|error| format!("chairman ack event: {error}"))?;
         handle.fleet_wake().wake();
@@ -5890,6 +5905,11 @@ fn probe_agent_record(
     record.capabilities.video_seek = full;
     record.capabilities.absolute_click = full;
     record.capabilities.native_action = full;
+    record.capabilities.interactive_intent = full;
+    record.capabilities.chairman_explicit_input = full;
+    record.capabilities.interactive_next = full;
+    record.capabilities.interactive_previous = full;
+    record.capabilities.interactive_go_to_slide = full;
     record.capabilities.embedded_media = full;
     record.capabilities.remote_show_materials = vec![
         MaterialKind::PowerPoint,

@@ -7,6 +7,14 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
 Обязательные правила разработки — [`../../AGENTS.md`](../../AGENTS.md).
 Компактная история — [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
+## Пакет №14.0 · 14 декабря 2026
+
+[Fleet Interactive Control Extension](44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md) вводит
+explicit Next/Previous/GoToSlide с IntentId/source/Controller ordering, capability negotiation,
+bounded dedup/ACK и реальным scoped Native Chairman input. Protocol 4 и observation fallback
+сохранены; mixed-version, animation, burst/concurrent и recovery evidence, PENDING и handoff
+№14.1 находятся в отчёте.
+
 ## FIX №13.4.1 · 14 декабря 2026
 
 [Shared Chairman correctness](43_SHARED_CHAIRMAN_CORRECTNESS.md) устраняет OOXML actions из
@@ -154,6 +162,11 @@ RestoreDevice подтверждён реальным Lab без пересоз�
   bounded deferred/FIFO и поддерживает доказанные animation steps. Отчёты:
   [42_SHARED_CHAIRMAN_CONTROL.md](42_SHARED_CHAIRMAN_CONTROL.md) и
   [43_SHARED_CHAIRMAN_CORRECTNESS.md](43_SHARED_CHAIRMAN_CORRECTNESS.md).
+
+- **Пакет №14.0 — explicit interactive control.** Capability-gated InteractiveIntent,
+  Controller ordering/dedup/ACK, реальный Native Chairman input и observation fallback.
+  Protocol 4 сохранён; mixed-version и физические one-host Labs, recovery, ограничения
+  и handoff №14.1: [44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md](44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md).
 
 Инварианты: приложение **3.2.0**, Application API **1**, Fleet Protocol **4**, `.fleet` **2**,
 `.presentatorpack` **1**. Полный `cargo test` остаётся отключён решением

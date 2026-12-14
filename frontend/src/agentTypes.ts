@@ -120,6 +120,9 @@ export interface AgentSnapshot {
     authority: { show_id: string; presentation_sha256: string; authority_epoch: string } | null;
     video_ready: boolean;
     media_ready: boolean;
+    input_mode: 'observation' | 'preparing' | 'explicit' | 'unavailable' | string;
+    pending_intents: number;
+    last_intent_result: string | null;
   };
   show_return: {
     show_id: string;

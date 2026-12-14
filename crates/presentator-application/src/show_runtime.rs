@@ -612,6 +612,60 @@ impl ShowRuntime {
         self.dirty = true;
     }
 
+    pub fn begin_explicit_chairman_navigation(
+        &mut self,
+        agent_id: &str,
+        session_id: u64,
+        intent: &presentator_fleet::protocol::InteractiveIntent,
+        effect_id: u64,
+        engine_generation: u64,
+        now: Instant,
+    ) -> crate::show_coordinator::InteractiveIntentDecision {
+        let mut next = || next_presentation_id();
+        let decision = self.service.begin_explicit_chairman_navigation(
+            agent_id,
+            session_id,
+            intent,
+            effect_id,
+            engine_generation,
+            now,
+            &mut next,
+        );
+        self.dirty = true;
+        decision
+    }
+
+    pub fn fail_explicit_chairman_navigation(
+        &mut self,
+        intent_id: u64,
+        outcome: presentator_fleet::protocol::InteractiveIntentOutcome,
+        reason: String,
+    ) {
+        self.service
+            .fail_explicit_chairman_navigation(intent_id, outcome, reason);
+        self.dirty = true;
+    }
+
+    pub fn send_interactive_intent_ack(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        ack: &presentator_fleet::protocol::InteractiveIntentAck,
+    ) {
+        if let Some(handle) = self.handle.as_ref() {
+            if let Err(error) = handle.send_interactive_intent_ack(
+                agent_id.to_string(),
+                session_id,
+                ack.clone(),
+            ) {
+                presentator_diagnostics::jlog!(
+                    "[ShowRuntime] INTERACTIVE_ACK_FAILED agent={agent_id} session={session_id} intent={} reason={error}",
+                    ack.intent_id
+                );
+            }
+        }
+    }
+
     pub fn complete_local_navigation(
         &mut self,
         outcome: crate::playback::LocalNavigationOutcome,
@@ -1002,6 +1056,10 @@ impl ShowRuntime {
         self.service.update_native_action_capability(
             &record.agent_id,
             record.capabilities.supports_native_action(),
+        );
+        self.service.update_interactive_capabilities(
+            &record.agent_id,
+            &record.capabilities,
         );
         self.service.update_absolute_click_capability(
             &record.agent_id,

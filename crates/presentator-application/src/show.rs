@@ -363,6 +363,37 @@ impl ShowService {
         self.mutate().cancel_local_navigation(effect_id, outcome);
     }
 
+    pub fn begin_explicit_chairman_navigation(
+        &mut self,
+        agent_id: &str,
+        session_id: u64,
+        intent: &presentator_fleet::protocol::InteractiveIntent,
+        effect_id: u64,
+        engine_generation: u64,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> crate::show_coordinator::InteractiveIntentDecision {
+        self.mutate().begin_explicit_chairman_navigation(
+            agent_id,
+            session_id,
+            intent,
+            effect_id,
+            engine_generation,
+            now,
+            next_operation,
+        )
+    }
+
+    pub fn fail_explicit_chairman_navigation(
+        &mut self,
+        intent_id: u64,
+        outcome: presentator_fleet::protocol::InteractiveIntentOutcome,
+        reason: String,
+    ) {
+        self.mutate()
+            .fail_explicit_chairman_navigation(intent_id, outcome, reason);
+    }
+
     pub fn complete_local_navigation(
         &mut self,
         outcome: crate::playback::LocalNavigationOutcome,
@@ -866,6 +897,10 @@ impl ShowService {
                     &record.agent_id,
                     record.capabilities.supports_native_action(),
                 );
+                self.mutate().update_interactive_capabilities(
+                    &record.agent_id,
+                    &record.capabilities,
+                );
                 self.mutate().update_absolute_click_capability(
                     &record.agent_id,
                     record.capabilities.absolute_click,
@@ -1130,14 +1165,16 @@ impl ShowService {
                 agent_id,
                 session_id,
                 ack,
+                input_mode,
             } => {
                 if !session_matches(registry, agent_id, *session_id) {
                     return outcome;
                 }
-                match self.mutate().on_chairman_ack_reconciled(
+                match self.mutate().on_chairman_ack_reconciled_with_mode(
                     agent_id,
                     *session_id,
                     ack,
+                    *input_mode,
                     now,
                     next_operation,
                 ) {
@@ -1169,6 +1206,7 @@ impl ShowService {
             FleetEvent::ServerStarted { .. }
             | FleetEvent::AgentRejected { .. }
             | FleetEvent::SceneStatus { .. }
+            | FleetEvent::InteractiveIntent { .. }
             | FleetEvent::ControlResult { .. }
             | FleetEvent::CommandResult { .. } => {}
         }
@@ -1206,6 +1244,15 @@ impl ShowService {
 
     pub fn update_native_action_capability(&mut self, agent_id: &str, supported: bool) {
         self.mutate().update_native_action_capability(agent_id, supported);
+    }
+
+    pub fn update_interactive_capabilities(
+        &mut self,
+        agent_id: &str,
+        capabilities: &presentator_fleet::protocol::AgentCapabilities,
+    ) {
+        self.mutate()
+            .update_interactive_capabilities(agent_id, capabilities);
     }
 
     pub fn update_absolute_click_capability(&mut self, agent_id: &str, supported: bool) {

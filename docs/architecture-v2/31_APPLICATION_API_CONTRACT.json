@@ -202,8 +202,12 @@
   "shared_chairman": {
     "operator_navigation_always_available_subject_to_readiness": true,
     "operator_action_revokes_chairman": false,
-    "chairman_navigation_source": "identity-checked Native position observation under Protocol 4",
-    "ooxml_correction": "absolute GoTo with a separate EffectId and no new user navigation intent",
+    "chairman_navigation_source": "capability-negotiated explicit InteractiveIntent with session-derived sender; identity-checked Native observation fallback",
+    "explicit_actions": ["next", "previous", "go_to_slide"],
+    "explicit_identity": ["intent_id", "source_sequence", "session_id", "show_id", "presentation_sha256", "authority_epoch", "action"],
+    "explicit_ack": ["accepted", "rejected", "duplicate", "stale", "busy", "unsupported", "cancelled", "unconfirmed", "requires_reconciliation"],
+    "ordering_fields": "source_sequence, controller_sequence, target_revision and operation_id are distinct",
+    "ooxml_correction": "observation fallback uses separate EffectId without a second user intent; explicit intent uses the ordinary semantic navigation history",
     "native_click_index_is_ooxml_step": false,
     "active_show_projection": ["chairman_agent_id", "chairman_status"],
     "statuses": ["assigning", "active", "unavailable", "recovering", "failed"]
@@ -215,6 +219,7 @@
     "local_video_telemetry": ["position_seconds", "duration_seconds", "playing", "stopped", "muted", "seek_available"],
     "telemetry_source": "LocalEngineObservation from production StageHost or identity-checked OoxmlPlayerObservation",
     "navigation_projection": ["current_navigation", "last_navigation", "navigation_history", "pending_local_navigation", "agent_navigation"],
+    "navigation_intent_fields": ["operation_id", "effect_id", "engine_generation", "source", "source_agent_id", "intent_id", "source_sequence", "controller_sequence", "target_revision", "before", "after", "outcome", "synchronization"],
     "navigation_synchronization": ["pending", "action_sent", "slide_observed", "animation_step_observed", "visual_phase_unknown", "requires_reconciliation", "not_required", "unconfirmed", "failed"],
     "agent_navigation_fields": ["agent_id", "session_id", "show_id", "operation_id", "navigation_intent_id", "phase", "queue_depth", "target_slide", "observed", "semantic_native_mapping_known", "requires_reconciliation", "visual_phase_unknown", "correction_attempts", "last_outcome", "last_ack_ms"],
     "local_navigation_queue_limit": 32,

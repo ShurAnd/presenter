@@ -379,11 +379,28 @@ legacy ждёт переноса регрессий в №4 и извлечен�
   reconnect stress и pixel sync — PENDING. Drag & Drop production OWNER PASS, automated runner P2.
   Отчёт и handoff №14: [43_SHARED_CHAIRMAN_CORRECTNESS.md](43_SHARED_CHAIRMAN_CORRECTNESS.md).
 
-### 14. Гиперссылки, триггеры и мультимедиа PPTX
+### 14.0. Fleet Interactive Control Extension и Explicit Intent
+
+- **Объём:** capability-gated универсальный InteractiveIntent; Next/Previous/GoToSlide;
+  реальный Native Chairman keyboard/presenter route; dedup, Controller ordering,
+  bounded ACK/rate lifecycle, observation fallback и recovery.
+- **Зависимости:** №12–13. **Компоненты:** Fleet protocol/Controller/Agent,
+  Application Runtime/ShowCoordinator, Native input adapter, Agent/API projection.
+- **Статус:** **технически завершён в проверенном объёме; ожидается внешнее ревью.**
+  Protocol 4 сохранён благодаря двусторонним capabilities; реальные Debug/Release
+  alternating/animation/burst/concurrent и mixed baseline/new EXE Labs PASS. Native
+  restart/RestoreDevice и новый Explicit Chairman после reconnect PASS; смешанный
+  same-host Raster RestoreAll и текущий COM static preview остаются PENDING.
+  Release-матрица, метрики, ограничения и handoff:
+  [44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md](44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md).
+- **Следующий пакет:** №14.1 использует этот contract для hyperlinks и Shape identity;
+  triggers, embedded media и новые платформенные Agent не начинаются.
+
+### 14.1. Гиперссылки, триггеры и мультимедиа PPTX
 
 - **Объём:** только реально поддерживаемые OOXML operations, embedded media controls,
   Shape.Id mapping, external dependency warnings, Native fallback policy.
-- **Зависимости:** №12–13. **Компоненты:** OOXML adapter, PPTX analysis, Native Agent.
+- **Зависимости:** №12–13 и Fleet contract №14.0. **Компоненты:** OOXML adapter, PPTX analysis, Native Agent.
 - **Риски:** автозапуск не гарантирован, сложные trigger semantics, внешние абсолютные
   ресурсы, звук/окно/codec differences.
 - **Готово:** capability truthful, corpus media/hyperlink/trigger visual PASS;
@@ -491,7 +508,7 @@ legacy ждёт переноса регрессий в №4 и извлечен�
 
 ```text
 1 → 2 ────────────────────────────────────────────┐
-1 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10 → 11 → 12 → 13 → 14
+1 → 3 → 4 → 5 → 6 → 7 → 8 → 9 → 10 → 11 → 12 → 13 → 14.0 → 14.1
                                       │       └→ 15 → 16 → 17
                                       └──────────→ 15
 17 → 19 → 20 → 21 → 22

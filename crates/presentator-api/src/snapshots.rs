@@ -413,6 +413,18 @@ pub struct NavigationOutcomeDto {
     pub after: NavigationPositionDto,
     pub native_action_count: usize,
     pub synchronization: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_id: Option<JsId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sequence: Option<JsId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_sequence: Option<JsId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_revision: Option<JsId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1447,6 +1459,21 @@ fn navigation_outcome_dto(
         }
     }
     use presentator_engine_api::{NavigationOutcome, NavigationSynchronization};
+    let (source, source_agent_id, intent_id, source_sequence) = match &navigation.source {
+        presentator_engine_api::NavigationIntentSource::Operator => {
+            (Some("operator".into()), None, None, None)
+        }
+        presentator_engine_api::NavigationIntentSource::ChairmanExplicit {
+            agent_id,
+            intent_id,
+            source_sequence,
+        } => (
+            Some("chairman_explicit".into()),
+            Some(agent_id.clone()),
+            Some(JsId::from_u64(*intent_id)),
+            Some(JsId::from_u64(*source_sequence)),
+        ),
+    };
     NavigationOutcomeDto {
         operation_id: JsId::from_u64(navigation.operation_id),
         effect_id: JsId::from_u64(navigation.effect_id),
@@ -1479,6 +1506,14 @@ fn navigation_outcome_dto(
             NavigationSynchronization::Failed => "failed",
         }
         .into(),
+        source,
+        source_agent_id,
+        intent_id,
+        source_sequence,
+        controller_sequence: (navigation.controller_sequence > 0)
+            .then(|| JsId::from_u64(navigation.controller_sequence)),
+        target_revision: (navigation.target_revision > 0)
+            .then(|| JsId::from_u64(navigation.target_revision)),
     }
 }
 

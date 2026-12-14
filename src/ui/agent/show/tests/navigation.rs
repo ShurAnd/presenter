@@ -781,3 +781,105 @@ use super::*;
         assert_eq!(event.click_index, Some(2));
         assert_eq!(event.sequence, 1);
     }
+
+
+    fn explicit_chairman_show() -> AgentShow {
+        let mut show = empty_show();
+        let file = file("explicit-chairman.pptx", 'e');
+        show.status = PresentationStatus {
+            session_id: 7,
+            show_id: 10,
+            phase: PresentationPhase::Shown,
+            file: Some(file.clone()),
+            current_slide: Some(1),
+            total_slides: Some(5),
+            click_index: Some(0),
+            click_count: Some(0),
+            display_mode: DisplayMode::Native,
+            ..PresentationStatus::idle()
+        };
+        show.current = Some(AgentPresentation::new(
+            1,
+            10,
+            1,
+            MaterialKind::PowerPoint,
+            file.clone(),
+            false,
+        ));
+        show.last_command_session = 7;
+        show.chairman_authority = Some(ChairmanAuthorityState {
+            show_id: 10,
+            presentation_sha256: file.sha256,
+            authority_epoch: 3,
+        });
+        show.chairman_input_mode = ChairmanInputMode::Explicit;
+        show.explicit_capture_latched = true;
+        show
+    }
+
+    #[test]
+    fn explicit_input_queues_distinct_intents_without_native_execution_or_late_ack_replay() {
+        let mut show = explicit_chairman_show();
+        show.queue_chairman_explicit_action(ppt::NavAction::Next);
+        show.queue_chairman_explicit_action(ppt::NavAction::Next);
+        let first = show.next_interactive_intent().expect("first intent");
+        assert_eq!(first.source_sequence, 1);
+        show.confirm_interactive_intent_sent(first.intent_id);
+        let second = show.next_interactive_intent().expect("second intent");
+        assert_eq!(second.source_sequence, 2);
+        assert_ne!(first.intent_id, second.intent_id);
+        assert!(show.native_action_inflight.is_empty());
+        assert!(show.desired_goto.is_none());
+        let accepted = InteractiveIntentAck {
+            intent_id: first.intent_id,
+            source_sequence: first.source_sequence,
+            show_id: first.show_id,
+            authority_epoch: first.authority_epoch,
+            controller_sequence: 4,
+            target_revision: 9,
+            operation_id: Some(100),
+            outcome: InteractiveIntentOutcome::Accepted,
+            reason: None,
+        };
+        show.apply_interactive_ack(accepted);
+        assert_eq!(show.interactive_pending.len(), 1);
+        show.apply_interactive_ack(InteractiveIntentAck {
+            intent_id: first.intent_id,
+            source_sequence: first.source_sequence,
+            show_id: first.show_id,
+            authority_epoch: first.authority_epoch,
+            controller_sequence: 4,
+            target_revision: 9,
+            operation_id: Some(100),
+            outcome: InteractiveIntentOutcome::Duplicate,
+            reason: None,
+        });
+        assert_eq!(show.interactive_pending.len(), 1);
+        assert_eq!(show.next_interactive_intent().unwrap().source_sequence, 2);
+        assert!(show.native_action_inflight.is_empty());
+    }
+
+    #[test]
+    fn explicit_input_queue_and_ack_timeout_are_bounded_and_disconnect_does_not_replay() {
+        let mut show = explicit_chairman_show();
+        for _ in 0..MAX_EXPLICIT_INTENTS {
+            show.queue_chairman_explicit_action(ppt::NavAction::Next);
+        }
+        assert_eq!(show.interactive_pending.len(), MAX_EXPLICIT_INTENTS);
+        show.queue_chairman_explicit_action(ppt::NavAction::Next);
+        assert_eq!(show.interactive_pending.len(), MAX_EXPLICIT_INTENTS);
+        show.interactive_pending[0].queued_at = Instant::now() - EXPLICIT_INTENT_ACK_TIMEOUT;
+        show.expire_interactive_intents(Instant::now());
+        assert_eq!(show.interactive_pending.len(), MAX_EXPLICIT_INTENTS - 1);
+        assert_eq!(
+            show.interactive_last_ack.as_ref().unwrap().outcome,
+            InteractiveIntentOutcome::Unconfirmed
+        );
+        show.clear_chairman_authority();
+        assert!(show.interactive_pending.is_empty());
+        assert!(show.next_interactive_intent().is_none());
+        assert!(show.explicit_capture_latched, "offline intercepted key не становится локальным Next");
+        show.queue_chairman_explicit_action(ppt::NavAction::Next);
+        assert!(show.interactive_pending.is_empty());
+        assert!(show.native_action_inflight.is_empty());
+    }

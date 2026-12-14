@@ -10,8 +10,8 @@ use super::auth;
 use super::config::AgentSettings;
 use super::protocol::{
     decode_controller, encode, AgentCapabilities, AgentHello, AgentToController, AuthRejectCode,
-    ChairmanAuthorityAck, ChairmanAuthorityState, ChairmanNavigationEvent,
-    ChairmanMediaCommand,
+    ChairmanAuthorityAck, ChairmanAuthorityState, ChairmanInputMode, ChairmanNavigationEvent,
+    ChairmanMediaCommand, InteractiveIntent, InteractiveIntentAck,
     CommandOutcome, ControllerToAgent, FileMeta, FileOfferResult, FleetCommand,
     PresentationCommand, PresentationPhase, PresentationStatus, SceneState, FLEET_PROTOCOL_VERSION,
     INACTIVITY_TIMEOUT_SECS, MAX_MESSAGE_BYTES,
@@ -132,6 +132,8 @@ pub const AGENT_EVENT_QUEUE: usize = 128;
 type SharedChairmanAuthority = Arc<std::sync::Mutex<Option<(u64, Option<ChairmanAuthorityState>)>>>;
 /// Ограниченное накопление навигации: хранится только последняя позиция.
 type SharedChairmanNavigation = Arc<std::sync::Mutex<Option<ChairmanNavigationEvent>>>;
+type SharedInteractiveAcks = Arc<std::sync::Mutex<VecDeque<InteractiveIntentAck>>>;
+const MAX_INTERACTIVE_ACKS: usize = 64;
 
 type SharedAgentSnapshot = Arc<std::sync::Mutex<AgentSnapshot>>;
 
@@ -217,6 +219,9 @@ pub struct AgentHandle {
     chairman_notify: Arc<tokio::sync::Notify>,
     /// Controller этой сборки понимает типизированный ack полномочий.
     chairman_ack_enabled: Arc<AtomicBool>,
+    interactive_enabled: Arc<AtomicBool>,
+    chairman_explicit_enabled: Arc<AtomicBool>,
+    interactive_acks: SharedInteractiveAcks,
 }
 
 impl AgentHandle {
@@ -389,6 +394,14 @@ impl AgentHandle {
     }
 
     pub fn send_chairman_authority_ack(&self, ack: ChairmanAuthorityAck) -> Result<(), String> {
+        self.send_chairman_authority_ack_with_mode(ack, ChairmanInputMode::Observation)
+    }
+
+    pub fn send_chairman_authority_ack_with_mode(
+        &self,
+        ack: ChairmanAuthorityAck,
+        input_mode: ChairmanInputMode,
+    ) -> Result<(), String> {
         let session_id = self.current_session();
         if session_id == 0 {
             return Err("нет связи с Controller".into());
@@ -397,8 +410,33 @@ impl AgentHandle {
             return Ok(());
         }
         self.rejections
-            .send(AgentToController::ChairmanAuthorityAck { session_id, ack })
+            .send(AgentToController::ChairmanAuthorityAck { session_id, ack, input_mode })
             .map_err(|_| "сетевой клиент Agent остановлен".to_string())
+    }
+
+    pub fn chairman_explicit_input_enabled(&self) -> bool {
+        self.chairman_explicit_enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn send_interactive_intent(&self, intent: InteractiveIntent) -> Result<(), String> {
+        let session_id = self.current_session();
+        if session_id == 0 || intent.session_id != session_id {
+            return Err("intent относится к другой Fleet session".into());
+        }
+        if !self.interactive_enabled.load(Ordering::SeqCst) {
+            return Err("Controller не согласовал explicit interactive intents".into());
+        }
+        self.rejections
+            .send(AgentToController::InteractiveIntent { session_id, intent })
+            .map_err(|_| "сетевой клиент Agent остановлен".to_string())
+    }
+
+    pub fn drain_interactive_acks(&self) -> Vec<InteractiveIntentAck> {
+        self.interactive_acks
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .drain(..)
+            .collect()
     }
 
     /// Проверка и подготовка пути выполняются существующим `agent-cache` worker.
@@ -855,6 +893,9 @@ pub fn start_with_cache(
     let chairman_navigation: SharedChairmanNavigation = Arc::new(std::sync::Mutex::new(None));
     let chairman_notify = Arc::new(tokio::sync::Notify::new());
     let chairman_ack_enabled = Arc::new(AtomicBool::new(false));
+    let interactive_enabled = Arc::new(AtomicBool::new(false));
+    let chairman_explicit_enabled = Arc::new(AtomicBool::new(false));
+    let interactive_acks: SharedInteractiveAcks = Arc::new(std::sync::Mutex::new(VecDeque::new()));
     let (command_tx, command_rx) = tokio::sync::mpsc::channel::<(u64, PresentationCommand)>(16);
     let (presentation_status, presentation_rx) = tokio::sync::watch::channel(PresentationStatus::idle());
     let (presentation_releases, presentation_release_rx) =
@@ -876,6 +917,9 @@ pub fn start_with_cache(
     let chairman_navigation_thread = chairman_navigation.clone();
     let chairman_notify_thread = chairman_notify.clone();
     let chairman_ack_thread = chairman_ack_enabled.clone();
+    let interactive_thread = interactive_enabled.clone();
+    let chairman_explicit_thread = chairman_explicit_enabled.clone();
+    let interactive_acks_thread = interactive_acks.clone();
     let cache_jobs_handle = cache.as_ref().map(|_| cache_jobs.clone());
     std::thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
@@ -910,7 +954,8 @@ pub fn start_with_cache(
         runtime.block_on(run_agent(
             settings, secret, ev, wake, thread_signals, snapshot_thread, cache, worker, command_tx,
             presentation_rx, session_thread, chairman_thread, chairman_navigation_thread,
-            chairman_notify_thread, chairman_ack_thread, rejection_rx, presentation_release_rx,
+            chairman_notify_thread, chairman_ack_thread, interactive_thread, chairman_explicit_thread,
+            interactive_acks_thread, rejection_rx, presentation_release_rx,
             secrets, file_locks, platform,
         ));
         done_thread.store(true, Ordering::SeqCst);
@@ -933,6 +978,9 @@ pub fn start_with_cache(
         chairman_navigation,
         chairman_notify,
         chairman_ack_enabled,
+        interactive_enabled,
+        chairman_explicit_enabled,
+        interactive_acks,
     }
 }
 
@@ -1065,6 +1113,9 @@ async fn run_agent(
     chairman_navigation: SharedChairmanNavigation,
     chairman_notify: Arc<tokio::sync::Notify>,
     chairman_ack_enabled: Arc<AtomicBool>,
+    interactive_enabled: Arc<AtomicBool>,
+    chairman_explicit_enabled: Arc<AtomicBool>,
+    interactive_acks: SharedInteractiveAcks,
     mut rejection_rx: tokio::sync::mpsc::UnboundedReceiver<AgentToController>,
     mut presentation_release_rx: tokio::sync::mpsc::UnboundedReceiver<PresentationStatus>,
     secrets: Arc<dyn SecretProtector>,
@@ -1117,6 +1168,9 @@ async fn run_agent(
             &chairman_navigation,
             &chairman_notify,
             &chairman_ack_enabled,
+            &interactive_enabled,
+            &chairman_explicit_enabled,
+            &interactive_acks,
             &mut rejection_rx,
             &mut presentation_release_rx,
             secrets.as_ref(),
@@ -1506,6 +1560,9 @@ async fn run_once(
     chairman_navigation: &SharedChairmanNavigation,
     chairman_notify: &Arc<tokio::sync::Notify>,
     chairman_ack_enabled: &Arc<AtomicBool>,
+    interactive_enabled: &Arc<AtomicBool>,
+    chairman_explicit_enabled: &Arc<AtomicBool>,
+    interactive_acks: &SharedInteractiveAcks,
     rejection_rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentToController>,
     presentation_release_rx: &mut tokio::sync::mpsc::UnboundedReceiver<PresentationStatus>,
     secrets: &dyn SecretProtector,
@@ -1516,6 +1573,12 @@ async fn run_once(
     *chairman_authority.lock().unwrap_or_else(|error| error.into_inner()) = None;
     *chairman_navigation.lock().unwrap_or_else(|error| error.into_inner()) = None;
     chairman_ack_enabled.store(false, Ordering::SeqCst);
+    interactive_enabled.store(false, Ordering::SeqCst);
+    chairman_explicit_enabled.store(false, Ordering::SeqCst);
+    interactive_acks
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
     while rejection_rx.try_recv().is_ok() {}
     if secret.len() < 32 {
         return fail(Failure::Config(
@@ -1557,14 +1620,14 @@ async fn run_once(
         Ok(v) => v,
         Err(f) => return fail(f, trusted),
     };
-    let (challenge, controller_file_transfer, mut controller_remote_show, mut controller_slide_sync, mut controller_slide_animations, mut controller_embedded_media, mut controller_show_return, mut controller_chairman, mut controller_chairman_ack, mut controller_video, mut controller_chairman_video, mut controller_resume_transfer) = match ack {
-        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer, absolute_click: _, scene_control: _ } => {
+    let (challenge, controller_file_transfer, mut controller_remote_show, mut controller_slide_sync, mut controller_slide_animations, mut controller_embedded_media, mut controller_show_return, mut controller_chairman, mut controller_chairman_ack, mut controller_video, mut controller_chairman_video, mut controller_resume_transfer, mut controller_interactive, mut controller_chairman_explicit, mut controller_interactive_next, mut controller_interactive_previous, mut controller_interactive_go_to) = match ack {
+        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer, absolute_click: _, scene_control: _, interactive_intent, chairman_explicit_input, interactive_next, interactive_previous, interactive_go_to_slide } => {
             if protocol_version != FLEET_PROTOCOL_VERSION {
                 return fail(Failure::Incompatible(format!(
                     "несовместимая версия протокола сервера: {protocol_version} (нужна {FLEET_PROTOCOL_VERSION})"
                 )), trusted);
             }
-            (challenge, file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer)
+            (challenge, file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer, interactive_intent, chairman_explicit_input, interactive_next, interactive_previous, interactive_go_to_slide)
         }
         ControllerToAgent::Error { reason } => return fail(Failure::Incompatible(reason), trusted),
         _ => return fail(Failure::Network("ожидался HelloAck".into()), trusted),
@@ -1708,7 +1771,7 @@ async fn run_once(
         _ => return fail(Failure::Network("ожидался AuthResult".into()), trusted),
     }
     let (session_id, heartbeat_secs) = match recv_full(&mut ws, signals).await {
-        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer, absolute_click: _, scene_control: _ }) => {
+        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer, absolute_click: _, scene_control: _, interactive_intent, chairman_explicit_input, interactive_next, interactive_previous, interactive_go_to_slide }) => {
             controller_remote_show &= remote_show;
             controller_slide_sync &= slide_sync;
             controller_slide_animations &= slide_animations;
@@ -1719,6 +1782,15 @@ async fn run_once(
             controller_video &= video_show;
             controller_chairman_video &= chairman_video;
             controller_resume_transfer &= resume_transfer;
+            controller_interactive &= interactive_intent && platform.capabilities.supports_interactive_intent();
+            controller_chairman_explicit &= chairman_explicit_input
+                && platform.capabilities.supports_chairman_explicit_input();
+            controller_interactive_next &= interactive_next
+                && platform.capabilities.supports_interactive_action(&super::protocol::InteractiveAction::Next);
+            controller_interactive_previous &= interactive_previous
+                && platform.capabilities.supports_interactive_action(&super::protocol::InteractiveAction::Previous);
+            controller_interactive_go_to &= interactive_go_to_slide
+                && platform.capabilities.interactive_go_to_slide;
             (session_id, heartbeat_secs)
         }
         Ok(ControllerToAgent::Disconnect { reason }) => return fail(Failure::RemoteStop(reason), trusted),
@@ -1731,6 +1803,24 @@ async fn run_once(
         "[FleetAgent] CAPABILITIES slide_sync={controller_slide_sync} slide_animations={controller_slide_animations} embedded_media={controller_embedded_media}"
     );
     chairman_ack_enabled.store(controller_chairman_ack, Ordering::SeqCst);
+    interactive_enabled.store(
+        controller_interactive
+            && (controller_interactive_next
+                || controller_interactive_previous
+                || controller_interactive_go_to),
+        Ordering::SeqCst,
+    );
+    chairman_explicit_enabled.store(
+        controller_interactive
+            && controller_chairman_explicit
+            && controller_interactive_next
+            && controller_interactive_previous,
+        Ordering::SeqCst,
+    );
+    jlog!(
+        "[FleetAgent] INTERACTIVE_CAPABILITIES wire={controller_interactive} explicit_input={} next={controller_interactive_next} previous={controller_interactive_previous} go_to={controller_interactive_go_to}",
+        chairman_explicit_enabled.load(Ordering::SeqCst)
+    );
     agent_snapshot_lock(snapshot).show_return = None;
     *pending_request = None;
     if let Some(path) = settings.source_path.as_deref() {
@@ -1844,6 +1934,14 @@ async fn run_once(
                     AgentToController::ShowReturnRequest { .. } => controller_show_return,
                     AgentToController::ChairmanNavigation { .. } => controller_chairman,
                     AgentToController::ChairmanVideoCommand { .. } => controller_chairman_video,
+                    AgentToController::InteractiveIntent { intent, .. } => {
+                        controller_interactive
+                            && match intent.action {
+                                super::protocol::InteractiveAction::Next => controller_interactive_next,
+                                super::protocol::InteractiveAction::Previous => controller_interactive_previous,
+                                super::protocol::InteractiveAction::GoToSlide { .. } => controller_interactive_go_to,
+                            }
+                    }
                     _ => true,
                 };
                 if controller_remote_show && supported && send_split(&mut sink, &rejection).await.is_err() {
@@ -1914,6 +2012,20 @@ async fn run_once(
                                     // Agent должен подтвердить её заново.
                                     *slot = Some((seq, state));
                                     drop(slot);
+                                    emit_agent_event(snapshot, ev, wake, AgentEvent::Activity);
+                                }
+                            }
+                            Ok(ControllerToAgent::InteractiveIntentAck { session_id: ack_session, ack }) => {
+                                if ack_session == session_id && controller_interactive {
+                                    last_rx = Instant::now();
+                                    let mut acks = interactive_acks
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner());
+                                    acks.push_back(ack);
+                                    while acks.len() > MAX_INTERACTIVE_ACKS {
+                                        acks.pop_front();
+                                    }
+                                    drop(acks);
                                     emit_agent_event(snapshot, ev, wake, AgentEvent::Activity);
                                 }
                             }

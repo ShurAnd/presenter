@@ -388,6 +388,14 @@ impl AgentApp {
         }
         self.poll_cache_clear();
         self.poll_cache_import();
+        let explicit_input = self.fleet.agent.state == AgentLinkState::Connected
+            && self
+                .fleet
+                .agent
+                .handle
+                .as_ref()
+                .is_some_and(|handle| handle.chairman_explicit_input_enabled());
+        self.show.set_explicit_input_enabled(explicit_input);
         let chairman_update = if self.fleet.agent.state == AgentLinkState::Connected {
             self.fleet.agent
                 .handle
@@ -402,6 +410,11 @@ impl AgentApp {
             }
             None => self.show.clear_chairman_authority(),
         }
+        if let Some(agent) = self.fleet.agent.handle.as_ref() {
+            for ack in agent.drain_interactive_acks() {
+                self.show.apply_interactive_ack(ack);
+            }
+        }
         self.show.poll();
         if let Some(control) = self.show.take_chairman_video_action() {
             let _ = self.send_chairman_video(control);
@@ -411,10 +424,23 @@ impl AgentApp {
                 agent.publish_presentation(self.show.status().clone());
             }
         }
-        if let Some(ack) = self.show.take_chairman_ack() {
+        if let Some((ack, input_mode)) = self.show.take_chairman_ack_with_mode() {
             if let Some(agent) = self.fleet.agent.handle.as_ref() {
-                if let Err(error) = agent.send_chairman_authority_ack(ack) {
+                if let Err(error) = agent.send_chairman_authority_ack_with_mode(ack, input_mode) {
                     jlog!("[FleetAgent] CHAIRMAN_ACK_FAILED reason={error}");
+                }
+            }
+        }
+        while let Some(intent) = self.show.next_interactive_intent() {
+            let Some(agent) = self.fleet.agent.handle.as_ref() else { break };
+            let intent_id = intent.intent_id;
+            match agent.send_interactive_intent(intent) {
+                Ok(()) => self.show.confirm_interactive_intent_sent(intent_id),
+                Err(error) => {
+                    jlog!(
+                        "[FleetAgent] INTERACTIVE_INTENT_DEFERRED intent={intent_id} reason={error}"
+                    );
+                    break;
                 }
             }
         }

@@ -226,6 +226,9 @@ pub struct AgentChairmanDto {
     pub authority: Option<AgentChairmanAuthorityDto>,
     pub video_ready: bool,
     pub media_ready: bool,
+    pub input_mode: String,
+    pub pending_intents: usize,
+    pub last_intent_result: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1216,6 +1219,9 @@ fn snapshot_for(
                 }),
             video_ready: app.show.chairman_video_ready(),
             media_ready: app.show.chairman_media_ready(),
+            input_mode: app.show.chairman_input_status(),
+            pending_intents: app.show.interactive_pending_count(),
+            last_intent_result: app.show.interactive_last_result(),
         },
         show_return: app
             .show_return

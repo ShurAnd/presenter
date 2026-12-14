@@ -36,6 +36,11 @@ fn capabilities() -> AgentCapabilities {
         absolute_click: true,
         native_action: true,
         scene_control: true,
+        interactive_intent: true,
+        chairman_explicit_input: true,
+        interactive_next: true,
+        interactive_previous: true,
+        interactive_go_to_slide: true,
         remote_show_materials: vec![
             MaterialKind::PowerPoint,
             MaterialKind::Pdf,

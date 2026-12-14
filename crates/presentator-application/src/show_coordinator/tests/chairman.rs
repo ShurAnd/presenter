@@ -1099,8 +1099,12 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
         cross_slide.click_index = Some(1);
         cross_slide.click_count = Some(2);
         let plan = c.on_chairman_navigation("a", 1, &cross_slide, now, next).unwrap();
-        assert_eq!(plan.chairman_navigation.unwrap().disposition, ChairmanNavigationDisposition::RequiresReconciliation);
+        let outcome = plan.chairman_navigation.unwrap();
+        assert_eq!(outcome.disposition, ChairmanNavigationDisposition::RequiresReconciliation);
+        assert_eq!(outcome.ooxml_action, Some(crate::playback::PlaybackNavAction::GoTo(2)));
         assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(2));
+        assert_eq!(c.active().unwrap().target_click, None);
+        assert!(c.active().unwrap().participants["a"].native_navigation.visual_phase_unknown);
         assert_eq!(c.active().unwrap().local_navigation.len(), 0);
     }
 
@@ -1233,4 +1237,175 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
         let stale = c.on_chairman_navigation("a", 1, &chairman_event(first_epoch, 9, 9), now, next);
         assert!(stale.is_err());
         assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(2));
+    }
+
+
+    fn enable_explicit_chairman(c: &mut ShowCoordinator) {
+        prepare_ooxml_chairman(c, 0, 3);
+        c.update_native_action_capability("a", true);
+        c.update_interactive_capabilities(
+            "a",
+            &presentator_fleet::protocol::AgentCapabilities {
+                powerpoint: presentator_fleet::protocol::Capability::Detected,
+                remote_show: true,
+                slide_sync: true,
+                native_action: true,
+                chairman_control: true,
+                chairman_ack: true,
+                interactive_intent: true,
+                chairman_explicit_input: true,
+                interactive_next: true,
+                interactive_previous: true,
+                interactive_go_to_slide: true,
+                ..presentator_fleet::protocol::AgentCapabilities::default()
+            },
+        );
+        c.chairman.as_mut().unwrap().input_mode = presentator_fleet::protocol::ChairmanInputMode::Explicit;
+    }
+
+    fn explicit_intent(
+        c: &ShowCoordinator,
+        intent_id: u64,
+        source_sequence: u64,
+        action: presentator_fleet::protocol::InteractiveAction,
+    ) -> presentator_fleet::protocol::InteractiveIntent {
+        let chairman = c.chairman.as_ref().unwrap();
+        presentator_fleet::protocol::InteractiveIntent {
+            intent_id,
+            source_sequence,
+            session_id: chairman.session_id,
+            show_id: chairman.show_id,
+            presentation_sha256: chairman.material_sha256.clone(),
+            authority_epoch: chairman.authority_epoch,
+            action,
+        }
+    }
+
+    #[test]
+    fn explicit_chairman_two_next_actions_are_ordered_deduplicated_and_dispatched() {
+        let (mut c, now) = chairman_group();
+        complete_assignment(&mut c, "a", now).unwrap();
+        enable_explicit_chairman(&mut c);
+        let mut id = 20_000;
+        let next = &mut || { id += 1; id };
+        let first = explicit_intent(&c, 7001, 1, presentator_fleet::protocol::InteractiveAction::Next);
+        let second = explicit_intent(&c, 7002, 2, presentator_fleet::protocol::InteractiveAction::Next);
+        let accepted_first = c.begin_explicit_chairman_navigation("a", 1, &first, 7101, 7, now, next);
+        let accepted_second = c.begin_explicit_chairman_navigation("a", 1, &second, 7102, 7, now, next);
+        assert_eq!(accepted_first.ack.outcome, presentator_fleet::protocol::InteractiveIntentOutcome::Accepted);
+        assert_eq!(accepted_second.ack.outcome, presentator_fleet::protocol::InteractiveIntentOutcome::Accepted);
+        assert!(accepted_second.ack.controller_sequence > accepted_first.ack.controller_sequence);
+        assert_ne!(accepted_first.ack.operation_id, accepted_second.ack.operation_id);
+        assert_eq!(c.active().unwrap().local_navigation.len(), 2);
+        let duplicate = c.begin_explicit_chairman_navigation("a", 1, &first, 7103, 7, now, next);
+        assert_eq!(duplicate.ack.outcome, presentator_fleet::protocol::InteractiveIntentOutcome::Duplicate);
+        assert_eq!(duplicate.ack.operation_id, accepted_first.ack.operation_id);
+        assert_eq!(c.active().unwrap().local_navigation.len(), 2);
+        let first_plan = c.complete_local_navigation(
+            correction_outcome(&c, 7101, crate::playback::PlaybackNavAction::Next, 0, 1, NavigationOutcome::AnimationStarted),
+            now,
+            next,
+        ).unwrap();
+        assert!(first_plan.native_actions.iter().any(|action| action.agent_id == "a"));
+        let second_plan = c.complete_local_navigation(
+            correction_outcome(&c, 7102, crate::playback::PlaybackNavAction::Next, 1, 2, NavigationOutcome::AnimationStarted),
+            now,
+            next,
+        ).unwrap();
+        assert!(second_plan.native_actions.is_empty(), "второй Agent action ждёт первый in-flight");
+        let first_native = first_plan.native_actions.iter().find(|action| action.agent_id == "a").unwrap();
+        c.on_status("a", &status_click(10, 1, 1, 3, first_native.operation_id, 20), now);
+        let pumped = c.pump_native_actions(Some("a"), now);
+        assert!(pumped.native_actions.iter().any(|action| {
+            action.agent_id == "a" && action.operation_id != first_native.operation_id
+        }));
+        assert!(c.active().unwrap().native_actions.iter().any(|tracking| {
+            tracking.authority_agent == "a"
+                && tracking.navigation_intent_id == accepted_second.ack.operation_id
+        }));
+        assert_eq!(c.active().unwrap().navigation_history.len(), 2);
+        assert!(matches!(
+            c.active().unwrap().last_navigation.as_ref().unwrap().source,
+            presentator_engine_api::NavigationIntentSource::ChairmanExplicit { intent_id: 7002, source_sequence: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn explicit_chairman_previous_goto_stale_unauthorized_and_partial_capabilities() {
+        let (mut c, now) = chairman_group();
+        complete_assignment(&mut c, "a", now).unwrap();
+        enable_explicit_chairman(&mut c);
+        let mut id = 21_000;
+        let next = &mut || { id += 1; id };
+        let previous = explicit_intent(&c, 7201, 1, presentator_fleet::protocol::InteractiveAction::Previous);
+        assert_eq!(
+            c.begin_explicit_chairman_navigation("a", 1, &previous, 7301, 7, now, next).ack.outcome,
+            presentator_fleet::protocol::InteractiveIntentOutcome::Accepted
+        );
+        let go_to = explicit_intent(
+            &c,
+            7202,
+            2,
+            presentator_fleet::protocol::InteractiveAction::GoToSlide { slide_number: 3 },
+        );
+        let accepted = c.begin_explicit_chairman_navigation("a", 1, &go_to, 7302, 7, now, next);
+        assert_eq!(accepted.action, Some(crate::playback::PlaybackNavAction::GoTo(3)));
+        let stale = explicit_intent(&c, 7203, 1, presentator_fleet::protocol::InteractiveAction::Next);
+        assert_eq!(
+            c.begin_explicit_chairman_navigation("a", 1, &stale, 7303, 7, now, next).ack.outcome,
+            presentator_fleet::protocol::InteractiveIntentOutcome::Stale
+        );
+        let wrong_agent = explicit_intent(&c, 7204, 3, presentator_fleet::protocol::InteractiveAction::Next);
+        assert_eq!(
+            c.begin_explicit_chairman_navigation("b", 1, &wrong_agent, 7304, 7, now, next).ack.outcome,
+            presentator_fleet::protocol::InteractiveIntentOutcome::Stale
+        );
+        let mut wrong_epoch = explicit_intent(&c, 7205, 4, presentator_fleet::protocol::InteractiveAction::Next);
+        wrong_epoch.authority_epoch += 1;
+        assert_eq!(
+            c.begin_explicit_chairman_navigation("a", 1, &wrong_epoch, 7305, 7, now, next).ack.outcome,
+            presentator_fleet::protocol::InteractiveIntentOutcome::Stale
+        );
+        c.active.as_mut().unwrap().participants.get_mut("a").unwrap().interactive_previous = false;
+        let unsupported = explicit_intent(&c, 7206, 5, presentator_fleet::protocol::InteractiveAction::Previous);
+        assert_eq!(
+            c.begin_explicit_chairman_navigation("a", 1, &unsupported, 7306, 7, now, next).ack.outcome,
+            presentator_fleet::protocol::InteractiveIntentOutcome::Unsupported
+        );
+        let invalid_slide = explicit_intent(
+            &c,
+            7207,
+            6,
+            presentator_fleet::protocol::InteractiveAction::GoToSlide { slide_number: 0 },
+        );
+        assert_eq!(
+            c.begin_explicit_chairman_navigation("a", 1, &invalid_slide, 7307, 7, now, next).ack.outcome,
+            presentator_fleet::protocol::InteractiveIntentOutcome::Unsupported
+        );
+    }
+
+    #[test]
+    fn explicit_chairman_queue_overflow_has_busy_result_without_second_action() {
+        let (mut c, now) = chairman_group();
+        complete_assignment(&mut c, "a", now).unwrap();
+        enable_explicit_chairman(&mut c);
+        let mut id = 22_000;
+        let next = &mut || { id += 1; id };
+        for index in 0..MAX_LOCAL_NAVIGATION_INTENTS {
+            c.begin_local_navigation(
+                8000 + index as u64,
+                crate::playback::PlaybackNavAction::Next,
+                7,
+                now,
+                next,
+            ).unwrap();
+        }
+        let intent = explicit_intent(&c, 8100, 1, presentator_fleet::protocol::InteractiveAction::Next);
+        let busy = c.begin_explicit_chairman_navigation("a", 1, &intent, 8101, 7, now, next);
+        assert_eq!(busy.ack.outcome, presentator_fleet::protocol::InteractiveIntentOutcome::Busy);
+        assert!(busy.action.is_none());
+        assert_eq!(c.active().unwrap().local_navigation.len(), MAX_LOCAL_NAVIGATION_INTENTS);
+        let duplicate = c.begin_explicit_chairman_navigation("a", 1, &intent, 8102, 7, now, next);
+        assert_eq!(duplicate.ack.outcome, presentator_fleet::protocol::InteractiveIntentOutcome::Busy);
+        assert_eq!(c.active().unwrap().local_navigation.len(), MAX_LOCAL_NAVIGATION_INTENTS);
     }

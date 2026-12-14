@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 /// 4 — явное намерение подключения (`manual`), типизированное принудительное
 /// отключение/удаление и разделение обычной авторизации и повторной регистрации.
 /// Проводной формат несовместим с версией 3.
+/// Пакет 14.0 добавляет только optional capability-gated messages и сохраняет 4:
+/// несогласованные новые enum variants не отправляются старым узлам.
 pub const FLEET_PROTOCOL_VERSION: u32 = 4;
 /// Порт по умолчанию (классический сервер использует 14999).
 pub const DEFAULT_PORT: u16 = 15900;
@@ -113,7 +115,21 @@ pub struct AgentCapabilities {
     /// 8.11: удалённое управление демонстрационной сценой Agent без
     /// открытого show_id (фон, таймер, часы).
     #[serde(default)]
-    pub scene_control: bool
+    pub scene_control: bool,
+    /// 14.0: типизированный wire contract явных пользовательских намерений.
+    #[serde(default)]
+    pub interactive_intent: bool,
+    /// 14.0: реальный маршрут перехвата navigation keys текущего Native показа.
+    #[serde(default)]
+    pub chairman_explicit_input: bool,
+    /// Исполнительные возможности отдельных действий, а не общий флаг
+    /// интерактивности для всех текущих и будущих команд.
+    #[serde(default)]
+    pub interactive_next: bool,
+    #[serde(default)]
+    pub interactive_previous: bool,
+    #[serde(default)]
+    pub interactive_go_to_slide: bool
 }
 
 impl AgentCapabilities {
@@ -204,6 +220,32 @@ impl AgentCapabilities {
     pub fn supports_scene_control(&self) -> bool {
         self.scene_control
     }
+
+    pub fn supports_interactive_intent(&self) -> bool {
+        self.interactive_intent
+    }
+
+    pub fn supports_interactive_action(&self, action: &InteractiveAction) -> bool {
+        self.supports_interactive_intent()
+            && match action {
+                InteractiveAction::Next => {
+                    self.interactive_next && self.supports_native_action()
+                }
+                InteractiveAction::Previous => {
+                    self.interactive_previous && self.supports_native_action()
+                }
+                InteractiveAction::GoToSlide { .. } => {
+                    self.interactive_go_to_slide && self.slide_sync
+                }
+            }
+    }
+
+    pub fn supports_chairman_explicit_input(&self) -> bool {
+        self.supports_chairman_ack()
+            && self.chairman_explicit_input
+            && self.supports_interactive_action(&InteractiveAction::Next)
+            && self.supports_interactive_action(&InteractiveAction::Previous)
+    }
 }
 
 /// 8.11: состояние демонстрационной сцены Agent без привязки к show_id.
@@ -246,6 +288,69 @@ impl Default for SceneState {
             revision: 0
         }
     }
+}
+
+/// 14.0: конкретное пользовательское действие. HWND, COM pointers, локальные
+/// пути и экранные координаты в платформенно-независимый контракт не входят.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "c", rename_all = "snake_case")]
+pub enum InteractiveAction {
+    Next,
+    Previous,
+    GoToSlide { slide_number: u32 },
+}
+
+/// Явное намерение назначенного Chairman. AgentId и роль источника не
+/// передаются: Controller выводит их из авторизованной Fleet session.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InteractiveIntent {
+    pub intent_id: u64,
+    pub source_sequence: u64,
+    pub session_id: u64,
+    pub show_id: u64,
+    pub presentation_sha256: String,
+    pub authority_epoch: u64,
+    pub action: InteractiveAction,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractiveIntentOutcome {
+    Accepted,
+    Rejected,
+    Duplicate,
+    Stale,
+    Busy,
+    Unsupported,
+    Cancelled,
+    Unconfirmed,
+    RequiresReconciliation,
+}
+
+/// Controller ordering и target revision имеют разные назначения и не
+/// заменяются source sequence или OperationId. Accepted подтверждает только
+/// постановку операции, а не визуальный результат участников.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InteractiveIntentAck {
+    pub intent_id: u64,
+    pub source_sequence: u64,
+    pub show_id: u64,
+    pub authority_epoch: u64,
+    pub controller_sequence: u64,
+    pub target_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<u64>,
+    pub outcome: InteractiveIntentOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChairmanInputMode {
+    #[default]
+    Observation,
+    Explicit,
 }
 
 /// Переданное право управления показом одному Agent. Пустое состояние
@@ -449,7 +554,15 @@ pub enum AgentToController {
     /// актуального Native runtime и установки базовой позиции.
     ChairmanAuthorityAck {
         session_id: u64,
-        ack: ChairmanAuthorityAck
+        ack: ChairmanAuthorityAck,
+        /// Фактически активированный input route; старый Controller поле игнорирует.
+        #[serde(default)]
+        input_mode: ChairmanInputMode
+    },
+    /// 14.0: явное намерение до самостоятельного исполнения Native движком.
+    InteractiveIntent {
+        session_id: u64,
+        intent: InteractiveIntent
     },
     /// Абсолютное намерение председателя для активного группового видео.
     ChairmanVideoCommand {
@@ -966,7 +1079,18 @@ pub enum ControllerToAgent {
         absolute_click: bool,
         /// Controller умеет управлять сценой Agent 8.11.
         #[serde(default)]
-        scene_control: bool
+        scene_control: bool,
+        /// 14.0: двустороннее согласование wire, input route и действий.
+        #[serde(default)]
+        interactive_intent: bool,
+        #[serde(default)]
+        chairman_explicit_input: bool,
+        #[serde(default)]
+        interactive_next: bool,
+        #[serde(default)]
+        interactive_previous: bool,
+        #[serde(default)]
+        interactive_go_to_slide: bool
     },
     AuthResult {
         ok: bool,
@@ -1023,7 +1147,18 @@ pub enum ControllerToAgent {
         absolute_click: bool,
         /// Controller умеет управлять сценой Agent 8.11.
         #[serde(default)]
-        scene_control: bool
+        scene_control: bool,
+        /// 14.0: двустороннее согласование wire, input route и действий.
+        #[serde(default)]
+        interactive_intent: bool,
+        #[serde(default)]
+        chairman_explicit_input: bool,
+        #[serde(default)]
+        interactive_next: bool,
+        #[serde(default)]
+        interactive_previous: bool,
+        #[serde(default)]
+        interactive_go_to_slide: bool
     },
     HeartbeatAck,
     Command { command_id: u64, command: FleetCommand },
@@ -1046,6 +1181,9 @@ pub enum ControllerToAgent {
     ShowReturnState { session_id: u64, state: Option<ShowReturnState> },
     /// Право самостоятельной навигации; только Agent с `chairman_control`.
     ChairmanAuthority { session_id: u64, state: Option<ChairmanAuthorityState> },
+    /// 14.0: результат admission отдельного intent; Applied/Observed участников
+    /// продолжают приходить существующими PresentationStatus сообщениями.
+    InteractiveIntentAck { session_id: u64, ack: InteractiveIntentAck },
     /// Предложение файла: Agent проверяет кэш и отвечает FileOfferResult.
     /// `raster` отправляется только Agent с capability `raster_slides`.
     FileOffer {
@@ -1235,7 +1373,7 @@ mod tests {
             sequence: 3,
             error: None
         };
-        let message = AgentToController::ChairmanAuthorityAck { session_id: 4, ack: ack.clone() };
+        let message = AgentToController::ChairmanAuthorityAck { session_id: 4, ack: ack.clone(), input_mode: ChairmanInputMode::Explicit };
         assert_eq!(decode_agent::<AgentToController>(&encode(&message).unwrap()).unwrap(), message);
         let revoked = ChairmanAuthorityAck {
             state: None,
@@ -1244,7 +1382,7 @@ mod tests {
             sequence: 0,
             error: None
         };
-        let message = AgentToController::ChairmanAuthorityAck { session_id: 4, ack: revoked };
+        let message = AgentToController::ChairmanAuthorityAck { session_id: 4, ack: revoked, input_mode: ChairmanInputMode::Observation };
         assert_eq!(decode_agent::<AgentToController>(&encode(&message).unwrap()).unwrap(), message);
         let legacy: ControllerToAgent =
             decode_controller(r#"{"t":"Registered","session_id":1,"heartbeat_secs":5}"#).unwrap();
@@ -1538,6 +1676,108 @@ mod tests {
         );
         let legacy: ControllerToAgent = decode_controller(&text).unwrap();
         assert_eq!(legacy, command);
+    }
+    #[test]
+    fn explicit_interactive_intent_wire_roundtrip_and_legacy_capability_defaults() {
+        let mut sizes = Vec::new();
+        for action in [
+            InteractiveAction::Next,
+            InteractiveAction::Previous,
+            InteractiveAction::GoToSlide { slide_number: 7 },
+        ] {
+            let intent = InteractiveIntent {
+                intent_id: 91,
+                source_sequence: 3,
+                session_id: 4,
+                show_id: 21,
+                presentation_sha256: "a".repeat(64),
+                authority_epoch: 8,
+                action,
+            };
+            let message = AgentToController::InteractiveIntent {
+                session_id: 4,
+                intent: intent.clone(),
+            };
+            let encoded = encode(&message).unwrap();
+            assert!(encoded.len() < MAX_MESSAGE_BYTES);
+            sizes.push(encoded.len());
+            assert_eq!(decode_agent::<AgentToController>(&encoded).unwrap(), message);
+            let ack = InteractiveIntentAck {
+                intent_id: 91,
+                source_sequence: 3,
+                show_id: 21,
+                authority_epoch: 8,
+                controller_sequence: 12,
+                target_revision: 44,
+                operation_id: Some(101),
+                outcome: InteractiveIntentOutcome::Accepted,
+                reason: None,
+            };
+            let reply = ControllerToAgent::InteractiveIntentAck { session_id: 4, ack };
+            assert_eq!(
+                decode_controller::<ControllerToAgent>(&encode(&reply).unwrap()).unwrap(),
+                reply
+            );
+        }
+        println!("INTERACTIVE_WIRE_BYTES next={} previous={} go_to={}", sizes[0], sizes[1], sizes[2]);
+        let legacy = decode_controller::<ControllerToAgent>(
+            r#"{"t":"HelloAck","protocol_version":4,"challenge":"x"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy,
+            ControllerToAgent::HelloAck {
+                interactive_intent: false,
+                chairman_explicit_input: false,
+                interactive_next: false,
+                interactive_previous: false,
+                interactive_go_to_slide: false,
+                ..
+            }
+        ));
+        let legacy_ack: AgentToController = decode_agent(
+            r#"{"t":"ChairmanAuthorityAck","session_id":4,"ack":{"state":null,"applied":true,"slide":null,"sequence":0,"error":null}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_ack,
+            AgentToController::ChairmanAuthorityAck {
+                input_mode: ChairmanInputMode::Observation,
+                ..
+            }
+        ));
+        assert!(decode_agent::<AgentToController>(
+            r#"{"t":"InteractiveIntent","session_id":4,"intent":{"intent_id":1,"source_sequence":1,"session_id":4,"show_id":2,"presentation_sha256":"a","authority_epoch":1,"action":{"c":"activate_shape","shape_id":9}}}"#,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn explicit_input_capabilities_require_real_navigation_executors() {
+        let caps = AgentCapabilities {
+            powerpoint: Capability::Detected,
+            remote_show: true,
+            slide_sync: true,
+            native_action: true,
+            chairman_control: true,
+            chairman_ack: true,
+            interactive_intent: true,
+            chairman_explicit_input: true,
+            interactive_next: true,
+            interactive_previous: true,
+            interactive_go_to_slide: true,
+            ..AgentCapabilities::default()
+        };
+        assert!(caps.supports_chairman_explicit_input());
+        assert!(caps.supports_interactive_action(&InteractiveAction::Next));
+        assert!(caps.supports_interactive_action(&InteractiveAction::GoToSlide { slide_number: 1 }));
+        let partial = AgentCapabilities {
+            interactive_previous: false,
+            ..caps
+        };
+        assert!(!partial.supports_chairman_explicit_input());
+        assert!(!partial.supports_interactive_action(&InteractiveAction::Previous));
+        assert!(partial.supports_interactive_action(&InteractiveAction::Next));
     }
 }
 
