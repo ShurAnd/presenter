@@ -1,5 +1,10 @@
 # Пакет №14.0 — Fleet Interactive Control Extension и Explicit Intent
 
+> Продолжение №14.1 завершено в проверенном объёме: hyperlinks/Shape identity, hotkey race fix
+> и повторный static preview lifecycle:
+> [45_PPTX_HYPERLINKS_AND_INTERACTIVE_REGIONS.md](45_PPTX_HYPERLINKS_AND_INTERACTIVE_REGIONS.md).
+> Ниже сохранены результаты и ограничения именно №14.0.
+
 Дата: 14 декабря 2026. Ветка `v3.2`, приложение 3.2.0, Application API 1,
 Fleet Protocol **4**, `.fleet` 2, `.presentatorpack` 1.
 Baseline HEAD: `477ff9c73974490089ee384eeb13f2714afd4bf2`.

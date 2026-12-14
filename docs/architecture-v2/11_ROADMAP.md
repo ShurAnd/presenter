@@ -396,16 +396,20 @@ legacy ждёт переноса регрессий в №4 и извлечен�
 - **Следующий пакет:** №14.1 использует этот contract для hyperlinks и Shape identity;
   triggers, embedded media и новые платформенные Agent не начинаются.
 
-### 14.1. Гиперссылки, триггеры и мультимедиа PPTX
+### 14.1. PPTX Hyperlinks, Interactive Regions и Shape Identity
 
-- **Объём:** только реально поддерживаемые OOXML operations, embedded media controls,
-  Shape.Id mapping, external dependency warnings, Native fallback policy.
-- **Зависимости:** №12–13 и Fleet contract №14.0. **Компоненты:** OOXML adapter, PPTX analysis, Native Agent.
-- **Риски:** автозапуск не гарантирован, сложные trigger semantics, внешние абсолютные
-  ресурсы, звук/окно/codec differences.
-- **Готово:** capability truthful, corpus media/hyperlink/trigger visual PASS;
-  unsupported явно показан и не считается выполненным.
-- **Порядок:** hyperlinks → triggers → media state → embedded commands → limitations.
+- **Объём:** hyperlink/action parsing, Material/Slide/Shape/text identity, реальные OOXML clicks,
+  trusted lifecycle, absolute Native/Raster sync, Native Chairman observation и external security.
+- **Зависимости:** №12–14.0. **Компоненты:** Core/PPTX analysis, OOXML adapter/Host,
+  Application/Coordinator/Fleet, Native observation и diagnostic runners.
+- **Статус:** **технически завершён в проверенном объёме; ожидается внешнее ревью.**
+  Адресные Debug/Release проверки и реальные current-version Labs PASS:
+  [45_PPTX_HYPERLINKS_AND_INTERACTIVE_REGIONS.md](45_PPTX_HYPERLINKS_AND_INTERACTIVE_REGIONS.md).
+  Поддержаны specific/First/Last/Next/Previous/LastViewed и реальный corpus. Explicit Native
+  hyperlink mouse не рекламируется; accepted observation сохраняет группу без anti-echo.
+  Старые Agent физически не тестируются по решению владельца.
+- **Следующий пакет:** №14.2 добавляет triggers поверх neutral identity и существующего
+  InteractiveIntent; embedded media относится к №14.3 и не начинается в №14.2.
 
 ### 15. Интеграция PDF, видео и изображений
 

@@ -963,7 +963,7 @@ impl AgentShow {
             show_id: authority.show_id,
             presentation_sha256: authority.presentation_sha256,
             authority_epoch: authority.authority_epoch,
-            action,
+            action: action.clone(),
         };
         jlog!(
             "[AgentShow] INTERACTIVE_INTENT_QUEUED intent={} source_seq={} action={action:?} pending={}",

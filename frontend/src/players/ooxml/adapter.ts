@@ -1,8 +1,11 @@
 import { createPptxViewer, type PptxViewerInstance } from 'pptx-vanilla-viewer';
+import { OoxmlInteractionMap } from './interactions';
 import type {
   ActionKind,
   ActionOutcome,
   AdapterState,
+  InteractiveRegion,
+  InteractiveRegionId,
   OoxmlCapabilities,
   PresentationSnapshot,
 } from './types';
@@ -34,6 +37,8 @@ export class OoxmlAdapter {
   private stateTimer: number | null = null;
   private lastRuntimeSignature = '';
   private actionStartedAt = 0;
+  private interactions: OoxmlInteractionMap | null = null;
+  private interactiveRegions: readonly InteractiveRegion[] = [];
   private listeners = new Set<() => void>();
   private state: AdapterState = {
     generation: 0,
@@ -53,6 +58,45 @@ export class OoxmlAdapter {
 
   onCanvasActivate: (() => void) | null = null;
   onExternalLinkBlocked: (() => void) | null = null;
+  onInteractiveRegion: ((region: InteractiveRegionId) => void) | null = null;
+  onProbeRegions: ((regions: import('./types').OoxmlProbeRegion[]) => void) | null = null;
+
+  private interactionClickHandler = (event: MouseEvent): void => {
+    if (!this.viewer || !this.onInteractiveRegion) return;
+    if (this.onProbeRegions) {
+      const element = event.target instanceof HTMLElement ? event.target : null;
+      this.onProbeRegions([{
+        shape_id: 0,
+        matched: false,
+        action: 'capture_target',
+        target: `${element?.tagName ?? 'none'}:${element?.closest<HTMLElement>('[data-element-id]')?.dataset.elementId ?? ''}:aria=${element?.closest('[aria-hidden="true"]') !== null}:pointer=${element ? window.getComputedStyle(element).pointerEvents : ''}`,
+        text: (element?.textContent ?? '').trim().slice(0, 200),
+        x: event.clientX,
+        y: event.clientY,
+      }]);
+    }
+    let region = this.interactions?.resolve(event.target, event.clientX, event.clientY);
+    if (!region && event.target instanceof Element) {
+      this.refreshInteractions();
+      region = this.interactions?.resolve(event.target, event.clientX, event.clientY);
+    }
+    if (this.onProbeRegions) {
+      this.onProbeRegions([{
+        shape_id: region?.shape_id ?? 0,
+        matched: region !== null && region !== undefined,
+        action: 'capture_resolution',
+        target: region?.action.action ?? this.interactions?.resolutionReason ?? 'none',
+        text: '',
+        x: event.clientX,
+        y: event.clientY,
+      }]);
+    }
+    if (!region) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    this.onProbeRegions?.([]);
+    this.onInteractiveRegion(region);
+  };
 
   private canvasClickHandler = (event: MouseEvent): void => {
     if (!this.viewer || !this.onCanvasActivate) return;
@@ -72,8 +116,10 @@ export class OoxmlAdapter {
 
   bind(host: HTMLElement): void {
     if (this.host === host) return;
+    this.host?.removeEventListener('click', this.interactionClickHandler, true);
     this.host?.removeEventListener('click', this.canvasClickHandler, true);
     this.host = host;
+    host.addEventListener('click', this.interactionClickHandler, true);
     host.addEventListener('click', this.canvasClickHandler, true);
   }
 
@@ -91,7 +137,7 @@ export class OoxmlAdapter {
       previous_step: 'partial',
       go_to_slide: 'supported',
       embedded_media: 'not_verified',
-      internal_hyperlinks: 'unsupported',
+      internal_hyperlinks: 'supported',
       triggers: 'not_verified',
     };
   }
@@ -120,9 +166,11 @@ export class OoxmlAdapter {
     bytes: Uint8Array,
     targetSlide?: number,
     targetClick?: number,
+    interactiveRegions: readonly InteractiveRegion[] = [],
   ): Promise<void> {
     this.validate(bytes);
     await this.close();
+    this.interactiveRegions = interactiveRegions;
     const generation = ++this.generation;
     if (!this.host) throw new Error('OOXML viewer host is not bound');
     this.state = {
@@ -191,6 +239,7 @@ export class OoxmlAdapter {
           this.state.slideCount = viewer?.getSlideCount() ?? this.state.slideCount;
           this.state.lastAction = `slide ${index + 1}`;
           this.lastRuntimeSignature = this.runtimeSignature(this.readSnapshot());
+          this.refreshInteractions();
           this.emit();
           this.scheduleStateRefresh();
         },
@@ -241,6 +290,7 @@ export class OoxmlAdapter {
       this.state.presenting = runtime.presenting;
       this.state.lastAction = 'ready';
       this.lastRuntimeSignature = this.runtimeSignature(runtime);
+      this.refreshInteractions();
       this.emit();
       this.scheduleStateRefresh();
     } catch (error) {
@@ -269,6 +319,8 @@ export class OoxmlAdapter {
     this.settleLoad(new LoadCancelled());
     this.destroyViewer();
     this.host?.replaceChildren();
+    this.interactions = null;
+    this.interactiveRegions = [];
     this.state = {
       generation,
       loaded: false,
@@ -469,6 +521,20 @@ export class OoxmlAdapter {
     } catch {
       // A partially constructed viewer may already have released its DOM.
     }
+  }
+
+  private refreshInteractions(): void {
+    if (!this.viewer || !this.host) {
+      this.interactions = null;
+      return;
+    }
+    this.interactions = new OoxmlInteractionMap(
+      this.viewer,
+      this.host,
+      this.interactiveRegions,
+    );
+    this.interactions.rebuild();
+    this.onProbeRegions?.(this.interactions.probeRegions());
   }
 
   private scheduleStateRefresh(): void {

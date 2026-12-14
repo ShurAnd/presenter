@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use presentator_api::{
-    ApiError, ApiErrorCode, ApiResult, OoxmlCapabilities, OoxmlOperationOutcome,
-    OoxmlPlayerAction, OoxmlPlayerAttachRequest, OoxmlPlayerObservation, OoxmlPlayerOperation,
-    OoxmlPlayerPhase, OoxmlPlayerRequest, OoxmlPlayerSession, OoxmlResourceRequest,
+    ApiError, ApiErrorCode, ApiResult, OoxmlCapabilities, OoxmlInteractionResult,
+    OoxmlInteractionStatus, OoxmlOperationOutcome, OoxmlPlayerAction, OoxmlPlayerAttachRequest,
+    OoxmlPlayerInteractionRequest, OoxmlPlayerObservation, OoxmlPlayerOperation, OoxmlPlayerPhase,
+    OoxmlPlayerRequest, OoxmlPlayerSession, OoxmlResourceRequest,
 };
 use presentator_application::commands::{AppCommand, ShowCommand};
 use presentator_application::effects::{EffectStatus, PlatformEffect, PlatformEffectResult};
@@ -13,6 +14,10 @@ use presentator_application::playback::{
     PlaybackPhase, PlaybackPosition,
 };
 use presentator_application::runtime::ApplicationHandle;
+use presentator_core::interactive::{
+    ExternalLinkKind, HyperlinkTarget, HyperlinkTrigger, InteractiveRegion, InteractiveRegionId,
+    SlideIdentity,
+};
 use presentator_core::material::MaterialKind;
 use presentator_engine_api::EngineKind;
 
@@ -21,6 +26,7 @@ const MAX_OUTBOUND: usize = 256;
 // 32 cancellation results, one Closed observation and one Close terminal result.
 const CLOSE_OUTBOUND_RESERVE: usize = MAX_OPERATIONS + 2;
 const MAX_NORMAL_OUTBOUND: usize = MAX_OUTBOUND - CLOSE_OUTBOUND_RESERVE;
+const MAX_INTERACTION_HISTORY: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OutboundPriority {
@@ -98,11 +104,22 @@ struct Lease {
     generation: u64,
     group_id: u64,
     standalone: bool,
+    slides: Vec<SlideIdentity>,
+    interactive_regions: Vec<InteractiveRegion>,
+}
+
+#[derive(Clone, Debug)]
+struct InteractionRecord {
+    activation_id: String,
+    region: InteractiveRegionId,
 }
 
 #[derive(Clone, Debug)]
 struct Player {
     lease: Lease,
+    current_slide: u32,
+    last_viewed_slide: Option<u32>,
+    interactions: VecDeque<InteractionRecord>,
 }
 
 #[derive(Clone, Debug)]
@@ -185,7 +202,21 @@ impl OoxmlHost {
         if !self.owns(effect) {
             return None;
         }
-        let authority_epoch = self.handle.snapshot().show.playback.authority_epoch;
+        let application = self.handle.snapshot();
+        let authority_epoch = application.show.playback.authority_epoch;
+        let show_id = application
+            .show
+            .active()
+            .and_then(|active| active.participants.values().next())
+            .map_or(0, |participant| participant.show_id);
+        let mut metadata = match effect {
+            PlatformEffect::LocalOpen {
+                source,
+                material_sha256,
+                ..
+            } => Some(analyze_interactive_metadata(source, material_sha256)),
+            _ => None,
+        };
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.stopped {
             return Some(Err("OOXML host остановлен".into()));
@@ -209,7 +240,7 @@ impl OoxmlHost {
         if state.operations.len() >= MAX_OPERATIONS {
             return Some(Err(format!("OOXML navigation queue заполнена ({MAX_OPERATIONS})")));
         }
-        let operation = match effect {
+        let mut operation = match effect {
             PlatformEffect::LocalOpen {
                 id,
                 generation,
@@ -227,12 +258,15 @@ impl OoxmlHost {
                 let Some(material_id) = *material_id else {
                     return Some(Err("OOXML Open без MaterialId".into()));
                 };
+                let (slides, interactive_regions) = metadata.take().unwrap_or_default();
                 let lease = Lease {
                     material_id,
                     material_sha256: material_sha256.to_ascii_lowercase(),
                     generation: *generation,
                     group_id: *group_id,
                     standalone: *standalone,
+                    slides,
+                    interactive_regions,
                 };
                 state.leases.insert(*generation, lease);
                 OoxmlPlayerOperation {
@@ -241,6 +275,7 @@ impl OoxmlHost {
                     action: OoxmlPlayerAction::Open,
                     engine_generation: (*generation).into(),
                     group_id: (*group_id).into(),
+                    show_id: show_id.into(),
                     from_group_id: None,
                     material_id: Some(material_id.into()),
                     material_sha256: material_sha256.to_ascii_lowercase(),
@@ -296,6 +331,7 @@ impl OoxmlHost {
             }
             _ => return None,
         };
+        operation.show_id = show_id.into();
         state.operations.push_back(PendingOperation {
             operation,
             claimed_by: None,
@@ -346,25 +382,36 @@ impl OoxmlHost {
         for operation in &mut state.operations {
             operation.claimed_by = None;
         }
-        state.players.insert(
-            player_instance.clone(),
-            Player {
-                lease: lease.clone(),
-            },
-        );
         let operations = claim_operations(&mut state, &player_instance);
         let position = snapshot
             .show
             .playback
             .operator_observed
             .unwrap_or(playback.position);
+        state.players.insert(
+            player_instance.clone(),
+            Player {
+                lease: lease.clone(),
+                current_slide: position.slide.unwrap_or(1),
+                last_viewed_slide: None,
+                interactions: VecDeque::new(),
+            },
+        );
+        let show_id = snapshot
+            .show
+            .active()
+            .and_then(|active| active.participants.values().next())
+            .map_or(0, |participant| participant.show_id);
         Ok(OoxmlPlayerSession {
             player_instance,
             authority_epoch: snapshot.show.playback.authority_epoch.into(),
+            show_id: show_id.into(),
             restore_slide: position.slide,
             restore_click: position.click,
             operations,
             capabilities: OoxmlCapabilities::default(),
+            interactive_regions: lease.interactive_regions,
+            probe_hyperlinks: std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some(),
         })
     }
 
@@ -429,6 +476,181 @@ impl OoxmlHost {
         Ok(())
     }
 
+    pub fn activate(
+        &self,
+        request: OoxmlPlayerInteractionRequest,
+    ) -> ApiResult<OoxmlInteractionResult> {
+        let started = std::time::Instant::now();
+        validate_version(
+            request.api_version,
+            request.runtime_instance_id.to_u64(),
+            self.handle.instance_id(),
+        )?;
+        validate_sha(&request.region.presentation_sha256)?;
+        if request.activation_id.is_empty()
+            || request.activation_id.len() > 80
+            || !request
+                .activation_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.'))
+        {
+            return Err(ApiError::invalid("некорректная hyperlink activation identity"));
+        }
+        if !request.region.is_valid() {
+            return Err(ApiError::invalid("некорректная interactive region identity"));
+        }
+        let snapshot = self.handle.snapshot();
+        let show_id = snapshot
+            .show
+            .active()
+            .and_then(|active| active.participants.values().next())
+            .map_or(0, |participant| participant.show_id);
+        let playback = &snapshot.show.playback_lifecycle;
+        if request.show_id.to_u64() != show_id
+            || request.engine_generation.to_u64() != playback.generation.0
+            || request.group_id.to_u64() != playback.group_id
+            || request.authority_epoch.to_u64() != snapshot.show.playback.authority_epoch
+            || playback.engine != EngineKind::OoxmlPowerPoint
+            || playback.phase != PlaybackPhase::Active
+        {
+            return Err(ApiError::stale("hyperlink activation относится к прежнему показу"));
+        }
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.stopped {
+            return Err(ApiError::stopped());
+        }
+        let player = state.players.get_mut(&request.player_instance).ok_or_else(|| {
+            ApiError::new(ApiErrorCode::AccessDenied, "OOXML player access отозван")
+        })?;
+        if player.lease.generation != request.engine_generation.to_u64()
+            || player.lease.group_id != request.group_id.to_u64()
+            || !player
+                .lease
+                .material_sha256
+                .eq_ignore_ascii_case(&request.region.presentation_sha256)
+        {
+            return Err(ApiError::stale("hyperlink activation не совпадает с player identity"));
+        }
+        if let Some(record) = player
+            .interactions
+            .iter()
+            .find(|record| record.activation_id == request.activation_id)
+        {
+            if record.region != request.region {
+                return Err(ApiError::invalid("activation identity уже использована для другого region"));
+            }
+            return Ok(OoxmlInteractionResult {
+                status: OoxmlInteractionStatus::Duplicate,
+                external_kind: None,
+                target: None,
+            });
+        }
+        let mut matches = player
+            .lease
+            .interactive_regions
+            .iter()
+            .filter(|region| region.id == request.region);
+        let region = matches
+            .next()
+            .ok_or_else(|| ApiError::invalid("interactive region не зарегистрирован для материала"))?;
+        if matches.next().is_some() {
+            return Err(ApiError::invalid("interactive region identity неоднозначна"));
+        }
+        if region.id.action.trigger != HyperlinkTrigger::Click
+            || player.current_slide != region.id.slide_number
+            || !player.lease.slides.iter().any(|slide| {
+                slide.id == region.id.slide_id && slide.number == region.id.slide_number
+            })
+        {
+            return Err(ApiError::stale("interactive region находится не на текущем слайде"));
+        }
+        let external = match &region.target {
+            HyperlinkTarget::External {
+                target,
+                classification,
+            } => Some((target.clone(), *classification)),
+            _ => None,
+        };
+        let target_slide = resolve_hyperlink_slide(player, &region.target);
+        if target_slide.is_some_and(|target| {
+            target == 0 || target as usize > player.lease.slides.len()
+        }) {
+            return Err(ApiError::invalid("hyperlink target вне текущей презентации"));
+        }
+        let result = if let Some((target, classification)) = external {
+            if !request.confirmed {
+                OoxmlInteractionResult {
+                    status: OoxmlInteractionStatus::ConfirmationRequired,
+                    external_kind: Some(classification),
+                    target: Some(target),
+                }
+            } else if classification == ExternalLinkKind::Http {
+                open_http_link(&target)?;
+                OoxmlInteractionResult {
+                    status: OoxmlInteractionStatus::Accepted,
+                    external_kind: Some(classification),
+                    target: None,
+                }
+            } else {
+                OoxmlInteractionResult {
+                    status: OoxmlInteractionStatus::Blocked,
+                    external_kind: Some(classification),
+                    target: Some(target),
+                }
+            }
+        } else if let Some(target_slide) = target_slide {
+            let command = AppCommand::Show(ShowCommand::ActivateHyperlink {
+                interaction_id: request.activation_id.clone(),
+                region: request.region.clone(),
+                engine_generation: request.engine_generation.to_u64(),
+                group_id: request.group_id.to_u64(),
+                show_id,
+                authority_epoch: request.authority_epoch.to_u64(),
+                source_slide: player.current_slide,
+                target_slide,
+            });
+            self.handle.try_submit(command).map_err(|error| {
+                if error.code == "runtime_busy" {
+                    ApiError::busy(error.message)
+                } else {
+                    ApiError::invalid(error.message)
+                }
+            })?;
+            OoxmlInteractionResult {
+                status: OoxmlInteractionStatus::Accepted,
+                external_kind: None,
+                target: None,
+            }
+        } else {
+            OoxmlInteractionResult {
+                status: if region.target == HyperlinkTarget::Unsupported {
+                    OoxmlInteractionStatus::Blocked
+                } else {
+                    OoxmlInteractionStatus::Held
+                },
+                external_kind: None,
+                target: None,
+            }
+        };
+        if result.status != OoxmlInteractionStatus::ConfirmationRequired {
+            player.interactions.push_back(InteractionRecord {
+                activation_id: request.activation_id,
+                region: request.region,
+            });
+            while player.interactions.len() > MAX_INTERACTION_HISTORY {
+                player.interactions.pop_front();
+            }
+        }
+        presentator_diagnostics::jlog!(
+            "[TauriOoxml] HYPERLINK_ACTIVATION show={show_id} slide={} shape={} outcome={:?} elapsed_us={}",
+            region.id.slide_number,
+            region.id.shape_id,
+            result.status,
+            started.elapsed().as_micros()
+        );
+        Ok(result)
+    }
+
     pub fn flush(&self) {
         flush_outbound(&self.state, |command| {
             match self.handle.try_submit_retain(command) {
@@ -459,6 +681,15 @@ impl OoxmlHost {
         (state.leases.len(), state.players.len(), state.operations.len())
     }
 
+    pub fn interaction_identity(&self) -> Option<(String, InteractiveRegionId)> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.players.iter().next().and_then(|(instance, player)| {
+            player.lease.interactive_regions.first().map(|region| {
+                (instance.clone(), region.id.clone())
+            })
+        })
+    }
+
     pub fn last_observation(&self) -> Option<OoxmlPlayerObservation> {
         self.state
             .lock()
@@ -467,7 +698,7 @@ impl OoxmlHost {
             .clone()
     }
 
-    fn validate_player_request(&self, request: &OoxmlPlayerRequest) -> ApiResult<()> {
+    pub(crate) fn validate_player_request(&self, request: &OoxmlPlayerRequest) -> ApiResult<()> {
         validate_version(
             request.api_version,
             request.runtime_instance_id.to_u64(),
@@ -814,8 +1045,80 @@ fn accept_observation(
             }
         }
     }
+    if phase == PlaybackPhase::Active {
+        if let Some(slide) = observation.observed_slide.filter(|slide| *slide > 0) {
+            if let Some(player) = state.players.get_mut(&observation.player_instance) {
+                if player.current_slide != slide {
+                    player.last_viewed_slide = Some(player.current_slide);
+                    player.current_slide = slide;
+                }
+            }
+        }
+    }
     state.last_observation = Some(observation);
     Ok(())
+}
+
+fn resolve_hyperlink_slide(player: &Player, target: &HyperlinkTarget) -> Option<u32> {
+    match target {
+        HyperlinkTarget::Slide { slide_number, .. } => Some(*slide_number),
+        HyperlinkTarget::FirstSlide => player
+            .lease
+            .slides
+            .iter()
+            .find(|slide| !slide.hidden)
+            .map(|slide| slide.number),
+        HyperlinkTarget::LastSlide => player
+            .lease
+            .slides
+            .iter()
+            .rev()
+            .find(|slide| !slide.hidden)
+            .map(|slide| slide.number),
+        HyperlinkTarget::NextSlide => player
+            .lease
+            .slides
+            .iter()
+            .find(|slide| !slide.hidden && slide.number > player.current_slide)
+            .map(|slide| slide.number),
+        HyperlinkTarget::PreviousSlide => player
+            .lease
+            .slides
+            .iter()
+            .rev()
+            .find(|slide| slide.number < player.current_slide)
+            .map(|slide| slide.number),
+        HyperlinkTarget::LastViewedSlide => player.last_viewed_slide,
+        HyperlinkTarget::External { .. } | HyperlinkTarget::Unsupported => None,
+    }
+}
+
+fn analyze_interactive_metadata(
+    source: &std::path::Path,
+    material_sha256: &str,
+) -> (Vec<SlideIdentity>, Vec<InteractiveRegion>) {
+    let started = std::time::Instant::now();
+    match presentator_pptx::analyze_pptx(source) {
+        Ok(mut analysis) => {
+            for region in &mut analysis.interactive_regions {
+                region.id.bind_material(material_sha256);
+            }
+            presentator_diagnostics::jlog!(
+                "[TauriOoxml] HYPERLINK_ANALYSIS slides={} regions={} elapsed_us={}",
+                analysis.slides.len(),
+                analysis.interactive_regions.len(),
+                started.elapsed().as_micros()
+            );
+            (analysis.slides, analysis.interactive_regions)
+        }
+        Err(error) => {
+            presentator_diagnostics::jlog!(
+                "[TauriOoxml] HYPERLINK_ANALYSIS_UNAVAILABLE elapsed_us={} error={error}",
+                started.elapsed().as_micros()
+            );
+            (Vec::new(), Vec::new())
+        }
+    }
 }
 
 fn flush_outbound(
@@ -862,6 +1165,7 @@ fn operation_from_lease(
         action,
         engine_generation: lease.generation.into(),
         group_id: lease.group_id.into(),
+        show_id: 0.into(),
         from_group_id: None,
         material_id: Some(lease.material_id.into()),
         material_sha256: lease.material_sha256.clone(),
@@ -1009,6 +1313,70 @@ fn validate_version(api_version: u32, actual: u64, expected: u64) -> ApiResult<(
     Ok(())
 }
 
+#[cfg(windows)]
+fn open_http_link(target: &str) -> ApiResult<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_command: i32,
+        ) -> isize;
+    }
+
+    if !valid_http_target(target) {
+        return Err(ApiError::unsupported("разрешены только явные HTTP/HTTPS ссылки"));
+    }
+    let target = std::ffi::OsStr::new(target)
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let open = std::ffi::OsStr::new("open")
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let result = unsafe {
+        ShellExecuteW(0, open.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), 1)
+    };
+    if result <= 32 {
+        return Err(ApiError::new(
+            ApiErrorCode::InternalError,
+            format!("Windows не открыл HTTP/HTTPS ссылку (ShellExecuteW={result})"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_http_link(_target: &str) -> ApiResult<()> {
+    Err(ApiError::unsupported("HTTP/HTTPS route доступен только на Windows"))
+}
+
+fn valid_http_target(target: &str) -> bool {
+    if target.is_empty()
+        || target.len() > 2048
+        || target.chars().any(|character| character.is_control() || character.is_whitespace())
+    {
+        return false;
+    }
+    let Some((scheme, remainder)) = target.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return false;
+    }
+    let authority = remainder
+        .split(|character| matches!(character, '/' | '?' | '#'))
+        .next()
+        .unwrap_or_default();
+    !authority.is_empty() && !authority.contains('\\')
+}
+
 fn ooxml_extension(path: &std::path::Path) -> bool {
     path.extension()
         .map(|extension| {
@@ -1035,6 +1403,11 @@ mod tests {
             generation: GENERATION,
             group_id: 11,
             standalone: true,
+            slides: vec![
+                SlideIdentity { id: 256, number: 1, hidden: false },
+                SlideIdentity { id: 257, number: 2, hidden: false },
+            ],
+            interactive_regions: Vec::new(),
         }
     }
 
@@ -1042,7 +1415,12 @@ mod tests {
         let lease = lease();
         let mut state = State::default();
         state.leases.insert(GENERATION, lease.clone());
-        state.players.insert(PLAYER.into(), Player { lease });
+        state.players.insert(PLAYER.into(), Player {
+            lease,
+            current_slide: 1,
+            last_viewed_slide: None,
+            interactions: VecDeque::new(),
+        });
         state
     }
 
@@ -1537,5 +1915,63 @@ mod tests {
         });
         assert_eq!(delivered, vec![3, 4, 1, 2]);
         assert_eq!(state.lock().unwrap().outbound.len(), 0);
+    }
+
+    #[test]
+    fn last_viewed_hyperlink_uses_actual_distinct_observation_history() {
+        let mut state = state_with_player();
+        for slide in [1, 2, 2, 1] {
+            let mut current = observation(None, OoxmlPlayerPhase::Ready, None);
+            current.observed_slide = Some(slide);
+            accept_observation(&mut state, current, 3).unwrap();
+        }
+        let player = state.players.get(PLAYER).unwrap();
+        assert_eq!(player.current_slide, 1);
+        assert_eq!(player.last_viewed_slide, Some(2));
+        assert_eq!(
+            resolve_hyperlink_slide(player, &HyperlinkTarget::LastViewedSlide),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn relative_action_targets_follow_native_deck_order_and_specific_links_may_target_hidden() {
+        let mut state = state_with_player();
+        let player = state.players.get_mut(PLAYER).unwrap();
+        player.lease.slides = vec![
+            SlideIdentity { id: 256, number: 1, hidden: false },
+            SlideIdentity { id: 257, number: 2, hidden: true },
+            SlideIdentity { id: 258, number: 3, hidden: false },
+            SlideIdentity { id: 259, number: 4, hidden: true },
+        ];
+        assert_eq!(resolve_hyperlink_slide(player, &HyperlinkTarget::FirstSlide), Some(1));
+        assert_eq!(resolve_hyperlink_slide(player, &HyperlinkTarget::NextSlide), Some(3));
+        assert_eq!(resolve_hyperlink_slide(player, &HyperlinkTarget::LastSlide), Some(3));
+        player.current_slide = 3;
+        assert_eq!(resolve_hyperlink_slide(player, &HyperlinkTarget::PreviousSlide), Some(2));
+        assert_eq!(
+            resolve_hyperlink_slide(
+                player,
+                &HyperlinkTarget::Slide { slide_id: 257, slide_number: 2 },
+            ),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn external_route_accepts_only_explicit_http_urls() {
+        assert!(valid_http_target("https://example.com/path?q=1"));
+        assert!(valid_http_target("http://localhost:8080/path"));
+        for target in [
+            "file:///D:/deck.pptx",
+            "javascript:alert(1)",
+            "\\\\server\\share\\deck.pptx",
+            "https://",
+            "https://example.com/a b",
+            "ftp://example.com/file",
+        ] {
+            assert!(!valid_http_target(target), "{target}");
+        }
+        assert!(!valid_http_target(&format!("https://example.com/{}", "a".repeat(2048))));
     }
 }

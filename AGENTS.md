@@ -4,6 +4,20 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
+## Пакет №14.1 · 15 декабря 2026
+
+OOXML Operator активирует поддерживаемые PPTX hyperlinks реальным кликом через trusted Host,
+единый Runtime/Coordinator/FIFO и absolute Native/Raster synchronization. Identity включает
+Material SHA-256, persistent slide id, Shape.Id, action/relationship и text-run fragment;
+координаты используются только для hit-test. Поддержаны specific/First/Last/Next/Previous/
+LastViewed, current/hidden slides, text/image/transparent/group regions и external security
+classification. Native Chairman explicit hyperlink capability не рекламируется; реальный Native
+click использует accepted observation без повторной активации и без утверждения Shape identity.
+Исправлены queued hotkey foreground/revoke/partial registration guards; текущий static PPTX
+lifecycle PASS. По решению владельца старые Agent физически не тестируются; mixed-version EXE
+PASS не заявляется. Проверки, capability matrix, метрики, PENDING и handoff №14.2:
+[45_PPTX_HYPERLINKS_AND_INTERACTIVE_REGIONS.md](docs/architecture-v2/45_PPTX_HYPERLINKS_AND_INTERACTIVE_REGIONS.md).
+
 ## Пакет №14.0 · 14 декабря 2026
 
 Fleet Protocol 4 расширен capability-gated `InteractiveIntent` для Next/Previous/GoToSlide.

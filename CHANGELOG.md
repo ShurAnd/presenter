@@ -4,6 +4,20 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## Пакет №14.1 · 15 декабря 2026
+
+- OOXML Player поддерживает реальные clicks по внутренним hyperlink/action regions, включая
+  specific/First/Last/Next/Previous/LastViewed, text-run/image/transparent/group cases.
+- Shape identity связывает Material SHA-256, persistent slide id, Shape.Id и action/text fragment;
+  trusted Host проверяет show/generation/epoch/source slide и bounded activation dedup.
+- Внутренний результат синхронизирует Native/Raster абсолютно; Native Chairman hyperlink идёт
+  через accepted observation без обратной активации. Explicit Native mouse не рекламируется.
+- HTTP/HTTPS требуют подтверждения; local/network/external presentation/unsupported routes не
+  исполняются. Старые Agent по решению владельца не тестируются; Protocol 4 gates сохранены.
+- Исправлены queued hotkey foreground/revoke/partial registration guards; static PPTX lifecycle
+  и Debug/Release результаты перечислены в
+  `docs/architecture-v2/45_PPTX_HYPERLINKS_AND_INTERACTIVE_REGIONS.md` вместе с handoff №14.2.
+
 ## Пакет №14.0 · 14 декабря 2026
 
 - Fleet Protocol 4 расширен через двусторонние capabilities: typed `InteractiveIntent`

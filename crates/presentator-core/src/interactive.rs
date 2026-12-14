@@ -1,0 +1,95 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HyperlinkTrigger {
+    Click,
+    Hover,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct TextFragmentIdentity {
+    pub paragraph_index: u32,
+    pub run_index: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct HyperlinkActionIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relationship_id: Option<String>,
+    pub action: String,
+    pub trigger: HyperlinkTrigger,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<TextFragmentIdentity>,
+    pub occurrence: u32,
+}
+
+/// Shape.Id уникален только внутри слайда. SHA связывает identity с неизменным
+/// содержимым, а slide_id отличает одинаковые Shape.Id на разных слайдах.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct InteractiveRegionId {
+    pub presentation_sha256: String,
+    pub slide_id: u32,
+    pub slide_number: u32,
+    pub shape_id: u32,
+    pub action: HyperlinkActionIdentity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalLinkKind {
+    Http,
+    LocalFile,
+    NetworkPath,
+    ExternalPresentation,
+    Unsupported,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HyperlinkTarget {
+    Slide { slide_id: u32, slide_number: u32 },
+    FirstSlide,
+    LastSlide,
+    NextSlide,
+    PreviousSlide,
+    LastViewedSlide,
+    External { target: String, classification: ExternalLinkKind },
+    Unsupported,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InteractiveRegion {
+    pub id: InteractiveRegionId,
+    pub target: HyperlinkTarget,
+    /// Только для сопоставления DOM с document order; runtime identity выше.
+    pub source_shape_index: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SlideIdentity {
+    pub id: u32,
+    pub number: u32,
+    pub hidden: bool,
+}
+
+impl InteractiveRegionId {
+    pub fn bind_material(&mut self, sha256: &str) {
+        self.presentation_sha256 = sha256.to_ascii_lowercase();
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.presentation_sha256.len() == 64
+            && self
+                .presentation_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            && self.slide_id > 0
+            && self.slide_number > 0
+            && self.shape_id > 0
+            && self.action.action.len() <= 512
+            && self
+                .action
+                .relationship_id
+                .as_ref()
+                .is_none_or(|id| !id.is_empty() && id.len() <= 128)
+    }
+}

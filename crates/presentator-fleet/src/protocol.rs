@@ -5,6 +5,7 @@
 //! Диагностика, передача файлов и типизированный удалённый PowerPoint.
 //! Произвольное выполнение команд и путей запрещено.
 
+use presentator_core::interactive::InteractiveRegionId;
 use presentator_core::material::{DisplayMode, MaterialKind};
 use serde::{Deserialize, Serialize};
 
@@ -129,7 +130,11 @@ pub struct AgentCapabilities {
     #[serde(default)]
     pub interactive_previous: bool,
     #[serde(default)]
-    pub interactive_go_to_slide: bool
+    pub interactive_go_to_slide: bool,
+    /// 14.1: explicit hyperlink input с полной slide/shape/action identity.
+    /// Текущий Native Chairman использует observation и не включает этот флаг.
+    #[serde(default)]
+    pub interactive_hyperlink: bool
 }
 
 impl AgentCapabilities {
@@ -237,6 +242,7 @@ impl AgentCapabilities {
                 InteractiveAction::GoToSlide { .. } => {
                     self.interactive_go_to_slide && self.slide_sync
                 }
+                InteractiveAction::ActivateHyperlink { .. } => self.interactive_hyperlink,
             }
     }
 
@@ -292,12 +298,13 @@ impl Default for SceneState {
 
 /// 14.0: конкретное пользовательское действие. HWND, COM pointers, локальные
 /// пути и экранные координаты в платформенно-независимый контракт не входят.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "c", rename_all = "snake_case")]
 pub enum InteractiveAction {
     Next,
     Previous,
     GoToSlide { slide_number: u32 },
+    ActivateHyperlink { region: InteractiveRegionId },
 }
 
 /// Явное намерение назначенного Chairman. AgentId и роль источника не
@@ -1090,7 +1097,9 @@ pub enum ControllerToAgent {
         #[serde(default)]
         interactive_previous: bool,
         #[serde(default)]
-        interactive_go_to_slide: bool
+        interactive_go_to_slide: bool,
+        #[serde(default)]
+        interactive_hyperlink: bool
     },
     AuthResult {
         ok: bool,
@@ -1158,7 +1167,9 @@ pub enum ControllerToAgent {
         #[serde(default)]
         interactive_previous: bool,
         #[serde(default)]
-        interactive_go_to_slide: bool
+        interactive_go_to_slide: bool,
+        #[serde(default)]
+        interactive_hyperlink: bool
     },
     HeartbeatAck,
     Command { command_id: u64, command: FleetCommand },
@@ -1732,6 +1743,7 @@ mod tests {
                 interactive_next: false,
                 interactive_previous: false,
                 interactive_go_to_slide: false,
+                interactive_hyperlink: false,
                 ..
             }
         ));
@@ -1750,6 +1762,57 @@ mod tests {
             r#"{"t":"InteractiveIntent","session_id":4,"intent":{"intent_id":1,"source_sequence":1,"session_id":4,"show_id":2,"presentation_sha256":"a","authority_epoch":1,"action":{"c":"activate_shape","shape_id":9}}}"#,
         )
         .is_err());
+    }
+
+    #[test]
+    fn hyperlink_action_roundtrip_is_identity_typed_and_capability_gated() {
+        let region = InteractiveRegionId {
+            presentation_sha256: "a".repeat(64),
+            slide_id: 256,
+            slide_number: 1,
+            shape_id: 7,
+            action: presentator_core::interactive::HyperlinkActionIdentity {
+                relationship_id: Some("rId9".into()),
+                action: "ppaction://hlinksldjump".into(),
+                trigger: presentator_core::interactive::HyperlinkTrigger::Click,
+                text: Some(presentator_core::interactive::TextFragmentIdentity {
+                    paragraph_index: 2,
+                    run_index: 3,
+                }),
+                occurrence: 1,
+            },
+        };
+        let action = InteractiveAction::ActivateHyperlink { region };
+        let intent = InteractiveIntent {
+            intent_id: 92,
+            source_sequence: 4,
+            session_id: 4,
+            show_id: 21,
+            presentation_sha256: "a".repeat(64),
+            authority_epoch: 8,
+            action,
+        };
+        let message = AgentToController::InteractiveIntent { session_id: 4, intent };
+        let encoded = encode(&message).unwrap();
+        assert!(encoded.len() < MAX_MESSAGE_BYTES);
+        assert_eq!(decode_agent::<AgentToController>(&encoded).unwrap(), message);
+        println!("INTERACTIVE_WIRE_BYTES activate_hyperlink={}", encoded.len());
+        assert!(!AgentCapabilities::default().supports_interactive_action(&message_action(&message)));
+        let mut capable = AgentCapabilities {
+            interactive_intent: true,
+            interactive_hyperlink: true,
+            ..AgentCapabilities::default()
+        };
+        assert!(capable.supports_interactive_action(&message_action(&message)));
+        capable.interactive_hyperlink = false;
+        assert!(!capable.supports_interactive_action(&message_action(&message)));
+    }
+
+    fn message_action(message: &AgentToController) -> InteractiveAction {
+        match message {
+            AgentToController::InteractiveIntent { intent, .. } => intent.action.clone(),
+            _ => panic!("InteractiveIntent expected"),
+        }
     }
 
     #[test]

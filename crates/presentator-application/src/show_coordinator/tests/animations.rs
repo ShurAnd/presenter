@@ -911,3 +911,118 @@ use super::*;
         }));
         assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(2));
     }
+
+
+    fn hyperlink_region(slide: u32) -> presentator_core::interactive::InteractiveRegionId {
+        presentator_core::interactive::InteractiveRegionId {
+            presentation_sha256: file().sha256,
+            slide_id: 255 + slide,
+            slide_number: slide,
+            shape_id: 7,
+            action: presentator_core::interactive::HyperlinkActionIdentity {
+                relationship_id: Some("rIdLink".into()),
+                action: "ppaction://hlinksldjump".into(),
+                trigger: presentator_core::interactive::HyperlinkTrigger::Click,
+                text: None,
+                occurrence: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn operator_hyperlink_uses_existing_absolute_fifo_and_native_raster_dispatch() {
+        let (mut c, now) = ooxml_group(true);
+        let mut id = 70_000;
+        let next = &mut || { id += 1; id };
+        let operation = c.begin_operator_hyperlink(
+            701,
+            "activation-1".into(),
+            hyperlink_region(1),
+            7,
+            1,
+            10,
+            0,
+            1,
+            2,
+            now,
+            next,
+        ).unwrap();
+        let second = c.begin_operator_hyperlink(
+            702,
+            "activation-2".into(),
+            hyperlink_region(1),
+            7,
+            1,
+            10,
+            0,
+            1,
+            2,
+            now,
+            next,
+        ).unwrap();
+        assert_ne!(operation, second);
+        assert_eq!(c.active().unwrap().local_navigation.len(), 2);
+        let plan = c.complete_local_navigation(
+            semantic_outcome(
+                701,
+                crate::playback::PlaybackNavAction::GoTo(2),
+                NavigationOutcome::SlideChanged,
+                semantic_position(1, 0, false),
+                semantic_position(2, 0, false),
+            ),
+            now,
+            next,
+        ).unwrap();
+        assert_eq!(plan.native_actions.len(), 0);
+        assert_eq!(plan.commands.len(), 2);
+        assert!(plan.commands.iter().all(|command| {
+            command.position == ShowPosition::Indexed(2)
+                && command.click_index.is_none()
+        }));
+        assert_eq!(c.active().unwrap().last_navigation.as_ref().unwrap().operation_id, operation);
+        assert_eq!(c.active().unwrap().local_navigation.len(), 1);
+    }
+
+    #[test]
+    fn hyperlink_rejects_stale_source_show_material_and_generation() {
+        let (mut c, now) = ooxml_group(false);
+        let mut id = 71_000;
+        let next = &mut || { id += 1; id };
+        for (source, show, generation, region) in [
+            (2, 10, 7, hyperlink_region(1)),
+            (1, 20, 7, hyperlink_region(1)),
+            (1, 10, 8, hyperlink_region(1)),
+            (1, 10, 7, hyperlink_region(2)),
+        ] {
+            assert!(c.begin_operator_hyperlink(
+                801,
+                "stale-activation".into(),
+                region,
+                generation,
+                1,
+                show,
+                0,
+                source,
+                2,
+                now,
+                next,
+            ).is_err());
+        }
+        let mut wrong_material = hyperlink_region(1);
+        wrong_material.presentation_sha256 = other_file().sha256;
+        assert!(c.begin_operator_hyperlink(
+            801,
+            "wrong-material".into(),
+            wrong_material,
+            7,
+            1,
+            10,
+            0,
+            1,
+            2,
+            now,
+            next,
+        ).is_err());
+        assert!(c.active().unwrap().local_navigation.is_empty());
+        assert!(c.active().unwrap().current_navigation.is_none());
+    }

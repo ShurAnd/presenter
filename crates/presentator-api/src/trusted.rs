@@ -8,6 +8,7 @@ use presentator_application::effects::{
 };
 use presentator_application::material_runtime::MaterialEffect;
 use presentator_application::runtime::ApplicationHandle;
+use presentator_core::interactive::{ExternalLinkKind, InteractiveRegion, InteractiveRegionId};
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{EffectId, GenerationId, GroupId, JsId};
@@ -337,7 +338,7 @@ impl Default for OoxmlCapabilities {
             previous_step: OoxmlCapability::Partial,
             go_to_slide: OoxmlCapability::Supported,
             embedded_media: OoxmlCapability::NotVerified,
-            internal_hyperlinks: OoxmlCapability::Unsupported,
+            internal_hyperlinks: OoxmlCapability::Supported,
             triggers: OoxmlCapability::NotVerified,
         }
     }
@@ -345,6 +346,10 @@ impl Default for OoxmlCapabilities {
 
 fn default_operation_authority() -> crate::identity::AuthorityEpoch {
     crate::identity::AuthorityEpoch::from_u64(0)
+}
+
+fn default_show_id() -> crate::identity::ShowId {
+    crate::identity::ShowId::from_u64(0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,6 +361,8 @@ pub struct OoxmlPlayerOperation {
     pub action: OoxmlPlayerAction,
     pub engine_generation: GenerationId,
     pub group_id: GroupId,
+    #[serde(default = "default_show_id")]
+    pub show_id: crate::identity::ShowId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_group_id: Option<GroupId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -384,10 +391,72 @@ pub struct OoxmlPlayerAttachRequest {
 pub struct OoxmlPlayerSession {
     pub player_instance: String,
     pub authority_epoch: crate::identity::AuthorityEpoch,
+    #[serde(default = "default_show_id")]
+    pub show_id: crate::identity::ShowId,
     pub restore_slide: Option<u32>,
     pub restore_click: Option<i32>,
     pub operations: Vec<OoxmlPlayerOperation>,
     pub capabilities: OoxmlCapabilities,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interactive_regions: Vec<InteractiveRegion>,
+    #[serde(default)]
+    pub probe_hyperlinks: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OoxmlPlayerInteractionRequest {
+    pub api_version: u32,
+    pub runtime_instance_id: crate::identity::RuntimeInstanceId,
+    pub player_instance: String,
+    pub activation_id: String,
+    pub engine_generation: GenerationId,
+    pub group_id: GroupId,
+    pub show_id: crate::identity::ShowId,
+    pub authority_epoch: crate::identity::AuthorityEpoch,
+    pub region: InteractiveRegionId,
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OoxmlInteractionStatus {
+    Accepted,
+    Duplicate,
+    Held,
+    ConfirmationRequired,
+    Blocked,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OoxmlInteractionResult {
+    pub status: OoxmlInteractionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_kind: Option<ExternalLinkKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OoxmlProbeRegion {
+    pub shape_id: u32,
+    pub matched: bool,
+    pub action: String,
+    pub target: String,
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OoxmlProbeRegionsRequest {
+    pub api_version: u32,
+    pub runtime_instance_id: crate::identity::RuntimeInstanceId,
+    pub player_instance: String,
+    pub regions: Vec<OoxmlProbeRegion>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -35,6 +35,7 @@ export interface OoxmlPlayerOperation {
   action: OoxmlPlayerAction;
   engine_generation: JsId;
   group_id: JsId;
+  show_id?: JsId;
   from_group_id?: JsId;
   material_id?: JsId;
   material_sha256: string;
@@ -43,13 +44,84 @@ export interface OoxmlPlayerOperation {
   standalone?: boolean;
 }
 
+export type HyperlinkTrigger = 'click' | 'hover';
+export type ExternalLinkKind =
+  | 'http'
+  | 'local_file'
+  | 'network_path'
+  | 'external_presentation'
+  | 'unsupported';
+
+export interface TextFragmentIdentity {
+  paragraph_index: number;
+  run_index: number;
+}
+
+export interface HyperlinkActionIdentity {
+  relationship_id?: string;
+  action: string;
+  trigger: HyperlinkTrigger;
+  text?: TextFragmentIdentity;
+  occurrence: number;
+}
+
+export interface InteractiveRegionId {
+  presentation_sha256: string;
+  slide_id: number;
+  slide_number: number;
+  shape_id: number;
+  action: HyperlinkActionIdentity;
+}
+
+export type HyperlinkTarget =
+  | { kind: 'slide'; slide_id: number; slide_number: number }
+  | { kind: 'first_slide' }
+  | { kind: 'last_slide' }
+  | { kind: 'next_slide' }
+  | { kind: 'previous_slide' }
+  | { kind: 'last_viewed_slide' }
+  | { kind: 'external'; target: string; classification: ExternalLinkKind }
+  | { kind: 'unsupported' };
+
+export interface InteractiveRegion {
+  id: InteractiveRegionId;
+  target: HyperlinkTarget;
+  source_shape_index: number;
+}
+
 export interface OoxmlPlayerSession {
   player_instance: string;
   authority_epoch: JsId;
+  show_id: JsId;
   restore_slide?: number;
   restore_click?: number;
   operations: OoxmlPlayerOperation[];
   capabilities: OoxmlCapabilities;
+  interactive_regions?: InteractiveRegion[];
+  probe_hyperlinks?: boolean;
+}
+
+export interface OoxmlProbeRegion {
+  shape_id: number;
+  matched: boolean;
+  action: string;
+  target: string;
+  text: string;
+  x: number;
+  y: number;
+}
+
+export type OoxmlInteractionStatus =
+  | 'accepted'
+  | 'duplicate'
+  | 'held'
+  | 'confirmation_required'
+  | 'blocked';
+
+export interface OoxmlInteractionResult {
+  status: OoxmlInteractionStatus;
+  external_kind?: ExternalLinkKind;
+  target?: string;
 }
 
 export type SemanticNavigationOutcome =

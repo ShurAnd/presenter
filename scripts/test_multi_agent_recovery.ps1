@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory = $true)][string]$File,
     [ValidateRange(1, 65535)][int]$Port = 16133,
     [ValidateRange(60, 240)][int]$TimeoutSeconds = 150,
-    [switch]$ExplicitChairman
+    [switch]$ExplicitChairman,
+    [switch]$Hyperlink
 )
 
 $ErrorActionPreference = 'Stop'
@@ -46,6 +47,21 @@ function Close-Owned([System.Diagnostics.Process]$process) {
     }
 }
 
+if ($Hyperlink) {
+    Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class RecoveryHyperlinkInput {
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd, int command);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+}
+'@
+}
+
 if ($ExplicitChairman) {
     Add-Type @'
 using System;
@@ -83,6 +99,12 @@ $env:PRESENTATOR_PROBE_REAL_AGENTS = '1'
 $env:PRESENTATOR_PROBE_HOLD_MS = '200'
 $env:PRESENTATOR_PROBE_RECOVERY_SIGNAL = $signal
 $env:PRESENTATOR_PROBE_RECOVERY_ACK = $ack
+$recoveryTarget = if ($Hyperlink) { 5 } else { 3 }
+$env:PRESENTATOR_PROBE_RECOVERY_TARGET = [string]$recoveryTarget
+if ($Hyperlink) {
+    $env:PRESENTATOR_PROBE_HYPERLINK = '1'
+    $env:PRESENTATOR_PROBE_HYPERLINK_TARGETS = '3'
+}
 if ($ExplicitChairman) {
     $env:PRESENTATOR_PROBE_SHARED_CHAIRMAN = '1'
     $env:PRESENTATOR_PROBE_DEFER_PHYSICAL = '1'
@@ -115,6 +137,33 @@ try {
             '--mode', 'agent', '--profile', $profile, '--auto-connect', '--lab'
         ) -PassThru
         $processes += $agent
+    }
+    if ($Hyperlink) {
+        Wait-Until { (Read-Log $controllerLog) -match 'OOXML_HYPERLINK_INPUT_READY stage=1' } $TimeoutSeconds 'Recovery hyperlink input was not ready'
+        $controller.Refresh()
+        [RecoveryHyperlinkInput]::ShowWindowAsync($controller.MainWindowHandle, 9) | Out-Null
+        [RecoveryHyperlinkInput]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-1), 0, 0, 0, 0, 0x53) | Out-Null
+        foreach ($focusAttempt in 1..10) {
+            [RecoveryHyperlinkInput]::SetForegroundWindow($controller.MainWindowHandle) | Out-Null
+            Start-Sleep -Milliseconds 150
+            if ([RecoveryHyperlinkInput]::GetForegroundWindow() -eq $controller.MainWindowHandle) { break }
+            if ($focusAttempt -eq 10) { throw 'Controller foreground HWND was not confirmed for recovery hyperlink' }
+        }
+        $target = $null
+        foreach ($match in [regex]::Matches((Read-Log $controllerLog), 'OOXML_HYPERLINK_TARGET (\{[^\r\n]+\})')) {
+            $region = $match.Groups[1].Value | ConvertFrom-Json
+            if ($region.matched -eq $true -and $region.text -eq 'GO TO SLIDE 3') { $target = $region; break }
+        }
+        if ($null -eq $target) { throw 'Recovery Operator hyperlink target is missing' }
+        [RecoveryHyperlinkInput]::SetCursorPos([int]$target.x, [int]$target.y) | Out-Null
+        [RecoveryHyperlinkInput]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-1), 0, 0, 0, 0, 0x53) | Out-Null
+        [RecoveryHyperlinkInput]::SetForegroundWindow($controller.MainWindowHandle) | Out-Null
+        [RecoveryHyperlinkInput]::mouse_event(0x02, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 80
+        [RecoveryHyperlinkInput]::mouse_event(0x04, 0, 0, 0, [UIntPtr]::Zero)
+        [RecoveryHyperlinkInput]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-2), 0, 0, 0, 0, 0x53) | Out-Null
+        Wait-Until { (Read-Log $controllerLog) -match 'OOXML_HYPERLINK_GROUP_OBSERVED stage=1 target=3' } $TimeoutSeconds 'Native+Raster did not observe recovery hyperlink target'
+        Write-Output 'RECOVERY_HYPERLINK real_input=true source_link_replay=false initial_target=3 recovery_target=5'
     }
     Wait-Until {
         $readyPattern = if ($ExplicitChairman) { 'SHARED_CHAIRMAN RECOVERY_AUTHORITY_KEPT' } else { 'EMBEDDED_PLAYER_PROBE READY' }
@@ -172,15 +221,15 @@ try {
     if ($controller.ExitCode -ne 0 -or $log -notmatch 'EMBEDDED_PLAYER_PROBE OK') {
         throw "Real multi-Agent recovery probe failed with exit code $($controller.ExitCode)"
     }
-    $requiredMarkers = @('RECOVERY_TARGET slide=3', 'RESTORE_DEVICE slide=3')
-    if (-not $ExplicitChairman) { $requiredMarkers += 'RESTORE_ALL native=3 raster=3' }
+    $requiredMarkers = @("RECOVERY_TARGET slide=$recoveryTarget", "RESTORE_DEVICE slide=$recoveryTarget")
+    if (-not $ExplicitChairman) { $requiredMarkers += "RESTORE_ALL native=$recoveryTarget raster=$recoveryTarget" }
     foreach ($marker in $requiredMarkers) {
         if ($log -notmatch [regex]::Escape($marker)) { throw "Missing recovery marker: $marker" }
     }
     if ($ExplicitChairman -and $log -notmatch 'RECOVERY_CHAIRMAN new_authority=true explicit_next=4 stale_replay=false') {
         throw 'Recovered Chairman did not continue explicit navigation'
     }
-    Write-Output "MULTI_AGENT_RECOVERY OK profile=$controllerProfile agents=2 mixed=native_raster restart=same_profile target=3 ooxml_generation=same explicit_chairman=$ExplicitChairman"
+    Write-Output "MULTI_AGENT_RECOVERY OK profile=$controllerProfile agents=2 mixed=native_raster restart=same_profile target=$recoveryTarget ooxml_generation=same explicit_chairman=$ExplicitChairman hyperlink=$Hyperlink source_link_replay=false"
 } finally {
     if ($null -ne $controller) { Close-Owned $controller }
     foreach ($process in $processes) { Close-Owned $process }
@@ -191,6 +240,9 @@ try {
     Remove-Item Env:PRESENTATOR_PROBE_HOLD_MS -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_RECOVERY_SIGNAL -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_RECOVERY_ACK -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_RECOVERY_TARGET -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_HYPERLINK -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_HYPERLINK_TARGETS -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_SHARED_CHAIRMAN -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_DEFER_PHYSICAL -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_CHAIRMAN_EXPLICIT -ErrorAction SilentlyContinue

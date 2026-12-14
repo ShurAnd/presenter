@@ -8,7 +8,8 @@ param(
     [switch]$Animation,
     [switch]$Explicit,
     [switch]$Concurrent,
-    [switch]$Burst
+    [switch]$Burst,
+    [switch]$Hyperlink
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -20,6 +21,7 @@ $File = (Resolve-Path -LiteralPath $File).Path
 if (-not [Environment]::UserInteractive) { throw 'Interactive desktop required' }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName System.Drawing
 Add-Type @'
 using System;
 using System.Text;
@@ -33,7 +35,10 @@ public static class SharedChairmanWindow {
     [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
     [DllImport("user32.dll")] public static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd, int command);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    public struct RECT { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassNameW(IntPtr hwnd, StringBuilder text, int count);
     delegate bool EnumProc(IntPtr hwnd, IntPtr param);
@@ -127,6 +132,10 @@ if ($Animation) { $env:PRESENTATOR_PROBE_CHAIRMAN_ANIMATION = '1' }
 if ($Explicit) { $env:PRESENTATOR_PROBE_CHAIRMAN_EXPLICIT = '1' }
 if ($Concurrent) { $env:PRESENTATOR_PROBE_CHAIRMAN_CONCURRENT = '1' }
 if ($Burst) { $env:PRESENTATOR_PROBE_CHAIRMAN_BURST = '1' }
+if ($Hyperlink) {
+    $env:PRESENTATOR_PROBE_HYPERLINK = '1'
+    $env:PRESENTATOR_PROBE_HYPERLINK_TARGETS = '3'
+}
 $env:PRESENTATOR_PROBE_HOLD_MS = '300'
 try {
     $prepare = Start-Process -FilePath $ExePath -ArgumentList @(
@@ -151,12 +160,53 @@ try {
         ) -PassThru
         $processes += $agent
     }
+    if ($Hyperlink) {
+        Wait-Until { (Read-Log $controllerLog) -match 'OOXML_HYPERLINK_INPUT_READY stage=1' } $TimeoutSeconds 'Operator hyperlink input was not ready'
+        $controller.Refresh()
+        [SharedChairmanWindow]::ShowWindowAsync($controller.MainWindowHandle, 9) | Out-Null
+        [SharedChairmanWindow]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-1), 0, 0, 0, 0, 0x53) | Out-Null
+        foreach ($focusAttempt in 1..10) {
+            [SharedChairmanWindow]::SetForegroundWindow($controller.MainWindowHandle) | Out-Null
+            Start-Sleep -Milliseconds 150
+            if ([SharedChairmanWindow]::GetForegroundWindow() -eq $controller.MainWindowHandle) { break }
+            if ($focusAttempt -eq 10) { throw 'Controller foreground HWND was not confirmed for Operator hyperlink' }
+        }
+        $target = $null
+        foreach ($match in [regex]::Matches((Read-Log $controllerLog), 'OOXML_HYPERLINK_TARGET (\{[^\r\n]+\})')) {
+            $region = $match.Groups[1].Value | ConvertFrom-Json
+            if ($region.matched -eq $true -and $region.text -eq 'GO TO SLIDE 3') { $target = $region; break }
+        }
+        if ($null -eq $target) { throw 'Matched Operator hyperlink target GO TO SLIDE 3 is missing' }
+        [SharedChairmanWindow]::SetCursorPos([int]$target.x, [int]$target.y) | Out-Null
+        [SharedChairmanWindow]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-1), 0, 0, 0, 0, 0x53) | Out-Null
+        [SharedChairmanWindow]::SetForegroundWindow($controller.MainWindowHandle) | Out-Null
+        Write-Output "SHARED_CHAIRMAN_BEFORE_OPERATOR_HYPERLINK foreground=$([SharedChairmanWindow]::GetForegroundWindow()) controller=$($controller.MainWindowHandle)"
+        [SharedChairmanWindow]::mouse_event(0x02, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 80
+        [SharedChairmanWindow]::mouse_event(0x04, 0, 0, 0, [UIntPtr]::Zero)
+        [SharedChairmanWindow]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-2), 0, 0, 0, 0, 0x53) | Out-Null
+        Write-Output "SHARED_CHAIRMAN_OPERATOR_HYPERLINK text=GO TO SLIDE 3 x=$($target.x) y=$($target.y) real_input=true"
+        $preparingNative = if ((Read-Log (Join-Path $profileRoot "$($agentProfiles[0])\presentator.log")) -match 'COM_OPEN') { $agentProfiles[0] } else { $agentProfiles[1] }
+        Wait-Until { (Read-Log (Join-Path $profileRoot "$preparingNative\presentator.log")) -match 'CHAIRMAN_INPUT_PREPARING' } $TimeoutSeconds 'Chairman input preparation did not start after Operator hyperlink'
+        $preparingLog = Read-Log (Join-Path $profileRoot "$preparingNative\presentator.log")
+        $preparingPidMatches = [regex]::Matches($preparingLog, 'PowerPoint[^\r\n]*\(\D*(\d+)\)')
+        if ($preparingPidMatches.Count -eq 0) { throw 'Native PowerPoint PID is missing during Chairman preparation' }
+        $preparingPid = [uint32]$preparingPidMatches[$preparingPidMatches.Count - 1].Groups[1].Value
+        $preparingHwnd = [SharedChairmanWindow]::FindSlideShow($preparingPid)
+        if ($preparingHwnd -eq [IntPtr]::Zero) { throw 'Native slideshow HWND is missing during Chairman preparation' }
+        [SharedChairmanWindow]::ShowWindowAsync($preparingHwnd, 9) | Out-Null
+        [SharedChairmanWindow]::BringWindowToTop($preparingHwnd) | Out-Null
+        [SharedChairmanWindow]::SetForegroundWindow($preparingHwnd) | Out-Null
+        Wait-Until { (Read-Log (Join-Path $profileRoot "$preparingNative\presentator.log")) -match 'CHAIRMAN_INPUT_READY' } 30 'Explicit hotkeys were not registered with Native foreground'
+    }
     $physicalInputs = if ($DeferPhysical) {
         @()
     } elseif ($Burst) {
         @('1:burst')
     } elseif ($Concurrent) {
         @('1:next')
+    } elseif ($Hyperlink) {
+        @('1:next', '2:previous', '3:hyperlink')
     } elseif ($Animation) {
         @('1:next', '2:next')
     } else {
@@ -219,7 +269,28 @@ try {
             [SharedChairmanWindow]::SetCursorPos(960, 540) | Out-Null
         }
         $key = if ($action -eq 'previous') { 0x25 } else { 0x27 }
-        if ($action -eq 'burst') {
+        if ($action -eq 'hyperlink') {
+            $rect = [SharedChairmanWindow+RECT]::new()
+            if (-not [SharedChairmanWindow]::GetWindowRect($hwnd, [ref]$rect)) { throw 'Native slideshow GetWindowRect failed for hyperlink' }
+            $x = $rect.Left + [int]((480.0 / 720.0) * ($rect.Right - $rect.Left))
+            $y = $rect.Top + [int]((197.0 / 405.0) * ($rect.Bottom - $rect.Top))
+            [SharedChairmanWindow]::SetForegroundWindow($hwnd) | Out-Null
+            $bitmap = [System.Drawing.Bitmap]::new($rect.Right - $rect.Left, $rect.Bottom - $rect.Top)
+            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+            $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bitmap.Size)
+            $graphics.Dispose()
+            $evidenceDir = Join-Path $root 'review_packages\Presentator_package141_evidence'
+            New-Item -ItemType Directory -Force -Path $evidenceDir | Out-Null
+            $bitmap.Save((Join-Path $evidenceDir "package141-shared-native-before-$PID.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+            $bitmap.Dispose()
+            [SharedChairmanWindow]::SetCursorPos($x, $y) | Out-Null
+            Start-Sleep -Milliseconds 80
+            [SharedChairmanWindow]::mouse_event(0x02, 0, 0, 0, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds 80
+            [SharedChairmanWindow]::mouse_event(0x04, 0, 0, 0, [UIntPtr]::Zero)
+            $sent = 2
+            Write-Output "SHARED_CHAIRMAN_NATIVE_HYPERLINK text=GO TO SLIDE 3 x=$x y=$y rect=$($rect.Left),$($rect.Top),$($rect.Right),$($rect.Bottom) real_input=true explicit_mouse=false"
+        } elseif ($action -eq 'burst') {
             foreach ($index in 1..2) {
                 [SharedChairmanWindow]::keybd_event([byte]$key, 0, 0, [UIntPtr]::Zero)
                 Start-Sleep -Milliseconds 50
@@ -261,7 +332,7 @@ try {
         $acceptedCount = [regex]::Matches($log, 'INTERACTIVE_INTENT_ACCEPTED ').Count
         $admissionCount = [regex]::Matches($log, 'INTERACTIVE_INTENT_ADMISSION[^\r\n]*outcome=Accepted').Count
         $nativeLog = Read-Log (Join-Path $profileRoot "$nativeProfile\presentator.log")
-        $expectedIntents = if ($Burst) { 2 } else { $physicalInputs.Count }
+        $expectedIntents = if ($Burst) { 2 } elseif ($Hyperlink) { $physicalInputs.Count - 1 } else { $physicalInputs.Count }
         if ($acceptedCount -ne $expectedIntents -or $admissionCount -ne $expectedIntents) {
             throw "Expected $expectedIntents accepted explicit intents, got coordinator=$acceptedCount admission=$admissionCount"
         }
@@ -277,7 +348,10 @@ try {
     } elseif (-not $DeferPhysical -and $syncCount -ne $physicalInputs.Count) {
         throw "Expected $($physicalInputs.Count) OOXML Chairman corrections, got $syncCount"
     }
-    Write-Output "SHARED_CHAIRMAN_LAB OK profile=$controllerProfile agents=2 physical_inputs=$($physicalInputs.Count) physical_deferred=$DeferPhysical animation=$Animation explicit=$Explicit concurrent=$Concurrent burst=$Burst ooxml_corrections=$syncCount"
+    if ($Hyperlink -and $log -notmatch 'SHARED_CHAIRMAN chairman_hyperlink input=3 slide=3 click=Some\(0\).*mode=observation') {
+        throw 'Native hyperlink did not produce the accepted observation correction'
+    }
+    Write-Output "SHARED_CHAIRMAN_LAB OK profile=$controllerProfile agents=2 physical_inputs=$($physicalInputs.Count) physical_deferred=$DeferPhysical animation=$Animation explicit=$Explicit concurrent=$Concurrent burst=$Burst hyperlink=$Hyperlink ooxml_corrections=$syncCount"
 } finally {
     if ($null -ne $controller) { Close-Owned $controller }
     foreach ($process in $processes) { Close-Owned $process }
@@ -292,6 +366,8 @@ try {
     Remove-Item Env:PRESENTATOR_PROBE_CHAIRMAN_EXPLICIT -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_CHAIRMAN_CONCURRENT -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_CHAIRMAN_BURST -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_HYPERLINK -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_HYPERLINK_TARGETS -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $done -Force -ErrorAction SilentlyContinue
 }

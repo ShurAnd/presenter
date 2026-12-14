@@ -1,5 +1,13 @@
 # Документация Presentator
 
+## Пакет №14.1 · 15 декабря 2026
+
+[PPTX Hyperlinks и Interactive Regions](architecture-v2/45_PPTX_HYPERLINKS_AND_INTERACTIVE_REGIONS.md)
+добавляют Material/Slide/Shape/action identity, реальные OOXML clicks, trusted lifecycle,
+absolute Native/Raster sync и Chairman observation. Отчёт содержит security/capability matrix,
+Debug/Release Labs, метрики, PENDING и handoff №14.2. Старые Agent по решению владельца не
+тестируются; mixed-version EXE PASS не заявляется.
+
 ## Пакет №14.0 · 14 декабря 2026
 
 [Fleet Interactive Control Extension](architecture-v2/44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md)

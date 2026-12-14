@@ -62,6 +62,49 @@ export function OoxmlPlayer({
         error: 'external hyperlink blocked',
       });
     };
+    engine.onInteractiveRegion = (region) => {
+      if (!activeRef.current || !isPresented || !session) return;
+      const currentSession = session;
+      const activationId = crypto.randomUUID();
+      void (async () => {
+        try {
+          const activate = (confirmed: boolean) =>
+            client.ooxmlActivate({
+              playerInstance: currentSession.player_instance,
+              activationId,
+              generation: identity.generation,
+              groupId: identity.groupId,
+              showId: currentSession.show_id,
+              authorityEpoch: authorityRef.current,
+              region,
+              confirmed,
+            });
+          let result = await activate(false);
+          if (result.status === 'confirmation_required') {
+            if (result.external_kind !== 'http') {
+              window.alert(externalWarning(result.external_kind, result.target));
+              return;
+            }
+            const confirmed = window.confirm(
+              `Открыть внешнюю ссылку в браузере?\n\n${result.target ?? ''}`,
+            );
+            if (!confirmed) return;
+            result = await activate(true);
+          }
+          if (result.status === 'blocked') {
+            window.alert(externalWarning(result.external_kind, result.target));
+          }
+        } catch (cause) {
+          if (alive && !closed) setError(errorMessage(cause));
+        }
+      })();
+    };
+    engine.onProbeRegions = (regions) => {
+      if (!session?.probe_hyperlinks) return;
+      void client.ooxmlProbeRegions(session.player_instance, regions).catch((cause) => {
+        setError(`OOXML probe regions: ${errorMessage(cause)}`);
+      });
+    };
     const identity = {
       materialId: playback.material_id,
       materialSha256: playback.material_sha256,
@@ -111,6 +154,7 @@ export function OoxmlPlayer({
     const execute = async (operation: OoxmlPlayerOperation) => {
       if (!alive || closed || !session) return;
       session.authority_epoch = operation.authority_epoch ?? authorityRef.current;
+      session.show_id = operation.show_id ?? session.show_id;
       if (operation.action === 'close') {
         await engine.close();
         closed = true;
@@ -150,7 +194,10 @@ export function OoxmlPlayer({
     const executeBatch = async (operations: OoxmlPlayerOperation[]) => {
       const close = operations.find((operation) => operation.action === 'close');
       if (close) {
-        if (session) session.authority_epoch = close.authority_epoch ?? authorityRef.current;
+        if (session) {
+          session.authority_epoch = close.authority_epoch ?? authorityRef.current;
+          session.show_id = close.show_id ?? session.show_id;
+        }
         closed = true;
         await engine.close();
         await report('closed', { effectId: close.effect_id, outcome: 'completed' });
@@ -184,6 +231,7 @@ export function OoxmlPlayer({
             bytes,
             target?.target_slide ?? session!.restore_slide,
             target?.target_click ?? session!.restore_click,
+            session!.interactive_regions ?? [],
           );
           if (!alive || closed) throw new DOMException('PPTX closed', 'AbortError');
           isPresented = true;
@@ -232,6 +280,8 @@ export function OoxmlPlayer({
       unsubscribe();
       engine.onCanvasActivate = null;
       engine.onExternalLinkBlocked = null;
+      engine.onInteractiveRegion = null;
+      engine.onProbeRegions = null;
       const playerInstance = session?.player_instance;
       void engine.close().finally(() => {
         if (playerInstance) void client.ooxmlDetach(playerInstance).catch(() => {});
@@ -257,4 +307,25 @@ export function OoxmlPlayer({
       )}
     </div>
   );
+}
+
+function externalWarning(
+  kind: import('./types').ExternalLinkKind | undefined,
+  target: string | undefined,
+): string {
+  const classification = matchExternalKind(kind);
+  return `${classification}\n\n${target ?? 'Цель не подтверждена'}\n\nОткрытие разрешено только для HTTP/HTTPS после явного подтверждения.`;
+}
+
+function matchExternalKind(kind: import('./types').ExternalLinkKind | undefined): string {
+  switch (kind) {
+    case 'local_file':
+      return 'Ссылка указывает на локальный файл.';
+    case 'network_path':
+      return 'Ссылка указывает на сетевой путь.';
+    case 'external_presentation':
+      return 'Ссылка указывает на внешнюю презентацию.';
+    default:
+      return 'Такой тип внешней ссылки или действия не поддерживается.';
+  }
 }

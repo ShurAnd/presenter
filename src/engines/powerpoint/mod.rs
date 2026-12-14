@@ -2173,6 +2173,14 @@ mod esc_hook {
         )
     }
 
+    fn navigation_hotkey_is_current(
+        grab: bool,
+        registered_mask: u32,
+        foreground_belongs_to_show: bool,
+    ) -> bool {
+        grab && registered_mask == NAVIGATION_ALL && foreground_belongs_to_show
+    }
+
     fn navigation_belongs_to_show(
         show: isize,
         show_pid: u32,
@@ -2232,6 +2240,7 @@ mod esc_hook {
         std::thread::spawn(|| unsafe {
             let mut registered = false;
             let mut navigation_mask = 0u32;
+            let mut navigation_partial = false;
             let mut msg: Msg = std::mem::zeroed();
             loop {
                 while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
@@ -2253,11 +2262,25 @@ mod esc_hook {
                             .iter()
                             .find(|(id, _, _)| *id as usize == msg.wparam)
                         {
-                            let cb = NAVIGATION_CALLBACK
-                                .get()
-                                .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone());
-                            if let Some(cb) = cb {
-                                cb(*action);
+                            // PeekMessage может извлечь событие уже после Alt+Tab,
+                            // revoke или потери одной из регистраций. Проверка при
+                            // RegisterHotKey сама по себе не авторизует этот callback.
+                            let current = navigation_hotkey_is_current(
+                                true,
+                                navigation_mask,
+                                navigation_show_in_front(),
+                            );
+                            if current {
+                                let cb = NAVIGATION_CALLBACK
+                                    .get()
+                                    .and_then(|m| m.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                                if let Some(cb) = cb {
+                                    cb(*action);
+                                }
+                            } else {
+                                crate::jlog!(
+                                    "[PptChairmanInput] HOTKEY_REJECTED reason=stale_foreground_or_partial mask={navigation_mask}"
+                                );
                             }
                         }
                     }
@@ -2283,14 +2306,33 @@ mod esc_hook {
                 }
                 let navigation_grab = NAVIGATION_GRAB.load(Ordering::SeqCst);
                 let navigation_want = navigation_grab && navigation_show_in_front();
+                if !navigation_want {
+                    navigation_partial = false;
+                }
                 for (id, key, _) in NAVIGATION_HOTKEYS {
                     let bit = 1u32 << (id - 2);
-                    if navigation_want && navigation_mask & bit == 0 {
+                    if navigation_want && !navigation_partial && navigation_mask & bit == 0 {
                         if RegisterHotKey(0, id, MOD_NOREPEAT, key) != 0 {
                             navigation_mask |= bit;
                         }
                     } else if !navigation_want && navigation_mask & bit != 0 {
                         if UnregisterHotKey(0, id) != 0 {
+                            navigation_mask &= !bit;
+                        }
+                    }
+                }
+                if navigation_want
+                    && !navigation_partial
+                    && navigation_mask != 0
+                    && navigation_mask != NAVIGATION_ALL
+                {
+                    navigation_partial = true;
+                    crate::jlog!(
+                        "[PptChairmanInput] HOTKEY_PARTIAL_RELEASE mask={navigation_mask}; explicit input остаётся недоступен до observation fallback"
+                    );
+                    for (id, _, _) in NAVIGATION_HOTKEYS {
+                        let bit = 1u32 << (id - 2);
+                        if navigation_mask & bit != 0 && UnregisterHotKey(0, id) != 0 {
                             navigation_mask &= !bit;
                         }
                     }
@@ -2308,7 +2350,10 @@ mod esc_hook {
 
     #[cfg(test)]
     mod tests {
-        use super::{esc_belongs_to_show, navigation_belongs_to_show};
+        use super::{
+            esc_belongs_to_show, navigation_belongs_to_show, navigation_hotkey_is_current,
+            NAVIGATION_ALL,
+        };
         use super::super::focus_is_confirmed;
 
         const SHOW: isize = 0x1000;
@@ -2376,6 +2421,15 @@ mod esc_hook {
             assert!(!navigation_belongs_to_show(0, 0, SHOW, PPT_PID, SHOW));
             assert!(!navigation_belongs_to_show(SHOW, PPT_PID, SHOW, 99, SHOW));
             assert!(!navigation_belongs_to_show(SHOW, PPT_PID, 0x2000, PPT_PID, 0x3000));
+        }
+
+        #[test]
+        fn queued_hotkey_rechecks_focus_revoke_and_partial_registration() {
+            assert!(navigation_hotkey_is_current(true, NAVIGATION_ALL, true));
+            assert!(!navigation_hotkey_is_current(true, NAVIGATION_ALL, false));
+            assert!(!navigation_hotkey_is_current(false, NAVIGATION_ALL, true));
+            assert!(!navigation_hotkey_is_current(true, NAVIGATION_ALL - 1, true));
+            assert!(!navigation_hotkey_is_current(true, 0, true));
         }
     }
 }

@@ -6,8 +6,9 @@ use std::sync::Arc;
 use presentator_api::{
     ApiError, ApiErrorCode, ApiResult, ApplicationSnapshotDto, CancelCommandRequest,
     CancellationReceipt, CommandReceipt, CommandRequest, CommandResultRequest, LifecycleStatusDto,
-    OoxmlPlayerAttachRequest, OoxmlPlayerObservation, OoxmlPlayerRequest, OoxmlPlayerSession,
-    OoxmlPlayerOperation, OoxmlResourceRequest, PreviewResourceRequest, SecretCommandRequest,
+    OoxmlPlayerAttachRequest, OoxmlPlayerInteractionRequest, OoxmlPlayerObservation,
+    OoxmlPlayerRequest, OoxmlPlayerSession, OoxmlPlayerOperation, OoxmlProbeRegionsRequest,
+    OoxmlResourceRequest, PreviewResourceRequest, SecretCommandRequest,
     ThumbnailResourceRequest,
 };
 use tauri::State;
@@ -178,6 +179,68 @@ pub fn ooxml_player_detach(
     request: OoxmlPlayerRequest,
 ) -> ApiResult<()> {
     state.controller()?.ooxml.detach(request)
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn ooxml_player_activate(
+    state: ManagedState<'_>,
+    request: OoxmlPlayerInteractionRequest,
+) -> ApiResult<presentator_api::OoxmlInteractionResult> {
+    let result = state.controller()?.ooxml.activate(request);
+    if std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some() {
+        println!("EMBEDDED_PLAYER_PROBE OOXML_HYPERLINK_HOST result={result:?}");
+    }
+    result
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn ooxml_probe_regions(
+    webview: tauri::WebviewWindow,
+    state: ManagedState<'_>,
+    request: OoxmlProbeRegionsRequest,
+) -> ApiResult<()> {
+    if std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_none() {
+        return Err(ApiError::unsupported("OOXML probe regions доступны только в hyperlink Lab"));
+    }
+    if request.regions.len() > 256
+        || request.regions.iter().any(|region| {
+            !region.x.is_finite()
+                || !region.y.is_finite()
+                || region.text.len() > 200
+                || region.action.len() > 512
+                || region.target.len() > 2048
+        })
+    {
+        return Err(ApiError::invalid("некорректные OOXML probe regions"));
+    }
+    println!(
+        "EMBEDDED_PLAYER_PROBE OOXML_HYPERLINK_TARGETS count={}",
+        request.regions.len()
+    );
+    state.controller()?.ooxml.validate_player_request(&OoxmlPlayerRequest {
+        api_version: request.api_version,
+        runtime_instance_id: request.runtime_instance_id,
+        player_instance: request.player_instance,
+    })?;
+    let scale = webview.scale_factor().map_err(|error| ApiError::new(ApiErrorCode::InternalError, error.to_string()))?;
+    let outer_position = webview.outer_position().map_err(|error| ApiError::new(ApiErrorCode::InternalError, error.to_string()))?;
+    let outer = webview.outer_size().map_err(|error| ApiError::new(ApiErrorCode::InternalError, error.to_string()))?;
+    let inner = webview.inner_size().map_err(|error| ApiError::new(ApiErrorCode::InternalError, error.to_string()))?;
+    let border_x = outer.width.saturating_sub(inner.width) / 2;
+    let top = outer
+        .height
+        .saturating_sub(inner.height)
+        .saturating_sub(border_x);
+    for mut region in request.regions {
+        region.x = outer_position.x as f64
+            + border_x as f64
+            + (region.x * scale).round();
+        region.y = outer_position.y as f64 + top as f64 + (region.y * scale).round();
+        let json = serde_json::to_string(&region).map_err(|error| ApiError::new(ApiErrorCode::InternalError, error.to_string()))?;
+        println!("EMBEDDED_PLAYER_PROBE OOXML_HYPERLINK_TARGET {json}");
+        presentator_diagnostics::jlog!("EMBEDDED_PLAYER_PROBE OOXML_HYPERLINK_TARGET {json}");
+    }
+    Ok(())
 }
 
 #[tauri::command(rename_all = "camelCase")]

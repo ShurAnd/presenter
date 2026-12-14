@@ -2749,6 +2749,114 @@ fn handle_show_command(
                 Err(error) => reject(error),
             }
         }
+        ShowCommand::ActivateHyperlink {
+            interaction_id,
+            region,
+            engine_generation,
+            group_id,
+            show_id,
+            authority_epoch,
+            source_slide,
+            target_slide,
+        } => {
+            if std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some() {
+                println!("EMBEDDED_PLAYER_PROBE OOXML_HYPERLINK_RUNTIME source={source_slide} target={target_slide} interaction={interaction_id}");
+            }
+            let lifecycle = runtime.playback.snapshot();
+            let show = runtime.show.snapshot();
+            if std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some() {
+                println!(
+                    "EMBEDDED_PLAYER_PROBE OOXML_HYPERLINK_RUNTIME_GUARD engine={:?} phase={:?} generation={}/{} group={}/{} authority={}/{} observed={:?} source={} active={} standalone={} material_match={}",
+                    lifecycle.engine,
+                    lifecycle.phase,
+                    lifecycle.generation.0,
+                    engine_generation,
+                    lifecycle.group_id,
+                    group_id,
+                    show.playback.authority_epoch,
+                    authority_epoch,
+                    show.playback.operator_observed.and_then(|position| position.slide),
+                    source_slide,
+                    show.active().is_some(),
+                    lifecycle.standalone,
+                    lifecycle.material_sha256.eq_ignore_ascii_case(&region.presentation_sha256)
+                );
+            }
+            let runtime_source = show
+                .playback
+                .operator_observed
+                .and_then(|position| position.slide)
+                .or_else(|| {
+                    (show.active().is_none() && lifecycle.standalone)
+                        .then_some(lifecycle.position.slide)
+                        .flatten()
+                });
+            if lifecycle.engine != presentator_engine_api::EngineKind::OoxmlPowerPoint
+                || lifecycle.phase != presentator_engine_api::PlaybackPhase::Active
+                || lifecycle.generation.0 != engine_generation
+                || lifecycle.group_id != group_id
+                || show.playback.authority_epoch != authority_epoch
+                || !lifecycle.material_sha256.eq_ignore_ascii_case(&region.presentation_sha256)
+                || runtime_source != Some(source_slide)
+                || region.slide_number != source_slide
+            {
+                return reject("stale hyperlink activation отклонена Runtime".into());
+            }
+            if show.active().is_none() {
+                if show_id != 0 || !lifecycle.standalone {
+                    return reject("hyperlink activation требует исходный standalone show".into());
+                }
+                let (materials, _) = runtime.materials.snapshot();
+                return match runtime.playback.command(
+                    super::playback::PlaybackCommand::Step {
+                        action: super::playback::PlaybackNavAction::GoTo(target_slide),
+                    },
+                    &show,
+                    &materials,
+                ) {
+                    Ok(()) => {
+                        presentator_diagnostics::jlog!(
+                            "[Runtime] OOXML_HYPERLINK_STANDALONE interaction={interaction_id} source={source_slide} target={target_slide}"
+                        );
+                        if std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some() {
+                            println!("EMBEDDED_PLAYER_PROBE OOXML_HYPERLINK_RUNTIME_ACCEPTED source={source_slide} target={target_slide}");
+                        }
+                        CommandReply::Accepted { operation: None }
+                    }
+                    Err(error) => reject(error),
+                };
+            }
+            let effect_id = super::effects::next_effect_id();
+            if let Err(error) = runtime.show.begin_operator_hyperlink(
+                effect_id,
+                interaction_id.clone(),
+                region.clone(),
+                engine_generation,
+                group_id,
+                show_id,
+                authority_epoch,
+                source_slide,
+                target_slide,
+                now,
+            ) {
+                return reject(error);
+            }
+            if let Err(error) = runtime.playback.step_with_id(
+                effect_id,
+                super::playback::PlaybackNavAction::GoTo(target_slide),
+                &show,
+            ) {
+                runtime.show.cancel_local_navigation(
+                    effect_id,
+                    super::playback::NavigationOutcome::Cancelled,
+                );
+                return reject(error);
+            }
+            presentator_diagnostics::jlog!(
+                "[Runtime] OOXML_HYPERLINK_ACCEPTED interaction={interaction_id} effect={effect_id} source={source_slide} target={target_slide}"
+            );
+            CommandReply::Accepted { operation: None }
+        }
         ShowCommand::NativeAction(action) => {
             match runtime.show.native_action(action, now, &registry) {
                 Ok(_) => CommandReply::Accepted { operation: None },

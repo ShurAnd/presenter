@@ -7,6 +7,13 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
 Обязательные правила разработки — [`../../AGENTS.md`](../../AGENTS.md).
 Компактная история — [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
+## Пакет №14.1 · 15 декабря 2026
+
+[PPTX Hyperlinks и Interactive Regions](45_PPTX_HYPERLINKS_AND_INTERACTIVE_REGIONS.md)
+документируют production hyperlink identity/input/lifecycle, Native/Raster и Shared Chairman
+синхронизацию, external security, Windows hotkey fix, Debug/Release evidence, PENDING и
+handoff №14.2. Физические тесты старых Agent исключены решением владельца.
+
 ## Пакет №14.0 · 14 декабря 2026
 
 [Fleet Interactive Control Extension](44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md) вводит

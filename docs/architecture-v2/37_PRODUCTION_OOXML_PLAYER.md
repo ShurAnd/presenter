@@ -1,5 +1,10 @@
 # Пакет №12 — Production OOXML Player / Presentator Slide Engine
 
+> Актуализация №14.1: поддерживаемые внутренние hyperlinks уже реализованы; HTTP/HTTPS
+> требуют явного подтверждения, остальные внешние routes блокируются. Ниже сохранён baseline
+> пакета №12. Текущая capability/security matrix:
+> [45_PPTX_HYPERLINKS_AND_INTERACTIVE_REGIONS.md](45_PPTX_HYPERLINKS_AND_INTERACTIVE_REGIONS.md).
+
 Дата: 13 декабря 2026. Ветка `v3.2`, приложение 3.2.0, Application API 1,
 Fleet Protocol 4. Baseline HEAD: `896ea39ebb509dd07655398b30e21c74ee447b96`.
 Стартовое дерево было чистым. Пакеты №13 и №14 не реализуются в этом документе.

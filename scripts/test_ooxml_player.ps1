@@ -55,8 +55,8 @@ New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $stdout = Join-Path $outDir ($Prefix + '.out.log')
 $stderr = Join-Path $outDir ($Prefix + '.err.log')
 $env:PRESENTATOR_PROBE_FILE = $File
-$env:PRESENTATOR_PROBE_HOLD_MS = '2500'
-$env:PRESENTATOR_PROBE_STEP_HOLD_MS = '1200'
+$env:PRESENTATOR_PROBE_HOLD_MS = '5000'
+$env:PRESENTATOR_PROBE_STEP_HOLD_MS = '2000'
 if ($SecondFile) { $env:PRESENTATOR_PROBE_SECOND_FILE = (Resolve-Path -LiteralPath $SecondFile).Path }
 if ($Animation) { $env:PRESENTATOR_PROBE_ANIMATION = $Animation }
 if ($Reload) { $env:PRESENTATOR_PROBE_RELOAD = '1' }
@@ -67,8 +67,8 @@ $process = $null
 function Wait-Marker([string]$marker) {
     $deadline = (Get-Date).AddSeconds(100)
     while ((Get-Date) -lt $deadline) {
-        if ($process.HasExited) { throw "OOXML probe exited before ${marker}: $($process.ExitCode)" }
         if ((Test-Path -LiteralPath $stdout) -and (Select-String -LiteralPath $stdout -SimpleMatch $marker -Quiet)) { return }
+        if ($process.HasExited) { throw "OOXML probe exited before ${marker}: $($process.ExitCode)" }
         Start-Sleep -Milliseconds 100
     }
     throw "Marker timeout: $marker"

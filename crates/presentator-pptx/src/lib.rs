@@ -1,9 +1,12 @@
 use quick_xml::events::Event;
 use quick_xml::name::{LocalName, QName, ResolveResult};
 use quick_xml::{NsReader, XmlVersion};
+use presentator_core::interactive::{InteractiveRegion, SlideIdentity};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+mod interactive;
 
 pub const MAX_XML_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_TOTAL_XML_BYTES: u64 = 64 * 1024 * 1024;
@@ -61,6 +64,8 @@ pub struct PptxAnalysis {
     pub external_dependencies: Vec<ExternalDependency>,
     pub web_links: Vec<SlideTarget>,
     pub slide_animations: BTreeMap<u32, SlideAnimationInfo>,
+    pub slides: Vec<SlideIdentity>,
+    pub interactive_regions: Vec<InteractiveRegion>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -286,7 +291,7 @@ pub fn analyze_pptx(source: &Path) -> Result<PptxAnalysis, String> {
     let mut ordered_nodes = Vec::new();
     presentation.descendants(&mut ordered_nodes);
     for node in ordered_nodes.into_iter().filter(|node| node.name == "sldId") {
-        let id = node
+        let relationship_id = node
             .attributes
             .iter()
             .find(|attribute| {
@@ -295,27 +300,52 @@ pub fn analyze_pptx(source: &Path) -> Result<PptxAnalysis, String> {
             })
             .map(|attribute| attribute.value.as_str())
             .ok_or_else(|| "у слайда в presentation.xml отсутствует relationship id".to_string())?;
+        let slide_id = node
+            .attributes
+            .iter()
+            .find(|attribute| attribute.name == "id" && attribute.namespace.is_none())
+            .and_then(|attribute| attribute.value.parse::<u32>().ok())
+            .filter(|id| *id > 0)
+            .ok_or_else(|| "у слайда в presentation.xml отсутствует корректный slide id".to_string())?;
         let target = slide_rels
-            .get(id)
-            .ok_or_else(|| format!("relationship слайда {id} отсутствует или не является внутренним слайдом"))?;
+            .get(relationship_id)
+            .ok_or_else(|| format!("relationship слайда {relationship_id} отсутствует или не является внутренним слайдом"))?;
         if !names.contains(target) {
             return Err(format!("внутренняя часть слайда отсутствует: {target}"));
         }
-        slide_parts.push(target.clone());
+        slide_parts.push((target.clone(), slide_id));
     }
     if slide_parts.is_empty() {
         return Err("в презентации нет слайдов".into());
     }
+    let slide_identities = slide_parts
+        .iter()
+        .enumerate()
+        .map(|(index, (_, id))| SlideIdentity {
+            id: *id,
+            number: index as u32 + 1,
+            hidden: false,
+        })
+        .collect::<Vec<_>>();
+    let slides_by_part = slide_parts
+        .iter()
+        .zip(slide_identities.iter())
+        .map(|((part, _), identity)| (part.clone(), *identity))
+        .collect::<BTreeMap<_, _>>();
 
     let mut analysis = PptxAnalysis {
         slide_count: slide_parts.len(),
+        slides: slide_identities,
         ..PptxAnalysis::default()
     };
     let mut dependency_keys = BTreeSet::new();
     let mut web_link_keys = BTreeSet::new();
-    for (index, slide_part) in slide_parts.iter().enumerate() {
+    for (index, (slide_part, _)) in slide_parts.iter().enumerate() {
         let slide_number = u32::try_from(index + 1).map_err(|_| "слишком много слайдов")?;
         let slide = read_xml(&mut archive, slide_part, &mut budget)?;
+        analysis.slides[index].hidden = slide
+            .attribute("show")
+            .is_some_and(|show| matches!(show, "0" | "false" | "off"));
         let rels_name = relationships_part_name(slide_part)?;
         let rels = read_relationships(&mut archive, &rels_name, &mut budget, false)?;
         let mut nodes = Vec::new();
@@ -355,6 +385,13 @@ pub fn analyze_pptx(source: &Path) -> Result<PptxAnalysis, String> {
             &mut analysis,
             &mut dependency_keys,
         )?;
+        analysis.interactive_regions.extend(interactive::collect_slide_regions(
+            &slide,
+            slide_part,
+            analysis.slides[index],
+            &rels,
+            &slides_by_part,
+        )?);
 
         for id in &referenced {
             let relationship = &rels[id];
@@ -1172,6 +1209,9 @@ pub mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
+    use presentator_core::interactive::{
+        ExternalLinkKind, HyperlinkTarget, HyperlinkTrigger, TextFragmentIdentity,
+    };
     use std::io::Write;
 
     fn slide_with_body(body: &str) -> TestSlide {
@@ -1668,22 +1708,198 @@ mod tests {
     }
 
     #[test]
+    fn internal_shape_link_has_slide_scoped_native_identity() {
+        let dir = scratch("shape-link-identity");
+        let path = dir.join("shape.pptx");
+        let shape = |relationship: &str| {
+            format!(
+                "<p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id=\"7\" name=\"button\"><a:hlinkClick xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" r:id=\"{relationship}\" action=\"ppaction://hlinksldjump\"/></p:cNvPr></p:nvSpPr></p:sp></p:spTree></p:cSld>"
+            )
+        };
+        write_pptx(
+            &path,
+            &[
+                TestSlide::new("ppt/slides/slide1.xml")
+                    .with_xml(&format!("<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">{}</p:sld>", shape("rIdJump")))
+                    .rel("rIdJump", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide", "slide2.xml", false),
+                TestSlide::new("ppt/slides/slide2.xml")
+                    .with_xml(&format!("<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">{}</p:sld>", shape("rIdBack")))
+                    .rel("rIdBack", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide", "slide1.xml", false),
+            ],
+        );
+        let analysis = analyze_pptx(&path).unwrap();
+        assert_eq!(analysis.interactive_regions.len(), 2);
+        let first = &analysis.interactive_regions[0];
+        assert_eq!(first.id.shape_id, 7);
+        assert_eq!(first.id.slide_id, 256);
+        assert_eq!(first.id.slide_number, 1);
+        assert_eq!(first.id.action.relationship_id.as_deref(), Some("rIdJump"));
+        assert_eq!(first.id.action.trigger, HyperlinkTrigger::Click);
+        assert_eq!(first.target, HyperlinkTarget::Slide { slide_id: 257, slide_number: 2 });
+        assert_ne!(first.id, analysis.interactive_regions[1].id);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn text_links_keep_paragraph_run_and_hover_identity() {
+        let dir = scratch("text-link-identity");
+        let path = dir.join("text.pptx");
+        let xml = "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"40\" name=\"group\"/></p:nvGrpSpPr><p:sp><p:nvSpPr><p:cNvPr id=\"9\" name=\"text\"/></p:nvSpPr><p:txBody><a:p><a:r><a:rPr><a:hlinkClick r:id=\"rIdOne\"/></a:rPr><a:t>one</a:t></a:r><a:r><a:rPr><a:hlinkClick r:id=\"rIdTwo\" action=\"ppaction://hlinkshowjump?jump=lastslideviewed\"/></a:rPr><a:t>two</a:t></a:r></a:p><a:p><a:r><a:rPr><a:hlinkHover r:id=\"rIdOne\"/></a:rPr><a:t>hover</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp></p:spTree></p:cSld></p:sld>";
+        write_pptx(
+            &path,
+            &[TestSlide::new("ppt/slides/slide1.xml")
+                .with_xml(xml)
+                .rel("rIdOne", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink", "https://example.com/one", true)
+                .rel("rIdTwo", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink", "", true)],
+        );
+        let analysis = analyze_pptx(&path).unwrap();
+        assert_eq!(analysis.interactive_regions.len(), 3);
+        let first = &analysis.interactive_regions[0];
+        assert_eq!(first.id.shape_id, 9);
+        assert_eq!(first.id.action.text, Some(TextFragmentIdentity { paragraph_index: 0, run_index: 0 }));
+        assert_eq!(first.target, HyperlinkTarget::External {
+            target: "https://example.com/one".into(),
+            classification: ExternalLinkKind::Http,
+        });
+        let second = &analysis.interactive_regions[1];
+        assert_eq!(second.id.action.text, Some(TextFragmentIdentity { paragraph_index: 0, run_index: 1 }));
+        assert_eq!(second.target, HyperlinkTarget::LastViewedSlide);
+        assert_ne!(first.id, second.id);
+        let hover = &analysis.interactive_regions[2];
+        assert_eq!(hover.id.action.trigger, HyperlinkTrigger::Hover);
+        assert_eq!(hover.id.action.text, Some(TextFragmentIdentity { paragraph_index: 1, run_index: 0 }));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hyperlink_action_verbs_are_not_confused_with_semantic_navigation() {
+        let dir = scratch("action-verbs");
+        let path = dir.join("actions.pptx");
+        let verbs = [
+            ("firstslide", HyperlinkTarget::FirstSlide),
+            ("lastslide", HyperlinkTarget::LastSlide),
+            ("nextslide", HyperlinkTarget::NextSlide),
+            ("previousslide", HyperlinkTarget::PreviousSlide),
+            ("lastslideviewed", HyperlinkTarget::LastViewedSlide),
+            ("endshow", HyperlinkTarget::Unsupported),
+        ];
+        let shapes = verbs
+            .iter()
+            .enumerate()
+            .map(|(index, (verb, _))| format!("<p:sp><p:nvSpPr><p:cNvPr id=\"{}\" name=\"action\"><a:hlinkClick action=\"ppaction://hlinkshowjump?jump={verb}\"/></p:cNvPr></p:nvSpPr></p:sp>", index + 2))
+            .collect::<String>();
+        write_pptx(
+            &path,
+            &[TestSlide::new("ppt/slides/slide1.xml").with_xml(&format!("<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree>{shapes}</p:spTree></p:cSld></p:sld>"))],
+        );
+        let analysis = analyze_pptx(&path).unwrap();
+        let actual = analysis.interactive_regions.iter().map(|region| region.target.clone()).collect::<Vec<_>>();
+        assert_eq!(actual, verbs.into_iter().map(|(_, target)| target).collect::<Vec<_>>());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hidden_slide_and_external_target_classification_are_metadata_only() {
+        let dir = scratch("hidden-external-links");
+        let path = dir.join("hidden.pptx");
+        let xml = "<p:sld show=\"0\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id=\"4\" name=\"file\"><a:hlinkClick r:id=\"rIdFile\" action=\"ppaction://hlinkfile\"/></p:cNvPr></p:nvSpPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"5\" name=\"network\"><a:hlinkClick r:id=\"rIdNetwork\"/></p:cNvPr></p:nvSpPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"6\" name=\"script\"><a:hlinkClick r:id=\"rIdScript\"/></p:cNvPr></p:nvSpPr></p:sp></p:spTree></p:cSld></p:sld>";
+        write_pptx(
+            &path,
+            &[TestSlide::new("ppt/slides/slide1.xml")
+                .with_xml(xml)
+                .rel("rIdFile", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink", "other.pptx", true)
+                .rel("rIdNetwork", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink", "\\\\server\\share\\file.txt", true)
+                .rel("rIdScript", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink", "javascript:alert(1)", true)],
+        );
+        let analysis = analyze_pptx(&path).unwrap();
+        assert!(analysis.slides[0].hidden);
+        let classes = analysis.interactive_regions.iter().map(|region| match region.target {
+            HyperlinkTarget::External { classification, .. } => classification,
+            _ => ExternalLinkKind::Unsupported,
+        }).collect::<Vec<_>>();
+        assert_eq!(classes, [ExternalLinkKind::ExternalPresentation, ExternalLinkKind::NetworkPath, ExternalLinkKind::Unsupported]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     #[ignore]
     fn real_pptx_analysis_smoke() {
         let files = std::env::var("TEST_PPTX").expect("TEST_PPTX = пути PPTX через ;");
         for file in files.split(';').filter(|file| !file.is_empty()) {
             let path = PathBuf::from(file);
             let before = std::fs::read(&path).unwrap();
-            let analysis = analyze_pptx(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            let name = path.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
+            let result = analyze_pptx(&path);
+            if name == "hyperlinks-invalid-relationship.pptx" {
+                let error = result.expect_err("malformed hyperlink relationship must be rejected");
+                assert!(error.contains("rIdMissingHyperlink"), "{error}");
+                println!("{}: malformed_relationship=rejected", path.display());
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+                continue;
+            }
+            let analysis = result.unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             assert_eq!(std::fs::read(&path).unwrap(), before);
+            match name.as_str() {
+                "hyperlinks-regions.pptx" => {
+                    for region in &analysis.interactive_regions {
+                        println!(
+                            "HYPERLINK_REGION slide={} slide_id={} shape={} source_index={} rel={:?} action={} text={:?} occurrence={} target={:?}",
+                            region.id.slide_number,
+                            region.id.slide_id,
+                            region.id.shape_id,
+                            region.source_shape_index,
+                            region.id.action.relationship_id,
+                            region.id.action.action,
+                            region.id.action.text,
+                            region.id.action.occurrence,
+                            region.target
+                        );
+                    }
+                    assert_eq!(analysis.interactive_regions.len(), 21);
+                    assert!(analysis.slides[1].hidden);
+                    assert_eq!(analysis.interactive_regions.iter().filter(|region| region.id.action.text.is_some()).count(), 2);
+                    for target in [
+                        HyperlinkTarget::FirstSlide,
+                        HyperlinkTarget::LastSlide,
+                        HyperlinkTarget::NextSlide,
+                        HyperlinkTarget::PreviousSlide,
+                        HyperlinkTarget::LastViewedSlide,
+                    ] {
+                        assert!(analysis.interactive_regions.iter().any(|region| region.target == target), "{target:?}");
+                    }
+                    let mut shape_slides = BTreeMap::<u32, BTreeSet<u32>>::new();
+                    for region in &analysis.interactive_regions {
+                        shape_slides.entry(region.id.shape_id).or_default().insert(region.id.slide_number);
+                    }
+                    assert!(shape_slides.values().any(|slides| slides.len() > 1));
+                }
+                "hyperlinks-animation.pptx" => {
+                    assert_eq!(analysis.interactive_regions.len(), 2);
+                    assert!(analysis.animation_slides.contains(&1));
+                }
+                "hyperlinks-external.pptx" => {
+                    let classes = analysis.interactive_regions.iter().filter_map(|region| match region.target {
+                        HyperlinkTarget::External { classification, .. } => Some(classification),
+                        _ => None,
+                    }).collect::<BTreeSet<_>>();
+                    assert_eq!(classes, BTreeSet::from([
+                        ExternalLinkKind::Http,
+                        ExternalLinkKind::LocalFile,
+                        ExternalLinkKind::NetworkPath,
+                        ExternalLinkKind::Unsupported,
+                    ]));
+                }
+                _ => {}
+            }
             println!(
-                "{}: slides={} animations={:?} transitions={:?} media={:?} external={:?}",
+                "{}: slides={} animations={:?} transitions={:?} media={:?} external={:?} interactive_regions={}",
                 path.display(),
                 analysis.slide_count,
                 analysis.animation_slides,
                 analysis.transition_slides,
                 analysis.media_objects,
-                analysis.external_dependencies
+                analysis.external_dependencies,
+                analysis.interactive_regions.len()
             );
         }
     }

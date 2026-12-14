@@ -29,6 +29,7 @@ assert.equal(resource.engine_generation, '9007199254740993');
 const session: OoxmlPlayerSession = {
   player_instance: 'ooxml-test-1',
   authority_epoch: '7',
+  show_id: '11',
   operations: [],
   capabilities: {
     render: 'supported',

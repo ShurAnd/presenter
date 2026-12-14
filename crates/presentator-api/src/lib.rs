@@ -35,9 +35,11 @@ pub use submission::{
 };
 pub use trusted::{
     effect_identity, EffectPumpReport, MaterialEffectExecutor, OoxmlCapabilities,
-    OoxmlCapability, OoxmlOperationOutcome, OoxmlPlayerAction, OoxmlPlayerAttachRequest,
+    OoxmlCapability, OoxmlInteractionResult, OoxmlInteractionStatus, OoxmlOperationOutcome,
+    OoxmlPlayerAction, OoxmlPlayerAttachRequest, OoxmlPlayerInteractionRequest,
     OoxmlPlayerObservation, OoxmlPlayerOperation, OoxmlPlayerPhase, OoxmlPlayerRequest,
-    OoxmlPlayerSession, PlatformEffectExecutor, TrustedEffectDispatcher, TrustedEffectIdentity,
+    OoxmlPlayerSession, OoxmlProbeRegion, OoxmlProbeRegionsRequest, PlatformEffectExecutor,
+    TrustedEffectDispatcher, TrustedEffectIdentity,
     TrustedExecution, TrustedResult,
 };
 pub use version::{ApiVersioned, APPLICATION_API_VERSION};

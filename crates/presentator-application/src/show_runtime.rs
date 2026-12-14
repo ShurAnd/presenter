@@ -582,6 +582,37 @@ impl ShowRuntime {
         Ok(operation)
     }
 
+    pub fn begin_operator_hyperlink(
+        &mut self,
+        effect_id: u64,
+        interaction_id: String,
+        region: presentator_core::interactive::InteractiveRegionId,
+        engine_generation: u64,
+        group_id: u64,
+        show_id: u64,
+        authority_epoch: u64,
+        source_slide: u32,
+        target_slide: u32,
+        now: Instant,
+    ) -> Result<u64, String> {
+        let mut next = || next_presentation_id();
+        let operation = self.service.begin_operator_hyperlink(
+            effect_id,
+            interaction_id,
+            region,
+            engine_generation,
+            group_id,
+            show_id,
+            authority_epoch,
+            source_slide,
+            target_slide,
+            now,
+            &mut next,
+        )?;
+        self.dirty = true;
+        Ok(operation)
+    }
+
     pub fn begin_chairman_navigation(
         &mut self,
         effect_id: u64,

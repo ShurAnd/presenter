@@ -1,5 +1,17 @@
 # Presentator — актуальное описание проекта
 
+## Пакет №14.1 · 15 декабря 2026
+
+[PPTX Hyperlinks и Interactive Regions](docs/architecture-v2/45_PPTX_HYPERLINKS_AND_INTERACTIVE_REGIONS.md)
+добавляют реальные OOXML clicks с устойчивой Material/Slide/Shape/action identity, trusted
+guards и существующую absolute синхронизацию Native/Raster. Поддержаны specific/First/Last/
+Next/Previous/LastViewed и воспроизводимый corpus; LastViewed не подменяется Previous, NextSlide
+не запускает semantic animation Next. Chairman Native hyperlink работает через accepted
+observation без explicit mouse capability. External HTTP/HTTPS требуют подтверждения, остальные
+внешние routes блокируются. Исправлены scoped Windows hotkey guards; static preview и Debug
+lifecycle PASS. Старые Agent по решению владельца не тестируются; физические ограничения,
+метрики и handoff №14.2 находятся в отчёте.
+
 ## Пакет №14.0 · 14 декабря 2026
 
 [Fleet Interactive Control Extension](docs/architecture-v2/44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md)
@@ -81,9 +93,11 @@ Presentator — переносимое Windows-приложение для по�
 
 Классификация и нейтральная позиция находятся в `crates/presentator-core/`;
 прежний path `src/core/material.rs` сохранён как re-export.
-Для OOXML доступны отображение слайдов, Next/Previous/GoTo и ранее проверенные
-animation semantics; Previous step имеет ограничения, внешние ссылки блокируются,
-внутренние ссылки не поддержаны, media/triggers не заявлены как production capabilities.
+Для OOXML доступны отображение слайдов, Next/Previous/GoTo, ранее проверенные
+animation semantics и поддерживаемые внутренние hyperlinks/action buttons из пакета №14.1.
+Previous step и сложные animation phases имеют ограничения. Внешние HTTP/HTTPS открываются
+только после явного подтверждения на Controller; local/network/unsupported routes блокируются.
+Triggers и embedded media не заявлены как production capabilities.
 Native PowerPoint на Agent сохраняет шаги анимаций и поддерживаемые встроенные медиа.
 Raster передаёт только номер слайда и не имитирует анимации.
 

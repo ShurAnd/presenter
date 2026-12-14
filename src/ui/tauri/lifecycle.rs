@@ -33,6 +33,8 @@ pub fn run(mode: presentator_core::AppMode) -> Result<(), String> {
             super::ipc::ooxml_player_attach,
             super::ipc::ooxml_player_pending,
             super::ipc::ooxml_player_detach,
+            super::ipc::ooxml_player_activate,
+            super::ipc::ooxml_probe_regions,
             super::ipc::ooxml_player_observe,
             super::ipc::ooxml_resource_bytes,
             super::ipc::pick_material_files,
@@ -414,12 +416,12 @@ fn shared_physical_action(
         click,
         "Chairman observation to OOXML and group",
     )?;
-    if api.snapshot().playback.navigation_history.len()
-        != history + usize::from(std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_EXPLICIT").is_some())
-    {
+    let explicit = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_EXPLICIT").is_some()
+        && action != "hyperlink";
+    if api.snapshot().playback.navigation_history.len() != history + usize::from(explicit) {
         return Err("Chairman navigation history не соответствует выбранному input mode".into());
     }
-    if std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_EXPLICIT").is_some() {
+    if explicit {
         let last = api
             .snapshot()
             .playback
@@ -447,7 +449,7 @@ fn shared_physical_action(
     embedded_log(&format!(
         "SHARED_CHAIRMAN chairman_{action} input={input} slide={slide} click={click:?} sync_ms={} echo_suppressed=true mode={}",
         started.elapsed().as_millis(),
-        std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_EXPLICIT").map_or("observation", |_| "explicit")
+        if explicit { "explicit" } else { "observation" }
     ));
     Ok(())
 }
@@ -549,6 +551,7 @@ fn shared_chairman_probe(
     ));
     let deferred = std::env::var_os("PRESENTATOR_PROBE_DEFER_PHYSICAL").is_some();
     let animation = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_ANIMATION").is_some();
+    let hyperlink = std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some();
     if deferred {
         shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::Next, 2, None, "operator_next")?;
         shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::GoToSlide { slide: 4 }, 4, None, "operator_goto")?;
@@ -569,6 +572,13 @@ fn shared_chairman_probe(
             shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::Next, 1, Some(2), "operator_next_animation")?;
             shared_physical_action(api, agent_ids, &native_id, generation, &ready, &done, 2, "next", 1, Some(3))?;
             shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::Next, 2, Some(0), "operator_next_slide")?;
+        } else if hyperlink {
+            shared_physical_action(api, agent_ids, &native_id, generation, &ready, &done, 1, "next", 4, Some(0))?;
+            shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::Next, 5, Some(0), "operator_next_after_chairman")?;
+            shared_physical_action(api, agent_ids, &native_id, generation, &ready, &done, 2, "previous", 4, Some(0))?;
+            shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::GoToSlide { slide: 1 }, 1, Some(0), "operator_goto_before_native_hyperlink")?;
+            shared_physical_action(api, agent_ids, &native_id, generation, &ready, &done, 3, "hyperlink", 3, Some(0))?;
+            shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::Next, 4, Some(0), "operator_next_after_native_hyperlink")?;
         } else {
             shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::Next, 2, None, "operator_next_before_series")?;
             shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::GoToSlide { slide: 1 }, 1, None, "operator_goto_before_series")?;
@@ -994,21 +1004,41 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
     if kind == presentator_core::material::MaterialKind::PowerPoint
         && std::env::var_os("PRESENTATOR_PROBE_EXTERNAL_LINK").is_some()
     {
-        app.get_webview_window("main")
-            .ok_or_else(|| "main WebView отсутствует".to_string())?
-            .eval(
-                "(() => { document.querySelectorAll('[data-pptx-hyperlink], [data-pptx-action], a').forEach((link) => link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }))); })()",
-            )
+        let (player_instance, region) = controller
+            .ooxml
+            .interaction_identity()
+            .ok_or_else(|| "external hyperlink region отсутствует".to_string())?;
+        let current = api.snapshot();
+        let show_id = current
+            .active_show
+            .as_ref()
+            .and_then(|show| show.participants.values().next())
+            .map_or(0.into(), |participant| participant.show_id.clone());
+        let result = controller
+            .ooxml
+            .activate(presentator_api::OoxmlPlayerInteractionRequest {
+                api_version: presentator_api::APPLICATION_API_VERSION,
+                runtime_instance_id: api.runtime_instance_id(),
+                player_instance,
+                activation_id: "probe-external-without-confirmation".into(),
+                engine_generation: current.playback.engine_generation.clone(),
+                group_id: current.playback.group_id.clone(),
+                show_id,
+                authority_epoch: current.playback.authority_epoch.clone(),
+                region,
+                confirmed: false,
+            })
             .map_err(|error| error.to_string())?;
-        embedded_wait(&api, |_| {
-            controller
-                .ooxml
-                .last_observation()
-                .and_then(|observation| observation.error)
-                .as_deref()
-                == Some("external hyperlink blocked")
-        }, "OOXML blocked external hyperlink")?;
-        embedded_log("EMBEDDED_PLAYER_PROBE OOXML_EXTERNAL_LINK blocked=true");
+        if result.status != presentator_api::OoxmlInteractionStatus::ConfirmationRequired
+            || result.external_kind != Some(presentator_core::interactive::ExternalLinkKind::Http)
+            || !result.target.as_deref().is_some_and(|target| target.starts_with("https://example.com/"))
+        {
+            return Err(format!("unexpected external security result: {result:?}"));
+        }
+        if api.snapshot().playback.observed.as_ref().and_then(|position| position.slide) != Some(1) {
+            return Err("external hyperlink изменил текущий слайд".into());
+        }
+        embedded_log("EMBEDDED_PLAYER_PROBE OOXML_EXTERNAL_LINK confirmation_required=true shell_open=false broadcast=false");
     }
     embedded_log(&format!(
         "EMBEDDED_PLAYER_PROBE READY kind={kind:?} generation={generation} open_ms={}",
@@ -1020,6 +1050,60 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             .and_then(|value| value.parse().ok())
             .unwrap_or(1200),
     ));
+    if kind == presentator_core::material::MaterialKind::PowerPoint
+        && std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some()
+    {
+        let targets = std::env::var("PRESENTATOR_PROBE_HYPERLINK_TARGETS")
+            .ok()
+            .map(|value| {
+                value
+                    .split(',')
+                    .filter_map(|part| part.parse::<u32>().ok())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|targets| !targets.is_empty())
+            .unwrap_or_else(|| vec![std::env::var("PRESENTATOR_PROBE_HYPERLINK_TARGET")
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(2)]);
+        for (index, target) in targets.into_iter().enumerate() {
+            let stage = index + 1;
+            embedded_log(&format!(
+                "EMBEDDED_PLAYER_PROBE OOXML_HYPERLINK_INPUT_READY stage={stage} synthetic=false"
+            ));
+            let before = controller.ooxml.last_observation();
+            let already_there = api.snapshot().playback.observed.as_ref().and_then(|position| position.slide)
+                == Some(target);
+            let started = std::time::Instant::now();
+            embedded_wait(&api, |snapshot| {
+                let at_target = snapshot.playback.observed.as_ref().and_then(|position| position.slide)
+                    == Some(target);
+                at_target && (!already_there || controller.ooxml.last_observation().is_some_and(|observation| {
+                    Some(observation.clone()) != before && observation.effect_id.is_some()
+                }))
+            }, "OOXML hyperlink real-input observed slide")?;
+            embedded_log(&format!(
+                "EMBEDDED_PLAYER_PROBE OOXML_HYPERLINK_OBSERVED stage={stage} target={target} click_to_observed_ms={} same_player=true semantic={:?}",
+                started.elapsed().as_millis(),
+                controller.ooxml.last_observation().and_then(|observation| {
+                    observation.navigation.map(|navigation| navigation.outcome)
+                })
+            ));
+            if real_agents {
+                embedded_wait(&api, |snapshot| {
+                    real_agent_ids.iter().all(|agent_id| {
+                        snapshot.playback.agent_navigation.iter().any(|agent| {
+                            &agent.agent_id == agent_id && agent.observed.slide == Some(target)
+                        })
+                    })
+                }, "Native+Raster hyperlink observed target")?;
+                embedded_log(&format!(
+                    "EMBEDDED_PLAYER_PROBE OOXML_HYPERLINK_GROUP_OBSERVED stage={stage} target={target} native_raster=true elapsed_ms={}",
+                    started.elapsed().as_millis()
+                ));
+            }
+        }
+    }
     match kind {
         presentator_core::material::MaterialKind::PowerPoint
             if real_agents && std::env::var_os("PRESENTATOR_PROBE_SHARED_CHAIRMAN").is_some() =>
@@ -1032,7 +1116,66 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             )?;
         }
         presentator_core::material::MaterialKind::PowerPoint => {
-            if let Some(animation) = std::env::var_os("PRESENTATOR_PROBE_ANIMATION") {
+            if std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some() {
+                embedded_submit(&api, presentator_api::UserCommand::GoToSlide { slide: 1 }, &mut sequence)?;
+                embedded_wait(&api, |snapshot| {
+                    snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(1)
+                }, "ordinary GoTo after hyperlink")?;
+                embedded_log("EMBEDDED_PLAYER_PROBE OOXML_NAV after_hyperlink=go_to_1 observed=true");
+                if std::env::var_os("PRESENTATOR_PROBE_HYPERLINK_DEDUP").is_some() {
+                    let (player_instance, region) = controller
+                        .ooxml
+                        .interaction_identity()
+                        .ok_or_else(|| "hyperlink probe region отсутствует".to_string())?;
+                    let current = api.snapshot();
+                    let show_id = current
+                        .active_show
+                        .as_ref()
+                        .and_then(|show| show.participants.values().next())
+                        .map_or(0.into(), |participant| participant.show_id.clone());
+                    let request = presentator_api::OoxmlPlayerInteractionRequest {
+                        api_version: presentator_api::APPLICATION_API_VERSION,
+                        runtime_instance_id: api.runtime_instance_id(),
+                        player_instance,
+                        activation_id: "probe-hyperlink-dedup".into(),
+                        engine_generation: current.playback.engine_generation.clone(),
+                        group_id: current.playback.group_id.clone(),
+                        show_id,
+                        authority_epoch: current.playback.authority_epoch.clone(),
+                        region: region.clone(),
+                        confirmed: false,
+                    };
+                    if controller.ooxml.activate(request.clone()).map_err(|error| error.to_string())?.status
+                        != presentator_api::OoxmlInteractionStatus::Accepted
+                    {
+                        return Err("первая probe activation не принята".into());
+                    }
+                    if controller.ooxml.activate(request.clone()).map_err(|error| error.to_string())?.status
+                        != presentator_api::OoxmlInteractionStatus::Duplicate
+                    {
+                        return Err("duplicate activation повторил действие".into());
+                    }
+                    let mut conflict = request.clone();
+                    conflict.region.shape_id += 1;
+                    if controller.ooxml.activate(conflict).is_ok() {
+                        return Err("activation id с другой region identity принят".into());
+                    }
+                    let expected = std::env::var("PRESENTATOR_PROBE_HYPERLINK_TARGETS")
+                        .ok()
+                        .and_then(|value| value.split(',').next().and_then(|part| part.parse::<u32>().ok()))
+                        .or_else(|| std::env::var("PRESENTATOR_PROBE_HYPERLINK_TARGET").ok().and_then(|value| value.parse().ok()))
+                        .unwrap_or(2);
+                    embedded_wait(&api, |snapshot| {
+                        snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(expected)
+                    }, "accepted hyperlink after dedup")?;
+                    let mut stale = request;
+                    stale.activation_id = "probe-hyperlink-stale".into();
+                    if controller.ooxml.activate(stale).is_ok() {
+                        return Err("stale source slide activation принята".into());
+                    }
+                    embedded_log("EMBEDDED_PLAYER_PROBE OOXML_HYPERLINK_DEDUP duplicate=not_executed conflict=rejected stale=rejected");
+                }
+            } else if let Some(animation) = std::env::var_os("PRESENTATOR_PROBE_ANIMATION") {
                 let automatic = animation == "auto";
                 let count = if automatic { 2 } else { 3 };
                 let mut observations = Vec::new();
@@ -1249,18 +1392,22 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
     if real_agents {
         if let Some(signal) = std::env::var_os("PRESENTATOR_PROBE_RECOVERY_SIGNAL").map(PathBuf::from) {
             let native_id = real_agent_ids[0].clone();
+            let recovery_target = std::env::var("PRESENTATOR_PROBE_RECOVERY_TARGET")
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(3);
             let ack = std::env::var_os("PRESENTATOR_PROBE_RECOVERY_ACK")
                 .map(PathBuf::from)
                 .ok_or_else(|| "PRESENTATOR_PROBE_RECOVERY_ACK не задан".to_string())?;
             embedded_wait(&api, |_| signal.is_file(), "external Native Agent stop")?;
             let target_started = std::time::Instant::now();
-            embedded_submit(&api, presentator_api::UserCommand::GoToSlide { slide: 3 }, &mut sequence)?;
+            embedded_submit(&api, presentator_api::UserCommand::GoToSlide { slide: recovery_target }, &mut sequence)?;
             embedded_wait(&api, |snapshot| {
-                snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(3)
+                snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(recovery_target)
             }, "operator target while Native Agent offline")?;
-            std::fs::write(&ack, b"target=3\n").map_err(|error| error.to_string())?;
+            std::fs::write(&ack, format!("target={recovery_target}\n")).map_err(|error| error.to_string())?;
             embedded_log(&format!(
-                "EMBEDDED_PLAYER_PROBE RECOVERY_TARGET slide=3 target_ms={} native_offline=true",
+                "EMBEDDED_PLAYER_PROBE RECOVERY_TARGET slide={recovery_target} target_ms={} native_offline=true",
                 target_started.elapsed().as_millis()
             ));
             embedded_wait(&api, |snapshot| {
@@ -1280,7 +1427,7 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                 snapshot.participation.agents.iter().any(|agent| {
                     agent.agent_id == native_id
                         && agent.showing
-                        && agent.current_slide == Some(3)
+                        && agent.current_slide == Some(recovery_target)
                         && !agent.pending
                 })
             }, "Native RestoreDevice current slide")?;
@@ -1289,7 +1436,7 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                 return Err("RestoreDevice пересоздал операторский OOXML Player".into());
             }
             embedded_log(&format!(
-                "EMBEDDED_PLAYER_PROBE RESTORE_DEVICE slide=3 restore_ms={restore_ms} ooxml_generation=same"
+                "EMBEDDED_PLAYER_PROBE RESTORE_DEVICE slide={recovery_target} restore_ms={restore_ms} ooxml_generation=same"
             ));
             let native_only_chairman = std::env::var_os("PRESENTATOR_PROBE_RECOVERY_CHAIRMAN").is_some();
             if !native_only_chairman {
@@ -1309,13 +1456,13 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                     snapshot.participation.agents.iter().any(|agent| {
                         &agent.agent_id == agent_id
                             && agent.showing
-                            && agent.current_slide == Some(3)
+                            && agent.current_slide == Some(recovery_target)
                             && !agent.pending
                     })
                 })
             }, "RestoreAll mixed group")?;
                 embedded_log(&format!(
-                    "EMBEDDED_PLAYER_PROBE RESTORE_ALL native=3 raster=3 restore_all_ms={} ooxml_generation=same",
+                    "EMBEDDED_PLAYER_PROBE RESTORE_ALL native={recovery_target} raster={recovery_target} restore_all_ms={} ooxml_generation=same",
                     all_started.elapsed().as_millis()
                 ));
             } else {
@@ -1438,6 +1585,14 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         "EMBEDDED_PLAYER_PROBE CLOSE close_ms={}",
         close_started.elapsed().as_millis()
     ));
+    if kind == presentator_core::material::MaterialKind::PowerPoint
+        && std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some()
+    {
+        embedded_wait(&api, |snapshot| {
+            snapshot.preview.presented && snapshot.preview.page.is_some()
+        }, "static PPTX preview after hyperlink Close")?;
+        embedded_log("EMBEDDED_PLAYER_PROBE STATIC_AFTER_HYPERLINK presented=true actions=disabled");
+    }
     if let Some(observation) = late_observation {
         if controller.ooxml.observe(observation).is_ok() {
             return Err("позднее OOXML observation принято после Close".into());

@@ -1,0 +1,22 @@
+﻿[
+    {
+        "Name":  "hyperlinks-animation.pptx",
+        "Bytes":  39215,
+        "Sha256":  "a8e9524a19d70bfb1d8070bc31b332db4a4727fad460dcd433151a6941e0f82c"
+    },
+    {
+        "Name":  "hyperlinks-external.pptx",
+        "Bytes":  39960,
+        "Sha256":  "e89f7fcf636e110ba4460e8f8f89ad55454c9e53d52758f5592df74dcdafe6bb"
+    },
+    {
+        "Name":  "hyperlinks-invalid-relationship.pptx",
+        "Bytes":  39943,
+        "Sha256":  "475bf2039d8f4bb386093909a465ece82502b743a38e36109d21e7ea5a541323"
+    },
+    {
+        "Name":  "hyperlinks-regions.pptx",
+        "Bytes":  853843,
+        "Sha256":  "58db4dd621e266c2dce5093c2dfd62fd48993e6f748862be881dfe87812db9f7"
+    }
+]

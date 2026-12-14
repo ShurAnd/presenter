@@ -296,6 +296,10 @@ snapshot. HTTP server и произвольный resource path отсутств
   произвольный EffectResult; trusted bridge проверяет операцию и формирует terminal
   result сам. PPTX bytes идут через `OoxmlResourceRequest` с полной resource identity.
   Архитектура пакета №12: `37_PRODUCTION_OOXML_PLAYER.md`.
+- №14.1 добавляет `OoxmlPlayerInteractionRequest` только в trusted IPC: Material/Slide/
+  Shape/action identity, player/show/group/generation/epoch guards, bounded activation dedup
+  и explicit external-link confirmation. Обычный `UserCommand` не исполняет arbitrary region.
+  Контракт и security boundaries: `45_PPTX_HYPERLINKS_AND_INTERACTIVE_REGIONS.md`.
 
 COM ownership, HWND/window ownership, thread affinity и release confirmation не
 переносятся на произвольный async worker. Реальные Windows executors остаются в

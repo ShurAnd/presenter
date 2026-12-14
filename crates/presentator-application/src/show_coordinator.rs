@@ -949,6 +949,10 @@ enum NativeIntentParticipantState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LocalNavigationSource {
     Operator,
+    OperatorHyperlink {
+        interaction_id: String,
+        region: presentator_core::interactive::InteractiveRegionId,
+    },
     ChairmanExplicit {
         agent_id: String,
         session_id: u64,
@@ -5970,6 +5974,58 @@ impl ShowCoordinator {
         )
     }
 
+    pub fn begin_operator_hyperlink(
+        &mut self,
+        effect_id: u64,
+        interaction_id: String,
+        region: presentator_core::interactive::InteractiveRegionId,
+        engine_generation: u64,
+        group_id: u64,
+        show_id: u64,
+        authority_epoch: u64,
+        source_slide: u32,
+        target_slide: u32,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<u64, String> {
+        let active = self.active.as_ref().ok_or("нет активной группы показа")?;
+        let show_matches = if active.participants.is_empty() {
+            show_id == 0
+        } else {
+            active.participants.values().any(|participant| participant.show_id == show_id)
+        };
+        if active.closing
+            || active.group_id != group_id
+            || active.local_engine_generation.0 != engine_generation
+            || self.authority_epoch != authority_epoch
+            || !show_matches
+            || !active.material.sha256.eq_ignore_ascii_case(&region.presentation_sha256)
+            || region.slide_number != source_slide
+            || active.operator_observed.and_then(|position| position.slide) != Some(source_slide)
+            || target_slide == 0
+            || active.total_slides.is_some_and(|total| target_slide > total)
+        {
+            return Err("hyperlink activation не соответствует актуальному show/material/slide".into());
+        }
+        let operation = self.begin_local_navigation_inner(
+            effect_id,
+            crate::playback::PlaybackNavAction::GoTo(target_slide),
+            engine_generation,
+            LocalNavigationSource::OperatorHyperlink {
+                interaction_id: interaction_id.clone(),
+                region: region.clone(),
+            },
+            now,
+            next_operation,
+        )?;
+        jlog!(
+            "[ShowCoordinator] OOXML_HYPERLINK_INTENT operation={operation} effect={effect_id} interaction={interaction_id} source={source_slide} target={target_slide} slide_id={} shape={}",
+            region.slide_id,
+            region.shape_id
+        );
+        Ok(operation)
+    }
+
     pub fn begin_chairman_navigation(
         &mut self,
         effect_id: u64,
@@ -6115,11 +6171,20 @@ impl ShowCoordinator {
             self.remember_interactive_intent(intent, ack.clone());
             return decision(ack, None);
         }
-        let action = match intent.action {
+        let action = match &intent.action {
             InteractiveAction::Next => crate::playback::PlaybackNavAction::Next,
             InteractiveAction::Previous => crate::playback::PlaybackNavAction::Previous,
             InteractiveAction::GoToSlide { slide_number } => {
-                crate::playback::PlaybackNavAction::GoTo(slide_number)
+                crate::playback::PlaybackNavAction::GoTo(*slide_number)
+            }
+            InteractiveAction::ActivateHyperlink { .. } => {
+                let ack = interactive_intent_ack(
+                    intent,
+                    InteractiveIntentOutcome::Unsupported,
+                    Some("explicit Native hyperlink input не реализован; используется observation".into()),
+                );
+                self.remember_interactive_intent(intent, ack.clone());
+                return decision(ack, None);
             }
         };
         let supported = self.active.as_ref().and_then(|active| {
@@ -6127,16 +6192,17 @@ impl ShowCoordinator {
         }).is_some_and(|participant| {
             participant.interactive_intent
                 && participant.chairman_explicit_input
-                && match intent.action {
+                && match &intent.action {
                     InteractiveAction::Next => participant.interactive_next,
                     InteractiveAction::Previous => participant.interactive_previous,
                     InteractiveAction::GoToSlide { slide_number } => {
                         participant.interactive_go_to_slide
-                            && slide_number > 0
+                            && *slide_number > 0
                             && self.active.as_ref().is_some_and(|active| {
-                                active.total_slides.is_none_or(|total| slide_number <= total)
+                                active.total_slides.is_none_or(|total| *slide_number <= total)
                             })
                     }
+                    InteractiveAction::ActivateHyperlink { .. } => false,
                 }
         });
         if !supported {

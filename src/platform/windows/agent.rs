@@ -41,6 +41,7 @@ fn capabilities() -> AgentCapabilities {
         interactive_next: true,
         interactive_previous: true,
         interactive_go_to_slide: true,
+        interactive_hyperlink: false,
         remote_show_materials: vec![
             MaterialKind::PowerPoint,
             MaterialKind::Pdf,

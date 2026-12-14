@@ -1,6 +1,7 @@
 mod clock;
 pub mod file_name;
 mod hash;
+pub mod interactive;
 pub mod material;
 mod mode;
 mod scene;

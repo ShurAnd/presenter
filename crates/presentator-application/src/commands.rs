@@ -173,6 +173,18 @@ pub enum ShowCommand {
     Next,
     Previous,
     GoToSlide(u32),
+    /// Проверенная trusted OOXML activation; цель вычислена Host из PPTX
+    /// metadata и повторно проверяется против текущей authoritative identity.
+    ActivateHyperlink {
+        interaction_id: String,
+        region: presentator_core::interactive::InteractiveRegionId,
+        engine_generation: u64,
+        group_id: u64,
+        show_id: u64,
+        authority_epoch: u64,
+        source_slide: u32,
+        target_slide: u32,
+    },
     NativeAction(NativeAction),
     Synchronize,
     RestoreAll,
