@@ -10,14 +10,15 @@ param(
     [switch]$Concurrent,
     [switch]$Burst,
     [switch]$Hyperlink,
-    [switch]$Trigger
+    [switch]$Trigger,
+    [switch]$Clean
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $ExePath) { $ExePath = Join-Path $root 'target\debug\presentator.exe' }
 $ExePath = (Resolve-Path -LiteralPath $ExePath).Path
 $agentExe = if ($AgentExePath) { (Resolve-Path -LiteralPath $AgentExePath).Path } else { $ExePath }
-if ($Concurrent -or $Burst -or $Trigger) { $Explicit = $true }
+if ($Concurrent -or $Burst -or $Trigger -or $Clean) { $Explicit = $true }
 $File = (Resolve-Path -LiteralPath $File).Path
 if (-not [Environment]::UserInteractive) { throw 'Interactive desktop required' }
 Add-Type -AssemblyName System.Windows.Forms
@@ -192,6 +193,7 @@ $env:PRESENTATOR_PROBE_CHAIRMAN_DONE = $done
 if ($DeferPhysical) { $env:PRESENTATOR_PROBE_DEFER_PHYSICAL = '1' }
 if ($Animation) { $env:PRESENTATOR_PROBE_CHAIRMAN_ANIMATION = '1' }
 if ($Explicit) { $env:PRESENTATOR_PROBE_CHAIRMAN_EXPLICIT = '1' }
+if ($Clean) { $env:PRESENTATOR_PROBE_CHAIRMAN_CLEAN = '1' }
 if ($Concurrent) { $env:PRESENTATOR_PROBE_CHAIRMAN_CONCURRENT = '1' }
 if ($Burst) { $env:PRESENTATOR_PROBE_CHAIRMAN_BURST = '1' }
 if ($Hyperlink) {
@@ -270,6 +272,8 @@ try {
         @('1:next', '2:previous', '3:hyperlink')
     } elseif ($Trigger) {
         @('1:next', '2:previous', '3:next', '4:previous')
+    } elseif ($Clean) {
+        @('1:next', '2:previous')
     } elseif ($Animation) {
         @('1:next', '2:next')
     } else {
@@ -430,6 +434,7 @@ try {
     Remove-Item Env:PRESENTATOR_PROBE_DEFER_PHYSICAL -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_CHAIRMAN_ANIMATION -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_CHAIRMAN_EXPLICIT -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_CHAIRMAN_CLEAN -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_CHAIRMAN_CONCURRENT -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_CHAIRMAN_BURST -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_HYPERLINK -ErrorAction SilentlyContinue

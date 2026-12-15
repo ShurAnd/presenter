@@ -608,6 +608,7 @@ impl App {
                         action,
                         crate::application::playback::PlaybackNavAction::GoTo(_)
                             | crate::application::playback::PlaybackNavAction::ActivateTrigger
+                            | crate::application::playback::PlaybackNavAction::MediaControl(_)
                     ) {
                         (
                             EffectStatus::Failed,
@@ -622,6 +623,9 @@ impl App {
                             }
                             crate::application::playback::PlaybackNavAction::ActivateTrigger => {
                                 unreachable!("trigger handled above")
+                            }
+                            crate::application::playback::PlaybackNavAction::MediaControl(_) => {
+                                unreachable!("media handled above")
                             }
                         };
                         let accepted = if kind == crate::core::material::MaterialKind::PowerPoint {
@@ -638,6 +642,9 @@ impl App {
                                 crate::application::playback::PlaybackNavAction::ActivateTrigger => {
                                     unreachable!("trigger handled above")
                                 }
+                                crate::application::playback::PlaybackNavAction::MediaControl(_) => {
+                                    unreachable!("media handled above")
+                                }
                             };
                             self.operator_runtime_native_action_tracked(action, Some(id))
                         } else {
@@ -653,6 +660,10 @@ impl App {
                         }
                     }
                 }
+                PlatformEffect::LocalMediaControl { .. } => (
+                    EffectStatus::Failed,
+                    Some("Legacy standalone не исполняет OOXML embedded media action".into()),
+                ),
                 PlatformEffect::LocalRebind {
                     generation,
                     from_group_id,

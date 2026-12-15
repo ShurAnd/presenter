@@ -29,6 +29,7 @@ pub trait FleetCommandSink {
         slide: u32,
         shape_id: i32,
         control: MediaControl,
+        media: Option<presentator_core::interactive::MediaIdentity>,
     ) -> Result<(), String>;
 
     fn native_action(
@@ -115,6 +116,7 @@ impl FleetCommandSink for ControllerHandle {
         slide: u32,
         shape_id: i32,
         control: MediaControl,
+        media: Option<presentator_core::interactive::MediaIdentity>,
     ) -> Result<(), String> {
         self.media_control(
             vec![(agent_id.to_string(), session_id)],
@@ -124,6 +126,7 @@ impl FleetCommandSink for ControllerHandle {
             slide,
             shape_id,
             control,
+            media,
         )
     }
 
@@ -462,6 +465,7 @@ pub fn execute_actions(
             command.slide_number,
             command.shape_id,
             command.control,
+            command.media.clone(),
         ) {
             Ok(()) => result.sent += 1,
             Err(error) => result.failures.push(failure(

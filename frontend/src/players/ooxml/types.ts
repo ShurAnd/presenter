@@ -7,6 +7,7 @@ export type OoxmlPlayerAction =
   | 'previous'
   | 'go_to_slide'
   | 'activate_trigger'
+  | 'media_control'
   | 'rebind';
 export type OoxmlPlayerPhase =
   | 'loading'
@@ -43,6 +44,8 @@ export interface OoxmlPlayerOperation {
   target_slide?: number;
   target_click?: number;
   trigger?: TriggerIdentity;
+  media?: MediaIdentity;
+  media_control?: EmbeddedMediaControl;
   standalone?: boolean;
 }
 
@@ -118,6 +121,50 @@ export interface InteractiveTrigger {
   effects: TriggerEffect[];
 }
 
+export interface MediaIdentity {
+  presentation_sha256: string;
+  slide_id: number;
+  slide_number: number;
+  shape_id: number;
+  relationship_id: string;
+  action_id?: number;
+}
+
+export type EmbeddedMediaKind = 'video' | 'audio';
+export type EmbeddedMediaStartMode = 'auto' | 'click' | 'sequence' | 'unknown';
+export type EmbeddedMediaControl = 'play' | 'pause' | 'resume' | 'stop' | 'restart';
+
+export interface EmbeddedMedia {
+  id: MediaIdentity;
+  kind: EmbeddedMediaKind;
+  start_mode: EmbeddedMediaStartMode;
+  source_shape_index: number;
+  target: string;
+  media_relationship_id?: string;
+  volume?: number;
+}
+
+export interface MediaTelemetry {
+  media: EmbeddedMedia;
+  elementId: string;
+  playing: boolean;
+  positionMs: number;
+  durationMs?: number;
+  muted: boolean;
+  volume: number;
+  readyState: number;
+  ended: boolean;
+}
+
+export interface OoxmlMediaObservation {
+  media: MediaIdentity;
+  control: EmbeddedMediaControl;
+  playing: boolean;
+  position_ms?: number;
+  duration_ms?: number;
+  muted?: boolean;
+}
+
 export interface OoxmlPlayerSession {
   player_instance: string;
   authority_epoch: JsId;
@@ -128,6 +175,7 @@ export interface OoxmlPlayerSession {
   capabilities: OoxmlCapabilities;
   interactive_regions?: InteractiveRegion[];
   interactive_triggers?: InteractiveTrigger[];
+  embedded_media?: EmbeddedMedia[];
   probe_hyperlinks?: boolean;
 }
 
@@ -140,6 +188,7 @@ export interface OoxmlProbeRegion {
   x: number;
   y: number;
   trigger?: TriggerIdentity;
+  media?: MediaIdentity;
 }
 
 export type OoxmlInteractionStatus =
@@ -157,6 +206,7 @@ export interface OoxmlInteractionResult {
 
 export type SemanticNavigationOutcome =
   | 'trigger_started'
+  | 'media_action_applied'
   | 'animation_started'
   | 'animation_completed'
   | 'slide_changed'
@@ -201,6 +251,7 @@ export interface OoxmlPlayerObservation {
   animation_running?: boolean;
   navigation?: SemanticNavigationObservation;
   trigger?: TriggerIdentity;
+  media?: OoxmlMediaObservation;
   error?: string;
 }
 
@@ -225,6 +276,7 @@ export type EnginePhase =
 
 export type ActionKind =
   | 'triggerStarted'
+  | 'mediaApplied'
   | 'animationStarted'
   | 'animationCompleted'
   | 'animationReverted'
@@ -251,6 +303,7 @@ export interface AdapterState {
   presenting: boolean;
   lastAction: string;
   lastOutcome?: ActionOutcome;
+  media: MediaTelemetry[];
 }
 
 export interface ActionOutcome {
@@ -264,6 +317,7 @@ export interface ActionOutcome {
   afterAnimationRunning: boolean | null;
   executionMs?: number;
   reason?: string;
+  media?: OoxmlMediaObservation;
 }
 
 export interface PresentationSnapshot {

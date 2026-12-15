@@ -262,6 +262,7 @@ pub enum PlaybackNavAction {
     GoTo(u32),
     /// Identity передаётся отдельно в trusted LocalStep и Coordinator source.
     ActivateTrigger,
+    MediaControl(presentator_fleet::protocol::MediaControl),
 }
 
 /// Итог остановки локального playback. Поля намеренно разделяют

@@ -819,6 +819,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             slide_number: 3,
             shape_id: 7,
             control: presentator_fleet::protocol::MediaControl::Play,
+            media: None,
         }];
         let native = vec![crate::show_coordinator::NativeActionCommand {
             agent_id: "show-a".into(),
@@ -5945,6 +5946,7 @@ impl crate::show_dispatch::FleetCommandSink for RecordingSink {
         _slide: u32,
         _shape_id: i32,
         _control: presentator_fleet::protocol::MediaControl,
+        _media: Option<presentator_core::interactive::MediaIdentity>,
     ) -> Result<(), String> {
         self.calls.borrow_mut().push(RecordedCall {
             agent_id: agent_id.into(),
@@ -6254,6 +6256,11 @@ fn service_playback_effects(
                 serviced += 1;
             }
             PlatformEffect::LocalStep {
+                id,
+                generation,
+                ..
+            }
+            | PlatformEffect::LocalMediaControl {
                 id,
                 generation,
                 ..

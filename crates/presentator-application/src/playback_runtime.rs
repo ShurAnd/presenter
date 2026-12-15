@@ -266,8 +266,11 @@ impl PlaybackRuntime {
         action: PlaybackNavAction,
         show: &ShowSnapshot,
     ) -> Result<(), String> {
-        if action == PlaybackNavAction::ActivateTrigger {
-            return Err("trigger identity отсутствует в LocalStep".into());
+        if matches!(
+            action,
+            PlaybackNavAction::ActivateTrigger | PlaybackNavAction::MediaControl(_)
+        ) {
+            return Err("typed action identity отсутствует в LocalStep".into());
         }
         let current = self.active_control_lease(show, None)?;
         let (generation, group_id, material_sha256, kind) = (
@@ -318,6 +321,38 @@ impl PlaybackRuntime {
             expires_at: Instant::now() + CONTROL_DEADLINE,
         };
         self.push_local_control_effect(id, current.generation, "local_trigger", effect)
+    }
+
+    pub fn media_with_id(
+        &mut self,
+        id: EffectId,
+        media: presentator_core::interactive::MediaIdentity,
+        control: presentator_fleet::protocol::MediaControl,
+        show: &ShowSnapshot,
+    ) -> Result<(), String> {
+        if !media.is_valid() {
+            return Err("некорректная media identity".into());
+        }
+        let current = self.active_control_lease(show, Some(MaterialKind::PowerPoint))?;
+        if !current
+            .identity
+            .file
+            .sha256
+            .eq_ignore_ascii_case(&media.presentation_sha256)
+        {
+            return Err("media action относится к другому материалу".into());
+        }
+        let effect = PlatformEffect::LocalMediaControl {
+            id,
+            generation: current.generation.0,
+            group_id: current.identity.group_id,
+            material_sha256: current.identity.file.sha256.clone(),
+            kind: current.identity.kind,
+            media,
+            control,
+            expires_at: Instant::now() + CONTROL_DEADLINE,
+        };
+        self.push_local_control_effect(id, current.generation, "local_media_control", effect)
     }
 
     pub fn command(

@@ -257,6 +257,8 @@
       "identity": ["material_id", "material_sha256", "engine_generation", "group_id", "resource_id", "player_instance"],
       "transport": "raw PPTX bytes via Tauri IPC Response; no Base64 and no HTTP server",
       "operations": "ooxml_player_attach/pending/detach plus bounded OoxmlPlayerObservation; arbitrary EffectResult is not exposed",
+      "embedded_media": "OoxmlPlayerSession.embedded_media carries material-bound EmbeddedMedia; ooxml_player_media_control accepts OoxmlPlayerMediaRequest with MediaIdentity/control and returns actual OoxmlMediaObservation through the trusted operation lifecycle",
+      "media_security": "current slide/generation/group/show/authority and bounded activation dedup are checked by the trusted Host; external media is not downloaded",
       "array_buffer_required_by_viewer": true
     }
   },
@@ -267,6 +269,8 @@
     "tauri_executor_probe": "--tauri-executor-probe",
     "embedded_player_probe": "--embedded-player-probe with explicit PRESENTATOR_PROBE_FILE; PPTX uses the real OOXML renderer",
     "ooxml_gui_runner": "scripts/test_ooxml_player.ps1",
+    "ooxml_media_runner": "scripts/test_ooxml_media.ps1 with explicit owner fixture; optional current-version -RealAgents; -CapturePhases captures real green/blue video frames within the full media scenario",
+    "native_media_reference": "scripts/test_native_media_behavior.ps1",
     "frontend_ooxml_selftest": "npm run selftest:ooxml",
     "frontend_snapshot_store_selftest": "npm run selftest:store",
     "shared_chairman_lab": "scripts/test_shared_chairman.ps1 with real Native PowerPoint keyboard input",

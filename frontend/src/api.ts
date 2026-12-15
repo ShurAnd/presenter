@@ -229,6 +229,32 @@ export class ApplicationClient {
     });
   }
 
+  async ooxmlMediaControl(input: {
+    playerInstance: string;
+    activationId: string;
+    generation: string;
+    groupId: string;
+    showId: string;
+    authorityEpoch: string;
+    media: import('./players/ooxml/types').MediaIdentity;
+    control: import('./players/ooxml/types').EmbeddedMediaControl;
+  }): Promise<import('./players/ooxml/types').OoxmlInteractionResult> {
+    return invoke('ooxml_player_media_control', {
+      request: {
+        api_version: API_VERSION,
+        runtime_instance_id: await this.runtimeInstance(),
+        player_instance: input.playerInstance,
+        activation_id: input.activationId,
+        engine_generation: input.generation,
+        group_id: input.groupId,
+        show_id: input.showId,
+        authority_epoch: input.authorityEpoch,
+        media: input.media,
+        control: input.control,
+      },
+    });
+  }
+
   async ooxmlProbeRegions(
     playerInstance: string,
     regions: import('./players/ooxml/types').OoxmlProbeRegion[],

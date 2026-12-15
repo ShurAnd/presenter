@@ -1,6 +1,6 @@
 use crate::*;
 use super::native_stage;
-use presentator_core::interactive::{InteractiveTrigger, TriggerIdentity};
+use presentator_core::interactive::{InteractiveTrigger, MediaIdentity, TriggerIdentity};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use fleet::AgentHandle;
@@ -99,6 +99,23 @@ fn resolve_native_trigger(
         return Err("TriggerIdentity неоднозначна в локальном PPTX analysis Agent".into());
     }
     Ok(trigger)
+}
+
+fn resolve_native_media(
+    analysis: &crate::materials::pptx_analysis::PptxAnalysis,
+    material_sha256: &str,
+    identity: &MediaIdentity,
+) -> Option<presentator_core::interactive::EmbeddedMedia> {
+    let mut matches = analysis.embedded_media.iter().filter_map(|media| {
+        let mut media = media.clone();
+        media.id.bind_material(material_sha256);
+        (media.id == *identity).then_some(media)
+    });
+    let media = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(media)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1567,7 +1584,8 @@ impl AgentShow {
                 presentation_sha256,
                 slide_number,
                 shape_id,
-                control
+                control,
+                media
             } => self.media_control(
                 session_id,
                 operation_id,
@@ -1576,6 +1594,7 @@ impl AgentShow {
                 slide_number,
                 shape_id,
                 control,
+                media,
                 agent
             ),
             PresentationCommand::VideoControl { operation_id, show_id, control } => {
@@ -1594,6 +1613,7 @@ impl AgentShow {
         slide_number: u32,
         shape_id: i32,
         control: MediaControl,
+        media_identity: Option<MediaIdentity>,
         agent: &AgentHandle
     ) {
         let Some(current) = self.current.as_ref() else {
@@ -1640,6 +1660,33 @@ impl AgentShow {
             );
             return;
         }
+        if let Some(identity) = media_identity.as_ref() {
+            let identity_matches = identity.is_valid()
+                && identity.slide_number == slide_number
+                && u32::try_from(shape_id).ok() == Some(identity.shape_id)
+                && identity.presentation_sha256.eq_ignore_ascii_case(&current.file.sha256);
+            let locally_resolved = self.animation_analysis_sha.as_deref().is_some_and(|sha| {
+                sha.eq_ignore_ascii_case(&current.file.sha256)
+            }) && self.animation_analysis.as_ref().is_some_and(|analysis| {
+                resolve_native_media(analysis, &current.file.sha256, &identity).is_some()
+            });
+            if !identity_matches || !locally_resolved {
+                let candidates = self.animation_analysis.as_ref().map(|analysis| {
+                    analysis.embedded_media.iter().map(|candidate| candidate.id.clone()).collect::<Vec<_>>()
+                });
+                jlog!(
+                    "[AgentShow] MEDIA_IDENTITY_REJECT operation={operation_id} identity_matches={identity_matches} locally_resolved={locally_resolved} analysis_sha={:?} identity={identity:?} candidates={candidates:?}",
+                    self.animation_analysis_sha
+                );
+                agent.reject_presentation(
+                    session_id,
+                    operation_id,
+                    show_id,
+                    "media identity не подтверждена локальным PPTX analysis Agent".into()
+                );
+                return;
+            }
+        }
         if operation_id == 0 || operation_id <= self.media_last_operation {
             jlog!(
                 "[AgentShow] MEDIA_STALE operation={operation_id} last={} show={show_id}",
@@ -1671,7 +1718,8 @@ impl AgentShow {
             operation_id,
             slide_number as usize,
             shape_id,
-            control
+            control,
+            media_identity
         ) {
             Ok(()) => {
                 self.status.operation_id = operation_id;
@@ -4358,6 +4406,18 @@ impl AgentShow {
                 self.dirty = true;
             }
             LaunchStep::Fail(reason) => {
+                if phase == PptPhase::PreparingBackground {
+                    jlog!(
+                        "[AgentShow] BACKGROUND_READY_FAILED show={gen} elapsed_ms={} stage_visible={} stage_sent={} window_ready={} bg_shown={} bg_loading={} bg_attempted={}",
+                        opened.elapsed().as_millis(),
+                        self.stage_visible,
+                        self.stage_sent,
+                        ppt::stage_window_ready(),
+                        self.bg_shown,
+                        self.bg_loading,
+                        self.bg_attempted
+                    );
+                }
                 if matches!(phase, PptPhase::ActivatingFocus { .. }) && hwnd != 0 {
                     self.set_phase(gen, PptPhase::Shown);
                     self.status.phase = PresentationPhase::Shown;
@@ -4989,11 +5049,26 @@ impl AgentShow {
                 && current.display_mode == DisplayMode::Native
                 && !current.closing
         }) && self.media_slide == self.status.current_slide;
-        self.status.media = if native_ppt {
+        let next = if native_ppt {
             self.media.as_ref().map(|media| Self::media_protocol_list(media))
         } else {
             None
         };
+        if self.status.media != next {
+            if let Some(media) = next.as_ref() {
+                for item in media {
+                    jlog!(
+                        "[AgentShow] MEDIA_STATUS slide={:?} shape={} state={:?} position={:?} duration={:?}",
+                        self.status.current_slide,
+                        item.shape_id,
+                        item.state,
+                        item.position,
+                        item.duration
+                    );
+                }
+            }
+            self.status.media = next;
+        }
     }
 
     fn clear_media(&mut self) {

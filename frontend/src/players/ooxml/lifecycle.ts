@@ -12,6 +12,7 @@ export function observationFor(
     outcome: OoxmlOperationOutcome;
     navigation?: SemanticNavigationObservation;
     trigger?: import('./types').TriggerIdentity;
+    media?: import('./types').OoxmlMediaObservation;
     error?: string;
   },
 ): OoxmlPlayerObservation {
@@ -32,6 +33,7 @@ export function observationFor(
             : {}),
           ...(operation.navigation ? { navigation: operation.navigation } : {}),
           ...(operation.trigger ? { trigger: operation.trigger } : {}),
+          ...(operation.media ? { media: operation.media } : {}),
           ...(operation.error ? { error: operation.error.slice(0, 2048) } : {}),
         }
       : {}),

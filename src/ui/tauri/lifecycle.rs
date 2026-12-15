@@ -35,6 +35,7 @@ pub fn run(mode: presentator_core::AppMode) -> Result<(), String> {
             super::ipc::ooxml_player_detach,
             super::ipc::ooxml_player_activate,
             super::ipc::ooxml_player_activate_trigger,
+            super::ipc::ooxml_player_media_control,
             super::ipc::ooxml_probe_regions,
             super::ipc::ooxml_player_observe,
             super::ipc::ooxml_resource_bytes,
@@ -552,6 +553,7 @@ fn shared_chairman_probe(
     ));
     let deferred = std::env::var_os("PRESENTATOR_PROBE_DEFER_PHYSICAL").is_some();
     let animation = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_ANIMATION").is_some();
+    let clean = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_CLEAN").is_some();
     let hyperlink = std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some();
     let trigger = std::env::var_os("PRESENTATOR_PROBE_TRIGGER").is_some();
     let trigger_offset = if trigger {
@@ -571,7 +573,10 @@ fn shared_chairman_probe(
         let done = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_DONE")
             .map(PathBuf::from)
             .ok_or_else(|| "PRESENTATOR_PROBE_CHAIRMAN_DONE не задан".to_string())?;
-        if std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_BURST").is_some() {
+        if clean {
+            shared_physical_action(api, agent_ids, &native_id, generation, &ready, &done, 1, "next", 2, Some(0))?;
+            shared_physical_action(api, agent_ids, &native_id, generation, &ready, &done, 2, "previous", 1, Some(0))?;
+        } else if std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_BURST").is_some() {
             shared_explicit_burst(api, agent_ids, &native_id, generation, &ready, &done)?;
         } else if std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_CONCURRENT").is_some() {
             shared_concurrent_next(api, agent_ids, &native_id, generation, sequence, &ready, &done)?;
@@ -618,7 +623,9 @@ fn shared_chairman_probe(
         return Err("Снятие Chairman закрыло обычное участие Agent".into());
     }
     if !animation && !trigger {
-        let after_revoke = if std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_BURST").is_some()
+        let after_revoke = if clean {
+            2
+        } else if std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_BURST").is_some()
             || std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_CONCURRENT").is_some()
         {
             4
@@ -636,6 +643,192 @@ fn shared_chairman_probe(
         "SHARED_CHAIRMAN REVOKE revoke_ms={} participant_preserved=true animation={animation}",
         revoke_started.elapsed().as_millis()
     ));
+    Ok(())
+}
+
+fn embedded_media_action(
+    controller: &super::composition::ControllerState,
+    api: &Arc<presentator_api::ApplicationApi>,
+    player_instance: &str,
+    media: &presentator_core::interactive::MediaIdentity,
+    control: presentator_api::commands::MediaControlDto,
+    stage: &str,
+) -> Result<presentator_api::OoxmlMediaObservation, String> {
+    let current = api.snapshot();
+    let show_id = current
+        .active_show
+        .as_ref()
+        .and_then(|show| show.participants.values().next())
+        .map_or(0.into(), |participant| participant.show_id.clone());
+    let before = controller.ooxml.last_observation();
+    let result = controller
+        .ooxml
+        .activate_media(presentator_api::OoxmlPlayerMediaRequest {
+            api_version: presentator_api::APPLICATION_API_VERSION,
+            runtime_instance_id: api.runtime_instance_id(),
+            player_instance: player_instance.to_string(),
+            activation_id: format!("probe-media-{stage}-{}", presentator_application::effects::next_effect_id()),
+            engine_generation: current.playback.engine_generation.clone(),
+            group_id: current.playback.group_id.clone(),
+            show_id,
+            authority_epoch: current.playback.authority_epoch.clone(),
+            media: media.clone(),
+            control,
+        })
+        .map_err(|error| error.to_string())?;
+    if result.status != presentator_api::OoxmlInteractionStatus::Accepted {
+        return Err(format!("media action {stage} не принят: {result:?}"));
+    }
+    embedded_wait(api, |_| {
+        controller.ooxml.last_observation().is_some_and(|observation| {
+            Some(observation.clone()) != before
+                && observation.media.as_ref().is_some_and(|media_observation| {
+                    media_observation.media == *media
+                        && media_observation.control == control
+                        && observation.operation_outcome.is_some()
+                })
+        })
+    }, "OOXML media action observation")?;
+    let observation = controller
+        .ooxml
+        .last_observation()
+        .and_then(|observation| observation.media)
+        .ok_or_else(|| "media observation отсутствует".to_string())?;
+    if observation.playing
+        != !matches!(
+            control,
+            presentator_api::commands::MediaControlDto::Pause
+                | presentator_api::commands::MediaControlDto::Stop
+        )
+    {
+        return Err(format!("unexpected media state {stage}: {observation:?}"));
+    }
+    embedded_log(&format!(
+        "EMBEDDED_PLAYER_PROBE OOXML_MEDIA_OBSERVED stage={stage} control={control:?} playing={} position_ms={:?} duration_ms={:?} slide={}",
+        observation.playing,
+        observation.position_ms,
+        observation.duration_ms,
+        media.slide_number
+    ));
+    Ok(observation)
+}
+
+fn embedded_media_probe(
+    controller: &super::composition::ControllerState,
+    api: &Arc<presentator_api::ApplicationApi>,
+    sequence: &mut u64,
+) -> Result<(), String> {
+    let player_instance = controller
+        .ooxml
+        .last_observation()
+        .map(|observation| observation.player_instance)
+        .ok_or_else(|| "OOXML player instance для media отсутствует".to_string())?;
+    let media = |slide| {
+        controller
+            .ooxml
+            .media_identity(slide)
+            .map(|(_, identity)| identity)
+            .ok_or_else(|| format!("media identity slide {slide} отсутствует"))
+    };
+    let goto = |slide, sequence: &mut u64| -> Result<(), String> {
+        embedded_submit(api, presentator_api::UserCommand::GoToSlide { slide }, sequence)?;
+        embedded_wait(api, |snapshot| {
+            snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(slide)
+        }, "OOXML media slide navigation")
+    };
+    let video = media(1)?;
+    embedded_media_action(
+        controller,
+        api,
+        &player_instance,
+        &video,
+        presentator_api::commands::MediaControlDto::Pause,
+        "auto_video_pause",
+    )?;
+    let resumed = embedded_media_action(
+        controller,
+        api,
+        &player_instance,
+        &video,
+        presentator_api::commands::MediaControlDto::Resume,
+        "auto_video_resume",
+    )?;
+    if resumed.position_ms == Some(0) {
+        return Err("autoplay video не подтвердил media position".into());
+    }
+    let click_video = media(2)?;
+    goto(2, sequence)?;
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    if controller.ooxml.last_observation().and_then(|observation| observation.media).is_some_and(|media| media.playing) {
+        return Err("on-click video запустился до click".into());
+    }
+    embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_INPUT_READY stage=click_video synthetic=false");
+    embedded_wait(api, |_| {
+        controller.ooxml.last_observation().and_then(|observation| observation.media).is_some_and(|media| {
+            media.playing && media.media == click_video && media.control == presentator_api::commands::MediaControlDto::Play
+        })
+    }, "OOXML on-click video playback")?;
+    embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_CLICK video=true same_slide=true");
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    embedded_media_action(
+        controller,
+        api,
+        &player_instance,
+        &click_video,
+        presentator_api::commands::MediaControlDto::Pause,
+        "click_video_pause",
+    )?;
+    embedded_media_action(
+        controller,
+        api,
+        &player_instance,
+        &click_video,
+        presentator_api::commands::MediaControlDto::Resume,
+        "click_video_resume",
+    )?;
+    goto(1, sequence)?;
+    embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_STAGE stage=return_auto_video");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    goto(2, sequence)?;
+    embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_STAGE stage=return_click_video");
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    if controller.ooxml.last_observation().and_then(|observation| observation.media).is_some_and(|media| media.playing) {
+        return Err("manual video запустился при повторном входе".into());
+    }
+    let audio = media(3)?;
+    goto(3, sequence)?;
+    embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_STAGE stage=auto_audio");
+    std::thread::sleep(std::time::Duration::from_millis(900));
+    embedded_media_action(
+        controller,
+        api,
+        &player_instance,
+        &audio,
+        presentator_api::commands::MediaControlDto::Pause,
+        "auto_audio_pause",
+    )?;
+    embedded_media_action(
+        controller,
+        api,
+        &player_instance,
+        &audio,
+        presentator_api::commands::MediaControlDto::Resume,
+        "auto_audio_resume",
+    )?;
+    let click_audio = media(4)?;
+    goto(4, sequence)?;
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    if controller.ooxml.last_observation().and_then(|observation| observation.media).is_some_and(|media| media.playing) {
+        return Err("on-click audio запустился до click".into());
+    }
+    embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_INPUT_READY stage=click_audio synthetic=false");
+    embedded_wait(api, |_| {
+        controller.ooxml.last_observation().and_then(|observation| observation.media).is_some_and(|media| {
+            media.playing && media.media == click_audio && media.control == presentator_api::commands::MediaControlDto::Play
+        })
+    }, "OOXML on-click audio playback")?;
+    embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_CLICK audio=true same_slide=true close_during_play=true");
+    std::thread::sleep(std::time::Duration::from_millis(4000));
     Ok(())
 }
 
@@ -1063,6 +1256,11 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             .unwrap_or(1200),
     ));
     if kind == presentator_core::material::MaterialKind::PowerPoint
+        && std::env::var_os("PRESENTATOR_PROBE_MEDIA").is_some()
+    {
+        embedded_media_probe(&controller, &api, &mut sequence)?;
+    }
+    if kind == presentator_core::material::MaterialKind::PowerPoint
         && std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some()
     {
         let targets = std::env::var("PRESENTATOR_PROBE_HYPERLINK_TARGETS")
@@ -1399,6 +1597,8 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                 }
             } else if std::env::var_os("PRESENTATOR_PROBE_TRIGGER").is_some() {
                 // Trigger probe выше сам задаёт ordinary Next/Previous matrix.
+            } else if std::env::var_os("PRESENTATOR_PROBE_MEDIA").is_some() {
+                embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_LIFECYCLE ordinary_next=not_required");
             } else if let Some(animation) = std::env::var_os("PRESENTATOR_PROBE_ANIMATION") {
                 let automatic = animation == "auto";
                 let count = if automatic { 2 } else { 3 };

@@ -3,6 +3,18 @@
 Обновлено для пакета №3 (7.6.4.4, 7.6.5, 7.6.4.5): этапы 6.2, 6.3, сокращённый 6.6, видео 6.4.1–6.4.4, анализ PPTX 6.7.1, шаги Native-анимаций 6.7.2, встроенное медиа 6.7.3, финальная интеграция 6.7.4, интерактивная групповая навигация локального PowerPoint Controller 6.7.5, визуальный HOTFIX анимаций 6.7.6, управление групповым показом, надёжная передача файлов и восстановление после reconnect завершены. Аудио 6.5 отложено. Сохранены технический долг Fleet, результаты ручной приёмки, задачи Vinteo и прежние сетевые задачи. Квадратики вместо символов (пункт 3.0.1) закрыты в 3.0.2:
 `scripts/scan_ui_symbols.py` чист, прогонять его перед каждым релизом.
 
+## Architecture v2, пакет №14.3 — Embedded PPTX media
+
+Актуальные границы и проверки: `architecture-v2/47_PPTX_EMBEDDED_MEDIA.md`.
+
+| ID | Тема | Статус/ограничение |
+|---|---|---|
+| AV2-143-01 | Физический звук embedded media | **PENDING:** подтверждены decoder/Player state и position; WASAPI meter недоступен, слышимый звук не заявляется |
+| AV2-143-02 | Embedded per-device mute | **PENDING:** глобальный Windows mute заменой не является; standalone video controls не распространяются автоматически |
+| AV2-143-03 | Native Chairman media input | **Unsupported:** конкретная typed identity не получена, COM Events повторно не исследовать |
+| AV2-143-04 | Release Close из FIX №14.2.1 | **PENDING/невоспроизводимый historical FAIL:** адресные Debug/Release Clean сценарии PASS (`close_ms=172/121`, `closed=true`); первая причина не установлена, production Close timeout не менялся |
+| AV2-143-05 | Media timing/reconnect/physical matrix | **PENDING:** сложные timing sequences, отдельный Restart/material-change/reconnect Lab, два физических Native Agent, multi-monitor/DPI и playhead sync не заявляются |
+
 ## Architecture v2, пакеты №2/2.1 — OOXML/Tauri
 
 Отчёты: `docs/architecture-v2/13_OOXML_FEASIBILITY.md`,

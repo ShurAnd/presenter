@@ -2925,6 +2925,76 @@ fn handle_show_command(
             );
             CommandReply::Accepted { operation: None }
         }
+        ShowCommand::ActivateMedia {
+            interaction_id,
+            media,
+            control,
+            engine_generation,
+            group_id,
+            show_id,
+            authority_epoch,
+            source_slide,
+        } => {
+            let lifecycle = runtime.playback.snapshot();
+            let show = runtime.show.snapshot();
+            let runtime_source = show
+                .playback
+                .operator_observed
+                .and_then(|position| position.slide)
+                .or_else(|| {
+                    (show.active().is_none() && lifecycle.standalone)
+                        .then_some(lifecycle.position.slide)
+                        .flatten()
+                });
+            if lifecycle.engine != presentator_engine_api::EngineKind::OoxmlPowerPoint
+                || lifecycle.phase != presentator_engine_api::PlaybackPhase::Active
+                || lifecycle.generation.0 != engine_generation
+                || lifecycle.group_id != group_id
+                || show.playback.authority_epoch != authority_epoch
+                || !lifecycle.material_sha256.eq_ignore_ascii_case(&media.presentation_sha256)
+                || runtime_source != Some(source_slide)
+                || media.slide_number != source_slide
+            {
+                return reject("stale media activation отклонена Runtime".into());
+            }
+            let effect_id = super::effects::next_effect_id();
+            if show.active().is_none() {
+                if show_id != 0 || !lifecycle.standalone {
+                    return reject("media activation требует исходный standalone show".into());
+                }
+                return match runtime.playback.media_with_id(effect_id, media, control, &show) {
+                    Ok(()) => CommandReply::Accepted { operation: None },
+                    Err(error) => reject(error),
+                };
+            }
+            if let Err(error) = runtime.show.begin_operator_media(
+                effect_id,
+                interaction_id,
+                media.clone(),
+                control,
+                engine_generation,
+                group_id,
+                show_id,
+                authority_epoch,
+                source_slide,
+                now,
+            ) {
+                return reject(error);
+            }
+            if let Err(error) = runtime.playback.media_with_id(effect_id, media.clone(), control, &show) {
+                runtime.show.cancel_local_navigation(
+                    effect_id,
+                    super::playback::NavigationOutcome::Cancelled,
+                );
+                return reject(error);
+            }
+            presentator_diagnostics::jlog!(
+                "[Runtime] OOXML_MEDIA_ACCEPTED effect={effect_id} source={source_slide} slide_id={} shape={} control={control:?}",
+                media.slide_id,
+                media.shape_id
+            );
+            CommandReply::Accepted { operation: None }
+        }
         ShowCommand::NativeAction(action) => {
             match runtime.show.native_action(action, now, &registry) {
                 Ok(_) => CommandReply::Accepted { operation: None },

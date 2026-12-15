@@ -4,6 +4,24 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
+## Пакет №14.3 · 15 декабря 2026
+
+Embedded PPTX video/audio используют MediaIdentity (Material SHA-256, persistent slide id,
+Shape.Id, relationship/action) и существующие Runtime/Coordinator/FIFO, trusted OOXML Host,
+Protocol 4 MediaControl и capability `embedded_media`. OOXML Operator воспроизводит media в
+области слайда с Auto/Click, Play/Pause/Resume/Stop/Restart и cleanup; click не вызывает Next.
+Native Agent использует `SlideShowView.Player(Shape.Id)` со State/position readback и scoped
+managed-click fallback с PointerType=4/readback/restore. Standalone OOXML и реальные Debug
+Native+Raster Labs PASS, включая forced fallback; Release OOXML media/color phases,
+Native+Raster Fleet и Clean Close также PASS. Raster static only, Native Chairman media input
+Unsupported. Физический звук не подтверждён (только decoder/Player telemetry); per-device
+embedded mute, streaming, clock/drift/playhead sync не заявляются. Адресные Debug/Release Close
+на Clean fixture PASS; исходный единичный Release FAIL не воспроизвёлся, его первопричина
+остаётся в техническом долге. Проверки, fixtures, capability matrix, PENDING и handoff №14.4:
+[47_PPTX_EMBEDDED_MEDIA.md](docs/architecture-v2/47_PPTX_EMBEDDED_MEDIA.md).
+Четыре постоянных комплекта находятся в `review_packages/package143_input/` (media/Clean) и
+`review_packages/package1421_input/` (trigger, `hyperlinks/`); оригиналы не изменять.
+
 ## FIX №14.2.1 · 15 декабря 2026
 
 Native Agent получил scoped trigger executor на существующем COM Host: локальная TriggerIdentity/

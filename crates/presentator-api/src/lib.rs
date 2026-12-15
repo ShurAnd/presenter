@@ -35,9 +35,9 @@ pub use submission::{
 };
 pub use trusted::{
     effect_identity, EffectPumpReport, MaterialEffectExecutor, OoxmlCapabilities,
-    OoxmlCapability, OoxmlInteractionResult, OoxmlInteractionStatus, OoxmlOperationOutcome,
-    OoxmlPlayerAction, OoxmlPlayerAttachRequest, OoxmlPlayerInteractionRequest,
-    OoxmlPlayerObservation, OoxmlPlayerOperation, OoxmlPlayerPhase, OoxmlPlayerRequest,
+    OoxmlCapability, OoxmlInteractionResult, OoxmlInteractionStatus, OoxmlMediaObservation,
+    OoxmlOperationOutcome, OoxmlPlayerAction, OoxmlPlayerAttachRequest, OoxmlPlayerInteractionRequest,
+    OoxmlPlayerMediaRequest, OoxmlPlayerObservation, OoxmlPlayerOperation, OoxmlPlayerPhase, OoxmlPlayerRequest,
     OoxmlPlayerSession, OoxmlPlayerTriggerRequest, OoxmlProbeRegion, OoxmlProbeRegionsRequest, PlatformEffectExecutor,
     TrustedEffectDispatcher, TrustedEffectIdentity,
     TrustedExecution, TrustedResult,

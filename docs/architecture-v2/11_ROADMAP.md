@@ -425,6 +425,20 @@ legacy ждёт переноса регрессий в №4 и извлечен�
 - **Следующий пакет:** №14.3 — embedded audio/video. Открытые Native trigger executor и Chairman
   observation остаются отдельным PENDING и не разрешают заявлять полную групповую trigger sync.
 
+### 14.3. Embedded PPTX Video & Audio
+
+- **Объём:** MediaIdentity и PPTX media timing analysis, Auto/Click, Play/Pause/Resume/Stop/
+  Restart, OOXML/Native executors, существующий Fleet lifecycle и Clean Close investigation.
+- **Статус:** **технически завершён в проверенном объёме; ожидается внешнее ревью.**
+  Debug/Release standalone OOXML, color phases и Native+Raster Fleet Labs PASS, включая scoped
+  managed-click fallback. Debug/Release Clean Close PASS. Native Chairman media input Unsupported,
+  Raster static only.
+  Физический звук, per-device embedded mute и playhead synchronization не заявляются.
+  Capability matrix, fixtures, PENDING и handoff:
+  [47_PPTX_EMBEDDED_MEDIA.md](47_PPTX_EMBEDDED_MEDIA.md).
+- **Следующий пакет:** №14.4 требует отдельного задания после внешнего ревью. Не начинать
+  OOXML Agent, Android/Linux, Merger, удаление Legacy или комплексную оптимизацию.
+
 ### 15. Интеграция PDF, видео и изображений
 
 - **Объём:** PDFium/Hayro, video libmpv/MFPlay, image/Raster resources в новый GUI;

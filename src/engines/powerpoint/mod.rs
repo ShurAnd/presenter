@@ -283,7 +283,8 @@ enum Req {
         request_id: u64,
         slide: usize,
         shape_id: i32,
-        control: crate::fleet::protocol::MediaControl
+        control: crate::fleet::protocol::MediaControl,
+        media: Option<presentator_core::interactive::MediaIdentity>
     },
     /// Подтверждаемая активация окна показа: ответ придёт событием `ActivateCompleted`
     /// с тем же `request_id` (и поколением показа `gen`).
@@ -3887,7 +3888,8 @@ impl Host {
         request_id: u64,
         slide: usize,
         shape_id: i32,
-        control: crate::fleet::protocol::MediaControl
+        control: crate::fleet::protocol::MediaControl,
+        media: Option<presentator_core::interactive::MediaIdentity>
     ) -> Result<(), String> {
         if self.current.load(Ordering::SeqCst) != gen {
             return Err("показ уже заменён или закрыт".into());
@@ -3897,7 +3899,8 @@ impl Host {
             request_id,
             slide,
             shape_id,
-            control
+            control,
+            media
         })
     }
 
@@ -5486,7 +5489,8 @@ mod bridge {
             request_id: u64,
             slide: usize,
             shape_id: i32,
-            control: crate::fleet::protocol::MediaControl
+            control: crate::fleet::protocol::MediaControl,
+            media: Option<presentator_core::interactive::MediaIdentity>
         ) {
             use crate::fleet::protocol::MediaControl;
             let host_current = self.ctx.current.load(Ordering::SeqCst);
@@ -5526,19 +5530,75 @@ mod bridge {
                         ))));
                     }
                     let player = view.obj_at("Player", &[i(shape_id)])?;
-                    match control {
-                        MediaControl::Play | MediaControl::Resume => {
-                            player.call("Play", &[])?;
+                    let expected = match control {
+                        MediaControl::Play | MediaControl::Resume | MediaControl::Restart => 0,
+                        MediaControl::Pause => 1,
+                        MediaControl::Stop => 2,
+                    };
+                    let force_api_failure = cfg!(debug_assertions)
+                        && control == MediaControl::Play
+                        && std::env::var_os("PRESENTATOR_MEDIA_FORCE_API_FAIL").is_some();
+                    if !force_api_failure {
+                        match control {
+                            MediaControl::Play | MediaControl::Resume => {
+                                player.call("Play", &[])?;
+                            }
+                            MediaControl::Pause => {
+                                player.call("Pause", &[])?;
+                            }
+                            MediaControl::Stop => {
+                                player.call("Stop", &[])?;
+                            }
+                            MediaControl::Restart => {
+                                player.call("Stop", &[])?;
+                                player.call("Play", &[])?;
+                            }
                         }
-                        MediaControl::Pause => {
-                            player.call("Pause", &[])?;
+                    }
+                    let mut actual = None;
+                    let mut attempts = 0u32;
+                    while attempts < 40 {
+                        attempts += 1;
+                        actual = player.int("State").ok();
+                        if actual == Some(expected) {
+                            break;
                         }
-                        MediaControl::Stop => {
-                            player.call("Stop", &[])?;
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    crate::jlog!(
+                        "[PptRuntime] MEDIA_EXECUTOR_STATE gen={gen} request={request_id} slide={slide} shape={shape_id} control={control:?} expected={expected} actual={actual:?} attempts={attempts}"
+                    );
+                    if actual != Some(expected) {
+                        if !matches!(control, MediaControl::Play | MediaControl::Resume | MediaControl::Restart) {
+                            return Err(com::io(std::io::Error::other(format!(
+                                "PowerPoint media state не подтверждён: expected={expected} actual={actual:?}"
+                            ))));
                         }
-                        MediaControl::Restart => {
-                            player.call("Stop", &[])?;
-                            player.call("Play", &[])?;
+                        let identity = media.as_ref().filter(|identity| identity.is_valid()).ok_or_else(|| {
+                            com::io(std::io::Error::other("Native media click без полной identity запрещён"))
+                        })?;
+                        let pres = self.pres.clone().ok_or_else(|| {
+                            com::io(std::io::Error::other("управляемый PowerPoint document недоступен"))
+                        })?;
+                        crate::jlog!(
+                            "[PptRuntime] PPT_MEDIA_API_FALLBACK gen={gen} request={request_id} slide={slide} shape={shape_id} control={control:?} route=managed_click"
+                        );
+                        let outcome = super::native_trigger::execute_media(
+                            &win,
+                            &pres,
+                            self.doc_sha256.as_deref(),
+                            self.ctx.pid.load(Ordering::SeqCst),
+                            self.ctx.managed_hwnd.load(Ordering::SeqCst),
+                            identity,
+                            control,
+                        );
+                        crate::jlog!(
+                            "[PptRuntime] PPT_MEDIA_FALLBACK_OUTCOME gen={gen} request={request_id} attempted={} playing={}",
+                            outcome.attempted,
+                            outcome.playing
+                        );
+                        if let Err(error) = outcome.result {
+                            return Err(com::io(std::io::Error::other(error)));
                         }
                     }
                     Ok(())
@@ -5850,8 +5910,9 @@ mod bridge {
                     request_id,
                     slide,
                     shape_id,
-                    control
-                } => self.media_checked(gen, request_id, slide, shape_id, control),
+                    control,
+                    media
+                } => self.media_checked(gen, request_id, slide, shape_id, control, media),
                 Req::MediaPoll => {
                     if let Some(view) = self.win.as_ref().and_then(|win| win.obj("View").ok()) {
                         self.media_report(&view);

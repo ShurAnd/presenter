@@ -960,6 +960,11 @@ enum LocalNavigationSource {
         interaction_id: String,
         trigger: presentator_core::interactive::TriggerIdentity,
     },
+    OperatorMedia {
+        interaction_id: String,
+        media: presentator_core::interactive::MediaIdentity,
+        control: MediaControl,
+    },
     ChairmanExplicit {
         agent_id: String,
         session_id: u64,
@@ -1015,7 +1020,8 @@ pub struct MediaGroupCommand {
     pub presentation_sha256: String,
     pub slide_number: u32,
     pub shape_id: i32,
-    pub control: MediaControl
+    pub control: MediaControl,
+    pub media: Option<presentator_core::interactive::MediaIdentity>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6086,6 +6092,56 @@ impl ShowCoordinator {
         Ok(operation)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_operator_media(
+        &mut self,
+        effect_id: u64,
+        interaction_id: String,
+        media: presentator_core::interactive::MediaIdentity,
+        control: MediaControl,
+        engine_generation: u64,
+        group_id: u64,
+        show_id: u64,
+        authority_epoch: u64,
+        source_slide: u32,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<u64, String> {
+        let active = self.active.as_ref().ok_or("нет активной группы показа")?;
+        let show_matches = active.participants.values().any(|participant| participant.show_id == show_id);
+        if active.closing
+            || active.group_id != group_id
+            || active.local_engine_generation.0 != engine_generation
+            || self.authority_epoch != authority_epoch
+            || !show_matches
+            || !media.is_valid()
+            || !active.material.sha256.eq_ignore_ascii_case(&media.presentation_sha256)
+            || media.slide_number != source_slide
+            || active.operator_observed.and_then(|position| position.slide) != Some(source_slide)
+        {
+            return Err("media activation не соответствует актуальному show/material/slide".into());
+        }
+        let operation = self.begin_local_navigation_inner(
+            effect_id,
+            crate::playback::PlaybackNavAction::MediaControl(control),
+            engine_generation,
+            LocalNavigationSource::OperatorMedia {
+                interaction_id: interaction_id.clone(),
+                media: media.clone(),
+                control,
+            },
+            now,
+            next_operation,
+        )?;
+        jlog!(
+            "[ShowCoordinator] OOXML_MEDIA_INTENT operation={operation} effect={effect_id} interaction={interaction_id} source={source_slide} slide_id={} shape={} relationship={} control={control:?}",
+            media.slide_id,
+            media.shape_id,
+            media.relationship_id
+        );
+        Ok(operation)
+    }
+
     pub fn begin_chairman_navigation(
         &mut self,
         effect_id: u64,
@@ -6692,6 +6748,50 @@ impl ShowCoordinator {
                     }
                 }
             }
+            NavigationOutcome::MediaActionApplied => {
+                let (media, control) = match intent.source {
+                    LocalNavigationSource::OperatorMedia { media, control, .. } => (media, control),
+                    _ => {
+                        return Err("media outcome без OperatorMedia identity".into());
+                    }
+                };
+                let shape_id = i32::try_from(media.shape_id)
+                    .map_err(|_| "media Shape.Id вне Native диапазона".to_string())?;
+                let has_native = self.active.as_ref().is_some_and(|active| {
+                    active.participants.values().any(|participant| {
+                        participant.agent_id != LOCAL_TARGET
+                            && participant.display_mode == DisplayMode::Native
+                    })
+                });
+                if has_native {
+                    match self.media_control_inner(slide, shape_id, control, Some(media), next_operation) {
+                        Ok(native_plan) => {
+                            let count = native_plan.media.len();
+                            plan.media.extend(native_plan.media);
+                            plan.notice = native_plan.notice;
+                            if let Some(last) = self.active.as_mut().and_then(|active| active.last_navigation.as_mut()) {
+                                last.native_action_count = count;
+                                last.synchronization = if count > 0 {
+                                    NavigationSynchronization::ActionSent
+                                } else {
+                                    NavigationSynchronization::NotRequired
+                                };
+                            }
+                        }
+                        Err(error) => {
+                            if let Some(active) = self.active.as_mut() {
+                                if let Some(last) = active.last_navigation.as_mut() {
+                                    last.synchronization = NavigationSynchronization::Unconfirmed;
+                                }
+                                active.native_action_outcome = Some(error.clone());
+                            }
+                            plan.notice = Some(error);
+                        }
+                    }
+                } else if let Some(last) = self.active.as_mut().and_then(|active| active.last_navigation.as_mut()) {
+                    last.synchronization = NavigationSynchronization::NotRequired;
+                }
+            }
             NavigationOutcome::AnimationStarted | NavigationOutcome::PreviousStep => {
                 let has_direct_native = self.active.as_ref().is_some_and(|active| {
                     active.participants.values().any(|participant| {
@@ -7152,9 +7252,8 @@ impl ShowCoordinator {
         )
     }
 
-    /// 6.7.3: управление одним встроенным медиаобъектом текущего слайда на
-    /// всех подходящих Native-участниках. Raster и старые Agent пропускаются.
-    /// Операторское управление медиа: недоступно при действующем председателе.
+    /// Управление одним встроенным медиаобъектом текущего слайда на всех
+    /// подходящих Native-участниках. Назначение Chairman не отзывает права Operator.
     pub fn media_control(
         &mut self,
         slide: u32,
@@ -7162,10 +7261,7 @@ impl ShowCoordinator {
         control: MediaControl,
         next_operation: &mut dyn FnMut() -> u64
     ) -> Result<NavigationPlan, String> {
-        if self.chairman.is_some() {
-            return Err("управление встроенным медиа принадлежит председателю".into());
-        }
-        self.media_control_inner(slide, shape_id, control, next_operation)
+        self.media_control_inner(slide, shape_id, control, None, next_operation)
     }
 
     fn media_control_inner(
@@ -7173,6 +7269,7 @@ impl ShowCoordinator {
         slide: u32,
         shape_id: i32,
         control: MediaControl,
+        media_identity: Option<presentator_core::interactive::MediaIdentity>,
         next_operation: &mut dyn FnMut() -> u64
     ) -> Result<NavigationPlan, String> {
         let active = self.active.as_ref().ok_or("нет активной группы показа")?;
@@ -7226,7 +7323,8 @@ impl ShowCoordinator {
                 presentation_sha256: material_sha.clone(),
                 slide_number: slide,
                 shape_id,
-                control
+                control,
+                media: media_identity.clone(),
             });
         }
         if plan.media.is_empty() {
@@ -7720,6 +7818,7 @@ impl ShowCoordinator {
             command.slide,
             command.shape_id,
             command.control,
+            None,
             next_operation
         )?;
         if let Some(chairman) = self.chairman.as_mut() {

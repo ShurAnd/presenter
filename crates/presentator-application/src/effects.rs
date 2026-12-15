@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use presentator_fleet::protocol::VideoControl;
+use presentator_fleet::protocol::{MediaControl, VideoControl};
 use presentator_core::material::MaterialKind;
 
 pub type EffectId = u64;
@@ -150,6 +150,16 @@ pub enum PlatformEffect {
         trigger: Option<presentator_core::interactive::TriggerIdentity>,
         expires_at: Instant,
     },
+    LocalMediaControl {
+        id: EffectId,
+        generation: u64,
+        group_id: u64,
+        material_sha256: String,
+        kind: MaterialKind,
+        media: presentator_core::interactive::MediaIdentity,
+        control: MediaControl,
+        expires_at: Instant,
+    },
     /// Изменяет Fleet group identity существующего встроенного движка после
     /// появления удалённых участников. Поколение и исполнительный ресурс
     /// сохраняются, повторный Open не выполняется.
@@ -183,6 +193,7 @@ impl PlatformEffect {
             | Self::LocalOpen { id, .. }
             | Self::LocalClose { id, .. }
             | Self::LocalStep { id, .. }
+            | Self::LocalMediaControl { id, .. }
             | Self::LocalRebind { id, .. }
             | Self::LocalVideoControl { id, .. } => *id,
         }
@@ -197,6 +208,7 @@ impl PlatformEffect {
             | Self::LocalOpen { generation, .. }
             | Self::LocalClose { generation, .. }
             | Self::LocalStep { generation, .. }
+            | Self::LocalMediaControl { generation, .. }
             | Self::LocalRebind { generation, .. }
             | Self::LocalVideoControl { generation, .. } => *generation,
         }
@@ -211,6 +223,7 @@ impl PlatformEffect {
             | Self::LocalOpen { expires_at, .. }
             | Self::LocalClose { expires_at, .. }
             | Self::LocalStep { expires_at, .. }
+            | Self::LocalMediaControl { expires_at, .. }
             | Self::LocalRebind { expires_at, .. }
             | Self::LocalVideoControl { expires_at, .. } => *expires_at,
         }
@@ -225,6 +238,7 @@ impl PlatformEffect {
             Self::LocalOpen { .. } => "local_open",
             Self::LocalClose { .. } => "local_close",
             Self::LocalStep { .. } => "local_native_action",
+            Self::LocalMediaControl { .. } => "local_media_control",
             Self::LocalRebind { .. } => "local_rebind",
             Self::LocalVideoControl { .. } => "local_video_control",
         }

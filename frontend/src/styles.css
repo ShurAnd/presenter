@@ -1153,3 +1153,32 @@ body:has(main.dark) .role-switch-overlay {
   text-align: center;
   z-index: 2;
 }
+
+
+.ooxml-media-controls {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 3;
+  display: grid;
+  gap: 6px;
+  max-width: min(560px, 90%);
+  padding: 7px;
+  border-radius: 6px;
+  background: var(--surface);
+  box-shadow: 0 1px 8px #162b4740;
+}
+.ooxml-media-control-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.ooxml-media-control-row span {
+  margin-right: 4px;
+  white-space: nowrap;
+}
+.ooxml-media-control-row button {
+  padding: 4px 8px;
+  font: inherit;
+}

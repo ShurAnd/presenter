@@ -9,8 +9,10 @@ use presentator_application::effects::{
 use presentator_application::material_runtime::MaterialEffect;
 use presentator_application::runtime::ApplicationHandle;
 use presentator_core::interactive::{
-    ExternalLinkKind, InteractiveRegion, InteractiveRegionId, InteractiveTrigger, TriggerIdentity,
+    EmbeddedMedia, ExternalLinkKind, InteractiveRegion, InteractiveRegionId, InteractiveTrigger,
+    MediaIdentity, TriggerIdentity,
 };
+use crate::commands::MediaControlDto;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{EffectId, GenerationId, GroupId, JsId};
@@ -63,6 +65,11 @@ pub fn effect_identity(effect: &PlatformEffect, now: Instant) -> TrustedEffectId
             ..
         }
         | PlatformEffect::LocalStep {
+            group_id,
+            material_sha256,
+            ..
+        }
+        | PlatformEffect::LocalMediaControl {
             group_id,
             material_sha256,
             ..
@@ -286,6 +293,7 @@ pub enum OoxmlPlayerAction {
     Previous,
     GoToSlide,
     ActivateTrigger,
+    MediaControl,
     Rebind,
 }
 
@@ -340,7 +348,7 @@ impl Default for OoxmlCapabilities {
             animation_step_completion: OoxmlCapability::Supported,
             previous_step: OoxmlCapability::Partial,
             go_to_slide: OoxmlCapability::Supported,
-            embedded_media: OoxmlCapability::NotVerified,
+            embedded_media: OoxmlCapability::Partial,
             internal_hyperlinks: OoxmlCapability::Supported,
             triggers: OoxmlCapability::Supported,
         }
@@ -378,6 +386,10 @@ pub struct OoxmlPlayerOperation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<TriggerIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_control: Option<MediaControlDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standalone: Option<bool>,
 }
 
@@ -406,6 +418,8 @@ pub struct OoxmlPlayerSession {
     pub interactive_regions: Vec<InteractiveRegion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interactive_triggers: Vec<InteractiveTrigger>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub embedded_media: Vec<EmbeddedMedia>,
     #[serde(default)]
     pub probe_hyperlinks: bool,
 }
@@ -440,6 +454,34 @@ pub struct OoxmlPlayerTriggerRequest {
     pub trigger: TriggerIdentity,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OoxmlPlayerMediaRequest {
+    pub api_version: u32,
+    pub runtime_instance_id: crate::identity::RuntimeInstanceId,
+    pub player_instance: String,
+    pub activation_id: String,
+    pub engine_generation: GenerationId,
+    pub group_id: GroupId,
+    pub show_id: crate::identity::ShowId,
+    pub authority_epoch: crate::identity::AuthorityEpoch,
+    pub media: MediaIdentity,
+    pub control: MediaControlDto,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OoxmlMediaObservation {
+    pub media: MediaIdentity,
+    pub control: MediaControlDto,
+    pub playing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muted: Option<bool>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OoxmlInteractionStatus {
@@ -471,6 +513,8 @@ pub struct OoxmlProbeRegion {
     pub y: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<TriggerIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaIdentity>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -520,6 +564,8 @@ pub struct OoxmlPlayerObservation {
     pub navigation: Option<presentator_engine_api::NavigationObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<TriggerIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<OoxmlMediaObservation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

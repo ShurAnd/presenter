@@ -7,6 +7,15 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
 Обязательные правила разработки — [`../../AGENTS.md`](../../AGENTS.md).
 Компактная история — [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
+## Пакет №14.3 · 15 декабря 2026
+
+[Embedded PPTX Video & Audio](47_PPTX_EMBEDDED_MEDIA.md) добавляет identity-bound Auto/Click
+video/audio в OOXML Operator и Native Agent Fleet controls с фактическими observations.
+Debug/Release standalone/color phases, Native+Raster и managed-click fallback PASS; Clean Close
+Debug/Release PASS. Native Chairman media input Unsupported, Raster static only. Физический звук
+и универсальная playhead synchronization не заявляются. Отчёт содержит fixtures, capability
+matrix и handoff №14.4.
+
 ## Пакет №14.2 · 15 декабря 2026
 
 [PPTX Triggers и интерактивные анимации](46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md)

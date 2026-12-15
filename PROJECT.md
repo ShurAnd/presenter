@@ -1,5 +1,17 @@
 # Presentator — актуальное описание проекта
 
+## Пакет №14.3 · 15 декабря 2026
+
+[Embedded PPTX Video & Audio](docs/architecture-v2/47_PPTX_EMBEDDED_MEDIA.md) добавляет
+MediaIdentity, анализ embedded relationships/timing и управление Auto/Click media через единый
+Runtime/Coordinator/FIFO. OOXML Operator воспроизводит video/audio внутри области слайда,
+поддерживает Play/Pause/Resume/Stop/Restart и cleanup без лишнего Next. Native Agent выполняет
+`SlideShowView.Player(Shape.Id)` с фактическим readback и scoped managed-click fallback.
+Standalone, Debug/Release Native+Raster Labs и Release color phases PASS; Raster static only,
+Native Chairman media input Unsupported. Физический звук и per-device embedded mute не
+подтверждены; streaming, clock/drift/playhead sync не заявляются. Отчёт фиксирует все четыре
+fixtures владельца, Debug/Release Clean Close PASS, PENDING и handoff №14.4.
+
 ## FIX №14.2.1 · 15 декабря 2026
 
 [Обновлённый отчёт о PPTX triggers](docs/architecture-v2/46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md)
@@ -125,10 +137,14 @@ shape-click triggers из №14.2. Trigger identity включает Material/Sl
 подтверждения на Controller; local/network/unsupported routes блокируются.
 Production Native trigger executor поддерживает только guarded начальные Appear groups с
 подтверждённым target visual change из FIX №14.2.1; Native Chairman trigger input остаётся
-Unsupported. Полная произвольная групповая trigger sync не заявляется. Embedded media в OOXML
-остаются для №14.3.
+Unsupported. Полная произвольная групповая trigger sync не заявляется.
+Embedded video/audio из №14.3 имеют Material/Slide/Shape/relationship identity. OOXML Operator
+поддерживает Auto/Click, Play/Pause/Resume/Stop/Restart и cleanup в области слайда; Native Agent
+использует подтверждённый PowerPoint Player и scoped managed-click fallback. Native Chairman
+media input Unsupported. Подтверждена decoder/Player telemetry, физический звук и per-device mute
+не заявляются. Точной групповой синхронизации playhead и streaming нет.
 Native PowerPoint на Agent сохраняет шаги анимаций и поддерживаемые встроенные медиа.
-Raster передаёт только номер слайда и не имитирует анимации или triggers.
+Raster передаёт только номер слайда и не имитирует анимации, triggers или embedded media playback.
 
 ## Режимы работы
 

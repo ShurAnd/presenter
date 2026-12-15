@@ -5,7 +5,7 @@
 //! Диагностика, передача файлов и типизированный удалённый PowerPoint.
 //! Произвольное выполнение команд и путей запрещено.
 
-use presentator_core::interactive::{InteractiveRegionId, TriggerIdentity};
+use presentator_core::interactive::{InteractiveRegionId, MediaIdentity, TriggerIdentity};
 use presentator_core::material::{DisplayMode, MaterialKind};
 use serde::{Deserialize, Serialize};
 
@@ -997,7 +997,9 @@ pub enum PresentationCommand {
         presentation_sha256: String,
         slide_number: u32,
         shape_id: i32,
-        control: MediaControl
+        control: MediaControl,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media: Option<MediaIdentity>
     },
     /// Открыть исходный PPTX в режиме последовательности PNG. Старые Agent
     /// этот вариант не получают: Controller проверяет отдельную capability.
@@ -2152,7 +2154,8 @@ mod raster_protocol_tests {
             presentation_sha256: "a".repeat(64),
             slide_number: 3,
             shape_id: 7,
-            control: MediaControl::Restart
+            control: MediaControl::Restart,
+            media: None
         };
         let message = ControllerToAgent::PresentationCommand {
             session_id: 4,
@@ -2348,5 +2351,55 @@ mod raster_protocol_tests {
         ).unwrap();
         let ControllerToAgent::Registered { video_show, .. } = legacy_registered else { panic!("Registered") };
         assert!(!video_show);
+    }
+}
+
+
+#[cfg(test)]
+mod media_identity_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_media_identity_is_optional_and_roundtrips() {
+        let identity = MediaIdentity {
+            presentation_sha256: "a".repeat(64),
+            slide_id: 257,
+            slide_number: 2,
+            shape_id: 6,
+            relationship_id: "rId3".into(),
+            action_id: Some(2),
+        };
+        let command = PresentationCommand::MediaControl {
+            operation_id: 10,
+            show_id: 22,
+            presentation_sha256: "a".repeat(64),
+            slide_number: 2,
+            shape_id: 6,
+            control: MediaControl::Play,
+            media: Some(identity),
+        };
+        let message = ControllerToAgent::PresentationCommand {
+            session_id: 4,
+            command,
+        };
+        let encoded = encode(&message).unwrap();
+        assert_eq!(decode_controller::<ControllerToAgent>(&encoded).unwrap(), message);
+
+        let legacy = PresentationCommand::MediaControl {
+            operation_id: 10,
+            show_id: 22,
+            presentation_sha256: "a".repeat(64),
+            slide_number: 2,
+            shape_id: 6,
+            control: MediaControl::Play,
+            media: None,
+        };
+        let legacy_message = ControllerToAgent::PresentationCommand {
+            session_id: 4,
+            command: legacy,
+        };
+        let legacy_json = encode(&legacy_message).unwrap();
+        assert!(!legacy_json.contains("\"media\""));
+        assert_eq!(decode_controller::<ControllerToAgent>(&legacy_json).unwrap(), legacy_message);
     }
 }

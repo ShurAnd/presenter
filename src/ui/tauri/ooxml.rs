@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use presentator_api::{
     ApiError, ApiErrorCode, ApiResult, OoxmlCapabilities, OoxmlInteractionResult,
     OoxmlInteractionStatus, OoxmlOperationOutcome, OoxmlPlayerAction, OoxmlPlayerAttachRequest,
-    OoxmlPlayerInteractionRequest, OoxmlPlayerObservation, OoxmlPlayerOperation, OoxmlPlayerPhase,
-    OoxmlPlayerRequest, OoxmlPlayerSession, OoxmlPlayerTriggerRequest, OoxmlResourceRequest,
+    OoxmlPlayerInteractionRequest, OoxmlPlayerMediaRequest, OoxmlPlayerObservation,
+    OoxmlPlayerOperation, OoxmlPlayerPhase, OoxmlPlayerRequest, OoxmlPlayerSession,
+    OoxmlPlayerTriggerRequest, OoxmlResourceRequest,
 };
 use presentator_application::commands::{AppCommand, ShowCommand};
 use presentator_application::effects::{EffectStatus, PlatformEffect, PlatformEffectResult};
@@ -15,8 +16,8 @@ use presentator_application::playback::{
 };
 use presentator_application::runtime::ApplicationHandle;
 use presentator_core::interactive::{
-    ExternalLinkKind, HyperlinkTarget, HyperlinkTrigger, InteractiveRegion, InteractiveRegionId,
-    InteractiveTrigger, SlideIdentity, TriggerIdentity,
+    EmbeddedMedia, ExternalLinkKind, HyperlinkTarget, HyperlinkTrigger, InteractiveRegion,
+    InteractiveRegionId, InteractiveTrigger, MediaIdentity, SlideIdentity, TriggerIdentity,
 };
 use presentator_core::material::MaterialKind;
 use presentator_engine_api::EngineKind;
@@ -107,6 +108,7 @@ struct Lease {
     slides: Vec<SlideIdentity>,
     interactive_regions: Vec<InteractiveRegion>,
     interactive_triggers: Vec<InteractiveTrigger>,
+    embedded_media: Vec<EmbeddedMedia>,
 }
 
 #[derive(Clone, Debug)]
@@ -122,12 +124,20 @@ struct TriggerInteractionRecord {
 }
 
 #[derive(Clone, Debug)]
+struct MediaInteractionRecord {
+    activation_id: String,
+    media: MediaIdentity,
+    control: presentator_fleet::protocol::MediaControl,
+}
+
+#[derive(Clone, Debug)]
 struct Player {
     lease: Lease,
     current_slide: u32,
     last_viewed_slide: Option<u32>,
     interactions: VecDeque<InteractionRecord>,
     trigger_interactions: VecDeque<TriggerInteractionRecord>,
+    media_interactions: VecDeque<MediaInteractionRecord>,
 }
 
 #[derive(Clone, Debug)]
@@ -189,6 +199,11 @@ impl OoxmlHost {
                 ..
             }
             | PlatformEffect::LocalStep {
+                generation,
+                kind,
+                ..
+            }
+            | PlatformEffect::LocalMediaControl {
                 generation,
                 kind,
                 ..
@@ -266,7 +281,7 @@ impl OoxmlHost {
                 let Some(material_id) = *material_id else {
                     return Some(Err("OOXML Open без MaterialId".into()));
                 };
-                let (slides, interactive_regions, interactive_triggers) =
+                let (slides, interactive_regions, interactive_triggers, embedded_media) =
                     metadata.take().unwrap_or_default();
                 let lease = Lease {
                     material_id,
@@ -277,6 +292,7 @@ impl OoxmlHost {
                     slides,
                     interactive_regions,
                     interactive_triggers,
+                    embedded_media,
                 };
                 state.leases.insert(*generation, lease);
                 OoxmlPlayerOperation {
@@ -292,6 +308,8 @@ impl OoxmlHost {
                     target_slide: *target_slide,
                     target_click: *target_click,
                     trigger: None,
+                    media: None,
+                    media_control: None,
                     standalone: Some(*standalone),
                 }
             }
@@ -312,6 +330,9 @@ impl OoxmlHost {
                         (OoxmlPlayerAction::GoToSlide, Some(*slide))
                     }
                     PlaybackNavAction::ActivateTrigger => (OoxmlPlayerAction::ActivateTrigger, None),
+                    PlaybackNavAction::MediaControl(_) => {
+                        return Some(Err("OOXML media action требует LocalMediaControl".into()));
+                    }
                 };
                 if action == OoxmlPlayerAction::ActivateTrigger {
                     let Some(identity) = trigger.as_ref().filter(|identity| identity.is_valid()) else {
@@ -324,6 +345,39 @@ impl OoxmlHost {
                 let mut operation =
                     operation_from_lease(id, action, &lease, target_slide, None, authority_epoch);
                 operation.trigger = trigger.clone();
+                operation
+            }
+            PlatformEffect::LocalMediaControl {
+                id,
+                generation,
+                media,
+                control,
+                ..
+            } => {
+                let Some(lease) = state.leases.get(generation).cloned() else {
+                    return Some(Err("OOXML media action относится к неизвестному resource".into()));
+                };
+                if !media.is_valid()
+                    || !lease.embedded_media.iter().any(|candidate| candidate.id == *media)
+                {
+                    return Some(Err("OOXML media object не зарегистрирован в material metadata".into()));
+                }
+                let mut operation = operation_from_lease(
+                    id,
+                    OoxmlPlayerAction::MediaControl,
+                    &lease,
+                    None,
+                    None,
+                    authority_epoch,
+                );
+                operation.media = Some(media.clone());
+                operation.media_control = Some(match control {
+                    presentator_fleet::protocol::MediaControl::Play => presentator_api::commands::MediaControlDto::Play,
+                    presentator_fleet::protocol::MediaControl::Pause => presentator_api::commands::MediaControlDto::Pause,
+                    presentator_fleet::protocol::MediaControl::Resume => presentator_api::commands::MediaControlDto::Resume,
+                    presentator_fleet::protocol::MediaControl::Stop => presentator_api::commands::MediaControlDto::Stop,
+                    presentator_fleet::protocol::MediaControl::Restart => presentator_api::commands::MediaControlDto::Restart,
+                });
                 operation
             }
             PlatformEffect::LocalRebind {
@@ -420,6 +474,7 @@ impl OoxmlHost {
                 last_viewed_slide: None,
                 interactions: VecDeque::new(),
                 trigger_interactions: VecDeque::new(),
+                media_interactions: VecDeque::new(),
             },
         );
         let show_id = snapshot
@@ -437,8 +492,10 @@ impl OoxmlHost {
             capabilities: OoxmlCapabilities::default(),
             interactive_regions: lease.interactive_regions,
             interactive_triggers: lease.interactive_triggers,
+            embedded_media: lease.embedded_media,
             probe_hyperlinks: std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some()
-                || std::env::var_os("PRESENTATOR_PROBE_TRIGGER").is_some(),
+                || std::env::var_os("PRESENTATOR_PROBE_TRIGGER").is_some()
+                || std::env::var_os("PRESENTATOR_PROBE_MEDIA").is_some(),
         })
     }
 
@@ -802,6 +859,132 @@ impl OoxmlHost {
         })
     }
 
+    pub fn activate_media(
+        &self,
+        request: OoxmlPlayerMediaRequest,
+    ) -> ApiResult<OoxmlInteractionResult> {
+        let started = std::time::Instant::now();
+        validate_version(
+            request.api_version,
+            request.runtime_instance_id.to_u64(),
+            self.handle.instance_id(),
+        )?;
+        validate_sha(&request.media.presentation_sha256)?;
+        if request.activation_id.is_empty()
+            || request.activation_id.len() > 80
+            || !request
+                .activation_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.'))
+            || !request.media.is_valid()
+        {
+            return Err(ApiError::invalid("некорректная media activation identity"));
+        }
+        let snapshot = self.handle.snapshot();
+        let show_id = snapshot
+            .show
+            .active()
+            .and_then(|active| active.participants.values().next())
+            .map_or(0, |participant| participant.show_id);
+        let playback = &snapshot.show.playback_lifecycle;
+        if request.show_id.to_u64() != show_id
+            || request.engine_generation.to_u64() != playback.generation.0
+            || request.group_id.to_u64() != playback.group_id
+            || request.authority_epoch.to_u64() != snapshot.show.playback.authority_epoch
+            || playback.engine != EngineKind::OoxmlPowerPoint
+            || playback.phase != PlaybackPhase::Active
+        {
+            return Err(ApiError::stale("media activation относится к прежнему показу"));
+        }
+        let control = presentator_fleet::protocol::MediaControl::from(request.control);
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.stopped {
+            return Err(ApiError::stopped());
+        }
+        let player = state.players.get_mut(&request.player_instance).ok_or_else(|| {
+            ApiError::new(ApiErrorCode::AccessDenied, "OOXML player access отозван")
+        })?;
+        if player.lease.generation != request.engine_generation.to_u64()
+            || player.lease.group_id != request.group_id.to_u64()
+            || !player
+                .lease
+                .material_sha256
+                .eq_ignore_ascii_case(&request.media.presentation_sha256)
+        {
+            return Err(ApiError::stale("media activation не совпадает с player identity"));
+        }
+        if let Some(record) = player
+            .media_interactions
+            .iter()
+            .find(|record| record.activation_id == request.activation_id)
+        {
+            if record.media != request.media || record.control != control {
+                return Err(ApiError::invalid("activation identity уже использована для другого media action"));
+            }
+            return Ok(OoxmlInteractionResult {
+                status: OoxmlInteractionStatus::Duplicate,
+                external_kind: None,
+                target: None,
+            });
+        }
+        let mut matches = player
+            .lease
+            .embedded_media
+            .iter()
+            .filter(|media| media.id == request.media);
+        let media = matches
+            .next()
+            .ok_or_else(|| ApiError::invalid("media object не зарегистрирован для материала"))?;
+        if matches.next().is_some() {
+            return Err(ApiError::invalid("media identity неоднозначна"));
+        }
+        if player.current_slide != media.id.slide_number
+            || !player.lease.slides.iter().any(|slide| {
+                slide.id == media.id.slide_id && slide.number == media.id.slide_number
+            })
+        {
+            return Err(ApiError::stale("media object находится не на текущем слайде"));
+        }
+        self.handle
+            .try_submit(AppCommand::Show(ShowCommand::ActivateMedia {
+                interaction_id: request.activation_id.clone(),
+                media: request.media.clone(),
+                control,
+                engine_generation: request.engine_generation.to_u64(),
+                group_id: request.group_id.to_u64(),
+                show_id,
+                authority_epoch: request.authority_epoch.to_u64(),
+                source_slide: player.current_slide,
+            }))
+            .map_err(|error| {
+                if error.code == "runtime_busy" {
+                    ApiError::busy(error.message)
+                } else {
+                    ApiError::invalid(error.message)
+                }
+            })?;
+        player.media_interactions.push_back(MediaInteractionRecord {
+            activation_id: request.activation_id,
+            media: request.media.clone(),
+            control,
+        });
+        while player.media_interactions.len() > MAX_INTERACTION_HISTORY {
+            player.media_interactions.pop_front();
+        }
+        presentator_diagnostics::jlog!(
+            "[TauriOoxml] MEDIA_ACTIVATION show={show_id} slide={} shape={} relationship={} control={control:?} elapsed_us={}",
+            request.media.slide_number,
+            request.media.shape_id,
+            request.media.relationship_id,
+            started.elapsed().as_micros()
+        );
+        Ok(OoxmlInteractionResult {
+            status: OoxmlInteractionStatus::Accepted,
+            external_kind: None,
+            target: None,
+        })
+    }
+
     pub fn flush(&self) {
         flush_outbound(&self.state, |command| {
             match self.handle.try_submit_retain(command) {
@@ -847,6 +1030,18 @@ impl OoxmlHost {
             player.lease.interactive_triggers.first().map(|trigger| {
                 (instance.clone(), trigger.id.clone())
             })
+        })
+    }
+
+    pub fn media_identity(&self, slide_number: u32) -> Option<(String, MediaIdentity)> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.players.iter().next().and_then(|(instance, player)| {
+            player
+                .lease
+                .embedded_media
+                .iter()
+                .find(|media| media.id.slide_number == slide_number)
+                .map(|media| (instance.clone(), media.id.clone()))
         })
     }
 
@@ -1143,6 +1338,9 @@ fn accept_observation(
                 operation.target_slide.unwrap_or(0),
             )),
             OoxmlPlayerAction::ActivateTrigger => Some(PlaybackNavAction::ActivateTrigger),
+            OoxmlPlayerAction::MediaControl => operation.media_control.map(|control| {
+                PlaybackNavAction::MediaControl(presentator_fleet::protocol::MediaControl::from(control))
+            }),
             _ => None,
         };
         if let (Some(action), Some(navigation)) = (action, observation.navigation) {
@@ -1257,7 +1455,7 @@ fn resolve_hyperlink_slide(player: &Player, target: &HyperlinkTarget) -> Option<
 fn analyze_interactive_metadata(
     source: &std::path::Path,
     material_sha256: &str,
-) -> (Vec<SlideIdentity>, Vec<InteractiveRegion>, Vec<InteractiveTrigger>) {
+) -> (Vec<SlideIdentity>, Vec<InteractiveRegion>, Vec<InteractiveTrigger>, Vec<EmbeddedMedia>) {
     let started = std::time::Instant::now();
     match presentator_pptx::analyze_pptx(source) {
         Ok(mut analysis) => {
@@ -1267,17 +1465,22 @@ fn analyze_interactive_metadata(
             for trigger in &mut analysis.interactive_triggers {
                 trigger.id.bind_material(material_sha256);
             }
+            for media in &mut analysis.embedded_media {
+                media.id.bind_material(material_sha256);
+            }
             presentator_diagnostics::jlog!(
-                "[TauriOoxml] INTERACTIVE_ANALYSIS slides={} regions={} triggers={} elapsed_us={}",
+                "[TauriOoxml] INTERACTIVE_ANALYSIS slides={} regions={} triggers={} media={} elapsed_us={}",
                 analysis.slides.len(),
                 analysis.interactive_regions.len(),
                 analysis.interactive_triggers.len(),
+                analysis.embedded_media.len(),
                 started.elapsed().as_micros()
             );
             (
                 analysis.slides,
                 analysis.interactive_regions,
                 analysis.interactive_triggers,
+                analysis.embedded_media,
             )
         }
         Err(error) => {
@@ -1285,7 +1488,7 @@ fn analyze_interactive_metadata(
                 "[TauriOoxml] HYPERLINK_ANALYSIS_UNAVAILABLE elapsed_us={} error={error}",
                 started.elapsed().as_micros()
             );
-            (Vec::new(), Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         }
     }
 }
@@ -1341,6 +1544,8 @@ fn operation_from_lease(
         target_slide,
         target_click,
         trigger: None,
+        media: None,
+        media_control: None,
         standalone: Some(lease.standalone),
     }
 }
@@ -1436,6 +1641,38 @@ fn validate_operation_completion(
                 )
             {
                 return Err(ApiError::invalid("trigger outcome не совпадает с operation identity"));
+            }
+            Ok(())
+        }
+        OoxmlPlayerAction::MediaControl => {
+            let Some(media) = observation.media.as_ref() else {
+                return Err(ApiError::invalid("media Completed требует фактическое media observation"));
+            };
+            let Some(navigation) = observation.navigation else {
+                return Err(ApiError::invalid("media Completed требует semantic outcome"));
+            };
+            if Some(&media.media) != operation.media.as_ref()
+                || Some(media.control) != operation.media_control
+                || observation.observed_slide != operation.media.as_ref().map(|media| media.slide_number)
+                || navigation.outcome != presentator_engine_api::NavigationOutcome::MediaActionApplied
+            {
+                return Err(ApiError::invalid("media outcome не совпадает с operation identity"));
+            }
+            match operation.media_control {
+                Some(presentator_api::commands::MediaControlDto::Play)
+                | Some(presentator_api::commands::MediaControlDto::Resume)
+                | Some(presentator_api::commands::MediaControlDto::Restart)
+                    if !media.playing =>
+                {
+                    return Err(ApiError::invalid("media Play Completed не подтверждает playing state"));
+                }
+                Some(presentator_api::commands::MediaControlDto::Pause)
+                | Some(presentator_api::commands::MediaControlDto::Stop)
+                    if media.playing =>
+                {
+                    return Err(ApiError::invalid("media Pause/Stop Completed не подтверждает stopped state"));
+                }
+                _ => {}
             }
             Ok(())
         }
@@ -1596,6 +1833,7 @@ mod tests {
             ],
             interactive_regions: Vec::new(),
             interactive_triggers: Vec::new(),
+            embedded_media: Vec::new(),
         }
     }
 
@@ -1609,6 +1847,7 @@ mod tests {
             last_viewed_slide: None,
             interactions: VecDeque::new(),
             trigger_interactions: VecDeque::new(),
+            media_interactions: VecDeque::new(),
         });
         state
     }
@@ -1651,6 +1890,7 @@ mod tests {
             animation_running: Some(false),
             navigation: None,
             trigger: None,
+            media: None,
             error: None,
         }
     }
@@ -2203,6 +2443,58 @@ mod tests {
         assert!(validate_operation_completion(&operation, OoxmlOperationOutcome::Completed, &observation).is_err());
         observation.trigger.as_mut().unwrap().group_index = 0;
         observation.navigation.as_mut().unwrap().outcome = presentator_engine_api::NavigationOutcome::AnimationStarted;
+        assert!(validate_operation_completion(&operation, OoxmlOperationOutcome::Completed, &observation).is_err());
+    }
+
+    #[test]
+    fn media_completion_requires_identity_semantics_and_actual_playing_state() {
+        let identity = MediaIdentity {
+            presentation_sha256: "a".repeat(64),
+            slide_id: 256,
+            slide_number: 1,
+            shape_id: 6,
+            relationship_id: "rId3".into(),
+            action_id: Some(2),
+        };
+        let mut operation = operation_from_lease(
+            &1,
+            OoxmlPlayerAction::MediaControl,
+            &lease(),
+            None,
+            None,
+            3,
+        );
+        operation.media = Some(identity.clone());
+        operation.media_control = Some(presentator_api::commands::MediaControlDto::Play);
+        let position = presentator_engine_api::NavigationPosition {
+            slide: Some(1),
+            step: Some(0),
+            step_count: Some(0),
+            animation_running: Some(false),
+        };
+        let mut observation = observation(Some(1), OoxmlPlayerPhase::Playing, Some(OoxmlOperationOutcome::Completed));
+        observation.navigation = Some(presentator_engine_api::NavigationObservation {
+            outcome: presentator_engine_api::NavigationOutcome::MediaActionApplied,
+            before: position,
+            after: position,
+            execution_ms: Some(1),
+        });
+        observation.media = Some(presentator_api::OoxmlMediaObservation {
+            media: identity,
+            control: presentator_api::commands::MediaControlDto::Play,
+            playing: true,
+            position_ms: Some(100),
+            duration_ms: Some(12_000),
+            muted: Some(false),
+        });
+        validate_operation_completion(&operation, OoxmlOperationOutcome::Completed, &observation).unwrap();
+        observation.media.as_mut().unwrap().playing = false;
+        assert!(validate_operation_completion(&operation, OoxmlOperationOutcome::Completed, &observation).is_err());
+        observation.media.as_mut().unwrap().playing = true;
+        observation.media.as_mut().unwrap().media.shape_id = 7;
+        assert!(validate_operation_completion(&operation, OoxmlOperationOutcome::Completed, &observation).is_err());
+        observation.media.as_mut().unwrap().media.shape_id = 6;
+        observation.navigation.as_mut().unwrap().outcome = presentator_engine_api::NavigationOutcome::TriggerStarted;
         assert!(validate_operation_completion(&operation, OoxmlOperationOutcome::Completed, &observation).is_err());
     }
 }

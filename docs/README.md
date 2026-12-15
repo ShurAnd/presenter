@@ -1,5 +1,14 @@
 # Документация Presentator
 
+## Пакет №14.3 · 15 декабря 2026
+
+[Embedded PPTX Video & Audio](architecture-v2/47_PPTX_EMBEDDED_MEDIA.md) документирует
+MediaIdentity, OOXML/Native executors, Fleet lifecycle, Auto/Click, cleanup и звук. Standalone,
+color phases и Debug/Release Native+Raster Labs PASS; Clean Close Debug/Release PASS. Native
+Chairman input Unsupported, Raster static only.
+Физический звук PENDING, полная playhead synchronization не заявляется. Отчёт содержит адресный
+Clean Close результат, постоянные media/Clean/trigger/hyperlink fixtures и handoff №14.4.
+
 ## FIX №14.2.1 · 15 декабря 2026
 
 [Обновлённый отчёт о triggers](architecture-v2/46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md)
@@ -190,6 +199,12 @@ NativeAction baseline/timeout/projection, генерация профилей, p
   accepted/rejected/deferred lifecycle, supported animations, реальные Labs и handoff №14.
 - [`44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md`](architecture-v2/44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md) —
   explicit interactive intents, capabilities, Windows input, compatibility/recovery и handoff №14.1.
+- [`45_PPTX_HYPERLINKS_AND_INTERACTIVE_REGIONS.md`](architecture-v2/45_PPTX_HYPERLINKS_AND_INTERACTIVE_REGIONS.md) —
+  hyperlink identity/input, absolute Native/Raster synchronization и external security.
+- [`46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md`](architecture-v2/46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md) —
+  trigger identity/executors, visibility guards и Native Chairman limitations.
+- [`47_PPTX_EMBEDDED_MEDIA.md`](architecture-v2/47_PPTX_EMBEDDED_MEDIA.md) —
+  embedded media identity/executors, Fleet lifecycle, fixtures, Close и handoff №14.4.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —
   воспроизводимая сборка изолированного прототипа.
 

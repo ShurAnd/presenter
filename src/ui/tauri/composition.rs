@@ -197,6 +197,7 @@ impl presentator_api::PlatformEffectExecutor for TauriPlatformExecutor {
             PlatformEffect::LocalOpen { .. }
                 | PlatformEffect::LocalClose { .. }
                 | PlatformEffect::LocalStep { .. }
+                | PlatformEffect::LocalMediaControl { .. }
                 | PlatformEffect::LocalRebind { .. }
                 | PlatformEffect::LocalVideoControl { .. }
                 | PlatformEffect::VideoControl { .. }
@@ -218,6 +219,7 @@ impl presentator_api::PlatformEffectExecutor for TauriPlatformExecutor {
             PlatformEffect::LocalOpen { .. }
             | PlatformEffect::LocalClose { .. }
             | PlatformEffect::LocalStep { .. }
+            | PlatformEffect::LocalMediaControl { .. }
             | PlatformEffect::LocalRebind { .. }
             | PlatformEffect::LocalVideoControl { .. }
             | PlatformEffect::VideoControl { .. }

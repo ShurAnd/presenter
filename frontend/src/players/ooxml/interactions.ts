@@ -1,7 +1,15 @@
 import { findPresentationActionTarget } from 'ooxml-ui/pptx';
 import type { PptxAction, PptxElement } from 'ooxml-core/pptx';
 import type { PptxViewerInstance } from 'pptx-vanilla-viewer';
-import type { InteractiveRegion, InteractiveRegionId, InteractiveTrigger, OoxmlProbeRegion, TriggerIdentity } from './types';
+import type {
+  EmbeddedMedia,
+  InteractiveRegion,
+  InteractiveRegionId,
+  InteractiveTrigger,
+  MediaIdentity,
+  OoxmlProbeRegion,
+  TriggerIdentity,
+} from './types';
 
 export class OoxmlInteractionMap {
   private anchorRegions = new WeakMap<Element, InteractiveRegion>();
@@ -9,6 +17,8 @@ export class OoxmlInteractionMap {
   private shapeElements = new Map<string, HTMLElement>();
   private triggerRegions = new Map<string, InteractiveTrigger>();
   private triggerElements = new Map<string, HTMLElement>();
+  private mediaRegions = new Map<string, EmbeddedMedia>();
+  private mediaElements = new Map<string, HTMLElement>();
   resolutionReason = 'not_evaluated';
 
   constructor(
@@ -16,6 +26,7 @@ export class OoxmlInteractionMap {
     private readonly host: HTMLElement,
     private readonly regions: readonly InteractiveRegion[],
     private readonly triggers: readonly InteractiveTrigger[] = [],
+    private readonly media: readonly EmbeddedMedia[] = [],
   ) {}
 
   rebuild(): void {
@@ -24,6 +35,8 @@ export class OoxmlInteractionMap {
     this.shapeElements.clear();
     this.triggerRegions.clear();
     this.triggerElements.clear();
+    this.mediaRegions.clear();
+    this.mediaElements.clear();
     const slideNumber = this.viewer.getCurrentSlide() + 1;
     for (const node of this.host.querySelectorAll<HTMLElement>('[data-element-id]')) {
       const elementId = node.dataset.elementId;
@@ -31,6 +44,21 @@ export class OoxmlInteractionMap {
       const shapeId = nativeShapeId(element);
       const sourceShapeIndex = positionalShapeIndex(element);
       if (!elementId) continue;
+      if (element?.type === 'media') {
+        const candidates = this.media.filter(
+          (candidate) =>
+            candidate.id.slide_number === slideNumber &&
+            sourceMatches(candidate, shapeId, sourceShapeIndex) &&
+            (!element.mediaPath || element.mediaPath === candidate.target),
+        );
+        if (candidates.length === 1) {
+          this.mediaRegions.set(elementId, candidates[0]);
+          this.mediaElements.set(elementId, node);
+          node.dataset.pptxMedia = 'true';
+          node.style.pointerEvents = 'auto';
+          node.style.cursor = 'pointer';
+        }
+      }
       const action = element?.actionClick;
       if (action) {
         const candidates = this.regions.filter(
@@ -170,6 +198,47 @@ export class OoxmlInteractionMap {
     return null;
   }
 
+  resolveMedia(target: EventTarget | null, clientX?: number, clientY?: number): EmbeddedMedia | null {
+    if (!(target instanceof Element) || !this.host.contains(target)) return null;
+    const node = target.closest<HTMLElement>('[data-element-id]');
+    const direct = node ? this.mediaRegions.get(node.dataset.elementId ?? '') : undefined;
+    if (direct && node && isVisible(node)) {
+      return clientX !== undefined && clientY !== undefined && this.isTopmostAt(node, clientX, clientY)
+        ? direct
+        : null;
+    }
+    if (node) return null;
+    if (clientX === undefined || clientY === undefined) return null;
+    for (const [elementId, candidate] of Array.from(this.mediaElements).reverse()) {
+      const bounds = candidate.getBoundingClientRect();
+      if (
+        clientX >= bounds.left && clientX <= bounds.right &&
+        clientY >= bounds.top && clientY <= bounds.bottom &&
+        isVisible(candidate) &&
+        this.isTopmostAt(candidate, clientX, clientY)
+      ) {
+        return this.mediaRegions.get(elementId) ?? null;
+      }
+    }
+    return null;
+  }
+
+  elementIdForMedia(identity: MediaIdentity): string | null {
+    for (const [elementId, media] of this.mediaRegions) {
+      if (media.id === identity || mediaKey(media.id) === mediaKey(identity)) return elementId;
+    }
+    return null;
+  }
+
+  mediaEntries(): Array<{ media: EmbeddedMedia; elementId: string; node: HTMLElement }> {
+    const result: Array<{ media: EmbeddedMedia; elementId: string; node: HTMLElement }> = [];
+    for (const [elementId, media] of this.mediaRegions) {
+      const node = this.mediaElements.get(elementId);
+      if (node) result.push({ media, elementId, node });
+    }
+    return result;
+  }
+
   private isTopmostAt(node: HTMLElement, clientX: number, clientY: number): boolean {
     let topmost: HTMLElement | null = null;
     for (const candidate of this.host.querySelectorAll<HTMLElement>('[data-element-id]')) {
@@ -194,7 +263,9 @@ export class OoxmlInteractionMap {
     for (const node of this.host.querySelectorAll<HTMLElement>('[data-element-id]')) {
       const elementId = node.dataset.elementId;
       const region = elementId ? this.shapeRegions.get(elementId) : undefined;
-      if (region) {
+      if (elementId && this.mediaRegions.has(elementId)) {
+        addProbeMedia(result, this.mediaRegions.get(elementId)!, node);
+      } else if (region) {
         addProbeRegion(result, region, node);
       } else if (elementId && this.triggerRegions.has(elementId)) {
         const trigger = this.triggerRegions.get(elementId)!;
@@ -242,6 +313,27 @@ function addProbeTrigger(
     x: bounds.left + bounds.width / 2,
     y: bounds.top + bounds.height / 2,
     trigger: trigger.id,
+  });
+}
+
+function addProbeMedia(
+  output: OoxmlProbeRegion[],
+  media: EmbeddedMedia,
+  element: HTMLElement,
+): void {
+  const visible = isVisible(element);
+  const bounds = visible ? visibleBounds(element) : element.getBoundingClientRect();
+  if (!bounds) return;
+  const player = element.querySelector<HTMLMediaElement>('video,audio');
+  output.push({
+    shape_id: media.id.shape_id,
+    matched: visible && player !== null,
+    action: visible ? 'media' : 'media_hidden',
+    target: `${media.kind}:${media.start_mode}:playing=${player ? !player.paused : false}:position_ms=${player ? Math.round(player.currentTime * 1000) : 0}:duration_ms=${player && Number.isFinite(player.duration) ? Math.round(player.duration * 1000) : 'unknown'}:muted=${player?.muted ?? false}`,
+    text: (element.textContent ?? '').trim().slice(0, 200),
+    x: bounds.left + bounds.width / 2,
+    y: bounds.top + bounds.height / 2,
+    media: media.id,
   });
 }
 
@@ -357,5 +449,9 @@ function regionKey(region: InteractiveRegion): string {
 }
 
 function triggerKey(identity: TriggerIdentity): string {
+  return JSON.stringify(identity);
+}
+
+function mediaKey(identity: MediaIdentity): string {
   return JSON.stringify(identity);
 }

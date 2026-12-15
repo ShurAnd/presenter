@@ -1657,6 +1657,15 @@ impl StageState {
                                 );
                                 return;
                             }
+                            presentator_application::playback::PlaybackNavAction::MediaControl(_) => {
+                                self.enqueue_result(
+                                    id,
+                                    generation,
+                                    EffectStatus::Failed,
+                                    Some("media action требует LocalMediaControl".into()),
+                                );
+                                return;
+                            }
                         };
                         match self.ppt.native_action(generation, request_id, nav) {
                             Ok(()) => {
@@ -1697,6 +1706,18 @@ impl StageState {
                         );
                     }
                 }
+            }
+            PlatformEffect::LocalMediaControl {
+                id,
+                generation,
+                ..
+            } => {
+                self.enqueue_result(
+                    id,
+                    generation,
+                    EffectStatus::Failed,
+                    Some("Windows StageHost не исполняет OOXML embedded media action".into()),
+                );
             }
             PlatformEffect::LocalRebind {
                 id,
@@ -2168,6 +2189,9 @@ impl StageState {
             }
             presentator_application::playback::PlaybackNavAction::ActivateTrigger => {
                 return Err("PDF не поддерживает PPTX trigger".into());
+            }
+            presentator_application::playback::PlaybackNavAction::MediaControl(_) => {
+                return Err("PDF не поддерживает PPTX media action".into());
             }
         } as u32;
         if next == lease.current {

@@ -114,6 +114,22 @@ export function OoxmlPlayer({
         if (alive && !closed) setError(errorMessage(cause));
       });
     };
+    engine.onMediaInteraction = (media, control) => {
+      if (!activeRef.current || !isPresented || !session) return;
+      const currentSession = session;
+      void client.ooxmlMediaControl({
+        playerInstance: currentSession.player_instance,
+        activationId: crypto.randomUUID(),
+        generation: identity.generation,
+        groupId: identity.groupId,
+        showId: currentSession.show_id,
+        authorityEpoch: authorityRef.current,
+        media: media.id,
+        control,
+      }).catch((cause) => {
+        if (alive && !closed) setError(errorMessage(cause));
+      });
+    };
     engine.onProbeRegions = (regions) => {
       if (!session?.probe_hyperlinks) return;
       void client.ooxmlProbeRegions(session.player_instance, regions).catch((cause) => {
@@ -137,6 +153,7 @@ export function OoxmlPlayer({
         outcome: OoxmlOperationOutcome;
         navigation?: import('./types').SemanticNavigationObservation;
         trigger?: import('./types').TriggerIdentity;
+        media?: import('./types').OoxmlMediaObservation;
         error?: string;
       },
     ) => {
@@ -158,11 +175,11 @@ export function OoxmlPlayer({
         }
       }
     };
-    const unsubscribe = engine.subscribe(() => {
+    const unsubscribe = engine.subscribe((mediaOnly) => {
       if (!alive) return;
       const current = engine.getState();
       setState(current);
-      if (isPresented && !closed) {
+      if (!mediaOnly && isPresented && !closed) {
         void report(current.animationRunning ? 'playing' : 'ready');
       }
     });
@@ -195,6 +212,7 @@ export function OoxmlPlayer({
             outcome: result.outcome,
             navigation: result.navigation,
             trigger: operation.trigger,
+            media: result.media,
             error: result.error,
           });
         }
@@ -250,6 +268,7 @@ export function OoxmlPlayer({
             target?.target_click ?? session!.restore_click,
             session!.interactive_regions ?? [],
             session!.interactive_triggers ?? [],
+            session!.embedded_media ?? [],
           );
           if (!alive || closed) throw new DOMException('PPTX closed', 'AbortError');
           isPresented = true;
@@ -300,6 +319,7 @@ export function OoxmlPlayer({
       engine.onExternalLinkBlocked = null;
       engine.onInteractiveRegion = null;
       engine.onInteractiveTrigger = null;
+      engine.onMediaInteraction = null;
       engine.onProbeRegions = null;
       const playerInstance = session?.player_instance;
       void engine.close().finally(() => {
@@ -316,8 +336,32 @@ export function OoxmlPlayer({
       data-ooxml-phase={error ? 'failed' : presented ? state?.phase : 'loading'}
       data-ooxml-slide={presented ? (state?.slideIndex ?? 0) + 1 : undefined}
       data-ooxml-step={presented ? state?.stepIndex : undefined}
+      data-ooxml-media-state={presented
+        ? state?.media.map((media) => `${media.media.id.slide_id}:${media.media.id.shape_id}:${media.playing}:${media.positionMs}`).join('|')
+        : undefined}
     >
       <div ref={host} className="ooxml-viewer-host" aria-label="PPTX проигрыватель" />
+      {active && presented && state && state.media.length > 0 && (
+        <div className="ooxml-media-controls" aria-label="Управление встроенным медиа">
+          {state.media.map((media) => (
+            <div className="ooxml-media-control-row" key={`${media.media.id.slide_id}:${media.media.id.shape_id}:${media.media.id.relationship_id}`}>
+              <span>
+                {media.media.kind === 'video' ? 'Видео' : 'Аудио'} · {formatMediaTime(media.positionMs)}
+                {media.durationMs !== undefined ? ` / ${formatMediaTime(media.durationMs)}` : ''}
+              </span>
+              <button type="button" onClick={() => adapter.current?.onMediaInteraction?.(media.media, media.playing ? 'pause' : 'resume')}>
+                {media.playing ? 'Пауза' : media.positionMs > 0 ? 'Продолжить' : 'Воспроизвести'}
+              </button>
+              <button type="button" onClick={() => adapter.current?.onMediaInteraction?.(media.media, 'stop')}>
+                Стоп
+              </button>
+              <button type="button" onClick={() => adapter.current?.onMediaInteraction?.(media.media, 'restart')}>
+                С начала
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
       {!presented && !error && <span className="ooxml-status">Загрузка PPTX…</span>}
       {error && (
         <span className="ooxml-status bad" role="alert">
@@ -326,6 +370,11 @@ export function OoxmlPlayer({
       )}
     </div>
   );
+}
+
+function formatMediaTime(milliseconds: number): string {
+  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
 function externalWarning(

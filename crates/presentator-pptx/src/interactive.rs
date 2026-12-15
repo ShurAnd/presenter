@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 use presentator_core::interactive::{
-    ExternalLinkKind, HyperlinkActionIdentity, HyperlinkTarget, HyperlinkTrigger, InteractiveRegion,
-    InteractiveRegionId, InteractiveTrigger, SlideIdentity, TextFragmentIdentity, TriggerEffect,
-    TriggerIdentity, TriggerVisibility,
+    EmbeddedMedia, EmbeddedMediaKind, EmbeddedMediaStartMode, ExternalLinkKind,
+    HyperlinkActionIdentity, HyperlinkTarget, HyperlinkTrigger, InteractiveRegion,
+    InteractiveRegionId, InteractiveTrigger, MediaIdentity, SlideIdentity, TextFragmentIdentity,
+    TriggerEffect, TriggerIdentity, TriggerVisibility,
 };
 
 use super::{
@@ -483,6 +484,233 @@ fn effect_visibility(effect: &XmlNode, preset_class: &str) -> TriggerVisibility 
     TriggerVisibility::Unknown
 }
 
+pub(crate) fn collect_slide_media(
+    slide: &XmlNode,
+    slide_part: &str,
+    identity: SlideIdentity,
+    relationships: &BTreeMap<String, Relationship>,
+) -> Result<Vec<EmbeddedMedia>, String> {
+    let mut shape_indices = BTreeMap::new();
+    let mut next_shape = 0u32;
+    collect_shape_indices(slide, &mut next_shape, &mut shape_indices);
+    let timing = media_timing(slide);
+    let volumes = media_volumes(slide);
+    let mut output = Vec::new();
+    collect_media_containers(
+        slide,
+        slide_part,
+        identity,
+        relationships,
+        &shape_indices,
+        &timing,
+        &volumes,
+        &mut output,
+    )?;
+    Ok(output)
+}
+
+fn media_timing(slide: &XmlNode) -> BTreeMap<u32, (EmbeddedMediaStartMode, Option<u32>)> {
+    let mut nodes = Vec::new();
+    slide.descendants(&mut nodes);
+    let mut output = BTreeMap::new();
+    for node in nodes {
+        if matches!(node.name.as_str(), "video" | "audio") {
+            let Some(media_node) = direct_child(node, "cMediaNode") else { continue };
+            let Some(properties) = direct_child(media_node, "cTn") else { continue };
+            let mode = start_mode(properties);
+            let action_id = action_id(properties);
+            for shape_id in media_targets(node) {
+                output.insert(shape_id, (mode, action_id));
+            }
+            continue;
+        }
+        if node.name != "cTn" {
+            continue;
+        }
+        let Some(children) = direct_child(node, "childTnLst") else { continue };
+        for command in direct_children(children, "cmd") {
+            if command.attribute("cmd").is_none_or(|command| {
+                !command.to_ascii_lowercase().contains("play")
+                    && !command.to_ascii_lowercase().contains("stop")
+            }) {
+                continue;
+            }
+            let mode = start_mode(node);
+            let action_id = action_id(node);
+            for shape_id in media_targets(command) {
+                output.entry(shape_id).or_insert((mode, action_id));
+            }
+        }
+    }
+    output
+}
+
+fn media_volumes(slide: &XmlNode) -> BTreeMap<u32, u32> {
+    let mut nodes = Vec::new();
+    slide.descendants(&mut nodes);
+    let mut output = BTreeMap::new();
+    for node in nodes.into_iter().filter(|node| matches!(node.name.as_str(), "video" | "audio")) {
+        let Some(media_node) = direct_child(node, "cMediaNode") else { continue };
+        let Some(volume) = media_node
+            .attribute("vol")
+            .and_then(|volume| volume.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        for shape_id in media_targets(node) {
+            output.insert(shape_id, volume);
+        }
+    }
+    output
+}
+
+fn start_mode(properties: &XmlNode) -> EmbeddedMediaStartMode {
+    let delay = direct_child(properties, "stCondLst")
+        .and_then(|conditions| direct_children(conditions, "cond").next())
+        .and_then(|condition| condition.attribute("delay"));
+    match delay {
+        Some("indefinite") => EmbeddedMediaStartMode::Click,
+        Some(delay) if delay.parse::<u64>().is_ok() => EmbeddedMediaStartMode::Auto,
+        _ => EmbeddedMediaStartMode::Unknown,
+    }
+}
+
+fn action_id(properties: &XmlNode) -> Option<u32> {
+    properties
+        .attribute("id")
+        .and_then(|id| id.parse::<u32>().ok())
+        .filter(|id| *id > 0)
+}
+
+fn media_targets(node: &XmlNode) -> Vec<u32> {
+    let mut descendants = Vec::new();
+    node.descendants(&mut descendants);
+    let mut targets = Vec::new();
+    for target in descendants.into_iter().filter(|node| node.name == "spTgt") {
+        if let Some(shape_id) = target
+            .attribute("spid")
+            .and_then(|id| id.parse::<u32>().ok())
+            .filter(|id| *id > 0)
+        {
+            if !targets.contains(&shape_id) {
+                targets.push(shape_id);
+            }
+        }
+    }
+    targets
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_media_containers(
+    node: &XmlNode,
+    slide_part: &str,
+    identity: SlideIdentity,
+    relationships: &BTreeMap<String, Relationship>,
+    shape_indices: &BTreeMap<u32, u32>,
+    timing: &BTreeMap<u32, (EmbeddedMediaStartMode, Option<u32>)>,
+    volumes: &BTreeMap<u32, u32>,
+    output: &mut Vec<EmbeddedMedia>,
+) -> Result<(), String> {
+    if super::is_media_container(&node.name) {
+        let properties = direct_child(node, "cNvPr").or_else(|| {
+            node.children
+                .iter()
+                .filter(|child| child.name.starts_with("nv"))
+                .find_map(|child| direct_child(child, "cNvPr"))
+        });
+        let Some(shape_id) = properties
+            .and_then(|properties| properties.attribute("id"))
+            .and_then(|id| id.parse::<u32>().ok())
+            .filter(|id| *id > 0)
+        else {
+            return Ok(());
+        };
+        let mut descendants = Vec::new();
+        node.descendants(&mut descendants);
+        let mut candidates = Vec::new();
+        let mut embedded_relationship = None;
+        for child in &descendants {
+            let primary = matches!(child.name.as_str(), "videoFile" | "audioFile");
+            for attribute in &child.attributes {
+                if !matches!(attribute.name.as_str(), "id" | "embed" | "link")
+                    || attribute.value.is_empty()
+                    || !attribute.namespace.as_deref().is_some_and(super::is_relationship_namespace)
+                {
+                    continue;
+                }
+                let Some(relationship) = relationships.get(&attribute.value) else { continue };
+                if !super::is_media_relationship(&relationship.kind) {
+                    continue;
+                }
+                if child.name == "media" && attribute.name == "embed" {
+                    embedded_relationship = Some(relationship.id.clone());
+                }
+                candidates.push((relationship, primary));
+            }
+        }
+        candidates.sort_by_key(|(relationship, primary)| (!*primary, relationship.id.clone()));
+        let mut selected = None;
+        for (relationship, _) in candidates {
+            if relationship.external {
+                continue;
+            }
+            let kind = match super::media_kind(relationship) {
+                super::MediaKind::Video => EmbeddedMediaKind::Video,
+                super::MediaKind::Audio => EmbeddedMediaKind::Audio,
+                super::MediaKind::Other => continue,
+            };
+            let target = super::normalize_part_target(slide_part, &relationship.target)?;
+            selected = Some((relationship, kind, target));
+            break;
+        }
+        let Some((relationship, kind, target)) = selected else { return Ok(()) };
+        let media_action = properties
+            .and_then(|properties| direct_children(properties, "hlinkClick").next())
+            .and_then(|link| link.attribute("action"))
+            .is_some_and(|action| action.eq_ignore_ascii_case("ppaction://media"));
+        let (start_mode, action_id) = timing.get(&shape_id).copied().unwrap_or((
+            if media_action {
+                EmbeddedMediaStartMode::Click
+            } else {
+                EmbeddedMediaStartMode::Unknown
+            },
+            None,
+        ));
+        let volume = volumes.get(&shape_id).copied();
+        output.push(EmbeddedMedia {
+            id: MediaIdentity {
+                presentation_sha256: String::new(),
+                slide_id: identity.id,
+                slide_number: identity.number,
+                shape_id,
+                relationship_id: relationship.id.clone(),
+                action_id,
+            },
+            kind,
+            start_mode,
+            source_shape_index: shape_indices.get(&shape_id).copied().unwrap_or(u32::MAX),
+            target,
+            media_relationship_id: embedded_relationship
+                .filter(|id| id != &relationship.id),
+            volume,
+        });
+        return Ok(());
+    }
+    for child in &node.children {
+        collect_media_containers(
+            child,
+            slide_part,
+            identity,
+            relationships,
+            shape_indices,
+            timing,
+            volumes,
+            output,
+        )?;
+    }
+    Ok(())
+}
+
 fn direct_child<'a>(node: &'a XmlNode, name: &str) -> Option<&'a XmlNode> {
     node.children.iter().find(|child| child.name == name)
 }
@@ -542,5 +770,83 @@ mod trigger_tests {
         assert_eq!(navigation.slide_count, 3);
         let visibility = super::super::analyze_pptx(&root.join("triggers-visibility.pptx")).unwrap();
         assert_eq!(visibility.interactive_triggers.len(), 2);
+    }
+}
+
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+
+    fn relationships() -> BTreeMap<String, Relationship> {
+        [
+            ("rId2", "http://schemas.microsoft.com/office/2007/relationships/media"),
+            ("rId3", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/video"),
+        ]
+        .into_iter()
+        .map(|(id, kind)| {
+            (
+                id.to_string(),
+                Relationship {
+                    id: id.to_string(),
+                    kind: kind.to_string(),
+                    target: "../media/media1.mp4".into(),
+                    external: false,
+                },
+            )
+        })
+        .collect()
+    }
+
+    fn slide(delay: &str) -> XmlNode {
+        super::super::parse_xml(format!(
+            "<p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:cSld><p:spTree><p:pic><p:nvPicPr><p:cNvPr id=\"6\" name=\"MEDIA\"><a:hlinkClick r:id=\"\" action=\"ppaction://media\"/></p:cNvPr><p:nvPr><a:videoFile r:link=\"rId3\"/><p:extLst><p:ext><p14:media xmlns:p14=\"http://schemas.microsoft.com/office/powerpoint/2010/main\" r:embed=\"rId2\"/></p:ext></p:extLst></p:nvPr></p:nvPicPr></p:pic></p:spTree></p:cSld><p:timing><p:tnLst><p:par><p:cTn id=\"1\"><p:childTnLst><p:video><p:cMediaNode vol=\"80000\"><p:cTn id=\"2\"><p:stCondLst><p:cond delay=\"{delay}\"/></p:stCondLst></p:cTn><p:tgtEl><p:spTgt spid=\"6\"/></p:tgtEl></p:cMediaNode></p:video></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing></p:sld>"
+        ).as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn media_identity_includes_slide_shape_relationship_and_timing() {
+        let auto = collect_slide_media(
+            &slide("0"),
+            "ppt/slides/slide1.xml",
+            SlideIdentity { id: 256, number: 1, hidden: false },
+            &relationships(),
+        ).unwrap();
+        assert_eq!(auto.len(), 1);
+        assert_eq!(auto[0].kind, EmbeddedMediaKind::Video);
+        assert_eq!(auto[0].start_mode, EmbeddedMediaStartMode::Auto);
+        assert_eq!(auto[0].id.slide_id, 256);
+        assert_eq!(auto[0].id.shape_id, 6);
+        assert_eq!(auto[0].id.relationship_id, "rId3");
+        assert_eq!(auto[0].id.action_id, Some(2));
+        assert_eq!(auto[0].media_relationship_id.as_deref(), Some("rId2"));
+        assert_eq!(auto[0].target, "ppt/media/media1.mp4");
+        assert_eq!(auto[0].volume, Some(80000));
+
+        let click = collect_slide_media(
+            &slide("indefinite"),
+            "ppt/slides/slide2.xml",
+            SlideIdentity { id: 257, number: 2, hidden: false },
+            &relationships(),
+        ).unwrap();
+        assert_eq!(click[0].start_mode, EmbeddedMediaStartMode::Click);
+        assert_ne!(auto[0].id, click[0].id);
+        assert!(!click[0].id.is_valid());
+    }
+
+    #[test]
+    fn external_media_is_not_an_embedded_executor_target() {
+        let mut relationships = relationships();
+        for relationship in relationships.values_mut() {
+            relationship.external = true;
+            relationship.target = "https://example.invalid/media1.mp4".into();
+        }
+        let media = collect_slide_media(
+            &slide("0"),
+            "ppt/slides/slide1.xml",
+            SlideIdentity { id: 256, number: 1, hidden: false },
+            &relationships,
+        ).unwrap();
+        assert!(media.is_empty());
     }
 }

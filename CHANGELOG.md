@@ -4,6 +4,21 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## Пакет №14.3 · 15 декабря 2026
+
+- Добавлены MediaIdentity, PPTX embedded media relationships/timing analysis и trusted
+  Play/Pause/Resume/Stop/Restart поверх существующего Runtime/Coordinator/FIFO.
+- OOXML воспроизводит video/audio в области слайда с Auto/Click и cleanup; media click не Next.
+- Native Agent использует COM `SlideShowView.Player(Shape.Id)` со State/position readback и
+  guarded managed-click fallback; Debug Native+Raster Fleet PASS, Raster остаётся static.
+- Native Chairman media input Unsupported. Audible output не подтверждён; per-device embedded
+  mute, streaming, drift correction и точный playhead sync не заявляются.
+- Clean Chairman/revoke/Operator/Close Debug и Release PASS (`close_ms=172/121`). Release
+  standalone color phases и Native+Raster Fleet PASS; прежний единичный Close FAIL не
+  воспроизвёлся, его первопричина сохранена в техническом долге.
+- Fixtures, проверки, ограничения и handoff №14.4:
+  `docs/architecture-v2/47_PPTX_EMBEDDED_MEDIA.md`.
+
 ## FIX №14.2.1 · 15 декабря 2026
 
 - Исправлен Native trigger input: скрытый PowerPoint `PointerType=3` воспроизводил ordinary Next;

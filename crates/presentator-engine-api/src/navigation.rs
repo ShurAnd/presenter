@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum NavigationOutcome {
     TriggerStarted,
+    MediaActionApplied,
     AnimationStarted,
     AnimationCompleted,
     SlideChanged,
@@ -21,6 +22,7 @@ impl NavigationOutcome {
         matches!(
             self,
             Self::TriggerStarted
+                | Self::MediaActionApplied
                 | Self::AnimationStarted
                 | Self::AnimationCompleted
                 | Self::SlideChanged

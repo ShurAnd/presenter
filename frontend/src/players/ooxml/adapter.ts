@@ -4,16 +4,22 @@ import type {
   ActionKind,
   ActionOutcome,
   AdapterState,
+  EmbeddedMedia,
+  EmbeddedMediaControl,
   InteractiveRegion,
   InteractiveRegionId,
   InteractiveTrigger,
   TriggerIdentity,
+  MediaIdentity,
+  MediaTelemetry,
   OoxmlCapabilities,
+  OoxmlMediaObservation,
   PresentationSnapshot,
 } from './types';
 
 const MAX_FILE_BYTES = 256 * 1024 * 1024;
 const LOAD_TIMEOUT_MS = 60_000;
+const MEDIA_EVENTS = ['play', 'pause', 'ended', 'timeupdate'] as const;
 
 interface PendingLoad {
   generation: number;
@@ -42,7 +48,11 @@ export class OoxmlAdapter {
   private interactions: OoxmlInteractionMap | null = null;
   private interactiveRegions: readonly InteractiveRegion[] = [];
   private interactiveTriggers: readonly InteractiveTrigger[] = [];
-  private listeners = new Set<() => void>();
+  private embeddedMedia: readonly EmbeddedMedia[] = [];
+  private trackedMedia = new Set<HTMLMediaElement>();
+  private lastMediaSignature = '';
+  private mediaProbeAt = 0;
+  private listeners = new Set<(mediaOnly?: boolean) => void>();
   private state: AdapterState = {
     generation: 0,
     loaded: false,
@@ -57,16 +67,28 @@ export class OoxmlAdapter {
     isAtEnd: true,
     presenting: false,
     lastAction: 'closed',
+    media: [],
   };
 
   onCanvasActivate: (() => void) | null = null;
   onExternalLinkBlocked: (() => void) | null = null;
   onInteractiveRegion: ((region: InteractiveRegionId) => void) | null = null;
   onInteractiveTrigger: ((trigger: TriggerIdentity) => void) | null = null;
+  onMediaInteraction: ((media: EmbeddedMedia, control: EmbeddedMediaControl) => void) | null = null;
   onProbeRegions: ((regions: import('./types').OoxmlProbeRegion[]) => void) | null = null;
 
+  private mediaEventHandler = (event: Event): void => {
+    if (!(event.target instanceof HTMLMediaElement) || !this.viewer) return;
+    this.emit(true);
+    const now = performance.now();
+    if (now - this.mediaProbeAt >= 500) {
+      this.mediaProbeAt = now;
+      this.onProbeRegions?.(this.interactions?.probeRegions() ?? []);
+    }
+  };
+
   private interactionClickHandler = (event: MouseEvent): void => {
-    if (!this.viewer || !this.onInteractiveRegion) return;
+    if (!this.viewer) return;
     if (this.onProbeRegions) {
       const element = event.target instanceof HTMLElement ? event.target : null;
       this.onProbeRegions([{
@@ -78,6 +100,18 @@ export class OoxmlAdapter {
         x: event.clientX,
         y: event.clientY,
       }]);
+    }
+    let media = this.interactions?.resolveMedia(event.target, event.clientX, event.clientY);
+    if (!media && event.target instanceof Element) {
+      this.refreshInteractions();
+      media = this.interactions?.resolveMedia(event.target, event.clientX, event.clientY);
+    }
+    if (media && this.onMediaInteraction) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      this.onProbeRegions?.([]);
+      this.onMediaInteraction(media, this.toggleControl(media.id));
+      return;
     }
     let region = this.interactions?.resolve(event.target, event.clientX, event.clientY);
     if (!region && event.target instanceof Element) {
@@ -99,7 +133,7 @@ export class OoxmlAdapter {
       event.preventDefault();
       event.stopImmediatePropagation();
       this.onProbeRegions?.([]);
-      this.onInteractiveRegion(region);
+      this.onInteractiveRegion?.(region);
       return;
     }
     let trigger = this.interactions?.resolveTrigger(event.target, event.clientX, event.clientY);
@@ -133,12 +167,14 @@ export class OoxmlAdapter {
     if (this.host === host) return;
     this.host?.removeEventListener('click', this.interactionClickHandler, true);
     this.host?.removeEventListener('click', this.canvasClickHandler, true);
+    for (const type of MEDIA_EVENTS) this.host?.removeEventListener(type, this.mediaEventHandler, true);
     this.host = host;
     host.addEventListener('click', this.interactionClickHandler, true);
     host.addEventListener('click', this.canvasClickHandler, true);
+    for (const type of MEDIA_EVENTS) host.addEventListener(type, this.mediaEventHandler, true);
   }
 
-  subscribe(listener: () => void): () => void {
+  subscribe(listener: (mediaOnly?: boolean) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
@@ -151,7 +187,7 @@ export class OoxmlAdapter {
       animation_step_completion: 'supported',
       previous_step: 'partial',
       go_to_slide: 'supported',
-      embedded_media: 'not_verified',
+      embedded_media: 'partial',
       internal_hyperlinks: 'supported',
       triggers: 'supported',
     };
@@ -159,9 +195,10 @@ export class OoxmlAdapter {
 
   getState(): AdapterState {
     const runtime = this.readSnapshot();
-    if (!runtime) return { ...this.state, generation: this.generation };
+    if (!runtime) return { ...this.state, generation: this.generation, media: this.readMediaTelemetry() };
     return {
       ...this.state,
+      media: this.readMediaTelemetry(),
       generation: this.generation,
       slideIndex: runtime.slideIndex,
       slideCount: runtime.slideCount,
@@ -183,11 +220,13 @@ export class OoxmlAdapter {
     targetClick?: number,
     interactiveRegions: readonly InteractiveRegion[] = [],
     interactiveTriggers: readonly InteractiveTrigger[] = [],
+    embeddedMedia: readonly EmbeddedMedia[] = [],
   ): Promise<void> {
     this.validate(bytes);
     await this.close();
     this.interactiveRegions = interactiveRegions;
     this.interactiveTriggers = interactiveTriggers;
+    this.embeddedMedia = embeddedMedia;
     const generation = ++this.generation;
     if (!this.host) throw new Error('OOXML viewer host is not bound');
     this.state = {
@@ -204,6 +243,7 @@ export class OoxmlAdapter {
       isAtEnd: false,
       presenting: false,
       lastAction: 'loading',
+      media: [],
     };
     this.emit();
 
@@ -252,11 +292,13 @@ export class OoxmlAdapter {
         },
         onSlideChange: (index) => {
           if (generation !== this.generation) return;
+          this.stopMedia();
           this.state.slideIndex = index;
           this.state.slideCount = viewer?.getSlideCount() ?? this.state.slideCount;
           this.state.lastAction = `slide ${index + 1}`;
           this.lastRuntimeSignature = this.runtimeSignature(this.readSnapshot());
           this.refreshInteractions();
+          this.ensureAutoplay();
           this.emit();
           this.scheduleStateRefresh();
         },
@@ -308,6 +350,7 @@ export class OoxmlAdapter {
       this.state.lastAction = 'ready';
       this.lastRuntimeSignature = this.runtimeSignature(runtime);
       this.refreshInteractions();
+      this.ensureAutoplay();
       this.emit();
       this.scheduleStateRefresh();
     } catch (error) {
@@ -339,6 +382,9 @@ export class OoxmlAdapter {
     this.interactions = null;
     this.interactiveRegions = [];
     this.interactiveTriggers = [];
+    this.embeddedMedia = [];
+    this.trackedMedia.clear();
+    this.lastMediaSignature = '';
     this.state = {
       generation,
       loaded: false,
@@ -353,6 +399,7 @@ export class OoxmlAdapter {
       isAtEnd: true,
       presenting: false,
       lastAction: 'closed',
+      media: [],
     };
     this.emit();
   }
@@ -418,6 +465,132 @@ export class OoxmlAdapter {
     const after = this.readSnapshot();
     this.refreshInteractions();
     return this.finish(played === 'played' ? 'triggerStarted' : played === 'held' ? 'held' : 'unsupported', before, after);
+  }
+
+  async controlMedia(identity: MediaIdentity, control: EmbeddedMediaControl): Promise<ActionOutcome> {
+    const viewer = this.viewer;
+    if (!viewer) return this.outcome('unsupported');
+    const metadata = this.embeddedMedia.find(
+      (media) => JSON.stringify(media.id) === JSON.stringify(identity),
+    );
+    if (!metadata || metadata.id.slide_number !== viewer.getCurrentSlide() + 1) {
+      return this.outcome('unsupported');
+    }
+    const elementId = this.interactions?.elementIdForMedia(identity);
+    const player = elementId ? findMediaElementByElementId(elementId, this.host) : undefined;
+    if (!elementId || !player) return this.outcome('unsupported');
+    const generation = this.generation;
+    this.actionStartedAt = performance.now();
+    const before = this.readSnapshot();
+    try {
+      if (control === 'restart') {
+        player.pause();
+        player.currentTime = 0;
+        await player.play();
+      } else if (control === 'play' || control === 'resume') {
+        await player.play();
+      } else if (control === 'pause') {
+        player.pause();
+      } else {
+        player.pause();
+        player.currentTime = 0;
+      }
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      if (generation !== this.generation || !player.isConnected) {
+        return this.outcome('cancelled', before);
+      }
+      const playing = !player.paused && !player.ended;
+      if ((control === 'play' || control === 'resume' || control === 'restart') && !playing) {
+        throw new Error('OOXML media не подтвердило playing state');
+      }
+      if ((control === 'pause' || control === 'stop') && playing) {
+        throw new Error('OOXML media не подтвердило остановку');
+      }
+      const outcome = this.finish('mediaApplied', before, this.readSnapshot());
+      outcome.media = this.mediaObservation(identity, control);
+      return outcome;
+    } catch (error) {
+      const outcome = this.fail(error, before);
+      outcome.media = this.mediaObservation(identity, control);
+      return outcome;
+    }
+  }
+
+  private toggleControl(identity: MediaIdentity): EmbeddedMediaControl {
+    const elementId = this.interactions?.elementIdForMedia(identity);
+    const player = elementId ? findMediaElementByElementId(elementId, this.host) : undefined;
+    return player && !player.paused && !player.ended ? 'pause' : 'play';
+  }
+
+  private mediaObservation(
+    identity: MediaIdentity,
+    control: EmbeddedMediaControl,
+  ): OoxmlMediaObservation | undefined {
+    const elementId = this.interactions?.elementIdForMedia(identity);
+    const player = elementId ? findMediaElementByElementId(elementId, this.host) : undefined;
+    if (!player) return undefined;
+    return {
+      media: identity,
+      control,
+      playing: !player.paused && !player.ended,
+      position_ms: Math.max(0, Math.round(player.currentTime * 1000)),
+      ...(Number.isFinite(player.duration)
+        ? { duration_ms: Math.max(0, Math.round(player.duration * 1000)) }
+        : {}),
+      muted: player.muted,
+    };
+  }
+
+  private readMediaTelemetry(): MediaTelemetry[] {
+    if (!this.interactions) return [];
+    const result: MediaTelemetry[] = [];
+    for (const entry of this.interactions.mediaEntries()) {
+      const player = findMediaElementByElementId(entry.elementId, this.host);
+      if (!player) continue;
+      result.push({
+        media: entry.media,
+        elementId: entry.elementId,
+        playing: !player.paused && !player.ended,
+        positionMs: Math.max(0, Math.round(player.currentTime * 1000)),
+        ...(Number.isFinite(player.duration)
+          ? { durationMs: Math.max(0, Math.round(player.duration * 1000)) }
+          : {}),
+        muted: player.muted,
+        volume: player.volume,
+        readyState: player.readyState,
+        ended: player.ended,
+      });
+    }
+    return result;
+  }
+
+  private ensureAutoplay(): void {
+    if (!this.interactions) return;
+    for (const entry of this.interactions.mediaEntries()) {
+      if (entry.media.start_mode !== 'auto') continue;
+      const player = findMediaElementByElementId(entry.elementId, this.host);
+      if (!player || !player.paused) continue;
+      void player.play().catch(() => this.emit(true));
+    }
+  }
+
+  private stopMedia(): void {
+    const players = new Set(this.trackedMedia);
+    if (this.host) {
+      for (const player of this.host.querySelectorAll<HTMLMediaElement>('video,audio')) {
+        players.add(player);
+      }
+    }
+    for (const player of players) {
+      try {
+        player.pause();
+        player.currentTime = 0;
+      } catch {
+        // A detached or not-yet-seekable element is already releasing its resource.
+      }
+    }
+    this.trackedMedia.clear();
+    this.lastMediaSignature = '';
   }
 
   private async runAction(action: 'next' | 'previous' | 'complete'): Promise<ActionOutcome> {
@@ -563,6 +736,7 @@ export class OoxmlAdapter {
   }
 
   private destroyViewer(): void {
+    this.stopMedia();
     const viewer = this.viewer;
     this.viewer = null;
     if (!viewer) return;
@@ -583,8 +757,23 @@ export class OoxmlAdapter {
       this.host,
       this.interactiveRegions,
       this.interactiveTriggers,
+      this.embeddedMedia,
     );
     this.interactions.rebuild();
+    for (const player of this.trackedMedia) {
+      if (player.isConnected) continue;
+      try {
+        player.pause();
+        player.currentTime = 0;
+      } catch {
+        // The old detached node no longer owns a visible slide resource.
+      }
+    }
+    this.trackedMedia.clear();
+    for (const entry of this.interactions.mediaEntries()) {
+      const player = findMediaElementByElementId(entry.elementId, this.host);
+      if (player) this.trackedMedia.add(player);
+    }
     this.onProbeRegions?.(this.interactions.probeRegions());
   }
 
@@ -595,12 +784,32 @@ export class OoxmlAdapter {
       if (!this.viewer) return;
       const runtime = this.readSnapshot();
       const signature = this.runtimeSignature(runtime);
+      const mediaSignature = this.mediaSignature();
       if (signature !== this.lastRuntimeSignature) {
         this.lastRuntimeSignature = signature;
+        this.lastMediaSignature = mediaSignature;
         this.emit();
+      } else if (mediaSignature !== this.lastMediaSignature) {
+        this.lastMediaSignature = mediaSignature;
+        this.emit(true);
       }
-      if (runtime?.animationRunning) this.scheduleStateRefresh();
+      if (runtime?.animationRunning || this.readMediaTelemetry().some((media) => media.playing)) {
+        this.scheduleStateRefresh();
+      }
     }, 120);
+  }
+
+  private mediaSignature(): string {
+    return this.readMediaTelemetry()
+      .map((media) => [
+        media.media.id.slide_id,
+        media.media.id.shape_id,
+        media.playing ? 'playing' : media.ended ? 'ended' : 'paused',
+        Math.round(media.positionMs / 250),
+        media.muted ? 'muted' : 'audible',
+        media.readyState,
+      ].join(':'))
+      .join('|');
   }
 
   private runtimeSignature(runtime: PresentationSnapshot | null): string {
@@ -615,7 +824,22 @@ export class OoxmlAdapter {
     ].join(':');
   }
 
-  private emit(): void {
-    for (const listener of this.listeners) listener();
+  private emit(mediaOnly = false): void {
+    for (const listener of this.listeners) listener(mediaOnly);
   }
+}
+
+
+function findMediaElementByElementId(
+  targetId: string,
+  root: ParentNode | null,
+): HTMLMediaElement | undefined {
+  if (!root) return undefined;
+  for (const wrapper of root.querySelectorAll<HTMLElement>('[data-element-id]')) {
+    if (wrapper.dataset.elementId !== targetId) continue;
+    if (wrapper instanceof HTMLMediaElement) return wrapper;
+    const player = wrapper.querySelector<HTMLMediaElement>('video,audio');
+    if (player) return player;
+  }
+  return undefined;
 }

@@ -108,6 +108,67 @@ pub struct SlideIdentity {
     pub hidden: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct MediaIdentity {
+    pub presentation_sha256: String,
+    pub slide_id: u32,
+    pub slide_number: u32,
+    pub shape_id: u32,
+    pub relationship_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbeddedMediaKind {
+    Video,
+    Audio,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbeddedMediaStartMode {
+    Auto,
+    Click,
+    Sequence,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EmbeddedMedia {
+    pub id: MediaIdentity,
+    pub kind: EmbeddedMediaKind,
+    pub start_mode: EmbeddedMediaStartMode,
+    /// Только для conservative DOM mapping, не для Fleet authorization.
+    pub source_shape_index: u32,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_relationship_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<u32>,
+}
+
+impl MediaIdentity {
+    pub fn bind_material(&mut self, sha256: &str) {
+        self.presentation_sha256 = sha256.to_ascii_lowercase();
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.presentation_sha256.len() == 64
+            && self
+                .presentation_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            && self.slide_id > 0
+            && self.slide_number > 0
+            && self.shape_id > 0
+            && !self.relationship_id.is_empty()
+            && self.relationship_id.len() <= 128
+            && self.action_id != Some(0)
+    }
+}
+
 impl TriggerIdentity {
     pub fn bind_material(&mut self, sha256: &str) {
         self.presentation_sha256 = sha256.to_ascii_lowercase();

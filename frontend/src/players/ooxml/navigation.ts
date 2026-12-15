@@ -11,6 +11,7 @@ import type {
 export interface NavigationResult {
   outcome: OoxmlOperationOutcome;
   navigation?: SemanticNavigationObservation;
+  media?: import('./types').OoxmlMediaObservation;
   error?: string;
 }
 
@@ -32,6 +33,8 @@ function semanticOutcome(kind: ActionOutcome['kind']): SemanticNavigationOutcome
   switch (kind) {
     case 'triggerStarted':
       return 'trigger_started';
+    case 'mediaApplied':
+      return 'media_action_applied';
     case 'animationStarted':
       return 'animation_started';
     case 'animationCompleted':
@@ -100,7 +103,9 @@ export async function performOoxmlOperation(
           ? await adapter.previousStep()
           : operation.action === 'activate_trigger' && operation.trigger
             ? await adapter.activateTrigger(operation.trigger)
-            : operation.target_slide && operation.target_slide > 0
+            : operation.action === 'media_control' && operation.media && operation.media_control
+              ? await adapter.controlMedia(operation.media, operation.media_control)
+              : operation.target_slide && operation.target_slide > 0
               ? await adapter.goToSlide(operation.target_slide - 1)
               : null;
     if (!result) return { outcome: 'failed', error: 'Некорректное действие OOXML Player' };
@@ -112,10 +117,11 @@ export async function performOoxmlOperation(
       return {
         outcome: 'failed',
         navigation,
+        ...(result.media ? { media: result.media } : {}),
         error: result.reason ?? `OOXML navigation: ${result.kind}`,
       };
     }
-    return { outcome: 'completed', navigation };
+    return { outcome: 'completed', navigation, ...(result.media ? { media: result.media } : {}) };
   } catch (error) {
     return {
       outcome: 'failed',

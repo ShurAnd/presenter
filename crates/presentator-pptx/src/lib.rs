@@ -1,7 +1,7 @@
 use quick_xml::events::Event;
 use quick_xml::name::{LocalName, QName, ResolveResult};
 use quick_xml::{NsReader, XmlVersion};
-use presentator_core::interactive::{InteractiveRegion, InteractiveTrigger, SlideIdentity};
+use presentator_core::interactive::{EmbeddedMedia, InteractiveRegion, InteractiveTrigger, SlideIdentity};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -67,6 +67,7 @@ pub struct PptxAnalysis {
     pub slides: Vec<SlideIdentity>,
     pub interactive_regions: Vec<InteractiveRegion>,
     pub interactive_triggers: Vec<InteractiveTrigger>,
+    pub embedded_media: Vec<EmbeddedMedia>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -399,6 +400,12 @@ pub fn analyze_pptx(source: &Path) -> Result<PptxAnalysis, String> {
                 &slide,
                 analysis.slides[index],
             ));
+        analysis.embedded_media.extend(interactive::collect_slide_media(
+            &slide,
+            slide_part,
+            analysis.slides[index],
+            &rels,
+        )?);
 
         for id in &referenced {
             let relationship = &rels[id];

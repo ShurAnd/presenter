@@ -554,7 +554,8 @@ impl ControllerHandle {
         presentation_sha256: String,
         slide_number: u32,
         shape_id: i32,
-        control: super::protocol::MediaControl
+        control: super::protocol::MediaControl,
+        media: Option<presentator_core::interactive::MediaIdentity>
     ) -> Result<(), String> {
         self.send_presentation(
             targets,
@@ -564,7 +565,8 @@ impl ControllerHandle {
                 presentation_sha256,
                 slide_number,
                 shape_id,
-                control
+                control,
+                media
             }
         )
     }

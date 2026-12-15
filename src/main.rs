@@ -73,8 +73,9 @@ const ZOOM_FRAME: Color32 = Color32::from_rgb(0xf0, 0x8c, 0x00);
 const STAGE_BG: Color32 = Color32::from_rgb(0x1f, 0x6f, 0xc8);
 /// PowerPoint не открыл показ за это время — считаем, что он завис, и перезапускаем мост.
 const PPT_TIMEOUT: Duration = Duration::from_secs(25);
-/// Сколько ждём реального окна фоновой сцены перед запуском PowerPoint.
-const STAGE_READY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Ограниченное ожидание реального окна и первого кадра фоновой сцены.
+/// Несколько WebView/COM workers на одном host могут отложить WM_PAINT дольше 2 с.
+const STAGE_READY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Сколько ждём подтверждения сворачивания главного окна (IsIconic). Не сворачивание —
 /// не повод отменять показ: просто идём дальше и пишем в журнал.
 const MINIMIZE_TIMEOUT: Duration = Duration::from_millis(1500);

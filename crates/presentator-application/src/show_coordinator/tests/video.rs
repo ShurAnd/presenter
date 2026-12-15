@@ -508,3 +508,74 @@ use super::*;
         c.on_status("a", &idle, now);
         assert!(c.active().is_none(), "видео закрывается только после Idle");
     }
+
+
+#[test]
+fn operator_media_dispatches_identity_once_and_preserves_chairman() {
+    use presentator_fleet::protocol::MediaControl;
+    let identity = presentator_core::interactive::MediaIdentity {
+        presentation_sha256: file().sha256,
+        slide_id: 256,
+        slide_number: 1,
+        shape_id: 6,
+        relationship_id: "rId3".into(),
+        action_id: Some(2),
+    };
+    let mut c = ShowCoordinator::default();
+    c.start(1, file(), vec![chairman_seed("a", 10)]);
+    c.authorize_session("a", 1);
+    let now = Instant::now();
+    let authority_epoch = complete_assignment(&mut c, "a", now).unwrap();
+    c.update_embedded_media_capability("a", true);
+    c.on_status("a", &status_with_media(10, 1, vec![media_obj(6, true)], 2), now);
+    {
+        let active = c.active.as_mut().unwrap();
+        active.local_engine_phase = crate::playback::PlaybackPhase::Active;
+        active.local_engine_generation = crate::playback::EngineGeneration(7);
+        active.operator_observed = Some(crate::playback::PlaybackPosition {
+            slide: Some(1),
+            click: Some(0),
+            click_count: Some(0),
+        });
+    }
+    let mut id = 100;
+    let mut next = || { id += 1; id };
+    c.begin_operator_media(
+        50,
+        "media-activation-1".into(),
+        identity.clone(),
+        MediaControl::Play,
+        7,
+        1,
+        10,
+        authority_epoch,
+        1,
+        now,
+        &mut next,
+    ).unwrap();
+    let position = crate::playback::NavigationPosition {
+        slide: Some(1),
+        step: Some(0),
+        step_count: Some(0),
+        animation_running: Some(false),
+    };
+    let outcome = crate::playback::LocalNavigationOutcome {
+        effect_id: 50,
+        engine_generation: 7,
+        group_id: 1,
+        material_sha256: file().sha256,
+        authority_epoch,
+        action: crate::playback::PlaybackNavAction::MediaControl(MediaControl::Play),
+        observation: crate::playback::NavigationObservation {
+            outcome: NavigationOutcome::MediaActionApplied,
+            before: position,
+            after: position,
+            execution_ms: Some(1),
+        },
+    };
+    let plan = c.complete_local_navigation(outcome.clone(), now, &mut next).unwrap();
+    assert_eq!(plan.media.len(), 1);
+    assert_eq!(plan.media[0].media, Some(identity));
+    assert!(c.chairman.is_some());
+    assert!(c.complete_local_navigation(outcome, now, &mut next).unwrap().media.is_empty());
+}

@@ -885,3 +885,38 @@ use super::*;
         assert!(show.interactive_pending.is_empty());
         assert!(show.native_action_inflight.is_empty());
     }
+
+
+#[test]
+fn native_media_resolution_binds_analysis_to_current_material() {
+    let identity = presentator_core::interactive::MediaIdentity {
+        presentation_sha256: "a".repeat(64),
+        slide_id: 256,
+        slide_number: 1,
+        shape_id: 6,
+        relationship_id: "rId3".into(),
+        action_id: Some(2),
+    };
+    let media = presentator_core::interactive::EmbeddedMedia {
+        id: presentator_core::interactive::MediaIdentity {
+            presentation_sha256: String::new(),
+            ..identity.clone()
+        },
+        kind: presentator_core::interactive::EmbeddedMediaKind::Video,
+        start_mode: presentator_core::interactive::EmbeddedMediaStartMode::Auto,
+        source_shape_index: 3,
+        target: "ppt/media/media1.mp4".into(),
+        media_relationship_id: Some("rId2".into()),
+        volume: Some(80000),
+    };
+    let analysis = crate::materials::pptx_analysis::PptxAnalysis {
+        embedded_media: vec![media],
+        ..Default::default()
+    };
+    assert!(super::super::resolve_native_media(&analysis, &identity.presentation_sha256, &identity).is_some());
+    let wrong_relationship = presentator_core::interactive::MediaIdentity {
+        relationship_id: "rId2".into(),
+        ..identity.clone()
+    };
+    assert!(super::super::resolve_native_media(&analysis, &identity.presentation_sha256, &wrong_relationship).is_none());
+}

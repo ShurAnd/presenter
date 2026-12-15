@@ -392,6 +392,36 @@ impl ShowService {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_operator_media(
+        &mut self,
+        effect_id: u64,
+        interaction_id: String,
+        media: presentator_core::interactive::MediaIdentity,
+        control: MediaControl,
+        engine_generation: u64,
+        group_id: u64,
+        show_id: u64,
+        authority_epoch: u64,
+        source_slide: u32,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<u64, String> {
+        self.mutate().begin_operator_media(
+            effect_id,
+            interaction_id,
+            media,
+            control,
+            engine_generation,
+            group_id,
+            show_id,
+            authority_epoch,
+            source_slide,
+            now,
+            next_operation,
+        )
+    }
+
     pub fn begin_chairman_navigation(
         &mut self,
         effect_id: u64,

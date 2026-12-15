@@ -1,7 +1,8 @@
 #![cfg(windows)]
 
 use super::com::{self, Disp};
-use presentator_core::interactive::{InteractiveTrigger, TriggerVisibility};
+use presentator_core::interactive::{InteractiveTrigger, MediaIdentity, TriggerVisibility};
+use crate::fleet::protocol::MediaControl;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -401,6 +402,166 @@ fn visual_change_ratio(before: &Frame, after: &Frame, rect: Rect, window: Rect) 
         return Err("Trigger target не содержит visual samples".into());
     }
     Ok(f64::from(changed) / f64::from(samples))
+}
+
+#[derive(Debug)]
+pub struct NativeMediaOutcome {
+    pub attempted: bool,
+    pub playing: bool,
+    pub result: Result<(), String>,
+}
+
+pub fn execute_media(
+    win: &Disp,
+    pres: &Disp,
+    document_sha256: Option<&str>,
+    powerpoint_pid: u32,
+    managed_hwnd: isize,
+    media: &MediaIdentity,
+    control: MediaControl,
+) -> NativeMediaOutcome {
+    let mut attempted = false;
+    let result = (|| {
+        if !matches!(control, MediaControl::Play | MediaControl::Resume | MediaControl::Restart) {
+            return Err("Native media click используется только для Play/Resume/Restart".into());
+        }
+        if !media.is_valid()
+            || document_sha256.is_none_or(|sha| !sha.eq_ignore_ascii_case(&media.presentation_sha256))
+        {
+            return Err("MediaIdentity не совпадает с SHA-256 управляемого документа".to_string());
+        }
+        let view = win.obj("View").map_err(|error| error.message())?;
+        let slide = view.obj("Slide").map_err(|error| error.message())?;
+        let actual_slide = view.int("CurrentShowPosition").map_err(|error| error.message())?;
+        let slide_id = slide.int("SlideId").map_err(|error| error.message())?;
+        if actual_slide != i64::from(media.slide_number) || slide_id != i64::from(media.slide_id) {
+            return Err("MediaIdentity не совпадает с текущим PowerPoint slide/slide_id".to_string());
+        }
+        let initial_click = view.int("GetClickIndex").map_err(|error| error.message())?;
+        let initial_count = view.int("GetClickCount").map_err(|error| error.message())?;
+        let source = shape_by_id(&slide, media.shape_id)?;
+        if source.int("Visible").map_err(|error| error.message())? != -1 {
+            return Err("Media source скрыт в PowerPoint".to_string());
+        }
+        let (hwnd, window, slide_rect) = window_geometry(win, pres, powerpoint_pid, managed_hwnd)?;
+        let page = pres.obj("PageSetup").map_err(|error| error.message())?;
+        let slide_size = (
+            page.num("SlideWidth").map_err(|error| error.message())?,
+            page.num("SlideHeight").map_err(|error| error.message())?,
+        );
+        let point = shape_point(&source, slide_rect, slide_size)?;
+        if point.x < window.left || point.x >= window.right || point.y < window.top || point.y >= window.bottom {
+            return Err("Media center находится вне видимого managed slideshow".to_string());
+        }
+        let previous_pointer = view.int("PointerType").map_err(|error| error.message())?;
+        let _pointer_guard = if previous_pointer == 3 {
+            view.put("PointerType", com::i(4)).map_err(|error| error.message())?;
+            let actual = view.int("PointerType").map_err(|error| error.message())?;
+            if actual != 4 {
+                return Err(format!("PowerPoint PointerType не включён перед Native media click: actual={actual}"));
+            }
+            crate::jlog!("[PptRuntime] PPT_MEDIA_POINTER previous=3 actual=4 visible=true");
+            Some(PointerGuard {
+                view: view.clone(),
+                previous: previous_pointer,
+            })
+        } else {
+            None
+        };
+        if !matches!(previous_pointer, 1 | 3 | 4) {
+            return Err(format!("Native media click не поддерживает PowerPoint PointerType={previous_pointer}"));
+        }
+        let mut foreground_ready = false;
+        for _ in 0..10 {
+            unsafe { super::activate_existing_window(hwnd) };
+            if unsafe { GetForegroundWindow() } == hwnd {
+                foreground_ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !foreground_ready {
+            return Err(format!("Managed slideshow HWND={hwnd:#x} не получил foreground"));
+        }
+        if unsafe { GetForegroundWindow() } != hwnd || unsafe { SetCursorPos(point.x, point.y) } == 0 {
+            return Err("Не удалось подготовить foreground/cursor для Native media click".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let mut cursor = Point { x: 0, y: 0 };
+        let (hit, hit_pid) = unsafe {
+            if GetCursorPos(&mut cursor) == 0 {
+                return Err("GetCursorPos перед Native media click не выполнен".to_string());
+            }
+            let hit = WindowFromPoint(cursor);
+            let mut hit_pid = 0u32;
+            GetWindowThreadProcessId(hit, &mut hit_pid);
+            (hit, hit_pid)
+        };
+        let hit_root = unsafe { GetAncestor(hit, 2) };
+        if cursor.x != point.x
+            || cursor.y != point.y
+            || hit == 0
+            || hit_pid != powerpoint_pid
+            || (hit != hwnd && hit_root != hwnd)
+            || unsafe { GetForegroundWindow() } != hwnd
+        {
+            return Err(format!(
+                "Native media hit-test отклонён: point={},{} cursor={},{} hwnd={hwnd:#x} hit={hit:#x} hit_root={hit_root:#x} pid={hit_pid} expected_pid={powerpoint_pid}",
+                point.x, point.y, cursor.x, cursor.y
+            ));
+        }
+        crate::jlog!(
+            "[PptRuntime] PPT_MEDIA_INPUT shape={} point={},{} hwnd={hwnd:#x} hit={hit:#x} pid={powerpoint_pid} route=set_cursor_100ms_down_80ms_up",
+            media.shape_id,
+            point.x,
+            point.y
+        );
+        attempted = true;
+        unsafe {
+            mouse_event(0x02, 0, 0, 0, 0);
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        unsafe {
+            mouse_event(0x04, 0, 0, 0, 0);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let after_slide = view.int("CurrentShowPosition").map_err(|error| error.message())?;
+        let after_click = view.int("GetClickIndex").map_err(|error| error.message())?;
+        let after_count = view.int("GetClickCount").map_err(|error| error.message())?;
+        if after_slide != actual_slide || after_click != initial_click || after_count != initial_count {
+            return Err(format!(
+                "Native media click вызвал unexpected navigation: slide={after_slide}/{actual_slide} click={after_click}/{initial_click} count={after_count}/{initial_count}; повторный click запрещён"
+            ));
+        }
+        let player = view.obj_at("Player", &[com::i(media.shape_id as i32)]).map_err(|error| error.message())?;
+        let mut actual = None;
+        let mut position = None;
+        let mut attempts = 0u32;
+        while attempts < 40 {
+            attempts += 1;
+            actual = player.int("State").ok();
+            position = player.num("CurrentPosition").ok();
+            if actual == Some(0) && position.is_some_and(|position| position >= 1000.0) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        crate::jlog!(
+            "[PptRuntime] PPT_MEDIA_CLICK_STATE shape={} actual={actual:?} position={position:?} attempts={attempts}",
+            media.shape_id
+        );
+        if actual != Some(0) || position.is_none_or(|position| position < 1000.0) {
+            return Err(format!(
+                "Native media click не подтвердил playing progress: actual={actual:?} position={position:?}"
+            ));
+        }
+        Ok(())
+    })();
+    NativeMediaOutcome {
+        attempted,
+        playing: attempted && result.is_ok(),
+        result,
+    }
 }
 
 pub fn execute(
