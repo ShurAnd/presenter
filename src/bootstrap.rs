@@ -189,6 +189,20 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    if args.iter().any(|a| a == "--native-trigger-probe") {
+        match ppt::native_trigger_probe() {
+            Ok(message) => {
+                jlog!("{message}");
+                println!("{message}");
+            }
+            Err(error) => {
+                jlog!("NATIVE_TRIGGER_PROBE FAIL: {error}");
+                eprintln!("NATIVE_TRIGGER_PROBE FAIL: {error}");
+                std::process::exit(2);
+            }
+        }
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--agent-lifecycle-probe") {
         match ui::agent::runtime::lifecycle_probe() {
             Ok(message) => {

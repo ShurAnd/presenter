@@ -1,5 +1,19 @@
 # Presentator — актуальное описание проекта
 
+## FIX №14.2.1 · 15 декабря 2026
+
+[Обновлённый отчёт о PPTX triggers](docs/architecture-v2/46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md)
+подтверждает scoped Native Agent executor и один Native+Raster Fleet trigger. Executor временно
+включает и проверяет PowerPoint `PointerType=4`, локально разрешает TriggerIdentity/Shape.Id и
+публикует `visual_change=true` только после GDI target observation. Поддерживаются начальные Appear
+reveal/hide groups с полностью видимыми objects; unexpected Next и неизвестный outcome не повторяются.
+`native_trigger=true`, Native Chairman trigger input остаётся Unsupported. Explicit Chairman
+Next/Previous, anti-echo, Close/revoke PASS после общей foreground preparation. COM Events не дали
+trigger identity. Полный Trigger Chairman route с main-sequence dummy остаётся документированным
+ограничением; Raster static only. Один Release Explicit Close завершился `local_close` timeout и
+неподтверждённым освобождением OOXML player; Debug Close PASS, OOXML Close/Player здесь не изменялись.
+Предоставленные trigger/hyperlink fixtures сохранены без изменений.
+
 ## Пакет №14.2 · 15 декабря 2026
 
 [PPTX Triggers и интерактивные анимации](docs/architecture-v2/46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md)
@@ -109,8 +123,10 @@ shape-click triggers из №14.2. Trigger identity включает Material/Sl
 подтверждены reveal/hide, independent/multi-effect/restart и hidden/covered guards. Previous step
 и сложные animation phases имеют ограничения. Внешние HTTP/HTTPS открываются только после явного
 подтверждения на Controller; local/network/unsupported routes блокируются.
-Production Native trigger executor и Native Chairman trigger input не поддерживаются; групповая
-trigger sync не заявляется. Embedded media в OOXML остаются для №14.3.
+Production Native trigger executor поддерживает только guarded начальные Appear groups с
+подтверждённым target visual change из FIX №14.2.1; Native Chairman trigger input остаётся
+Unsupported. Полная произвольная групповая trigger sync не заявляется. Embedded media в OOXML
+остаются для №14.3.
 Native PowerPoint на Agent сохраняет шаги анимаций и поддерживаемые встроенные медиа.
 Raster передаёт только номер слайда и не имитирует анимации или triggers.
 
@@ -262,8 +278,9 @@ Fleet Protocol 4 использует JSON-сообщения ограничен
 блоки для файлов. Пакет №14.0 добавляет optional capability-gated explicit
 intents без изменения существующих message semantics; старые Agent остаются на
 observation fallback. Пакет №14.2 добавляет optional ActivateTrigger и отдельные
-`interactive_trigger`/`native_trigger`; текущий Native/Chairman их не объявляет. Физические
-old/mixed-version Labs по решению владельца не проводятся, capability guards сохраняются.
+`interactive_trigger`/`native_trigger`; FIX №14.2.1 объявляет scoped `native_trigger=true`, а
+Native Chairman `interactive_trigger=false`. Физические old/mixed-version Labs по решению владельца
+не проводятся, capability guards сохраняются.
 Production-реализация находится в `crates/presentator-fleet/`,
 а durable ActiveShowStore — в `crates/presentator-recovery/`; desktop сохраняет
 composition, legacy UI и Lab. Доверие включает сертификат Controller, pinning,

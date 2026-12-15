@@ -1,5 +1,6 @@
 use crate::*;
 use super::native_stage;
+use presentator_core::interactive::{InteractiveTrigger, TriggerIdentity};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use fleet::AgentHandle;
@@ -75,11 +76,37 @@ fn next_interactive_intent_id() -> u64 {
         .max(now)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+fn resolve_native_trigger(
+    analysis: &crate::materials::pptx_analysis::PptxAnalysis,
+    material_sha256: &str,
+    identity: &TriggerIdentity,
+) -> Result<InteractiveTrigger, String> {
+    if analysis
+        .slide_animation(identity.slide_number)
+        .is_some_and(|slide| slide.has_automatic)
+    {
+        return Err("Native trigger на слайде с automatic animations не поддерживается".into());
+    }
+    let mut matches = analysis.interactive_triggers.iter().filter_map(|trigger| {
+        let mut trigger = trigger.clone();
+        trigger.id.bind_material(material_sha256);
+        (trigger.id == *identity).then_some(trigger)
+    });
+    let trigger = matches
+        .next()
+        .ok_or_else(|| "TriggerIdentity отсутствует в локальном PPTX analysis Agent".to_string())?;
+    if matches.next().is_some() {
+        return Err("TriggerIdentity неоднозначна в локальном PPTX analysis Agent".into());
+    }
+    Ok(trigger)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct AgentNativeActionFlight {
     request_id: u64,
     operation_id: u64,
     deadline: Instant,
+    trigger: Option<TriggerIdentity>,
 }
 
 struct AgentPresentation {
@@ -1976,18 +2003,25 @@ impl AgentShow {
         }
         let gen = current.com_gen;
         if let crate::fleet::protocol::NativeAction::ActivateTrigger { trigger } = &action {
-            if self.status.current_slide != Some(trigger.slide_number) {
+            if self.status.current_slide != Some(trigger.slide_number)
+                || !current.file.sha256.eq_ignore_ascii_case(&trigger.presentation_sha256)
+            {
                 agent.reject_presentation(
                     session_id,
                     operation_id,
                     show_id,
-                    "trigger slide не совпадает с наблюдаемым Native слайдом".into(),
+                    "trigger slide/material не совпадает с активным Native показом".into(),
                 );
                 return;
             }
         }
+        let current_sha256 = current.file.sha256.clone();
         let request_id = self.next_goto_request_id();
         let action_for_log = action.clone();
+        let trigger_for_flight = match &action {
+            crate::fleet::protocol::NativeAction::ActivateTrigger { trigger } => Some(trigger.clone()),
+            _ => None,
+        };
         let dispatch = match action {
             crate::fleet::protocol::NativeAction::Next => {
                 self.host.native_action(gen, request_id, ppt::NavAction::Next)
@@ -1995,8 +2029,15 @@ impl AgentShow {
             crate::fleet::protocol::NativeAction::Previous => {
                 self.host.native_action(gen, request_id, ppt::NavAction::Previous)
             }
-            crate::fleet::protocol::NativeAction::ActivateTrigger { .. } => {
-                Err("конкретный Native trigger не поддерживается этой сборкой".into())
+            crate::fleet::protocol::NativeAction::ActivateTrigger { trigger } => {
+                let sha = current_sha256.to_ascii_lowercase();
+                match self.animation_analysis.as_ref().filter(|_| {
+                    self.animation_analysis_sha.as_deref() == Some(sha.as_str())
+                }) {
+                    Some(analysis) => resolve_native_trigger(analysis, &sha, &trigger)
+                        .and_then(|definition| self.host.native_trigger(gen, request_id, definition)),
+                    None => Err("локальный PPTX analysis Agent ещё не готов для Native trigger".into()),
+                }
             }
         };
         self.status.trigger = None;
@@ -2010,6 +2051,7 @@ impl AgentShow {
                         request_id,
                         operation_id,
                         deadline: Instant::now() + NATIVE_ACTION_CONFIRM_TIMEOUT,
+                        trigger: trigger_for_flight,
                     });
                 // operation_id публикуется только terminal completion, иначе
                 // промежуточная позиция предыдущего действия выглядела бы как
@@ -4159,7 +4201,7 @@ impl AgentShow {
             .native_action_inflight
             .iter()
             .filter(|flight| now >= flight.deadline)
-            .copied()
+            .cloned()
             .collect();
         if expired.is_empty() {
             return;
@@ -4444,6 +4486,16 @@ impl AgentShow {
                 self.native_action_completed(gen, request_id, action, executed, result);
                 return;
             }
+            ppt::PptEvent::NativeTriggerCompleted {
+                request_id,
+                trigger,
+                attempted,
+                visual_change,
+                result,
+            } => {
+                self.native_trigger_completed(gen, request_id, trigger, attempted, visual_change, result);
+                return;
+            }
             ppt::PptEvent::AnimationMetadata {
                 request_id,
                 slide,
@@ -4621,6 +4673,7 @@ impl AgentShow {
             | ppt::PptEvent::GotoCompleted { .. }
             | ppt::PptEvent::NextCompleted { .. }
             | ppt::PptEvent::NativeActionCompleted { .. }
+            | ppt::PptEvent::NativeTriggerCompleted { .. }
             | ppt::PptEvent::AnimationMetadata { .. }
             | ppt::PptEvent::PreviewOpened { .. }
             | ppt::PptEvent::PreviewExported { .. }
@@ -4967,6 +5020,68 @@ impl AgentShow {
     fn next_goto_request_id(&mut self) -> u64 {
         self.goto_request_seq = self.goto_request_seq.wrapping_add(1).max(1);
         self.goto_request_seq
+    }
+
+    fn native_trigger_completed(
+        &mut self,
+        gen: u64,
+        request_id: u64,
+        trigger: TriggerIdentity,
+        attempted: bool,
+        visual_change: bool,
+        result: Result<(), String>,
+    ) {
+        if self.current.as_ref().is_none_or(|current| current.com_gen != gen) {
+            jlog!("[AgentShow] NATIVE_TRIGGER_COMPLETION_STALE gen={gen} request={request_id}");
+            return;
+        }
+        let Some(index) = self
+            .native_action_inflight
+            .iter()
+            .position(|flight| flight.request_id == request_id)
+        else {
+            jlog!("[AgentShow] NATIVE_TRIGGER_COMPLETION_STALE gen={gen} request={request_id}");
+            return;
+        };
+        if self.native_action_inflight[index].trigger.as_ref() != Some(&trigger) {
+            jlog!("[AgentShow] NATIVE_TRIGGER_COMPLETION_CONFLICT gen={gen} request={request_id}");
+            return;
+        }
+        let flight = self.native_action_inflight.remove(index).expect("position checked");
+        self.status.operation_id = flight.operation_id;
+        if let Some(current) = self.current.as_ref() {
+            self.status.show_id = current.show_id;
+        }
+        let confirmed = attempted && visual_change && result.is_ok();
+        self.status.trigger = Some(crate::fleet::protocol::TriggerObservation {
+            trigger: trigger.clone(),
+            visual_change: confirmed,
+        });
+        self.dirty = true;
+        match result {
+            Ok(()) if confirmed => {
+                self.status.error = None;
+                jlog!(
+                    "[AgentShow] NATIVE_TRIGGER_EXECUTED operation={} gen={gen} request={request_id} shape={} visual_change=true",
+                    flight.operation_id,
+                    trigger.shape_id
+                );
+            }
+            Ok(()) => {
+                self.status.error = Some("Native trigger не подтвердил visual outcome; повторный click не выполнялся".into());
+                jlog!(
+                    "[AgentShow] NATIVE_TRIGGER_UNCONFIRMED operation={} gen={gen} request={request_id} attempted={attempted} visual_change=false action_repeated=false",
+                    flight.operation_id
+                );
+            }
+            Err(error) => {
+                self.status.error = Some(format!("Native trigger: {error}"));
+                jlog!(
+                    "[AgentShow] NATIVE_TRIGGER_UNCONFIRMED operation={} gen={gen} request={request_id} attempted={attempted} visual_change=false action_repeated=false reason={error}",
+                    flight.operation_id
+                );
+            }
+        }
     }
 
     fn native_action_completed(

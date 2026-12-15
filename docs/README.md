@@ -1,5 +1,15 @@
 # Документация Presentator
 
+## FIX №14.2.1 · 15 декабря 2026
+
+[Обновлённый отчёт о triggers](architecture-v2/46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md)
+содержит scoped Native Agent/Fleet PASS, обязательное включение `PointerType=4`, target visual
+observation, Explicit Chairman readiness/Next/Previous/Close/revoke PASS и ограничение COM Chairman
+trigger identification. Зафиксированы предоставленные trigger/hyperlink kits в
+`review_packages/package1421_input/`; оригиналы не изменяются. Полный Trigger Chairman route с
+main-sequence dummy и физические/multi-DPI сценарии остаются ограничениями. Зафиксирован отдельный
+Release Explicit Close FAIL (`local_close` timeout); Debug Close PASS. Handoff №14.3 — в отчёте.
+
 ## Пакет №14.2 · 15 декабря 2026
 
 [PPTX Triggers и интерактивные анимации](architecture-v2/46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md)

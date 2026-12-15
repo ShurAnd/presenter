@@ -4,6 +4,21 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
+## FIX №14.2.1 · 15 декабря 2026
+
+Native Agent получил scoped trigger executor на существующем COM Host: локальная TriggerIdentity/
+SHA resolution, managed HWND/PID/foreground/cursor guards и GDI target observation. До click
+`PointerType=4` обязателен и читается обратно; скрытый `PointerType=3` подтверждён как причина
+ordinary Next на корректном fixture. Поддерживаются только начальная группа Appear reveal/hide
+с видимыми top-level objects и измеримым target change; `native_trigger=true`, Native Chairman
+`interactive_trigger=false`. Rust standalone A/B и реальный Native+Raster Fleet PASS. Общая
+foreground preparation исправила Explicit readiness; Next/Previous/anti-echo/Close/revoke PASS.
+COM Events не дали Chairman trigger identity и остаются Unsupported. Полный Trigger Chairman
+probe ограничен main-sequence dummy. Проверки, fixtures, PENDING и handoff №14.3:
+[46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md](docs/architecture-v2/46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md).
+Предоставленные trigger/hyperlink kits находятся в `review_packages/package1421_input/` и
+`.../hyperlinks/`; оригиналы не изменять, координаты брать из JSON и актуальной slide geometry.
+
 ## Пакет №14.2 · 15 декабря 2026
 
 OOXML Operator запускает поддерживаемые shape-click triggers реальным кликом через отдельную

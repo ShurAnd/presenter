@@ -143,3 +143,64 @@ use super::*;
     mod navigation;
     mod recovery;
     mod video_runtime;
+
+    fn native_trigger_identity_1421(shape_id: u32) -> TriggerIdentity {
+        TriggerIdentity {
+            presentation_sha256: "a".repeat(64),
+            slide_id: 256,
+            slide_number: 1,
+            shape_id,
+            sequence_id: 7,
+            group_index: 0,
+        }
+    }
+
+    #[test]
+    fn native_trigger_resolution_binds_local_sha_and_rejects_ambiguity() {
+        let identity = native_trigger_identity_1421(3);
+        let trigger = InteractiveTrigger {
+            id: TriggerIdentity { presentation_sha256: String::new(), ..identity.clone() },
+            source_shape_index: 0,
+            restartable: false,
+            source_initially_hidden: false,
+            effects: Vec::new(),
+        };
+        let analysis = crate::materials::pptx_analysis::PptxAnalysis {
+            slide_count: 1,
+            interactive_triggers: vec![trigger],
+            ..Default::default()
+        };
+        let resolved = resolve_native_trigger(&analysis, &"a".repeat(64), &identity).unwrap();
+        assert_eq!(resolved.id, identity);
+        assert!(resolve_native_trigger(&analysis, &"b".repeat(64), &identity).is_err());
+        assert!(resolve_native_trigger(&analysis, &"a".repeat(64), &native_trigger_identity_1421(4)).is_err());
+    }
+
+    #[test]
+    fn native_trigger_completion_requires_matching_flight_identity() {
+        let mut show = empty_show();
+        show.current = Some(current(1, 10, file("trigger.pptx", 'a')));
+        let identity = native_trigger_identity_1421(3);
+        show.native_action_inflight.push_back(AgentNativeActionFlight {
+            request_id: 7,
+            operation_id: 70,
+            deadline: Instant::now() + Duration::from_secs(5),
+            trigger: Some(identity.clone()),
+        });
+        show.native_trigger_completed(
+            10,
+            7,
+            native_trigger_identity_1421(4),
+            true,
+            true,
+            Ok(()),
+        );
+        assert_eq!(show.native_action_inflight.len(), 1);
+        assert!(show.status.trigger.is_none());
+        show.native_trigger_completed(10, 7, identity.clone(), true, true, Ok(()));
+        assert!(show.native_action_inflight.is_empty());
+        assert_eq!(show.status.operation_id, 70);
+        assert!(show.status.trigger.as_ref().is_some_and(|observation| {
+            observation.trigger == identity && observation.visual_change
+        }));
+    }

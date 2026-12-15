@@ -857,7 +857,8 @@ impl StageState {
             | PptEvent::ZoomFailed(_)
             | PptEvent::PreviewOpened { .. }
             | PptEvent::PreviewExported { .. }
-            | PptEvent::PreviewClosed { .. } => {}
+            | PptEvent::PreviewClosed { .. }
+            | PptEvent::NativeTriggerCompleted { .. } => {}
         }
     }
 

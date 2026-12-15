@@ -2433,7 +2433,8 @@ impl App {
                             }
                             ppt::PptEvent::PreviewOpened { .. }
                             | ppt::PptEvent::PreviewExported { .. }
-                            | ppt::PptEvent::PreviewClosed { .. } => {
+                            | ppt::PptEvent::PreviewClosed { .. }
+                            | ppt::PptEvent::NativeTriggerCompleted { .. } => {
                                 // Обработаны до фильтра текущего показа.
                             }
                         }

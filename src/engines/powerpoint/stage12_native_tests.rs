@@ -262,6 +262,7 @@ fn event_label(event: &PptEvent) -> &'static str {
         PptEvent::GotoCompleted { .. } => "GotoCompleted",
         PptEvent::NextCompleted { .. } => "NextCompleted",
         PptEvent::NativeActionCompleted { .. } => "NativeActionCompleted",
+        PptEvent::NativeTriggerCompleted { .. } => "NativeTriggerCompleted",
         PptEvent::AnimationMetadata { .. } => "AnimationMetadata",
         PptEvent::PreviewOpened { .. } => "PreviewOpened",
         PptEvent::PreviewExported { .. } => "PreviewExported",

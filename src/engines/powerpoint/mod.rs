@@ -10,6 +10,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+#[cfg(windows)]
+mod native_trigger;
+
 pub use presentator_engine_api::powerpoint::{
     absolute_click_range, next_step_decision, sequential_step_guard, step_plan, ClickRange,
     NavAction, NextStepDecision, PptAnimationMetadata, SequentialGuard, StepPlan,
@@ -87,6 +90,13 @@ pub enum PptEvent {
         action: NavAction,
         executed: bool,
         result: Result<(), String>
+    },
+    NativeTriggerCompleted {
+        request_id: u64,
+        trigger: presentator_core::interactive::TriggerIdentity,
+        attempted: bool,
+        visual_change: bool,
+        result: Result<(), String>,
     },
     /// Независимое уточнение анимационных метаданных соседнего слайда через
     /// объектную модель PowerPoint. Не меняет текущий слайд и видимость.
@@ -250,6 +260,11 @@ enum Req {
     NextChecked { gen: u64, request_id: u64, expected_steps: u32 },
     /// 6.6.4: одно прямое действие Native PowerPoint без ClickIndex.
     NativeAction { gen: u64, request_id: u64, action: NavAction },
+    NativeTrigger {
+        gen: u64,
+        request_id: u64,
+        trigger: presentator_core::interactive::InteractiveTrigger,
+    },
     Prev,
     /// Перейти к слайду (с единицы).
     Goto(usize),
@@ -361,6 +376,17 @@ extern "system" {
     fn ShowWindow(hwnd: isize, command: i32) -> i32;
     fn SetActiveWindow(hwnd: isize) -> isize;
     fn GetAsyncKeyState(vkey: i32) -> i16;
+}
+
+pub fn native_trigger_probe() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        native_trigger::probe()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Native trigger probe требует Windows PowerPoint".into())
+    }
 }
 
 /// 6.6.4: минимальное чтение физической стрелки без hook и без перехвата.
@@ -3725,6 +3751,22 @@ impl Host {
         })
     }
 
+    pub fn native_trigger(
+        &self,
+        gen: u64,
+        request_id: u64,
+        trigger: presentator_core::interactive::InteractiveTrigger,
+    ) -> Result<(), String> {
+        if self.current.load(Ordering::SeqCst) != gen {
+            return Err("показ уже закрыт или заменён".into());
+        }
+        self.post_priority_checked(Req::NativeTrigger {
+            gen,
+            request_id,
+            trigger,
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn test_allow_native_action(&self) {
         self.test_native_action_ok.store(true, Ordering::SeqCst);
@@ -4572,7 +4614,7 @@ mod com {
 #[cfg(windows)]
 mod bridge {
     use super::com::{self, i, s, Disp, R};
-    use super::{now_ms, poll_confirms_end, process_creation_time, process_exit_code, process_state, document_state_from_flags, Ctx, DocumentState, HwndEvidence, IsWindow, Media, PptEvent, ProcessState, Req, SlideshowCloseState, SlideshowIdentity, WindowSnapshot};
+    use super::{native_trigger, now_ms, poll_confirms_end, process_creation_time, process_exit_code, process_state, document_state_from_flags, Ctx, DocumentState, HwndEvidence, IsWindow, Media, PptEvent, ProcessState, Req, SlideshowCloseState, SlideshowIdentity, WindowSnapshot};
     use std::collections::VecDeque;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
@@ -5224,6 +5266,67 @@ mod bridge {
             );
         }
 
+        fn native_trigger_command(
+            &mut self,
+            gen: u64,
+            request_id: u64,
+            trigger: presentator_core::interactive::InteractiveTrigger,
+        ) {
+            let received = Instant::now();
+            let host_current = self.ctx.current.load(Ordering::SeqCst);
+            let outcome = if !super::activation_request_is_current(gen, self.sid, host_current) {
+                native_trigger::NativeTriggerOutcome {
+                    attempted: false,
+                    visual_change: false,
+                    result: Err("устаревший запрос Native trigger".to_string()),
+                }
+            } else if let (Some(win), Some(pres)) = (self.win.clone(), self.pres.clone()) {
+                let evidence = std::env::var_os("PRESENTATOR_NATIVE_TRIGGER_EVIDENCE_DIR")
+                    .map(std::path::PathBuf::from);
+                native_trigger::execute(
+                    &win,
+                    &pres,
+                    self.doc_sha256.as_deref(),
+                    self.ctx.pid.load(Ordering::SeqCst),
+                    self.ctx.managed_hwnd.load(Ordering::SeqCst),
+                    &trigger,
+                    evidence.as_deref(),
+                )
+            } else {
+                native_trigger::NativeTriggerOutcome {
+                    attempted: false,
+                    visual_change: false,
+                    result: Err("показ PowerPoint не активен".to_string()),
+                }
+            };
+            let ok = outcome.result.is_ok();
+            let attempted = outcome.attempted;
+            let visual_change = outcome.visual_change;
+            self.emit_for(
+                gen,
+                PptEvent::NativeTriggerCompleted {
+                    request_id,
+                    trigger: trigger.id.clone(),
+                    attempted,
+                    visual_change,
+                    result: outcome.result,
+                },
+            );
+            crate::jlog!(
+                "[PptRuntime] NATIVE_TRIGGER_COMPLETED gen={gen} request={request_id} shape={} sequence={} group={} attempted={attempted} visual_change={visual_change} ok={ok} elapsed_ms={}",
+                trigger.id.shape_id,
+                trigger.id.sequence_id,
+                trigger.id.group_index,
+                received.elapsed().as_millis()
+            );
+            if ok && visual_change {
+                crate::jlog!(
+                    "[PptRuntime] NATIVE_TRIGGER_EXECUTED gen={gen} request={request_id} shape={} visual_change=true",
+                    trigger.id.shape_id
+                );
+            }
+        }
+
         /// Чтение метаданных анимаций соседнего слайда через объектную модель
         /// уже открытого документа. Никаких `GotoSlide`, `Run`, `Activate` или
         /// изменения видимости; используется существующий COM worker.
@@ -5733,6 +5836,11 @@ mod bridge {
                     request_id,
                     action,
                 } => self.native_action_command(gen, request_id, action),
+                Req::NativeTrigger {
+                    gen,
+                    request_id,
+                    trigger,
+                } => self.native_trigger_command(gen, request_id, trigger),
                 Req::GotoChecked { gen, request_id, slide } => self.goto_checked(gen, request_id, slide),
                 Req::GotoClickChecked { gen, request_id, slide, click, absolute } => {
                     self.goto_click_checked(gen, request_id, slide, click, absolute)

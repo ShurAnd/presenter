@@ -4,6 +4,20 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## FIX №14.2.1 · 15 декабря 2026
+
+- Исправлен Native trigger input: скрытый PowerPoint `PointerType=3` воспроизводил ordinary Next;
+  executor включает/проверяет arrow `PointerType=4` и восстанавливает настройку после попытки.
+- Native Agent локально разрешает TriggerIdentity и выполняет guarded mouse route по managed HWND;
+  typed visual confirmation использует before/after target regions. Scoped `native_trigger=true`,
+  standalone A/B и реальный Native+Raster Fleet `trigger_observed` PASS.
+- Общая Explicit Chairman foreground preparation устраняет hotkey registration timeout в проверенных
+  сценариях; Next/Previous, anti-echo, Close/revoke PASS. Trigger precheck получил Explicit READY,
+  но полный dummy route не заявлен PASS. COM Events не предоставили Chairman trigger identity.
+  Один Release Explicit Close получил `local_close` timeout/unconfirmed OOXML release; Debug Close PASS.
+- Ограничения, проверки, fixtures и handoff №14.3:
+  `docs/architecture-v2/46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md`.
+
 ## Пакет №14.2 · 15 декабря 2026
 
 - Добавлены TriggerIdentity (Material/Slide/Shape + sequence/group), PPTX `interactiveSeq`

@@ -68,6 +68,7 @@ $done = Join-Path $env:TEMP "presentator-shared-chairman-done-$PID.txt"
 $processes = @()
 $controller = $null
 $prepare = $null
+$chairmanPreparedCount = 0
 function Read-Log([string]$path) {
     if (Test-Path -LiteralPath $path) { return Get-Content -LiteralPath $path -Raw -Encoding UTF8 }
     return ''
@@ -122,6 +123,66 @@ function Invoke-NativePrevious([IntPtr]$hwnd) {
     }
     Write-Output "SHARED_CHAIRMAN_PREVIOUS_MENU items=$($names -join '|')"
     return 0
+}
+function Prepare-ChairmanExplicitInput {
+    Wait-Until {
+        $first = Read-Log (Join-Path $profileRoot "$($agentProfiles[0])\presentator.log")
+        $second = Read-Log (Join-Path $profileRoot "$($agentProfiles[1])\presentator.log")
+        $first -match 'COM_OPEN' -or $second -match 'COM_OPEN'
+    } $TimeoutSeconds 'Native COM_OPEN was not published before Chairman preparation'
+    $nativeProfile = if ((Read-Log (Join-Path $profileRoot "$($agentProfiles[0])\presentator.log")) -match 'COM_OPEN') { $agentProfiles[0] } else { $agentProfiles[1] }
+    $nativeLogPath = Join-Path $profileRoot "$nativeProfile\presentator.log"
+    $preparation = $chairmanPreparedCount + 1
+    Wait-Until { [regex]::Matches((Read-Log $nativeLogPath), 'CHAIRMAN_INPUT_PREPARING').Count -ge $preparation } 30 "Chairman input preparation $preparation did not start"
+    $nativeLog = Read-Log $nativeLogPath
+    $pidMatches = [regex]::Matches($nativeLog, 'PowerPoint[^\r\n]*\(\D*(\d+)\)')
+    if ($pidMatches.Count -eq 0) { throw 'Native PowerPoint PID is missing during Chairman preparation' }
+    $pptPid = [uint32]$pidMatches[$pidMatches.Count - 1].Groups[1].Value
+    $hwnd = [SharedChairmanWindow]::FindSlideShow($pptPid)
+    if ($hwnd -eq [IntPtr]::Zero) { throw 'Native slideshow HWND is missing during Chairman preparation' }
+    [SharedChairmanWindow]::ShowWindowAsync($hwnd, 9) | Out-Null
+    [SharedChairmanWindow]::BringWindowToTop($hwnd) | Out-Null
+    [SharedChairmanWindow]::SetForegroundWindow($hwnd) | Out-Null
+    [SharedChairmanWindow]::SetActiveWindow($hwnd) | Out-Null
+    Write-Output "SHARED_CHAIRMAN_PREPARE_INPUT profile=$nativeProfile pid=$pptPid hwnd=$hwnd foreground=$([SharedChairmanWindow]::GetForegroundWindow())"
+    Wait-Until {
+        $log = Read-Log $nativeLogPath
+        [regex]::Matches($log, 'CHAIRMAN_INPUT_READY[^\r\n]*mode=explicit').Count -ge $preparation -or
+            [regex]::Matches($log, 'CHAIRMAN_INPUT_FALLBACK').Count -ge $preparation
+    } 30 "Explicit hotkeys were not registered with Native foreground for preparation $preparation"
+    $nativeLog = Read-Log $nativeLogPath
+    if ([regex]::Matches($nativeLog, 'CHAIRMAN_INPUT_FALLBACK').Count -ge $preparation -or
+        [regex]::Matches($nativeLog, 'CHAIRMAN_INPUT_READY[^\r\n]*mode=explicit').Count -lt $preparation) {
+        $foreground = [SharedChairmanWindow]::GetForegroundWindow()
+        $foregroundPid = [uint32]0
+        [SharedChairmanWindow]::GetWindowThreadProcessId($foreground, [ref]$foregroundPid) | Out-Null
+        $registration = ($nativeLog -split "`r?`n" | Where-Object { $_ -match 'HOTKEY_|CHAIRMAN_INPUT_' }) -join ' | '
+        throw "Explicit Chairman preparation failed: foreground=$foreground foreground_pid=$foregroundPid managed=$hwnd managed_pid=$pptPid registration=$registration"
+    }
+    $script:chairmanPreparedCount = $preparation
+}
+function Invoke-OperatorTrigger {
+    Wait-Until { (Read-Log $controllerLog) -match 'OOXML_TRIGGER_INPUT_READY stage=1' } $TimeoutSeconds 'Operator trigger input was not ready'
+    $controller.Refresh()
+    [SharedChairmanWindow]::ShowWindowAsync($controller.MainWindowHandle, 9) | Out-Null
+    [SharedChairmanWindow]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-1), 0, 0, 0, 0, 0x53) | Out-Null
+    [SharedChairmanWindow]::SetForegroundWindow($controller.MainWindowHandle) | Out-Null
+    Start-Sleep -Milliseconds 200
+    if ([SharedChairmanWindow]::GetForegroundWindow() -ne $controller.MainWindowHandle) { throw 'Controller foreground was not confirmed for Operator trigger' }
+    $target = $null
+    foreach ($match in [regex]::Matches((Read-Log $controllerLog), 'OOXML_HYPERLINK_TARGET (\{[^\r\n]+\})')) {
+        $region = $match.Groups[1].Value | ConvertFrom-Json
+        if ($region.action -eq 'trigger' -and $region.matched -eq $true -and $region.shape_id -eq 3 -and ([string]$region.text).StartsWith('TRIGGER A')) { $target = $region }
+    }
+    if ($null -eq $target) { throw 'Current Trigger A Shape.Id=3 DOM rect is missing' }
+    [SharedChairmanWindow]::SetCursorPos([int]$target.x, [int]$target.y) | Out-Null
+    [SharedChairmanWindow]::mouse_event(0x02, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 80
+    [SharedChairmanWindow]::mouse_event(0x04, 0, 0, 0, [UIntPtr]::Zero)
+    [SharedChairmanWindow]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-2), 0, 0, 0, 0, 0x53) | Out-Null
+    Write-Output "SHARED_CHAIRMAN_OPERATOR_TRIGGER text=$($target.text) shape=$($target.shape_id) target=$($target.target) real_input=true"
+    Wait-Until { (Read-Log $controllerLog) -match 'OOXML_TRIGGER_OBSERVED stage=1.*native_required=true' } $TimeoutSeconds 'Native trigger visual observation was not confirmed'
+    Prepare-ChairmanExplicitInput
 }
 $env:PRESENTATOR_PROBE_FILE = $File
 $env:PRESENTATOR_PROBE_REAL_AGENTS = '1'
@@ -191,40 +252,13 @@ try {
         [SharedChairmanWindow]::mouse_event(0x04, 0, 0, 0, [UIntPtr]::Zero)
         [SharedChairmanWindow]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-2), 0, 0, 0, 0, 0x53) | Out-Null
         Write-Output "SHARED_CHAIRMAN_OPERATOR_HYPERLINK text=GO TO SLIDE 3 x=$($target.x) y=$($target.y) real_input=true"
-        $preparingNative = if ((Read-Log (Join-Path $profileRoot "$($agentProfiles[0])\presentator.log")) -match 'COM_OPEN') { $agentProfiles[0] } else { $agentProfiles[1] }
-        Wait-Until { (Read-Log (Join-Path $profileRoot "$preparingNative\presentator.log")) -match 'CHAIRMAN_INPUT_PREPARING' } $TimeoutSeconds 'Chairman input preparation did not start after Operator hyperlink'
-        $preparingLog = Read-Log (Join-Path $profileRoot "$preparingNative\presentator.log")
-        $preparingPidMatches = [regex]::Matches($preparingLog, 'PowerPoint[^\r\n]*\(\D*(\d+)\)')
-        if ($preparingPidMatches.Count -eq 0) { throw 'Native PowerPoint PID is missing during Chairman preparation' }
-        $preparingPid = [uint32]$preparingPidMatches[$preparingPidMatches.Count - 1].Groups[1].Value
-        $preparingHwnd = [SharedChairmanWindow]::FindSlideShow($preparingPid)
-        if ($preparingHwnd -eq [IntPtr]::Zero) { throw 'Native slideshow HWND is missing during Chairman preparation' }
-        [SharedChairmanWindow]::ShowWindowAsync($preparingHwnd, 9) | Out-Null
-        [SharedChairmanWindow]::BringWindowToTop($preparingHwnd) | Out-Null
-        [SharedChairmanWindow]::SetForegroundWindow($preparingHwnd) | Out-Null
-        Wait-Until { (Read-Log (Join-Path $profileRoot "$preparingNative\presentator.log")) -match 'CHAIRMAN_INPUT_READY' } 30 'Explicit hotkeys were not registered with Native foreground'
+        Prepare-ChairmanExplicitInput
     }
     if ($Trigger) {
-        Wait-Until { (Read-Log $controllerLog) -match 'OOXML_TRIGGER_INPUT_READY stage=1' } $TimeoutSeconds 'Operator trigger input was not ready'
-        $controller.Refresh()
-        [SharedChairmanWindow]::ShowWindowAsync($controller.MainWindowHandle, 9) | Out-Null
-        [SharedChairmanWindow]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-1), 0, 0, 0, 0, 0x53) | Out-Null
-        [SharedChairmanWindow]::SetForegroundWindow($controller.MainWindowHandle) | Out-Null
-        Start-Sleep -Milliseconds 200
-        if ([SharedChairmanWindow]::GetForegroundWindow() -ne $controller.MainWindowHandle) { throw 'Controller foreground was not confirmed for Operator trigger' }
-        $target = $null
-        foreach ($match in [regex]::Matches((Read-Log $controllerLog), 'OOXML_HYPERLINK_TARGET (\{[^\r\n]+\})')) {
-            $region = $match.Groups[1].Value | ConvertFrom-Json
-            if ($region.action -eq 'trigger' -and $region.matched -eq $true -and $region.text -eq 'TRIGGER A') { $target = $region }
-        }
-        if ($null -eq $target) { throw 'Current Trigger A DOM rect is missing' }
-        [SharedChairmanWindow]::SetCursorPos([int]$target.x, [int]$target.y) | Out-Null
-        [SharedChairmanWindow]::mouse_event(0x02, 0, 0, 0, [UIntPtr]::Zero)
-        Start-Sleep -Milliseconds 80
-        [SharedChairmanWindow]::mouse_event(0x04, 0, 0, 0, [UIntPtr]::Zero)
-        [SharedChairmanWindow]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-2), 0, 0, 0, 0, 0x53) | Out-Null
-        Write-Output "SHARED_CHAIRMAN_OPERATOR_TRIGGER text=TRIGGER A shape=$($target.shape_id) target=$($target.target) real_input=true"
-        Wait-Until { (Read-Log $controllerLog) -match 'OOXML_TRIGGER_NATIVE_UNSUPPORTED stage=1' } $TimeoutSeconds 'Native trigger did not report its honest unsupported state'
+        Prepare-ChairmanExplicitInput
+    }
+    if ($Explicit -and -not $Hyperlink -and -not $Trigger) {
+        Prepare-ChairmanExplicitInput
     }
     $physicalInputs = if ($DeferPhysical) {
         @()
@@ -245,6 +279,9 @@ try {
         $parts = $physicalInput.Split(':')
         $inputNumber = [int]$parts[0]
         $action = $parts[1]
+        if ($Trigger -and $inputNumber -eq 3) {
+            Invoke-OperatorTrigger
+        }
         if ($Concurrent) {
             Wait-Until {
                 $first = Read-Log (Join-Path $profileRoot "$($agentProfiles[0])\presentator.log")

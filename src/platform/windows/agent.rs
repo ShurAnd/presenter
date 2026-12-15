@@ -43,7 +43,7 @@ fn capabilities() -> AgentCapabilities {
         interactive_go_to_slide: true,
         interactive_hyperlink: false,
         interactive_trigger: false,
-        native_trigger: false,
+        native_trigger: true,
         remote_show_materials: vec![
             MaterialKind::PowerPoint,
             MaterialKind::Pdf,

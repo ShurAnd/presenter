@@ -733,6 +733,7 @@ use super::*;
             request_id: 1,
             operation_id: 42,
             deadline: Instant::now() + Duration::from_secs(1),
+            trigger: None,
         });
         show.update_position(10, 2, 42);
         assert!(show.chairman_navigation().is_none(), "ACK команды не становится новым Next");
@@ -764,6 +765,7 @@ use super::*;
             request_id: 1,
             operation_id: 42,
             deadline: Instant::now() + Duration::from_secs(1),
+            trigger: None,
         });
         show.update_click(10, 1, Some(1), Some(3));
         assert!(

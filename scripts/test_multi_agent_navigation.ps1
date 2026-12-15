@@ -163,7 +163,7 @@ try {
         $matches = [regex]::Matches((Read-Log $controllerLog), 'OOXML_HYPERLINK_TARGET (\{[^\r\n]+\})')
         foreach ($match in $matches) {
             $region = $match.Groups[1].Value | ConvertFrom-Json
-            if ($region.action -eq 'trigger' -and $region.matched -eq $true -and $region.text -eq $TriggerText) { $target = $region }
+            if ($region.action -eq 'trigger' -and $region.matched -eq $true -and ([string]$region.text).StartsWith($TriggerText)) { $target = $region }
         }
         if ($null -eq $target) { throw "No current matched trigger target: $TriggerText" }
         [HyperlinkGroupInput]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-1), 0, 0, 0, 0, 0x53) | Out-Null
@@ -201,8 +201,10 @@ try {
     }
     $progress = ([regex]::Matches($log, 'AGENT_PROGRESS')).Count
     if ($progress -ne 2) { throw "Expected two per-Agent progress traces, got $progress" }
-    $nativeLog = Read-Log (Join-Path $profileRoot "$($agentProfiles[0])\presentator.log")
-    $rasterLog = Read-Log (Join-Path $profileRoot "$($agentProfiles[1])\presentator.log")
+    $firstAgentLog = Read-Log (Join-Path $profileRoot "$($agentProfiles[0])\presentator.log")
+    $secondAgentLog = Read-Log (Join-Path $profileRoot "$($agentProfiles[1])\presentator.log")
+    $nativeLog = if ($firstAgentLog -match 'COM_OPEN') { $firstAgentLog } else { $secondAgentLog }
+    $rasterLog = if ($firstAgentLog -match 'COM_OPEN') { $secondAgentLog } else { $firstAgentLog }
     $combined = $nativeLog + $rasterLog
     if (-not $Hyperlink -and $combined -notmatch 'NATIVE_NAV_ACTION_DISPATCHED') {
         throw 'No real NativeAction execution trace was found'
