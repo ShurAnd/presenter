@@ -748,6 +748,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             state_seq: 2,
             display_mode: DisplayMode::Native,
             video: None,
+            trigger: None,
         };
         let _ = show.on_status_reconciled(
             "show-a",
@@ -932,6 +933,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 state_seq: 1,
                 display_mode: DisplayMode::Native,
                 video: None,
+                trigger: None,
             };
             let _ = show.on_status_reconciled(
                 agent_id,
@@ -2316,6 +2318,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     mute_error: None,
                     playback_error: None,
                 }),
+                trigger: None,
             };
             cap_event_tx
                 .send(presentator_fleet::FleetEvent::PresentationState {
@@ -2498,6 +2501,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 state_seq: 10,
                 display_mode: DisplayMode::Native,
                 video: None,
+                trigger: None,
             };
             cap_event_tx
                 .send(presentator_fleet::FleetEvent::PresentationState {
@@ -2662,6 +2666,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             state_seq: 11,
             display_mode: DisplayMode::Native,
             video: None,
+            trigger: None,
         };
         cap_event_tx
             .send(presentator_fleet::FleetEvent::PresentationState {
@@ -3015,6 +3020,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             state_seq: 12,
             display_mode: DisplayMode::Native,
             video: None,
+            trigger: None,
         };
         cap_event_tx
             .send(presentator_fleet::FleetEvent::PresentationState {
@@ -3094,6 +3100,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 state_seq: 31,
                 display_mode: DisplayMode::Native,
                 video: None,
+                trigger: None,
             };
             cap_event_tx
                 .send(presentator_fleet::FleetEvent::PresentationState {

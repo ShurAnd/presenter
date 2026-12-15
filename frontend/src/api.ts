@@ -205,6 +205,30 @@ export class ApplicationClient {
     });
   }
 
+  async ooxmlActivateTrigger(input: {
+    playerInstance: string;
+    activationId: string;
+    generation: string;
+    groupId: string;
+    showId: string;
+    authorityEpoch: string;
+    trigger: import('./players/ooxml/types').TriggerIdentity;
+  }): Promise<import('./players/ooxml/types').OoxmlInteractionResult> {
+    return invoke('ooxml_player_activate_trigger', {
+      request: {
+        api_version: API_VERSION,
+        runtime_instance_id: await this.runtimeInstance(),
+        player_instance: input.playerInstance,
+        activation_id: input.activationId,
+        engine_generation: input.generation,
+        group_id: input.groupId,
+        show_id: input.showId,
+        authority_epoch: input.authorityEpoch,
+        trigger: input.trigger,
+      },
+    });
+  }
+
   async ooxmlProbeRegions(
     playerInstance: string,
     regions: import('./players/ooxml/types').OoxmlProbeRegion[],

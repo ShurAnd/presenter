@@ -51,3 +51,19 @@ attach the slide target to the parsed model, so the stage click is inert. This i
 recorded as a package 2.1 limitation, not a successful internal-link test.
 
 See `../licenses/ooxml-LICENSE` and `../licenses/ooxml-NOTICE` for the upstream license.
+
+## Package 14.2 trigger corpus
+
+`../scripts/make-trigger-fixtures.ps1` authors four small synthetic decks with large contrast
+shapes. `triggers-manifest.json` records their current byte sizes and SHA-256 hashes:
+
+| File | Purpose |
+|---|---|
+| `triggers-basic.pptx` | Two independent Trigger A/B sources and two initially hidden targets |
+| `triggers-repeat.pptx` | Multi-effect group, hide on the next activation and restart semantics |
+| `triggers-navigation.pptx` | Trigger plus ordinary main-sequence Next/Previous and slide return |
+| `triggers-visibility.pptx` | Initially hidden source and an opaque topmost blocker |
+
+Run `scripts/test_pptx_triggers.ps1` from the repository root for real WebView2 input. The runner
+uses only DOM rectangles emitted for the current stage and checks foreground, window bounds and
+DPI before each click. These fixtures contain no user material.

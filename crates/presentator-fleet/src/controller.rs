@@ -1747,6 +1747,13 @@ async fn run_server(
                             let needs_slide_sync = matches!(command, PresentationCommand::GoToSlide { .. });
                             let needs_slide_animations = matches!(command, PresentationCommand::GoToClick { .. });
                             let needs_native_action = matches!(command, PresentationCommand::NativeAction { .. });
+                            let needs_native_trigger = matches!(
+                                command,
+                                PresentationCommand::NativeAction {
+                                    action: super::protocol::NativeAction::ActivateTrigger { .. },
+                                    ..
+                                }
+                            );
                             let needs_embedded_media = matches!(command, PresentationCommand::MediaControl { .. });
                             let video_control = matches!(command, PresentationCommand::VideoControl { .. });
                             let video_seek = matches!(
@@ -1776,6 +1783,7 @@ async fn run_server(
                                             || rec.capabilities.supports_slide_animations())
                                         && (!needs_native_action
                                             || rec.capabilities.supports_native_action())
+                                        && (!needs_native_trigger || rec.capabilities.native_trigger)
                                         && (!needs_embedded_media
                                             || rec.capabilities.supports_embedded_media())
                                         && (!video_control || rec.capabilities.supports_video_show())
@@ -1797,6 +1805,8 @@ async fn run_server(
                                     "эта сборка Agent не поддерживает управление встроенным медиа".into()
                                 } else if video_seek {
                                     "эта сборка Agent не поддерживает групповую перемотку видео".into()
+                                } else if needs_native_trigger {
+                                    "эта сборка Agent не поддерживает конкретный Native trigger PowerPoint".into()
                                 } else if needs_native_action {
                                     "эта сборка Agent не поддерживает прямое Native-действие PowerPoint".into()
                                 } else if needs_slide_animations {
@@ -2159,7 +2169,7 @@ async fn establish(
         return Err(reason);
     }
     let challenge = auth::hex(&auth::random_bytes(32));
-    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, slide_animations: true, embedded_media: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true, chairman_video: true, resume_transfer: true, absolute_click: true, scene_control: true, interactive_intent: true, chairman_explicit_input: true, interactive_next: true, interactive_previous: true, interactive_go_to_slide: true, interactive_hyperlink: false };
+    let ack = ControllerToAgent::HelloAck { protocol_version: FLEET_PROTOCOL_VERSION, challenge: challenge.clone(), file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, slide_animations: true, embedded_media: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true, chairman_video: true, resume_transfer: true, absolute_click: true, scene_control: true, interactive_intent: true, chairman_explicit_input: true, interactive_next: true, interactive_previous: true, interactive_go_to_slide: true, interactive_hyperlink: false, interactive_trigger: false, native_trigger: true };
     send_msg(&mut ws, &ack).await?;
 
     let text = recv_text(&mut ws).await?;
@@ -2431,7 +2441,7 @@ async fn establish(
         lease.disarm();
         return Err(e);
     }
-    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, slide_animations: true, embedded_media: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true, chairman_video: true, resume_transfer: true, absolute_click: true, scene_control: true, interactive_intent: true, chairman_explicit_input: true, interactive_next: true, interactive_previous: true, interactive_go_to_slide: true, interactive_hyperlink: false }).await {
+    if let Err(e) = send_msg(&mut ws, &ControllerToAgent::Registered { session_id: session, heartbeat_secs: HEARTBEAT_SECS, file_transfer: controller_file_transfer, remote_show: true, slide_sync: true, slide_animations: true, embedded_media: true, show_return: true, chairman_control: true, chairman_ack: true, video_show: true, chairman_video: true, resume_transfer: true, absolute_click: true, scene_control: true, interactive_intent: true, chairman_explicit_input: true, interactive_next: true, interactive_previous: true, interactive_go_to_slide: true, interactive_hyperlink: false, interactive_trigger: false, native_trigger: true }).await {
         lease.set_reason("не удалось отправить Registered");
         lease.mark_offline();
         let _ = internal.send(Internal::Closed {

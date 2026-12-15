@@ -1,5 +1,15 @@
 # Presentator — актуальное описание проекта
 
+## Пакет №14.2 · 15 декабря 2026
+
+[PPTX Triggers и интерактивные анимации](docs/architecture-v2/46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md)
+добавляют TriggerIdentity, анализ `interactiveSeq`, реальные OOXML clicks, trusted lifecycle и
+capability-gated ActivateTrigger поверх Protocol 4. Проверены independent triggers, reveal/hide,
+multi-effect/restart, обычная навигация и hidden/covered guards. Production Native executor не
+доказан и имеет `native_trigger=false`; Native Chairman trigger Unsupported, Shared trigger Lab
+не завершён, Raster остаётся статическим. Полная групповая trigger sync не заявляется. Проверки,
+метрики, ограничения и handoff №14.3 находятся в отчёте.
+
 ## Пакет №14.1 · 15 декабря 2026
 
 [PPTX Hyperlinks и Interactive Regions](docs/architecture-v2/45_PPTX_HYPERLINKS_AND_INTERACTIVE_REGIONS.md)
@@ -94,12 +104,15 @@ Presentator — переносимое Windows-приложение для по�
 Классификация и нейтральная позиция находятся в `crates/presentator-core/`;
 прежний path `src/core/material.rs` сохранён как re-export.
 Для OOXML доступны отображение слайдов, Next/Previous/GoTo, ранее проверенные
-animation semantics и поддерживаемые внутренние hyperlinks/action buttons из пакета №14.1.
-Previous step и сложные animation phases имеют ограничения. Внешние HTTP/HTTPS открываются
-только после явного подтверждения на Controller; local/network/unsupported routes блокируются.
-Triggers и embedded media не заявлены как production capabilities.
+animation semantics, поддерживаемые внутренние hyperlinks/action buttons из пакета №14.1 и
+shape-click triggers из №14.2. Trigger identity включает Material/Slide/Shape и sequence/group;
+подтверждены reveal/hide, independent/multi-effect/restart и hidden/covered guards. Previous step
+и сложные animation phases имеют ограничения. Внешние HTTP/HTTPS открываются только после явного
+подтверждения на Controller; local/network/unsupported routes блокируются.
+Production Native trigger executor и Native Chairman trigger input не поддерживаются; групповая
+trigger sync не заявляется. Embedded media в OOXML остаются для №14.3.
 Native PowerPoint на Agent сохраняет шаги анимаций и поддерживаемые встроенные медиа.
-Raster передаёт только номер слайда и не имитирует анимации.
+Raster передаёт только номер слайда и не имитирует анимации или triggers.
 
 ## Режимы работы
 
@@ -248,7 +261,10 @@ libmpv. Документы: `docs/architecture-v2/32_TAURI_PRODUCTION_SHELL.md`,
 Fleet Protocol 4 использует JSON-сообщения ограниченного размера и бинарные
 блоки для файлов. Пакет №14.0 добавляет optional capability-gated explicit
 intents без изменения существующих message semantics; старые Agent остаются на
-observation fallback. Production-реализация находится в `crates/presentator-fleet/`,
+observation fallback. Пакет №14.2 добавляет optional ActivateTrigger и отдельные
+`interactive_trigger`/`native_trigger`; текущий Native/Chairman их не объявляет. Физические
+old/mixed-version Labs по решению владельца не проводятся, capability guards сохраняются.
+Production-реализация находится в `crates/presentator-fleet/`,
 а durable ActiveShowStore — в `crates/presentator-recovery/`; desktop сохраняет
 composition, legacy UI и Lab. Доверие включает сертификат Controller, pinning,
 отдельный HMAC-секрет Agent и приглашения. Передачи привязаны к `session_id` и

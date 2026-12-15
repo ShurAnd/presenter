@@ -27,6 +27,17 @@ declare module 'pptx-vanilla-viewer' {
     enterInContainerPresentation(): void;
     getPresentationState(): PresentatorOoxmlRuntimeState;
     completeCurrentStep(): boolean;
+    activateInteractiveTrigger(
+      elementId: string,
+      groupIndex: number,
+      groupCount: number,
+      restartable: boolean,
+    ): 'played' | 'held' | 'unsupported';
+    getInteractiveTriggerGroup(
+      elementId: string,
+      groupCount: number,
+      restartable: boolean,
+    ): number | null;
   }
 
   interface PptxViewerOptions {

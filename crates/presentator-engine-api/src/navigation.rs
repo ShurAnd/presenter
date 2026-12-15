@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NavigationOutcome {
+    TriggerStarted,
     AnimationStarted,
     AnimationCompleted,
     SlideChanged,
@@ -19,7 +20,8 @@ impl NavigationOutcome {
     pub fn is_confirmed_action(self) -> bool {
         matches!(
             self,
-            Self::AnimationStarted
+            Self::TriggerStarted
+                | Self::AnimationStarted
                 | Self::AnimationCompleted
                 | Self::SlideChanged
                 | Self::PreviousStep

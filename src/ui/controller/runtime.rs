@@ -3554,7 +3554,7 @@ impl App {
             ppt::NavAction::Previous => crate::fleet::protocol::NativeAction::Previous,
         };
         let input_at = Instant::now();
-        let reply = self.submit_show(crate::application::commands::ShowCommand::NativeAction(action));
+        let reply = self.submit_show(crate::application::commands::ShowCommand::NativeAction(action.clone()));
         let reply_at = Instant::now();
         match reply {
             crate::application::commands::CommandReply::Rejected(error) => {

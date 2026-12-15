@@ -2857,6 +2857,74 @@ fn handle_show_command(
             );
             CommandReply::Accepted { operation: None }
         }
+        ShowCommand::ActivateTrigger {
+            interaction_id,
+            trigger,
+            engine_generation,
+            group_id,
+            show_id,
+            authority_epoch,
+            source_slide,
+        } => {
+            let lifecycle = runtime.playback.snapshot();
+            let show = runtime.show.snapshot();
+            let runtime_source = show
+                .playback
+                .operator_observed
+                .and_then(|position| position.slide)
+                .or_else(|| {
+                    (show.active().is_none() && lifecycle.standalone)
+                        .then_some(lifecycle.position.slide)
+                        .flatten()
+                });
+            if lifecycle.engine != presentator_engine_api::EngineKind::OoxmlPowerPoint
+                || lifecycle.phase != presentator_engine_api::PlaybackPhase::Active
+                || lifecycle.generation.0 != engine_generation
+                || lifecycle.group_id != group_id
+                || show.playback.authority_epoch != authority_epoch
+                || !lifecycle.material_sha256.eq_ignore_ascii_case(&trigger.presentation_sha256)
+                || runtime_source != Some(source_slide)
+                || trigger.slide_number != source_slide
+            {
+                return reject("stale trigger activation отклонена Runtime".into());
+            }
+            let effect_id = super::effects::next_effect_id();
+            if show.active().is_none() {
+                if show_id != 0 || !lifecycle.standalone {
+                    return reject("trigger activation требует исходный standalone show".into());
+                }
+                return match runtime.playback.trigger_with_id(effect_id, trigger, &show) {
+                    Ok(()) => CommandReply::Accepted { operation: None },
+                    Err(error) => reject(error),
+                };
+            }
+            if let Err(error) = runtime.show.begin_operator_trigger(
+                effect_id,
+                interaction_id,
+                trigger.clone(),
+                engine_generation,
+                group_id,
+                show_id,
+                authority_epoch,
+                source_slide,
+                now,
+            ) {
+                return reject(error);
+            }
+            if let Err(error) = runtime.playback.trigger_with_id(effect_id, trigger.clone(), &show) {
+                runtime.show.cancel_local_navigation(
+                    effect_id,
+                    super::playback::NavigationOutcome::Cancelled,
+                );
+                return reject(error);
+            }
+            presentator_diagnostics::jlog!(
+                "[Runtime] OOXML_TRIGGER_ACCEPTED effect={effect_id} source={source_slide} sequence={} group={}",
+                trigger.sequence_id,
+                trigger.group_index
+            );
+            CommandReply::Accepted { operation: None }
+        }
         ShowCommand::NativeAction(action) => {
             match runtime.show.native_action(action, now, &registry) {
                 Ok(_) => CommandReply::Accepted { operation: None },

@@ -6,6 +6,8 @@ import type {
   AdapterState,
   InteractiveRegion,
   InteractiveRegionId,
+  InteractiveTrigger,
+  TriggerIdentity,
   OoxmlCapabilities,
   PresentationSnapshot,
 } from './types';
@@ -39,6 +41,7 @@ export class OoxmlAdapter {
   private actionStartedAt = 0;
   private interactions: OoxmlInteractionMap | null = null;
   private interactiveRegions: readonly InteractiveRegion[] = [];
+  private interactiveTriggers: readonly InteractiveTrigger[] = [];
   private listeners = new Set<() => void>();
   private state: AdapterState = {
     generation: 0,
@@ -59,6 +62,7 @@ export class OoxmlAdapter {
   onCanvasActivate: (() => void) | null = null;
   onExternalLinkBlocked: (() => void) | null = null;
   onInteractiveRegion: ((region: InteractiveRegionId) => void) | null = null;
+  onInteractiveTrigger: ((trigger: TriggerIdentity) => void) | null = null;
   onProbeRegions: ((regions: import('./types').OoxmlProbeRegion[]) => void) | null = null;
 
   private interactionClickHandler = (event: MouseEvent): void => {
@@ -91,11 +95,22 @@ export class OoxmlAdapter {
         y: event.clientY,
       }]);
     }
-    if (!region) return;
+    if (region) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      this.onProbeRegions?.([]);
+      this.onInteractiveRegion(region);
+      return;
+    }
+    let trigger = this.interactions?.resolveTrigger(event.target, event.clientX, event.clientY);
+    if (!trigger && event.target instanceof Element) {
+      this.refreshInteractions();
+      trigger = this.interactions?.resolveTrigger(event.target, event.clientX, event.clientY);
+    }
+    if (!trigger || !this.onInteractiveTrigger) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    this.onProbeRegions?.([]);
-    this.onInteractiveRegion(region);
+    this.onInteractiveTrigger(trigger);
   };
 
   private canvasClickHandler = (event: MouseEvent): void => {
@@ -138,7 +153,7 @@ export class OoxmlAdapter {
       go_to_slide: 'supported',
       embedded_media: 'not_verified',
       internal_hyperlinks: 'supported',
-      triggers: 'not_verified',
+      triggers: 'supported',
     };
   }
 
@@ -167,10 +182,12 @@ export class OoxmlAdapter {
     targetSlide?: number,
     targetClick?: number,
     interactiveRegions: readonly InteractiveRegion[] = [],
+    interactiveTriggers: readonly InteractiveTrigger[] = [],
   ): Promise<void> {
     this.validate(bytes);
     await this.close();
     this.interactiveRegions = interactiveRegions;
+    this.interactiveTriggers = interactiveTriggers;
     const generation = ++this.generation;
     if (!this.host) throw new Error('OOXML viewer host is not bound');
     this.state = {
@@ -321,6 +338,7 @@ export class OoxmlAdapter {
     this.host?.replaceChildren();
     this.interactions = null;
     this.interactiveRegions = [];
+    this.interactiveTriggers = [];
     this.state = {
       generation,
       loaded: false,
@@ -368,6 +386,38 @@ export class OoxmlAdapter {
     const kind: ActionKind =
       after && before && after.slideIndex !== before.slideIndex ? 'slideChanged' : 'held';
     return this.finish(kind, before, after);
+  }
+
+  async activateTrigger(identity: TriggerIdentity): Promise<ActionOutcome> {
+    const viewer = this.viewer;
+    if (!viewer) return this.outcome('unsupported');
+    const metadata = this.interactiveTriggers.filter(
+      (trigger) =>
+        trigger.id.slide_number === identity.slide_number &&
+        trigger.id.shape_id === identity.shape_id &&
+        trigger.id.sequence_id === identity.sequence_id,
+    );
+    if (metadata.length === 0) return this.outcome('unsupported');
+    const generation = this.generation;
+    this.actionStartedAt = performance.now();
+    const before = this.readSnapshot();
+    const elementId = this.interactions?.elementIdForTrigger(identity);
+    if (!elementId) return this.outcome('unsupported', before);
+    let played: 'played' | 'held' | 'unsupported';
+    try {
+      played = viewer.activateInteractiveTrigger(
+        elementId,
+        identity.group_index,
+        metadata.length,
+        metadata[0].restartable,
+      );
+    } catch (error) {
+      return this.fail(error, before);
+    }
+    if (generation !== this.generation) return this.outcome('cancelled', before);
+    const after = this.readSnapshot();
+    this.refreshInteractions();
+    return this.finish(played === 'played' ? 'triggerStarted' : played === 'held' ? 'held' : 'unsupported', before, after);
   }
 
   private async runAction(action: 'next' | 'previous' | 'complete'): Promise<ActionOutcome> {
@@ -532,6 +582,7 @@ export class OoxmlAdapter {
       this.viewer,
       this.host,
       this.interactiveRegions,
+      this.interactiveTriggers,
     );
     this.interactions.rebuild();
     this.onProbeRegions?.(this.interactions.probeRegions());

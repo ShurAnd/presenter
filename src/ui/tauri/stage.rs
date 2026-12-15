@@ -1612,6 +1612,7 @@ impl StageState {
                 material_sha256,
                 kind,
                 action,
+                trigger,
                 expires_at,
             } => {
                 if !self.matches(generation, group_id, &material_sha256, Some(kind)) {
@@ -1639,6 +1640,19 @@ impl StageState {
                                     generation,
                                     EffectStatus::Failed,
                                     Some("временный Native PPTX использует существующий Next/Previous route".into()),
+                                );
+                                return;
+                            }
+                            presentator_application::playback::PlaybackNavAction::ActivateTrigger => {
+                                self.enqueue_result(
+                                    id,
+                                    generation,
+                                    EffectStatus::Failed,
+                                    Some(if trigger.is_some() {
+                                        "diagnostic Native Controller не исполняет OOXML trigger".into()
+                                    } else {
+                                        "trigger identity отсутствует".into()
+                                    }),
                                 );
                                 return;
                             }
@@ -2150,6 +2164,9 @@ impl StageState {
                     return Err(format!("PDF страница {page} вне диапазона 1..{}", lease.pages));
                 }
                 page as usize
+            }
+            presentator_application::playback::PlaybackNavAction::ActivateTrigger => {
+                return Err("PDF не поддерживает PPTX trigger".into());
             }
         } as u32;
         if next == lease.current {

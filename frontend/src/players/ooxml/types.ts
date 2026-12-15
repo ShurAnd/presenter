@@ -6,6 +6,7 @@ export type OoxmlPlayerAction =
   | 'next'
   | 'previous'
   | 'go_to_slide'
+  | 'activate_trigger'
   | 'rebind';
 export type OoxmlPlayerPhase =
   | 'loading'
@@ -41,6 +42,7 @@ export interface OoxmlPlayerOperation {
   material_sha256: string;
   target_slide?: number;
   target_click?: number;
+  trigger?: TriggerIdentity;
   standalone?: boolean;
 }
 
@@ -89,6 +91,33 @@ export interface InteractiveRegion {
   source_shape_index: number;
 }
 
+export interface TriggerIdentity {
+  presentation_sha256: string;
+  slide_id: number;
+  slide_number: number;
+  shape_id: number;
+  sequence_id: number;
+  group_index: number;
+}
+
+export type TriggerVisibility = 'reveal' | 'hide' | 'unknown';
+
+export interface TriggerEffect {
+  effect_id: number;
+  target_shape_id: number;
+  preset_class: string;
+  preset_id?: number;
+  visibility: TriggerVisibility;
+}
+
+export interface InteractiveTrigger {
+  id: TriggerIdentity;
+  source_shape_index: number;
+  restartable: boolean;
+  source_initially_hidden: boolean;
+  effects: TriggerEffect[];
+}
+
 export interface OoxmlPlayerSession {
   player_instance: string;
   authority_epoch: JsId;
@@ -98,6 +127,7 @@ export interface OoxmlPlayerSession {
   operations: OoxmlPlayerOperation[];
   capabilities: OoxmlCapabilities;
   interactive_regions?: InteractiveRegion[];
+  interactive_triggers?: InteractiveTrigger[];
   probe_hyperlinks?: boolean;
 }
 
@@ -109,6 +139,7 @@ export interface OoxmlProbeRegion {
   text: string;
   x: number;
   y: number;
+  trigger?: TriggerIdentity;
 }
 
 export type OoxmlInteractionStatus =
@@ -125,6 +156,7 @@ export interface OoxmlInteractionResult {
 }
 
 export type SemanticNavigationOutcome =
+  | 'trigger_started'
   | 'animation_started'
   | 'animation_completed'
   | 'slide_changed'
@@ -168,6 +200,7 @@ export interface OoxmlPlayerObservation {
   step_count?: number;
   animation_running?: boolean;
   navigation?: SemanticNavigationObservation;
+  trigger?: TriggerIdentity;
   error?: string;
 }
 
@@ -191,6 +224,7 @@ export type EnginePhase =
   | 'closed';
 
 export type ActionKind =
+  | 'triggerStarted'
   | 'animationStarted'
   | 'animationCompleted'
   | 'animationReverted'

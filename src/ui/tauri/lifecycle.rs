@@ -34,6 +34,7 @@ pub fn run(mode: presentator_core::AppMode) -> Result<(), String> {
             super::ipc::ooxml_player_pending,
             super::ipc::ooxml_player_detach,
             super::ipc::ooxml_player_activate,
+            super::ipc::ooxml_player_activate_trigger,
             super::ipc::ooxml_probe_regions,
             super::ipc::ooxml_player_observe,
             super::ipc::ooxml_resource_bytes,
@@ -552,6 +553,13 @@ fn shared_chairman_probe(
     let deferred = std::env::var_os("PRESENTATOR_PROBE_DEFER_PHYSICAL").is_some();
     let animation = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_ANIMATION").is_some();
     let hyperlink = std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some();
+    let trigger = std::env::var_os("PRESENTATOR_PROBE_TRIGGER").is_some();
+    let trigger_offset = if trigger {
+        static CALL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        (CALL.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) * 2
+    } else {
+        0
+    };
     if deferred {
         shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::Next, 2, None, "operator_next")?;
         shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::GoToSlide { slide: 4 }, 4, None, "operator_goto")?;
@@ -579,6 +587,10 @@ fn shared_chairman_probe(
             shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::GoToSlide { slide: 1 }, 1, Some(0), "operator_goto_before_native_hyperlink")?;
             shared_physical_action(api, agent_ids, &native_id, generation, &ready, &done, 3, "hyperlink", 3, Some(0))?;
             shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::Next, 4, Some(0), "operator_next_after_native_hyperlink")?;
+        } else if trigger {
+            shared_physical_action(api, agent_ids, &native_id, generation, &ready, &done, 1 + trigger_offset, "next", 2, Some(0))?;
+            shared_physical_action(api, agent_ids, &native_id, generation, &ready, &done, 2 + trigger_offset, "previous", 1, Some(0))?;
+            shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::Next, 2, Some(0), "operator_next_after_trigger_chairman")?;
         } else {
             shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::Next, 2, None, "operator_next_before_series")?;
             shared_operator_action(api, agent_ids, &native_id, generation, sequence, presentator_api::UserCommand::GoToSlide { slide: 1 }, 1, None, "operator_goto_before_series")?;
@@ -605,7 +617,7 @@ fn shared_chairman_probe(
     }) {
         return Err("Снятие Chairman закрыло обычное участие Agent".into());
     }
-    if !animation {
+    if !animation && !trigger {
         let after_revoke = if std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_BURST").is_some()
             || std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_CONCURRENT").is_some()
         {
@@ -1104,9 +1116,219 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             }
         }
     }
+    if kind == presentator_core::material::MaterialKind::PowerPoint
+        && std::env::var_os("PRESENTATOR_PROBE_TRIGGER").is_some()
+    {
+        if real_agents && std::env::var_os("PRESENTATOR_PROBE_SHARED_CHAIRMAN").is_some() {
+            shared_chairman_probe(&api, &real_agent_ids, &generation, &mut sequence)?;
+            embedded_submit(&api, presentator_api::UserCommand::GoToSlide { slide: 1 }, &mut sequence)?;
+            embedded_wait(&api, |snapshot| {
+                snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(1)
+            }, "trigger slide after Chairman pre-check")?;
+            embedded_log("SHARED_CHAIRMAN TRIGGER_PRECHECK explicit_next_previous=true");
+        }
+        let stages = std::env::var("PRESENTATOR_PROBE_TRIGGER_STAGES")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(1, 16);
+        if std::env::var_os("PRESENTATOR_PROBE_TRIGGER_VISIBILITY").is_some() {
+            embedded_log("EMBEDDED_PLAYER_PROBE OOXML_TRIGGER_INPUT_READY stage=hidden synthetic=false");
+            let before = controller.ooxml.last_observation();
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            if controller.ooxml.last_observation().is_some_and(|observation| {
+                Some(observation.clone()) != before
+                    && observation.navigation.is_some_and(|navigation| navigation.outcome == presentator_engine_api::NavigationOutcome::TriggerStarted)
+            }) {
+                return Err("скрытый trigger активирован через fallback".into());
+            }
+            embedded_log("EMBEDDED_PLAYER_PROBE OOXML_TRIGGER_BLOCKED stage=hidden activated=false");
+            embedded_wait(&api, |snapshot| {
+                snapshot.playback.observed.as_ref().and_then(|position| position.click) == Some(1)
+            }, "ordinary reveal of initially hidden trigger")?;
+            embedded_log("EMBEDDED_PLAYER_PROBE OOXML_TRIGGER_INPUT_READY stage=visible synthetic=false");
+            let before = controller.ooxml.last_observation();
+            embedded_wait(&api, |_| {
+                controller.ooxml.last_observation().is_some_and(|observation| {
+                    Some(observation.clone()) != before
+                        && observation.navigation.is_some_and(|navigation| navigation.outcome == presentator_engine_api::NavigationOutcome::TriggerStarted)
+                })
+            }, "visible trigger after main reveal")?;
+            embedded_log("EMBEDDED_PLAYER_PROBE OOXML_TRIGGER_OBSERVED stage=visible semantic=trigger_started");
+            embedded_log("EMBEDDED_PLAYER_PROBE OOXML_TRIGGER_INPUT_READY stage=covered synthetic=false");
+            let before = controller.ooxml.last_observation();
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            if controller.ooxml.last_observation().is_some_and(|observation| {
+                Some(observation.clone()) != before
+                    && observation.navigation.is_some_and(|navigation| navigation.outcome == presentator_engine_api::NavigationOutcome::TriggerStarted)
+            }) {
+                return Err("перекрытый trigger активирован через fallback".into());
+            }
+            if api.snapshot().playback.observed.as_ref().and_then(|position| position.slide) != Some(1) {
+                return Err("visibility negative click изменил слайд".into());
+            }
+            embedded_log("EMBEDDED_PLAYER_PROBE OOXML_TRIGGER_BLOCKED stage=covered activated=false");
+        } else {
+        for stage in 1..=stages {
+            embedded_log(&format!(
+                "EMBEDDED_PLAYER_PROBE OOXML_TRIGGER_INPUT_READY stage={stage} synthetic=false"
+            ));
+            let before = controller.ooxml.last_observation();
+            let started = std::time::Instant::now();
+            embedded_wait(&api, |_| {
+                controller.ooxml.last_observation().is_some_and(|observation| {
+                    Some(observation.clone()) != before
+                        && observation.effect_id.is_some()
+                        && observation.navigation.is_some_and(|navigation| {
+                            navigation.outcome == presentator_engine_api::NavigationOutcome::TriggerStarted
+                        })
+                })
+            }, "OOXML trigger real-input semantic outcome")?;
+            if api.snapshot().playback.observed.as_ref().and_then(|position| position.slide) != Some(1) {
+                return Err("trigger real input вызвал ordinary Next/смену слайда".into());
+            }
+            if real_agents {
+                embedded_wait(&api, |snapshot| {
+                    snapshot.playback.last_navigation.as_ref().is_some_and(|navigation| {
+                        navigation.outcome == "trigger_started"
+                            && navigation.native_action_count > 0
+                            && matches!(
+                                navigation.synchronization.as_str(),
+                                "animation_step_observed" | "visual_phase_unknown" | "requires_reconciliation"
+                            )
+                    })
+                }, "Native trigger visual observation")?;
+                let synchronization = api.snapshot().playback.last_navigation
+                    .as_ref().map(|navigation| navigation.synchronization.clone()).unwrap_or_default();
+                if synchronization != "animation_step_observed" {
+                    if std::env::var_os("PRESENTATOR_PROBE_SHARED_CHAIRMAN").is_none() {
+                        return Err("Native trigger не подтвердил конкретную visual outcome".into());
+                    }
+                    embedded_log(&format!(
+                        "EMBEDDED_PLAYER_PROBE OOXML_TRIGGER_NATIVE_UNSUPPORTED stage={stage} synchronization={synchronization}"
+                    ));
+                }
+            }
+            embedded_log(&format!(
+                "EMBEDDED_PLAYER_PROBE OOXML_TRIGGER_OBSERVED stage={stage} slide=1 semantic=trigger_started native_required={real_agents} elapsed_ms={}",
+                started.elapsed().as_millis()
+            ));
+        }
+        }
+        if std::env::var_os("PRESENTATOR_PROBE_TRIGGER_DEDUP").is_some() {
+            let (player_instance, trigger) = controller
+                .ooxml
+                .trigger_identity()
+                .ok_or_else(|| "trigger probe identity отсутствует".to_string())?;
+            let current = api.snapshot();
+            let show_id = current
+                .active_show
+                .as_ref()
+                .and_then(|show| show.participants.values().next())
+                .map_or(0.into(), |participant| participant.show_id.clone());
+            let request = presentator_api::OoxmlPlayerTriggerRequest {
+                api_version: presentator_api::APPLICATION_API_VERSION,
+                runtime_instance_id: api.runtime_instance_id(),
+                player_instance,
+                activation_id: "probe-trigger-dedup".into(),
+                engine_generation: current.playback.engine_generation.clone(),
+                group_id: current.playback.group_id.clone(),
+                show_id,
+                authority_epoch: current.playback.authority_epoch.clone(),
+                trigger,
+            };
+            if controller.ooxml.activate_trigger(request.clone()).map_err(|error| error.to_string())?.status
+                != presentator_api::OoxmlInteractionStatus::Accepted
+            {
+                return Err("первая trigger probe activation не принята".into());
+            }
+            if controller.ooxml.activate_trigger(request.clone()).map_err(|error| error.to_string())?.status
+                != presentator_api::OoxmlInteractionStatus::Duplicate
+            {
+                return Err("duplicate trigger activation исполнена повторно".into());
+            }
+            let mut conflict = request;
+            conflict.trigger.group_index += 1;
+            if controller.ooxml.activate_trigger(conflict).is_ok() {
+                return Err("activation id с другой trigger identity принят".into());
+            }
+            embedded_log("EMBEDDED_PLAYER_PROBE OOXML_TRIGGER_DEDUP duplicate=not_executed conflict=rejected");
+        }
+        let next_targets = std::env::var("PRESENTATOR_PROBE_TRIGGER_NEXT")
+            .ok()
+            .map(|value| {
+                value.split(',')
+                    .filter_map(|part| part.parse::<u32>().ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for target in next_targets {
+            embedded_wait(&api, |_| {
+                controller.ooxml.last_observation().is_some_and(|observation| {
+                    observation.animation_running != Some(true)
+                })
+            }, "main animation settles before next ordinary Next")?;
+            let before = api.snapshot().playback.observed.clone();
+            embedded_submit(&api, presentator_api::UserCommand::Next, &mut sequence)?;
+            let operation_before = controller.ooxml.last_observation();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                let current = controller.ooxml.last_observation();
+                let terminal = current.as_ref().is_some_and(|observation| {
+                    Some(observation.clone()) != operation_before && observation.effect_id.is_some()
+                });
+                if terminal {
+                    embedded_log(&format!(
+                        "EMBEDDED_PLAYER_PROBE OOXML_TRIGGER_NEXT_OUTCOME target={target} observed={:?} semantic={:?}",
+                        api.snapshot().playback.observed,
+                        current.as_ref().and_then(|observation| observation.navigation.map(|navigation| navigation.outcome))
+                    ));
+                }
+                if api.snapshot().playback.observed.as_ref().is_some_and(|position| {
+                    position.slide == Some(target) && Some(position.clone()) != before
+                }) {
+                    break;
+                }
+                if terminal || std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "ordinary Next after trigger: target={target} before={before:?} actual={:?} terminal={terminal}",
+                        api.snapshot().playback.observed
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            embedded_log(&format!("EMBEDDED_PLAYER_PROBE OOXML_TRIGGER_NEXT observed_slide={target}"));
+        }
+        if std::env::var_os("PRESENTATOR_PROBE_TRIGGER_PREVIOUS").is_some() {
+            embedded_submit(&api, presentator_api::UserCommand::Previous, &mut sequence)?;
+            embedded_wait(&api, |snapshot| {
+                snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(1)
+            }, "Previous returns to trigger slide")?;
+            embedded_log("EMBEDDED_PLAYER_PROBE OOXML_TRIGGER_PREVIOUS observed_slide=1");
+        }
+        if std::env::var_os("PRESENTATOR_PROBE_TRIGGER_AFTER_RETURN").is_some() {
+            embedded_log("EMBEDDED_PLAYER_PROBE OOXML_TRIGGER_INPUT_READY stage=return synthetic=false");
+            let before = controller.ooxml.last_observation();
+            embedded_wait(&api, |_| {
+                controller.ooxml.last_observation().is_some_and(|observation| {
+                    Some(observation.clone()) != before
+                        && observation.navigation.is_some_and(|navigation| {
+                            navigation.outcome == presentator_engine_api::NavigationOutcome::TriggerStarted
+                        })
+                })
+            }, "trigger after returning to slide")?;
+            embedded_log("EMBEDDED_PLAYER_PROBE OOXML_TRIGGER_OBSERVED stage=return semantic=trigger_started");
+        }
+        if real_agents && std::env::var_os("PRESENTATOR_PROBE_SHARED_CHAIRMAN").is_some() {
+            shared_chairman_probe(&api, &real_agent_ids, &generation, &mut sequence)?;
+            embedded_log("SHARED_CHAIRMAN TRIGGER_POSTCHECK explicit_next_previous=true");
+        }
+    }
     match kind {
         presentator_core::material::MaterialKind::PowerPoint
-            if real_agents && std::env::var_os("PRESENTATOR_PROBE_SHARED_CHAIRMAN").is_some() =>
+            if real_agents
+                && std::env::var_os("PRESENTATOR_PROBE_SHARED_CHAIRMAN").is_some()
+                && std::env::var_os("PRESENTATOR_PROBE_TRIGGER").is_none() =>
         {
             shared_chairman_probe(
                 &api,
@@ -1175,6 +1397,8 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                     }
                     embedded_log("EMBEDDED_PLAYER_PROBE OOXML_HYPERLINK_DEDUP duplicate=not_executed conflict=rejected stale=rejected");
                 }
+            } else if std::env::var_os("PRESENTATOR_PROBE_TRIGGER").is_some() {
+                // Trigger probe выше сам задаёт ordinary Next/Previous matrix.
             } else if let Some(animation) = std::env::var_os("PRESENTATOR_PROBE_ANIMATION") {
                 let automatic = animation == "auto";
                 let count = if automatic { 2 } else { 3 };

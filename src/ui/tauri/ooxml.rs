@@ -5,7 +5,7 @@ use presentator_api::{
     ApiError, ApiErrorCode, ApiResult, OoxmlCapabilities, OoxmlInteractionResult,
     OoxmlInteractionStatus, OoxmlOperationOutcome, OoxmlPlayerAction, OoxmlPlayerAttachRequest,
     OoxmlPlayerInteractionRequest, OoxmlPlayerObservation, OoxmlPlayerOperation, OoxmlPlayerPhase,
-    OoxmlPlayerRequest, OoxmlPlayerSession, OoxmlResourceRequest,
+    OoxmlPlayerRequest, OoxmlPlayerSession, OoxmlPlayerTriggerRequest, OoxmlResourceRequest,
 };
 use presentator_application::commands::{AppCommand, ShowCommand};
 use presentator_application::effects::{EffectStatus, PlatformEffect, PlatformEffectResult};
@@ -16,7 +16,7 @@ use presentator_application::playback::{
 use presentator_application::runtime::ApplicationHandle;
 use presentator_core::interactive::{
     ExternalLinkKind, HyperlinkTarget, HyperlinkTrigger, InteractiveRegion, InteractiveRegionId,
-    SlideIdentity,
+    InteractiveTrigger, SlideIdentity, TriggerIdentity,
 };
 use presentator_core::material::MaterialKind;
 use presentator_engine_api::EngineKind;
@@ -106,6 +106,7 @@ struct Lease {
     standalone: bool,
     slides: Vec<SlideIdentity>,
     interactive_regions: Vec<InteractiveRegion>,
+    interactive_triggers: Vec<InteractiveTrigger>,
 }
 
 #[derive(Clone, Debug)]
@@ -115,11 +116,18 @@ struct InteractionRecord {
 }
 
 #[derive(Clone, Debug)]
+struct TriggerInteractionRecord {
+    activation_id: String,
+    trigger: TriggerIdentity,
+}
+
+#[derive(Clone, Debug)]
 struct Player {
     lease: Lease,
     current_slide: u32,
     last_viewed_slide: Option<u32>,
     interactions: VecDeque<InteractionRecord>,
+    trigger_interactions: VecDeque<TriggerInteractionRecord>,
 }
 
 #[derive(Clone, Debug)]
@@ -258,7 +266,8 @@ impl OoxmlHost {
                 let Some(material_id) = *material_id else {
                     return Some(Err("OOXML Open без MaterialId".into()));
                 };
-                let (slides, interactive_regions) = metadata.take().unwrap_or_default();
+                let (slides, interactive_regions, interactive_triggers) =
+                    metadata.take().unwrap_or_default();
                 let lease = Lease {
                     material_id,
                     material_sha256: material_sha256.to_ascii_lowercase(),
@@ -267,6 +276,7 @@ impl OoxmlHost {
                     standalone: *standalone,
                     slides,
                     interactive_regions,
+                    interactive_triggers,
                 };
                 state.leases.insert(*generation, lease);
                 OoxmlPlayerOperation {
@@ -281,6 +291,7 @@ impl OoxmlHost {
                     material_sha256: material_sha256.to_ascii_lowercase(),
                     target_slide: *target_slide,
                     target_click: *target_click,
+                    trigger: None,
                     standalone: Some(*standalone),
                 }
             }
@@ -288,6 +299,7 @@ impl OoxmlHost {
                 id,
                 generation,
                 action,
+                trigger,
                 ..
             } => {
                 let Some(lease) = state.leases.get(generation).cloned() else {
@@ -299,8 +311,20 @@ impl OoxmlHost {
                     PlaybackNavAction::GoTo(slide) => {
                         (OoxmlPlayerAction::GoToSlide, Some(*slide))
                     }
+                    PlaybackNavAction::ActivateTrigger => (OoxmlPlayerAction::ActivateTrigger, None),
                 };
-                operation_from_lease(id, action, &lease, target_slide, None, authority_epoch)
+                if action == OoxmlPlayerAction::ActivateTrigger {
+                    let Some(identity) = trigger.as_ref().filter(|identity| identity.is_valid()) else {
+                        return Some(Err("OOXML trigger operation без identity".into()));
+                    };
+                    if !lease.interactive_triggers.iter().any(|trigger| trigger.id == *identity) {
+                        return Some(Err("OOXML trigger не зарегистрирован в material metadata".into()));
+                    }
+                }
+                let mut operation =
+                    operation_from_lease(id, action, &lease, target_slide, None, authority_epoch);
+                operation.trigger = trigger.clone();
+                operation
             }
             PlatformEffect::LocalRebind {
                 id,
@@ -395,6 +419,7 @@ impl OoxmlHost {
                 current_slide: position.slide.unwrap_or(1),
                 last_viewed_slide: None,
                 interactions: VecDeque::new(),
+                trigger_interactions: VecDeque::new(),
             },
         );
         let show_id = snapshot
@@ -411,7 +436,9 @@ impl OoxmlHost {
             operations,
             capabilities: OoxmlCapabilities::default(),
             interactive_regions: lease.interactive_regions,
-            probe_hyperlinks: std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some(),
+            interactive_triggers: lease.interactive_triggers,
+            probe_hyperlinks: std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some()
+                || std::env::var_os("PRESENTATOR_PROBE_TRIGGER").is_some(),
         })
     }
 
@@ -651,6 +678,130 @@ impl OoxmlHost {
         Ok(result)
     }
 
+    pub fn activate_trigger(
+        &self,
+        request: OoxmlPlayerTriggerRequest,
+    ) -> ApiResult<OoxmlInteractionResult> {
+        let started = std::time::Instant::now();
+        validate_version(
+            request.api_version,
+            request.runtime_instance_id.to_u64(),
+            self.handle.instance_id(),
+        )?;
+        validate_sha(&request.trigger.presentation_sha256)?;
+        if request.activation_id.is_empty()
+            || request.activation_id.len() > 80
+            || !request
+                .activation_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.'))
+            || !request.trigger.is_valid()
+        {
+            return Err(ApiError::invalid("некорректная trigger activation identity"));
+        }
+        let snapshot = self.handle.snapshot();
+        let show_id = snapshot
+            .show
+            .active()
+            .and_then(|active| active.participants.values().next())
+            .map_or(0, |participant| participant.show_id);
+        let playback = &snapshot.show.playback_lifecycle;
+        if request.show_id.to_u64() != show_id
+            || request.engine_generation.to_u64() != playback.generation.0
+            || request.group_id.to_u64() != playback.group_id
+            || request.authority_epoch.to_u64() != snapshot.show.playback.authority_epoch
+            || playback.engine != EngineKind::OoxmlPowerPoint
+            || playback.phase != PlaybackPhase::Active
+        {
+            return Err(ApiError::stale("trigger activation относится к прежнему показу"));
+        }
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.stopped {
+            return Err(ApiError::stopped());
+        }
+        let player = state.players.get_mut(&request.player_instance).ok_or_else(|| {
+            ApiError::new(ApiErrorCode::AccessDenied, "OOXML player access отозван")
+        })?;
+        if player.lease.generation != request.engine_generation.to_u64()
+            || player.lease.group_id != request.group_id.to_u64()
+            || !player
+                .lease
+                .material_sha256
+                .eq_ignore_ascii_case(&request.trigger.presentation_sha256)
+        {
+            return Err(ApiError::stale("trigger activation не совпадает с player identity"));
+        }
+        if let Some(record) = player
+            .trigger_interactions
+            .iter()
+            .find(|record| record.activation_id == request.activation_id)
+        {
+            if record.trigger != request.trigger {
+                return Err(ApiError::invalid("activation identity уже использована для другого trigger"));
+            }
+            return Ok(OoxmlInteractionResult {
+                status: OoxmlInteractionStatus::Duplicate,
+                external_kind: None,
+                target: None,
+            });
+        }
+        let mut matches = player
+            .lease
+            .interactive_triggers
+            .iter()
+            .filter(|trigger| trigger.id == request.trigger);
+        let trigger = matches
+            .next()
+            .ok_or_else(|| ApiError::invalid("trigger не зарегистрирован для материала"))?;
+        if matches.next().is_some() {
+            return Err(ApiError::invalid("trigger identity неоднозначна"));
+        }
+        if player.current_slide != trigger.id.slide_number
+            || !player.lease.slides.iter().any(|slide| {
+                slide.id == trigger.id.slide_id && slide.number == trigger.id.slide_number
+            })
+        {
+            return Err(ApiError::stale("trigger находится не на текущем слайде"));
+        }
+        self.handle
+            .try_submit(AppCommand::Show(ShowCommand::ActivateTrigger {
+                interaction_id: request.activation_id.clone(),
+                trigger: request.trigger.clone(),
+                engine_generation: request.engine_generation.to_u64(),
+                group_id: request.group_id.to_u64(),
+                show_id,
+                authority_epoch: request.authority_epoch.to_u64(),
+                source_slide: player.current_slide,
+            }))
+            .map_err(|error| {
+                if error.code == "runtime_busy" {
+                    ApiError::busy(error.message)
+                } else {
+                    ApiError::invalid(error.message)
+                }
+            })?;
+        player.trigger_interactions.push_back(TriggerInteractionRecord {
+            activation_id: request.activation_id,
+            trigger: request.trigger.clone(),
+        });
+        while player.trigger_interactions.len() > MAX_INTERACTION_HISTORY {
+            player.trigger_interactions.pop_front();
+        }
+        presentator_diagnostics::jlog!(
+            "[TauriOoxml] TRIGGER_ACTIVATION show={show_id} slide={} shape={} sequence={} group={} elapsed_us={}",
+            request.trigger.slide_number,
+            request.trigger.shape_id,
+            request.trigger.sequence_id,
+            request.trigger.group_index,
+            started.elapsed().as_micros()
+        );
+        Ok(OoxmlInteractionResult {
+            status: OoxmlInteractionStatus::Accepted,
+            external_kind: None,
+            target: None,
+        })
+    }
+
     pub fn flush(&self) {
         flush_outbound(&self.state, |command| {
             match self.handle.try_submit_retain(command) {
@@ -686,6 +837,15 @@ impl OoxmlHost {
         state.players.iter().next().and_then(|(instance, player)| {
             player.lease.interactive_regions.first().map(|region| {
                 (instance.clone(), region.id.clone())
+            })
+        })
+    }
+
+    pub fn trigger_identity(&self) -> Option<(String, TriggerIdentity)> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.players.iter().next().and_then(|(instance, player)| {
+            player.lease.interactive_triggers.first().map(|trigger| {
+                (instance.clone(), trigger.id.clone())
             })
         })
     }
@@ -982,6 +1142,7 @@ fn accept_observation(
             OoxmlPlayerAction::GoToSlide => Some(PlaybackNavAction::GoTo(
                 operation.target_slide.unwrap_or(0),
             )),
+            OoxmlPlayerAction::ActivateTrigger => Some(PlaybackNavAction::ActivateTrigger),
             _ => None,
         };
         if let (Some(action), Some(navigation)) = (action, observation.navigation) {
@@ -1096,27 +1257,35 @@ fn resolve_hyperlink_slide(player: &Player, target: &HyperlinkTarget) -> Option<
 fn analyze_interactive_metadata(
     source: &std::path::Path,
     material_sha256: &str,
-) -> (Vec<SlideIdentity>, Vec<InteractiveRegion>) {
+) -> (Vec<SlideIdentity>, Vec<InteractiveRegion>, Vec<InteractiveTrigger>) {
     let started = std::time::Instant::now();
     match presentator_pptx::analyze_pptx(source) {
         Ok(mut analysis) => {
             for region in &mut analysis.interactive_regions {
                 region.id.bind_material(material_sha256);
             }
+            for trigger in &mut analysis.interactive_triggers {
+                trigger.id.bind_material(material_sha256);
+            }
             presentator_diagnostics::jlog!(
-                "[TauriOoxml] HYPERLINK_ANALYSIS slides={} regions={} elapsed_us={}",
+                "[TauriOoxml] INTERACTIVE_ANALYSIS slides={} regions={} triggers={} elapsed_us={}",
                 analysis.slides.len(),
                 analysis.interactive_regions.len(),
+                analysis.interactive_triggers.len(),
                 started.elapsed().as_micros()
             );
-            (analysis.slides, analysis.interactive_regions)
+            (
+                analysis.slides,
+                analysis.interactive_regions,
+                analysis.interactive_triggers,
+            )
         }
         Err(error) => {
             presentator_diagnostics::jlog!(
                 "[TauriOoxml] HYPERLINK_ANALYSIS_UNAVAILABLE elapsed_us={} error={error}",
                 started.elapsed().as_micros()
             );
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new())
         }
     }
 }
@@ -1171,6 +1340,7 @@ fn operation_from_lease(
         material_sha256: lease.material_sha256.clone(),
         target_slide,
         target_click,
+        trigger: None,
         standalone: Some(lease.standalone),
     }
 }
@@ -1249,6 +1419,23 @@ fn validate_operation_completion(
                 return Err(ApiError::invalid(
                     "OOXML semantic after-state не совпадает с фактическим observation",
                 ));
+            }
+            Ok(())
+        }
+        OoxmlPlayerAction::ActivateTrigger => {
+            let Some(navigation) = observation.navigation else {
+                return Err(ApiError::invalid("trigger Completed требует semantic outcome"));
+            };
+            if observation.trigger != operation.trigger
+                || observation.observed_slide != operation.trigger.as_ref().map(|trigger| trigger.slide_number)
+                || !matches!(
+                    navigation.outcome,
+                    presentator_engine_api::NavigationOutcome::TriggerStarted
+                        | presentator_engine_api::NavigationOutcome::Held
+                        | presentator_engine_api::NavigationOutcome::Unsupported
+                )
+            {
+                return Err(ApiError::invalid("trigger outcome не совпадает с operation identity"));
             }
             Ok(())
         }
@@ -1408,6 +1595,7 @@ mod tests {
                 SlideIdentity { id: 257, number: 2, hidden: false },
             ],
             interactive_regions: Vec::new(),
+            interactive_triggers: Vec::new(),
         }
     }
 
@@ -1420,6 +1608,7 @@ mod tests {
             current_slide: 1,
             last_viewed_slide: None,
             interactions: VecDeque::new(),
+            trigger_interactions: VecDeque::new(),
         });
         state
     }
@@ -1461,6 +1650,7 @@ mod tests {
             step_count: Some(1),
             animation_running: Some(false),
             navigation: None,
+            trigger: None,
             error: None,
         }
     }
@@ -1973,5 +2163,46 @@ mod tests {
             assert!(!valid_http_target(target), "{target}");
         }
         assert!(!valid_http_target(&format!("https://example.com/{}", "a".repeat(2048))));
+    }
+
+    #[test]
+    fn trigger_completion_requires_matching_operation_and_semantic_identity() {
+        let trigger = TriggerIdentity {
+            presentation_sha256: "a".repeat(64),
+            slide_id: 256,
+            slide_number: 1,
+            shape_id: 7,
+            sequence_id: 20,
+            group_index: 0,
+        };
+        let mut operation = operation_from_lease(
+            &1,
+            OoxmlPlayerAction::ActivateTrigger,
+            &lease(),
+            None,
+            None,
+            3,
+        );
+        operation.trigger = Some(trigger.clone());
+        let position = presentator_engine_api::NavigationPosition {
+            slide: Some(1),
+            step: Some(0),
+            step_count: Some(0),
+            animation_running: Some(false),
+        };
+        let mut observation = observation(Some(1), OoxmlPlayerPhase::Ready, Some(OoxmlOperationOutcome::Completed));
+        observation.trigger = Some(trigger);
+        observation.navigation = Some(presentator_engine_api::NavigationObservation {
+            outcome: presentator_engine_api::NavigationOutcome::TriggerStarted,
+            before: position,
+            after: position,
+            execution_ms: Some(1),
+        });
+        validate_operation_completion(&operation, OoxmlOperationOutcome::Completed, &observation).unwrap();
+        observation.trigger.as_mut().unwrap().group_index = 1;
+        assert!(validate_operation_completion(&operation, OoxmlOperationOutcome::Completed, &observation).is_err());
+        observation.trigger.as_mut().unwrap().group_index = 0;
+        observation.navigation.as_mut().unwrap().outcome = presentator_engine_api::NavigationOutcome::AnimationStarted;
+        assert!(validate_operation_completion(&operation, OoxmlOperationOutcome::Completed, &observation).is_err());
     }
 }

@@ -1,5 +1,13 @@
 # Документация Presentator
 
+## Пакет №14.2 · 15 декабря 2026
+
+[PPTX Triggers и интерактивные анимации](architecture-v2/46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md)
+документируют TriggerIdentity, реальные OOXML clicks, trusted/Fleet lifecycle, компактные fixtures,
+visibility guards и адресные проверки. OOXML получил scoped PASS; production Native executor не
+доказан (`native_trigger=false`), Native Chairman trigger Unsupported, Shared Lab FAIL/PENDING,
+Raster static only. Отчёт содержит capability matrix, Native evidence, метрики и handoff №14.3.
+
 ## Пакет №14.1 · 15 декабря 2026
 
 [PPTX Hyperlinks и Interactive Regions](architecture-v2/45_PPTX_HYPERLINKS_AND_INTERACTIVE_REGIONS.md)

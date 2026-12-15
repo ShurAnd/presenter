@@ -95,7 +95,7 @@ use super::*;
         ];
         let mut operations = Vec::new();
         for action in actions {
-            let plan = c.native_action(action, now, &mut next).unwrap();
+            let plan = c.native_action(action.clone(), now, &mut next).unwrap();
             assert_eq!(plan.native_actions.len(), 1);
             assert!(plan.commands.is_empty());
             assert_eq!(plan.native_actions[0].action, action);

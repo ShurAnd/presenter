@@ -5,7 +5,7 @@
 //! Диагностика, передача файлов и типизированный удалённый PowerPoint.
 //! Произвольное выполнение команд и путей запрещено.
 
-use presentator_core::interactive::InteractiveRegionId;
+use presentator_core::interactive::{InteractiveRegionId, TriggerIdentity};
 use presentator_core::material::{DisplayMode, MaterialKind};
 use serde::{Deserialize, Serialize};
 
@@ -134,7 +134,13 @@ pub struct AgentCapabilities {
     /// 14.1: explicit hyperlink input с полной slide/shape/action identity.
     /// Текущий Native Chairman использует observation и не включает этот флаг.
     #[serde(default)]
-    pub interactive_hyperlink: bool
+    pub interactive_hyperlink: bool,
+    /// 14.2: Chairman explicit trigger input; текущий Native route его не объявляет.
+    #[serde(default)]
+    pub interactive_trigger: bool,
+    /// 14.2: bounded executor конкретного Shape/trigger на Native Agent.
+    #[serde(default)]
+    pub native_trigger: bool
 }
 
 impl AgentCapabilities {
@@ -243,6 +249,7 @@ impl AgentCapabilities {
                     self.interactive_go_to_slide && self.slide_sync
                 }
                 InteractiveAction::ActivateHyperlink { .. } => self.interactive_hyperlink,
+                InteractiveAction::ActivateTrigger { .. } => self.interactive_trigger,
             }
     }
 
@@ -305,6 +312,7 @@ pub enum InteractiveAction {
     Previous,
     GoToSlide { slide_number: u32 },
     ActivateHyperlink { region: InteractiveRegionId },
+    ActivateTrigger { trigger: TriggerIdentity },
 }
 
 /// Явное намерение назначенного Chairman. AgentId и роль источника не
@@ -775,7 +783,10 @@ pub struct PresentationStatus {
     /// Типизированное состояние видео 6.4.2. Старые Agent/Controller это поле
     /// игнорируют; оно сериализуется только для принятого видео-capability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub video: Option<VideoStatus>
+    pub video: Option<VideoStatus>,
+    /// 14.2: отдельное подтверждение trigger; ClickIndex его не заменяет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<TriggerObservation>
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -879,7 +890,8 @@ impl PresentationStatus {
             media: None,
             state_seq: 0,
             display_mode: DisplayMode::Native,
-            video: None
+            video: None,
+            trigger: None
         }
     }
 }
@@ -924,11 +936,18 @@ pub enum MediaControl {
     Restart
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeAction {
     Next,
-    Previous
+    Previous,
+    ActivateTrigger { trigger: TriggerIdentity }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TriggerObservation {
+    pub trigger: TriggerIdentity,
+    pub visual_change: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1099,7 +1118,11 @@ pub enum ControllerToAgent {
         #[serde(default)]
         interactive_go_to_slide: bool,
         #[serde(default)]
-        interactive_hyperlink: bool
+        interactive_hyperlink: bool,
+        #[serde(default)]
+        interactive_trigger: bool,
+        #[serde(default)]
+        native_trigger: bool
     },
     AuthResult {
         ok: bool,
@@ -1169,7 +1192,11 @@ pub enum ControllerToAgent {
         #[serde(default)]
         interactive_go_to_slide: bool,
         #[serde(default)]
-        interactive_hyperlink: bool
+        interactive_hyperlink: bool,
+        #[serde(default)]
+        interactive_trigger: bool,
+        #[serde(default)]
+        native_trigger: bool
     },
     HeartbeatAck,
     Command { command_id: u64, command: FleetCommand },
@@ -1806,6 +1833,66 @@ mod tests {
         assert!(capable.supports_interactive_action(&message_action(&message)));
         capable.interactive_hyperlink = false;
         assert!(!capable.supports_interactive_action(&message_action(&message)));
+    }
+
+    #[test]
+    fn trigger_actions_roundtrip_without_changing_existing_native_navigation_wire() {
+        let trigger = TriggerIdentity {
+            presentation_sha256: "a".repeat(64),
+            slide_id: 256,
+            slide_number: 1,
+            shape_id: 7,
+            sequence_id: 20,
+            group_index: 1,
+        };
+        let action = InteractiveAction::ActivateTrigger { trigger: trigger.clone() };
+        let message = AgentToController::InteractiveIntent {
+            session_id: 4,
+            intent: InteractiveIntent {
+                intent_id: 93,
+                source_sequence: 5,
+                session_id: 4,
+                show_id: 21,
+                presentation_sha256: "a".repeat(64),
+                authority_epoch: 8,
+                action,
+            },
+        };
+        let encoded = encode(&message).unwrap();
+        assert!(encoded.len() < MAX_MESSAGE_BYTES);
+        assert_eq!(decode_agent::<AgentToController>(&encoded).unwrap(), message);
+        println!("INTERACTIVE_WIRE_BYTES activate_trigger={}", encoded.len());
+        let mut capabilities = AgentCapabilities {
+            interactive_intent: true,
+            interactive_trigger: true,
+            ..AgentCapabilities::default()
+        };
+        assert!(capabilities.supports_interactive_action(&message_action(&message)));
+        capabilities.interactive_trigger = false;
+        assert!(!capabilities.supports_interactive_action(&message_action(&message)));
+
+        let next = PresentationCommand::NativeAction {
+            operation_id: 9,
+            show_id: 2,
+            action: NativeAction::Next,
+        };
+        assert_eq!(
+            serde_json::to_value(&next).unwrap(),
+            serde_json::json!({"c":"NativeAction","operation_id":9,"show_id":2,"action":"next"})
+        );
+        let native = PresentationCommand::NativeAction {
+            operation_id: 10,
+            show_id: 2,
+            action: NativeAction::ActivateTrigger { trigger: trigger.clone() },
+        };
+        let decoded: PresentationCommand = serde_json::from_value(serde_json::to_value(&native).unwrap()).unwrap();
+        assert_eq!(decoded, native);
+        let status = PresentationStatus {
+            operation_id: 10,
+            trigger: Some(TriggerObservation { trigger, visual_change: true }),
+            ..PresentationStatus::idle()
+        };
+        assert_eq!(serde_json::from_value::<PresentationStatus>(serde_json::to_value(&status).unwrap()).unwrap(), status);
     }
 
     fn message_action(message: &AgentToController) -> InteractiveAction {

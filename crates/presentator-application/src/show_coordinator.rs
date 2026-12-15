@@ -424,6 +424,7 @@ pub struct Participant {
     pub interactive_next: bool,
     pub interactive_previous: bool,
     pub interactive_go_to_slide: bool,
+    pub native_trigger: bool,
     /// Agent поддерживает полномочия председателя для группового видео.
     pub chairman_video: bool,
     /// Agent принимает абсолютную групповую перемотку видео.
@@ -496,6 +497,7 @@ impl Participant {
             interactive_next: false,
             interactive_previous: false,
             interactive_go_to_slide: false,
+            native_trigger: false,
             display_mode,
             actual_display_mode: None,
             display_transition: None,
@@ -900,6 +902,7 @@ pub enum NativeActionResult {
     ActionCompleted,
     SlideObserved,
     AnimationStepObserved,
+    TriggerObserved,
     VisualPhaseUnknown,
     Failed,
     Cancelled,
@@ -952,6 +955,10 @@ enum LocalNavigationSource {
     OperatorHyperlink {
         interaction_id: String,
         region: presentator_core::interactive::InteractiveRegionId,
+    },
+    OperatorTrigger {
+        interaction_id: String,
+        trigger: presentator_core::interactive::TriggerIdentity,
     },
     ChairmanExplicit {
         agent_id: String,
@@ -1193,6 +1200,7 @@ fn native_result_label(result: NativeActionResult) -> &'static str {
         NativeActionResult::ActionCompleted => "action_completed",
         NativeActionResult::SlideObserved => "slide_observed",
         NativeActionResult::AnimationStepObserved => "animation_step_observed",
+        NativeActionResult::TriggerObserved => "trigger_observed",
         NativeActionResult::VisualPhaseUnknown => "visual_phase_unknown",
         NativeActionResult::Failed => "failed",
         NativeActionResult::Cancelled => "cancelled",
@@ -1310,7 +1318,7 @@ fn pump_native_action(
             session_id: tracking.session_id,
             show_id: tracking.show_id,
             operation_id: tracking.operation_id,
-            action: tracking.action,
+            action: tracking.action.clone(),
         }
     };
     if let Some(participant) = active.participants.get_mut(agent_id) {
@@ -1377,7 +1385,7 @@ fn refresh_navigation_synchronization(active: &mut ActiveShow, navigation_intent
     } else if !results.is_empty()
         && results
             .iter()
-            .all(|result| *result == NativeActionResult::AnimationStepObserved)
+            .all(|result| matches!(*result, NativeActionResult::AnimationStepObserved | NativeActionResult::TriggerObserved))
     {
         NavigationSynchronization::AnimationStepObserved
     } else if !results.is_empty()
@@ -1878,7 +1886,7 @@ impl ShowCoordinator {
                     match terminal.result {
                         NativeActionResult::ActionCompleted => AgentNavigationPhase::ActionCompleted,
                         NativeActionResult::SlideObserved => AgentNavigationPhase::SlideObserved,
-                        NativeActionResult::AnimationStepObserved => {
+                        NativeActionResult::AnimationStepObserved | NativeActionResult::TriggerObserved => {
                             AgentNavigationPhase::AnimationStepObserved
                         }
                         NativeActionResult::VisualPhaseUnknown => {
@@ -1954,6 +1962,9 @@ impl ShowCoordinator {
                         presentator_fleet::protocol::NativeAction::Next => PlaybackOperationKind::NativeNext,
                         presentator_fleet::protocol::NativeAction::Previous => {
                             PlaybackOperationKind::NativePrevious
+                        }
+                        presentator_fleet::protocol::NativeAction::ActivateTrigger { .. } => {
+                            PlaybackOperationKind::NativeTrigger
                         }
                     },
                     requested_at: tracking.since,
@@ -4225,6 +4236,7 @@ impl ShowCoordinator {
                 .supports_interactive_action(&InteractiveAction::Previous);
             participant.interactive_go_to_slide = capabilities
                 .supports_interactive_action(&InteractiveAction::GoToSlide { slide_number: 1 });
+            participant.native_trigger = capabilities.native_trigger;
         }
     }
 
@@ -6026,6 +6038,54 @@ impl ShowCoordinator {
         Ok(operation)
     }
 
+    pub fn begin_operator_trigger(
+        &mut self,
+        effect_id: u64,
+        interaction_id: String,
+        trigger: presentator_core::interactive::TriggerIdentity,
+        engine_generation: u64,
+        group_id: u64,
+        show_id: u64,
+        authority_epoch: u64,
+        source_slide: u32,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<u64, String> {
+        let active = self.active.as_ref().ok_or("нет активной группы показа")?;
+        let show_matches = active.participants.values().any(|participant| participant.show_id == show_id);
+        if active.closing
+            || active.group_id != group_id
+            || active.local_engine_generation.0 != engine_generation
+            || self.authority_epoch != authority_epoch
+            || !show_matches
+            || !trigger.is_valid()
+            || !active.material.sha256.eq_ignore_ascii_case(&trigger.presentation_sha256)
+            || trigger.slide_number != source_slide
+            || active.operator_observed.and_then(|position| position.slide) != Some(source_slide)
+        {
+            return Err("trigger activation не соответствует актуальному show/material/slide".into());
+        }
+        let operation = self.begin_local_navigation_inner(
+            effect_id,
+            crate::playback::PlaybackNavAction::ActivateTrigger,
+            engine_generation,
+            LocalNavigationSource::OperatorTrigger {
+                interaction_id: interaction_id.clone(),
+                trigger: trigger.clone(),
+            },
+            now,
+            next_operation,
+        )?;
+        jlog!(
+            "[ShowCoordinator] OOXML_TRIGGER_INTENT operation={operation} effect={effect_id} interaction={interaction_id} source={source_slide} slide_id={} shape={} sequence={} group={}",
+            trigger.slide_id,
+            trigger.shape_id,
+            trigger.sequence_id,
+            trigger.group_index
+        );
+        Ok(operation)
+    }
+
     pub fn begin_chairman_navigation(
         &mut self,
         effect_id: u64,
@@ -6186,6 +6246,15 @@ impl ShowCoordinator {
                 self.remember_interactive_intent(intent, ack.clone());
                 return decision(ack, None);
             }
+            InteractiveAction::ActivateTrigger { .. } => {
+                let ack = interactive_intent_ack(
+                    intent,
+                    InteractiveIntentOutcome::Unsupported,
+                    Some("explicit Native Chairman trigger input не реализован; Shape/action observation недоступно".into()),
+                );
+                self.remember_interactive_intent(intent, ack.clone());
+                return decision(ack, None);
+            }
         };
         let supported = self.active.as_ref().and_then(|active| {
             active.participants.get(agent_id)
@@ -6203,6 +6272,7 @@ impl ShowCoordinator {
                             })
                     }
                     InteractiveAction::ActivateHyperlink { .. } => false,
+                    InteractiveAction::ActivateTrigger { .. } => false,
                 }
         });
         if !supported {
@@ -6579,6 +6649,49 @@ impl ShowCoordinator {
             next_operation,
         )?;
         match semantic {
+            NavigationOutcome::TriggerStarted => {
+                let trigger = match intent.source {
+                    LocalNavigationSource::OperatorTrigger { trigger, .. } => trigger,
+                    _ => {
+                        return Err("trigger outcome без OperatorTrigger identity".into());
+                    }
+                };
+                if let Some(active) = self.active.as_mut() {
+                    active.semantic_native_intent = Some(intent.operation_id);
+                }
+                match self.native_action(
+                    presentator_fleet::protocol::NativeAction::ActivateTrigger { trigger },
+                    now,
+                    next_operation,
+                ) {
+                    Ok(native_plan) => {
+                        let count = self.active.as_ref().map_or(0, |active| {
+                            active.native_actions.iter().filter(|tracking| {
+                                tracking.navigation_intent_id == Some(intent.operation_id)
+                            }).count()
+                        });
+                        plan.native_actions.extend(native_plan.native_actions);
+                        plan.notice = native_plan.notice;
+                        if let Some(last) = self.active.as_mut().and_then(|active| active.last_navigation.as_mut()) {
+                            last.native_action_count = count;
+                            last.synchronization = if count > 0 {
+                                NavigationSynchronization::ActionSent
+                            } else {
+                                NavigationSynchronization::NotRequired
+                            };
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(active) = self.active.as_mut() {
+                            if let Some(last) = active.last_navigation.as_mut() {
+                                last.synchronization = NavigationSynchronization::Unconfirmed;
+                            }
+                            active.native_action_outcome = Some(error.clone());
+                        }
+                        plan.notice = Some(error);
+                    }
+                }
+            }
             NavigationOutcome::AnimationStarted | NavigationOutcome::PreviousStep => {
                 let has_direct_native = self.active.as_ref().is_some_and(|active| {
                     active.participants.values().any(|participant| {
@@ -6740,7 +6853,10 @@ impl ShowCoordinator {
         {
             return match action {
                 presentator_fleet::protocol::NativeAction::Next => self.next(now, next_operation),
-                presentator_fleet::protocol::NativeAction::Previous => self.prev(now, next_operation)
+                presentator_fleet::protocol::NativeAction::Previous => self.prev(now, next_operation),
+                presentator_fleet::protocol::NativeAction::ActivateTrigger { .. } => {
+                    return Err("нет Native Agent с trigger executor capability".into());
+                }
             };
         }
 
@@ -6789,7 +6905,10 @@ impl ShowCoordinator {
                 }
                 continue;
             }
-            if !participant.native_action {
+            if !participant.native_action
+                || (matches!(action, presentator_fleet::protocol::NativeAction::ActivateTrigger { .. })
+                    && !participant.native_trigger)
+            {
                 skipped += 1;
                 continue;
             }
@@ -6834,7 +6953,7 @@ impl ShowCoordinator {
             }
             participant.error = None;
             active.native_actions.push_back(NativeActionTracking {
-                action,
+                action: action.clone(),
                 operation_id,
                 navigation_intent_id,
                 authority_agent: participant.agent_id.clone(),
@@ -6873,7 +6992,11 @@ impl ShowCoordinator {
             refresh_navigation_synchronization(active, intent);
         }
         if recipients.is_empty() {
-            return Err("нет готовых Native Agent для прямого действия".into());
+            return Err(if matches!(action, presentator_fleet::protocol::NativeAction::ActivateTrigger { .. }) {
+                "нет готовых Native Agent с trigger executor capability".into()
+            } else {
+                "нет готовых Native Agent для прямого действия".into()
+            });
         }
         active.native_action_outcome = None;
         let mut plan = self.pump_native_actions(None, now);
@@ -8194,6 +8317,15 @@ impl ShowCoordinator {
             {
                 NativeActionResult::AnimationStepObserved
             }
+            Some(NavigationOutcome::TriggerStarted)
+                if tracking.baseline_slide == Some(slide)
+                    && matches!(&tracking.action, presentator_fleet::protocol::NativeAction::ActivateTrigger { trigger }
+                        if status.trigger.as_ref().is_some_and(|observation| {
+                            observation.visual_change && observation.trigger == *trigger
+                        })) =>
+            {
+                NativeActionResult::TriggerObserved
+            }
             Some(_) => NativeActionResult::VisualPhaseUnknown,
             None if active.target_slide == ShowPosition::Indexed(slide) => {
                 NativeActionResult::SlideObserved
@@ -8214,7 +8346,7 @@ impl ShowCoordinator {
         finish_native_action(active, tracking_index, result, now);
         let unexpected_slide = matches!(
             semantic.map(|(outcome, _)| outcome),
-            Some(NavigationOutcome::AnimationStarted | NavigationOutcome::PreviousStep)
+            Some(NavigationOutcome::AnimationStarted | NavigationOutcome::PreviousStep | NavigationOutcome::TriggerStarted)
         ) && tracking.baseline_slide != Some(slide);
         if unexpected_slide {
             cancel_queued_native_actions(active, Some(agent_id), now);

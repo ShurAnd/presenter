@@ -607,10 +607,11 @@ impl App {
                     } else if matches!(
                         action,
                         crate::application::playback::PlaybackNavAction::GoTo(_)
+                            | crate::application::playback::PlaybackNavAction::ActivateTrigger
                     ) {
                         (
                             EffectStatus::Failed,
-                            Some("абсолютный standalone GoTo сохранён только для Tauri PDF".into()),
+                            Some("Legacy standalone не исполняет этот typed action".into()),
                         )
                     } else {
                         let direction = match action {
@@ -618,6 +619,9 @@ impl App {
                             crate::application::playback::PlaybackNavAction::Previous => -1,
                             crate::application::playback::PlaybackNavAction::GoTo(_) => {
                                 unreachable!("GoTo handled above")
+                            }
+                            crate::application::playback::PlaybackNavAction::ActivateTrigger => {
+                                unreachable!("trigger handled above")
                             }
                         };
                         let accepted = if kind == crate::core::material::MaterialKind::PowerPoint {
@@ -630,6 +634,9 @@ impl App {
                                 }
                                 crate::application::playback::PlaybackNavAction::GoTo(_) => {
                                     unreachable!("GoTo handled above")
+                                }
+                                crate::application::playback::PlaybackNavAction::ActivateTrigger => {
+                                    unreachable!("trigger handled above")
                                 }
                             };
                             self.operator_runtime_native_action_tracked(action, Some(id))

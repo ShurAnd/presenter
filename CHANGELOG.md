@@ -4,6 +4,19 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## Пакет №14.2 · 15 декабря 2026
+
+- Добавлены TriggerIdentity (Material/Slide/Shape + sequence/group), PPTX `interactiveSeq`
+  analysis, reveal/hide/effect metadata и четыре компактных fixture с генератором.
+- OOXML выполняет поддерживаемые triggers реальным click через trusted Host и существующий
+  Runtime/Coordinator/FIFO; semantic `TriggerStarted`, duplicate/conflict/stale и visibility/
+  Z-order guards подтверждены на independent/multi-effect/restart/navigation scenarios.
+- Protocol 4 получил capability-gated ActivateTrigger и typed Native observation. Production
+  `native_trigger=false`: проверенные программные PowerPoint routes давали ordinary Next;
+  Native Chairman trigger Unsupported, Shared Lab не завершён, Raster static only.
+- Полная групповая trigger sync не заявляется. Проверки, Native evidence, метрики, PENDING и
+  handoff №14.3: `docs/architecture-v2/46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md`.
+
 ## Пакет №14.1 · 15 декабря 2026
 
 - OOXML Player поддерживает реальные clicks по внутренним hyperlink/action regions, включая

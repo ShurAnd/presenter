@@ -1307,6 +1307,29 @@ export class PptxViewer extends ViewerCustomizationHost implements PptxViewerIns
 	/** Complete the active click-group in place; false when nothing is active. */
 	completeCurrentStep = (): boolean =>
 		this.renderer.presentationPlayback.completeCurrentStep();
+	/** Presentator-local guarded shape-click execution; never advances the main sequence. */
+	activateInteractiveTrigger = (
+		elementId: string,
+		groupIndex: number,
+		groupCount: number,
+		restartable: boolean,
+	): 'played' | 'held' | 'unsupported' =>
+		this.renderer.presentationPlayback.activateInteractiveTrigger(
+			elementId,
+			groupIndex,
+			groupCount,
+			restartable,
+		);
+	getInteractiveTriggerGroup = (
+		elementId: string,
+		groupCount: number,
+		restartable: boolean,
+	): number | null =>
+		this.renderer.presentationPlayback.getInteractiveTriggerGroup(
+			elementId,
+			groupCount,
+			restartable,
+		);
 	/**
 	 * Already-parsed deck model for thumbnail rendering. Avoids re-parsing the
 	 * PPTX once per thumbnail (`loadSlideThumbnail` creates a new PptxHandler).

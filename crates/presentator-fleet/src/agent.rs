@@ -1620,14 +1620,14 @@ async fn run_once(
         Ok(v) => v,
         Err(f) => return fail(f, trusted),
     };
-    let (challenge, controller_file_transfer, mut controller_remote_show, mut controller_slide_sync, mut controller_slide_animations, mut controller_embedded_media, mut controller_show_return, mut controller_chairman, mut controller_chairman_ack, mut controller_video, mut controller_chairman_video, mut controller_resume_transfer, mut controller_interactive, mut controller_chairman_explicit, mut controller_interactive_next, mut controller_interactive_previous, mut controller_interactive_go_to, mut controller_interactive_hyperlink) = match ack {
-        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer, absolute_click: _, scene_control: _, interactive_intent, chairman_explicit_input, interactive_next, interactive_previous, interactive_go_to_slide, interactive_hyperlink } => {
+    let (challenge, controller_file_transfer, mut controller_remote_show, mut controller_slide_sync, mut controller_slide_animations, mut controller_embedded_media, mut controller_show_return, mut controller_chairman, mut controller_chairman_ack, mut controller_video, mut controller_chairman_video, mut controller_resume_transfer, mut controller_interactive, mut controller_chairman_explicit, mut controller_interactive_next, mut controller_interactive_previous, mut controller_interactive_go_to, mut controller_interactive_hyperlink, mut controller_interactive_trigger, mut controller_native_trigger) = match ack {
+        ControllerToAgent::HelloAck { protocol_version, challenge, file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer, absolute_click: _, scene_control: _, interactive_intent, chairman_explicit_input, interactive_next, interactive_previous, interactive_go_to_slide, interactive_hyperlink, interactive_trigger, native_trigger } => {
             if protocol_version != FLEET_PROTOCOL_VERSION {
                 return fail(Failure::Incompatible(format!(
                     "несовместимая версия протокола сервера: {protocol_version} (нужна {FLEET_PROTOCOL_VERSION})"
                 )), trusted);
             }
-            (challenge, file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer, interactive_intent, chairman_explicit_input, interactive_next, interactive_previous, interactive_go_to_slide, interactive_hyperlink)
+            (challenge, file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer, interactive_intent, chairman_explicit_input, interactive_next, interactive_previous, interactive_go_to_slide, interactive_hyperlink, interactive_trigger, native_trigger)
         }
         ControllerToAgent::Error { reason } => return fail(Failure::Incompatible(reason), trusted),
         _ => return fail(Failure::Network("ожидался HelloAck".into()), trusted),
@@ -1771,7 +1771,7 @@ async fn run_once(
         _ => return fail(Failure::Network("ожидался AuthResult".into()), trusted),
     }
     let (session_id, heartbeat_secs) = match recv_full(&mut ws, signals).await {
-        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer, absolute_click: _, scene_control: _, interactive_intent, chairman_explicit_input, interactive_next, interactive_previous, interactive_go_to_slide, interactive_hyperlink }) => {
+        Ok(ControllerToAgent::Registered { session_id, heartbeat_secs, file_transfer: _server_file_transfer, remote_show, slide_sync, slide_animations, embedded_media, show_return, chairman_control, chairman_ack, video_show, chairman_video, resume_transfer, absolute_click: _, scene_control: _, interactive_intent, chairman_explicit_input, interactive_next, interactive_previous, interactive_go_to_slide, interactive_hyperlink, interactive_trigger, native_trigger }) => {
             controller_remote_show &= remote_show;
             controller_slide_sync &= slide_sync;
             controller_slide_animations &= slide_animations;
@@ -1793,6 +1793,9 @@ async fn run_once(
                 && platform.capabilities.interactive_go_to_slide;
             controller_interactive_hyperlink &= interactive_hyperlink
                 && platform.capabilities.interactive_hyperlink;
+            controller_interactive_trigger &= interactive_trigger
+                && platform.capabilities.interactive_trigger;
+            controller_native_trigger &= native_trigger && platform.capabilities.native_trigger;
             (session_id, heartbeat_secs)
         }
         Ok(ControllerToAgent::Disconnect { reason }) => return fail(Failure::RemoteStop(reason), trusted),
@@ -1944,6 +1947,9 @@ async fn run_once(
                                 super::protocol::InteractiveAction::GoToSlide { .. } => controller_interactive_go_to,
                                 super::protocol::InteractiveAction::ActivateHyperlink { .. } => {
                                     controller_interactive_hyperlink
+                                }
+                                super::protocol::InteractiveAction::ActivateTrigger { .. } => {
+                                    controller_interactive_trigger && controller_native_trigger
                                 }
                             }
                     }

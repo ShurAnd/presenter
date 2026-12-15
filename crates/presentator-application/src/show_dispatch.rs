@@ -505,7 +505,7 @@ pub fn execute_actions(
             command.session_id,
             command.operation_id,
             command.show_id,
-            command.action,
+            command.action.clone(),
         ) {
             Ok(()) => result.sent += 1,
             Err(error) => result.failures.push(failure(

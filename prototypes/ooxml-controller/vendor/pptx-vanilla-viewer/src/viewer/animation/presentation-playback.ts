@@ -135,6 +135,19 @@ export interface PresentationPlayback {
 	 * no group is active.
 	 */
 	completeCurrentStep(): boolean;
+	/** Run one expected shape-click group without advancing the main sequence. */
+	activateInteractiveTrigger(
+		elementId: string,
+		groupIndex: number,
+		groupCount: number,
+		restartable: boolean,
+	): 'played' | 'held' | 'unsupported';
+	/** Current interactive group used to bind a trusted request to actual playback state. */
+	getInteractiveTriggerGroup(
+		elementId: string,
+		groupCount: number,
+		restartable: boolean,
+	): number | null;
 	/** Truthful step/runtime snapshot for the host API. */
 	getState(): PresentationPlaybackState;
 	/**
@@ -186,6 +199,7 @@ export function createPresentationPlayback(): PresentationPlayback {
 	const buildHandle: BuildRafHandle = { current: null };
 
 	let controller: PresentationAnimationController | null = null;
+	const interactiveGroupIndexes = new Map<string, number>();
 	let currentStage: HTMLElement | null = null;
 	// The last presented stage node, kept as the outgoing snapshot for the next
 	// slide's transition (detached by `replaceChildren`, re-attached on demand).
@@ -391,6 +405,7 @@ export function createPresentationPlayback(): PresentationPlayback {
 		stopTransition();
 		clearTimers();
 		controller = null;
+		interactiveGroupIndexes.clear();
 		ctx.mediaTimeNodeElementIds = new Map();
 		ctx.mediaBookmarkTimesMs = new Map();
 		elementStates.clear();
@@ -399,6 +414,7 @@ export function createPresentationPlayback(): PresentationPlayback {
 	};
 
 	const enterSlide = (slide: PptxSlide, doc: Document, completed = false): void => {
+		interactiveGroupIndexes.clear();
 		// `lastCanvasSize`/`lastThemeColorMap` let the controller resolve a
 		// `p:anim` formula that needs the animated shape's real box (Grow And
 		// Turn's `-#ppt_w/2` fly-in) and a scheme-colour ramp stop instead of
@@ -477,6 +493,27 @@ export function createPresentationPlayback(): PresentationPlayback {
 				return false;
 			}
 			return advanceMainSequence(controller, ctx, activeGroup);
+		},
+
+		getInteractiveTriggerGroup(elementId, groupCount, restartable) {
+			if (!controller?.hasInteractiveSequence(elementId) || groupCount <= 0) return null;
+			const next = interactiveGroupIndexes.get(elementId) ?? 0;
+			return next < groupCount || restartable ? next % groupCount : null;
+		},
+
+		activateInteractiveTrigger(elementId, groupIndex, groupCount, restartable) {
+			if (!controller || !controller.hasInteractiveSequence(elementId) || groupCount <= 0) {
+				return 'unsupported';
+			}
+			if (this.getInteractiveTriggerGroup(elementId, groupCount, restartable) !== groupIndex) {
+				return 'held';
+			}
+			const group = controller.advanceInteractive(elementId);
+			if (!group || group.steps.length === 0) return 'held';
+			playGroup(controller, group, ctx);
+			const next = groupIndex + 1;
+			interactiveGroupIndexes.set(elementId, restartable && next >= groupCount ? 0 : next);
+			return 'played';
 		},
 
 		getState,

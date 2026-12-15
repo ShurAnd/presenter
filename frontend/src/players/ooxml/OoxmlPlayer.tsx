@@ -99,6 +99,21 @@ export function OoxmlPlayer({
         }
       })();
     };
+    engine.onInteractiveTrigger = (trigger) => {
+      if (!activeRef.current || !isPresented || !session) return;
+      const currentSession = session;
+      void client.ooxmlActivateTrigger({
+        playerInstance: currentSession.player_instance,
+        activationId: crypto.randomUUID(),
+        generation: identity.generation,
+        groupId: identity.groupId,
+        showId: currentSession.show_id,
+        authorityEpoch: authorityRef.current,
+        trigger,
+      }).catch((cause) => {
+        if (alive && !closed) setError(errorMessage(cause));
+      });
+    };
     engine.onProbeRegions = (regions) => {
       if (!session?.probe_hyperlinks) return;
       void client.ooxmlProbeRegions(session.player_instance, regions).catch((cause) => {
@@ -121,6 +136,7 @@ export function OoxmlPlayer({
         effectId?: string;
         outcome: OoxmlOperationOutcome;
         navigation?: import('./types').SemanticNavigationObservation;
+        trigger?: import('./types').TriggerIdentity;
         error?: string;
       },
     ) => {
@@ -178,6 +194,7 @@ export function OoxmlPlayer({
             effectId: operation.effect_id,
             outcome: result.outcome,
             navigation: result.navigation,
+            trigger: operation.trigger,
             error: result.error,
           });
         }
@@ -232,6 +249,7 @@ export function OoxmlPlayer({
             target?.target_slide ?? session!.restore_slide,
             target?.target_click ?? session!.restore_click,
             session!.interactive_regions ?? [],
+            session!.interactive_triggers ?? [],
           );
           if (!alive || closed) throw new DOMException('PPTX closed', 'AbortError');
           isPresented = true;
@@ -281,6 +299,7 @@ export function OoxmlPlayer({
       engine.onCanvasActivate = null;
       engine.onExternalLinkBlocked = null;
       engine.onInteractiveRegion = null;
+      engine.onInteractiveTrigger = null;
       engine.onProbeRegions = null;
       const playerInstance = session?.player_instance;
       void engine.close().finally(() => {

@@ -407,3 +407,4 @@ use super::*;
     mod restore;
     mod chairman;
     mod chairman_recovery;
+    mod triggers;

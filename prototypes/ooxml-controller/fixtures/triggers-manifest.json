@@ -1,0 +1,30 @@
+﻿{
+    "schema":  1,
+    "package":  "14.2",
+    "files":  [
+                  {
+                      "name":  "triggers-basic.pptx",
+                      "purpose":  "Two large independent click triggers reveal two initially hidden objects.",
+                      "bytes":  40431,
+                      "sha256":  "3fe26009ff32252663e7b82dfea43887a66e9878b6e46ef90da4d20197ab2885"
+                  },
+                  {
+                      "name":  "triggers-repeat.pptx",
+                      "purpose":  "One trigger starts an entrance plus a with-previous effect; the next activation hides A; PowerPoint restart semantics apply afterwards.",
+                      "bytes":  39399,
+                      "sha256":  "4704e3ff3f21b899699ae512c371a2b142bbc87a479a3c39d285a2310090092f"
+                  },
+                  {
+                      "name":  "triggers-navigation.pptx",
+                      "purpose":  "A trigger must not advance the main sequence; ordinary Next starts its entrance and then changes slides; Previous revisits the trigger slide.",
+                      "bytes":  40644,
+                      "sha256":  "90e39799da7b9b85c81244954be8ecde399b59fab00261623ba2e99ffbe2c571"
+                  },
+                  {
+                      "name":  "triggers-visibility.pptx",
+                      "purpose":  "An opaque topmost shape blocks its covered trigger; an initially hidden trigger becomes available only after the ordinary main-sequence reveal.",
+                      "bytes":  41370,
+                      "sha256":  "85e37dc1754442c4fb537138b9c776684ddbe6655c2cab9af045c20f4eda64d1"
+                  }
+              ]
+}

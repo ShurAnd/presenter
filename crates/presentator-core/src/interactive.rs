@@ -64,11 +64,66 @@ pub struct InteractiveRegion {
     pub source_shape_index: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct TriggerIdentity {
+    pub presentation_sha256: String,
+    pub slide_id: u32,
+    pub slide_number: u32,
+    pub shape_id: u32,
+    pub sequence_id: u32,
+    pub group_index: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerVisibility {
+    Reveal,
+    Hide,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TriggerEffect {
+    pub effect_id: u32,
+    pub target_shape_id: u32,
+    pub preset_class: String,
+    pub preset_id: Option<u32>,
+    pub visibility: TriggerVisibility,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InteractiveTrigger {
+    pub id: TriggerIdentity,
+    /// Только для conservative DOM mapping, не для Fleet authorization.
+    pub source_shape_index: u32,
+    pub restartable: bool,
+    pub source_initially_hidden: bool,
+    pub effects: Vec<TriggerEffect>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SlideIdentity {
     pub id: u32,
     pub number: u32,
     pub hidden: bool,
+}
+
+impl TriggerIdentity {
+    pub fn bind_material(&mut self, sha256: &str) {
+        self.presentation_sha256 = sha256.to_ascii_lowercase();
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.presentation_sha256.len() == 64
+            && self
+                .presentation_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            && self.slide_id > 0
+            && self.slide_number > 0
+            && self.shape_id > 0
+            && self.sequence_id > 0
+    }
 }
 
 impl InteractiveRegionId {

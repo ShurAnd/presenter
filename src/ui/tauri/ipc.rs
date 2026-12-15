@@ -7,7 +7,7 @@ use presentator_api::{
     ApiError, ApiErrorCode, ApiResult, ApplicationSnapshotDto, CancelCommandRequest,
     CancellationReceipt, CommandReceipt, CommandRequest, CommandResultRequest, LifecycleStatusDto,
     OoxmlPlayerAttachRequest, OoxmlPlayerInteractionRequest, OoxmlPlayerObservation,
-    OoxmlPlayerRequest, OoxmlPlayerSession, OoxmlPlayerOperation, OoxmlProbeRegionsRequest,
+    OoxmlPlayerRequest, OoxmlPlayerSession, OoxmlPlayerOperation, OoxmlPlayerTriggerRequest, OoxmlProbeRegionsRequest,
     OoxmlResourceRequest, PreviewResourceRequest, SecretCommandRequest,
     ThumbnailResourceRequest,
 };
@@ -194,13 +194,23 @@ pub fn ooxml_player_activate(
 }
 
 #[tauri::command(rename_all = "camelCase")]
+pub fn ooxml_player_activate_trigger(
+    state: ManagedState<'_>,
+    request: OoxmlPlayerTriggerRequest,
+) -> ApiResult<presentator_api::OoxmlInteractionResult> {
+    state.controller()?.ooxml.activate_trigger(request)
+}
+
+#[tauri::command(rename_all = "camelCase")]
 pub fn ooxml_probe_regions(
     webview: tauri::WebviewWindow,
     state: ManagedState<'_>,
     request: OoxmlProbeRegionsRequest,
 ) -> ApiResult<()> {
-    if std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_none() {
-        return Err(ApiError::unsupported("OOXML probe regions доступны только в hyperlink Lab"));
+    if std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_none()
+        && std::env::var_os("PRESENTATOR_PROBE_TRIGGER").is_none()
+    {
+        return Err(ApiError::unsupported("OOXML probe regions доступны только в interactive Lab"));
     }
     if request.regions.len() > 256
         || request.regions.iter().any(|region| {

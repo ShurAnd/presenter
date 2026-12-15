@@ -411,6 +411,20 @@ legacy ждёт переноса регрессий в №4 и извлечен�
 - **Следующий пакет:** №14.2 добавляет triggers поверх neutral identity и существующего
   InteractiveIntent; embedded media относится к №14.3 и не начинается в №14.2.
 
+### 14.2. PPTX Triggers и интерактивные анимации
+
+- **Объём:** `interactiveSeq` analysis, TriggerIdentity, реальный OOXML click, trusted lifecycle,
+  typed ActivateTrigger, Native executor/observation research, Shared Chairman и visibility guards.
+- **Статус:** **OOXML технически завершён в проверенном объёме; групповая Native/Chairman trigger
+  synchronization не завершена, ожидается внешнее ревью.** Independent A/B, reveal/hide,
+  multi-effect/restart, Next/Previous/return, dedup/security и hidden/covered Debug scenarios PASS.
+  Production `native_trigger=false`: проверенные программные PowerPoint mouse routes давали Next.
+  Native Chairman trigger Unsupported, Shared trigger Lab FAIL/PENDING, Raster static only.
+  Проверки, Release, метрики, capability matrix и ограничения:
+  [46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md](46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md).
+- **Следующий пакет:** №14.3 — embedded audio/video. Открытые Native trigger executor и Chairman
+  observation остаются отдельным PENDING и не разрешают заявлять полную групповую trigger sync.
+
 ### 15. Интеграция PDF, видео и изображений
 
 - **Объём:** PDFium/Hayro, video libmpv/MFPlay, image/Raster resources в новый GUI;

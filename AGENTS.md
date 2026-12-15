@@ -4,6 +4,18 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
+## Пакет №14.2 · 15 декабря 2026
+
+OOXML Operator запускает поддерживаемые shape-click triggers реальным кликом через отдельную
+TriggerIdentity (Material SHA-256, persistent slide id, Shape.Id, sequence/group), trusted Host,
+единый Runtime/Coordinator/FIFO и фактический `TriggerStarted`. Подтверждены independent A/B,
+reveal/hide, multi-effect/restart, Next/Previous/return, duplicate/conflict/stale и hidden/covered
+guards. Protocol 4 получил capability-gated ActivateTrigger; production `native_trigger=false`,
+поскольку проверенные программные PowerPoint routes выполняли ordinary Next. Native Chairman
+trigger Unsupported, Shared trigger Lab не завершён, Raster static only. Полная групповая trigger
+sync не заявляется. Проверки, Native evidence, метрики, PENDING и handoff №14.3:
+[46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md](docs/architecture-v2/46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md).
+
 ## Пакет №14.1 · 15 декабря 2026
 
 OOXML Operator активирует поддерживаемые PPTX hyperlinks реальным кликом через trusted Host,
@@ -503,6 +515,20 @@ Classic — локальная функциональность Controller, а �
 Полный `cargo test` временно запрещён решением владельца. Не запускать его,
 Clippy, cargo audit, Fleet Lab, Vinteo smoke или Release без явного разрешения
 задания. Не выдавать старые результаты или наличие тестов за текущий прогон.
+
+Постоянные правила тестирования, начиная с №14.2:
+
+- Не тестировать совместимость со старыми Controller/Agent, не запускать baseline EXE и
+  mixed-version Labs; существующие capability/security guards сохранять.
+- До UI-тестирования создавать компактные специализированные PPTX fixtures желательно на 2–5
+  слайдов с крупными контрастными объектами и однозначными подписями. Сложные случаи разделять
+  на отдельные небольшие fixtures.
+- Использовать диагностический DOM rect → physical screen coordinates; получать актуальный rect
+  текущего слайда/этапа, а не первую запись в историческом stdout. До click проверять foreground,
+  DPI, видимую область и доступность объекта.
+- После неудачного click сначала диагностировать причину; не повторять слепой подбор координат.
+- Основную матрицу границ проверять unit/integration tests. Debug — основное тестирование;
+  Release — только ключевые сквозные сценарии. Не повторять незатронутые подсистемы без причины.
 
 Обычный минимум при изменении рабочего кода, если задание не сузило проверки:
 

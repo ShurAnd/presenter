@@ -147,6 +147,7 @@ pub enum PlatformEffect {
         material_sha256: String,
         kind: MaterialKind,
         action: super::playback::PlaybackNavAction,
+        trigger: Option<presentator_core::interactive::TriggerIdentity>,
         expires_at: Instant,
     },
     /// Изменяет Fleet group identity существующего встроенного движка после

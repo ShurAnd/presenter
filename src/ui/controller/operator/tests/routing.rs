@@ -266,6 +266,7 @@ use super::*;
             state_seq: 1,
             display_mode: material::DisplayMode::Native,
             video: None,
+            trigger: None,
         };
         show.on_status("agent-a", &status, t0);
         timer.tick(&crate::application::show::ShowSnapshot::from_coordinator(&show), t0 + Duration::from_secs(5));
@@ -334,6 +335,7 @@ use super::*;
             state_seq: 1,
             display_mode: material::DisplayMode::Native,
             video: None,
+            trigger: None,
         };
         app.show
             .transitional_mut().on_status("agent-a", &status, Instant::now());

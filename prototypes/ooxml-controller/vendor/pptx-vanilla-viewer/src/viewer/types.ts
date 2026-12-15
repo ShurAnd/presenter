@@ -531,6 +531,18 @@ export interface PptxViewerInstance extends PowerPointViewerAPI, ViewerCustomiza
 	next(): void;
 	/** Go to the previous slide (no-op on the first slide). */
 	prev(): void;
+	/** Execute one guarded interactive group without a main-sequence advance. */
+	activateInteractiveTrigger(
+		elementId: string,
+		groupIndex: number,
+		groupCount: number,
+		restartable: boolean,
+	): 'played' | 'held' | 'unsupported';
+	getInteractiveTriggerGroup(
+		elementId: string,
+		groupCount: number,
+		restartable: boolean,
+	): number | null;
 	/** Jump to a zero-based slide index (clamped). */
 	goToSlide(index: number): void;
 	/** Number of slides in the loaded presentation (0 when none). */

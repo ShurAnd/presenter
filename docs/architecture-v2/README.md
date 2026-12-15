@@ -7,6 +7,13 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
 Обязательные правила разработки — [`../../AGENTS.md`](../../AGENTS.md).
 Компактная история — [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
+## Пакет №14.2 · 15 декабря 2026
+
+[PPTX Triggers и интерактивные анимации](46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md)
+добавляют TriggerIdentity, `interactiveSeq` analysis, реальный OOXML input и trusted/Fleet lifecycle.
+OOXML scoped PASS; production Native executor и Chairman input не поддерживаются, Shared Lab не
+завершён, Raster static only. Отчёт содержит доказательства ограничения, метрики и handoff №14.3.
+
 ## Пакет №14.1 · 15 декабря 2026
 
 [PPTX Hyperlinks и Interactive Regions](45_PPTX_HYPERLINKS_AND_INTERACTIVE_REGIONS.md)
@@ -174,6 +181,10 @@ RestoreDevice подтверждён реальным Lab без пересоз�
   Controller ordering/dedup/ACK, реальный Native Chairman input и observation fallback.
   Protocol 4 сохранён; mixed-version и физические one-host Labs, recovery, ограничения
   и handoff №14.1: [44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md](44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md).
+- **Пакет №14.2 — PPTX triggers.** Neutral TriggerIdentity, реальный OOXML click и typed Fleet
+  lifecycle проверены на компактных fixtures. Native executor/Chairman input не доказаны и не
+  рекламируются; групповая trigger sync PENDING. Отчёт и handoff №14.3:
+  [46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md](46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md).
 
 Инварианты: приложение **3.2.0**, Application API **1**, Fleet Protocol **4**, `.fleet` **2**,
 `.presentatorpack` **1**. Полный `cargo test` остаётся отключён решением

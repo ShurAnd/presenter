@@ -30,6 +30,8 @@ function position(
 
 function semanticOutcome(kind: ActionOutcome['kind']): SemanticNavigationOutcome {
   switch (kind) {
+    case 'triggerStarted':
+      return 'trigger_started';
     case 'animationStarted':
       return 'animation_started';
     case 'animationCompleted':
@@ -96,10 +98,12 @@ export async function performOoxmlOperation(
         ? await adapter.nextStep()
         : operation.action === 'previous'
           ? await adapter.previousStep()
-          : operation.target_slide && operation.target_slide > 0
-            ? await adapter.goToSlide(operation.target_slide - 1)
-            : null;
-    if (!result) return { outcome: 'failed', error: 'Некорректный GoToSlide' };
+          : operation.action === 'activate_trigger' && operation.trigger
+            ? await adapter.activateTrigger(operation.trigger)
+            : operation.target_slide && operation.target_slide > 0
+              ? await adapter.goToSlide(operation.target_slide - 1)
+              : null;
+    if (!result) return { outcome: 'failed', error: 'Некорректное действие OOXML Player' };
     const navigation = navigationFor(adapter, result);
     if (result.kind === 'cancelled') {
       return { outcome: 'cancelled', navigation, error: result.reason };

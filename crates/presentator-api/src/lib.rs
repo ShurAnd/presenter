@@ -38,7 +38,7 @@ pub use trusted::{
     OoxmlCapability, OoxmlInteractionResult, OoxmlInteractionStatus, OoxmlOperationOutcome,
     OoxmlPlayerAction, OoxmlPlayerAttachRequest, OoxmlPlayerInteractionRequest,
     OoxmlPlayerObservation, OoxmlPlayerOperation, OoxmlPlayerPhase, OoxmlPlayerRequest,
-    OoxmlPlayerSession, OoxmlProbeRegion, OoxmlProbeRegionsRequest, PlatformEffectExecutor,
+    OoxmlPlayerSession, OoxmlPlayerTriggerRequest, OoxmlProbeRegion, OoxmlProbeRegionsRequest, PlatformEffectExecutor,
     TrustedEffectDispatcher, TrustedEffectIdentity,
     TrustedExecution, TrustedResult,
 };

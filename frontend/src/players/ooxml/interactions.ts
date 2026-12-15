@@ -1,24 +1,29 @@
 import { findPresentationActionTarget } from 'ooxml-ui/pptx';
 import type { PptxAction, PptxElement } from 'ooxml-core/pptx';
 import type { PptxViewerInstance } from 'pptx-vanilla-viewer';
-import type { InteractiveRegion, InteractiveRegionId, OoxmlProbeRegion } from './types';
+import type { InteractiveRegion, InteractiveRegionId, InteractiveTrigger, OoxmlProbeRegion, TriggerIdentity } from './types';
 
 export class OoxmlInteractionMap {
   private anchorRegions = new WeakMap<Element, InteractiveRegion>();
   private shapeRegions = new Map<string, InteractiveRegion>();
   private shapeElements = new Map<string, HTMLElement>();
+  private triggerRegions = new Map<string, InteractiveTrigger>();
+  private triggerElements = new Map<string, HTMLElement>();
   resolutionReason = 'not_evaluated';
 
   constructor(
     private readonly viewer: PptxViewerInstance,
     private readonly host: HTMLElement,
     private readonly regions: readonly InteractiveRegion[],
+    private readonly triggers: readonly InteractiveTrigger[] = [],
   ) {}
 
   rebuild(): void {
     this.anchorRegions = new WeakMap();
     this.shapeRegions.clear();
     this.shapeElements.clear();
+    this.triggerRegions.clear();
+    this.triggerElements.clear();
     const slideNumber = this.viewer.getCurrentSlide() + 1;
     for (const node of this.host.querySelectorAll<HTMLElement>('[data-element-id]')) {
       const elementId = node.dataset.elementId;
@@ -27,22 +32,44 @@ export class OoxmlInteractionMap {
       const sourceShapeIndex = positionalShapeIndex(element);
       if (!elementId) continue;
       const action = element?.actionClick;
-      if (!action) continue;
-      const candidates = this.regions.filter(
-        (region) =>
-          region.id.slide_number === slideNumber &&
-          sourceMatches(region, shapeId, sourceShapeIndex) &&
-          region.id.action.trigger === 'click' &&
-          region.id.action.text === undefined &&
-          actionMatches(region, action),
+      if (action) {
+        const candidates = this.regions.filter(
+          (region) =>
+            region.id.slide_number === slideNumber &&
+            sourceMatches(region, shapeId, sourceShapeIndex) &&
+            region.id.action.trigger === 'click' &&
+            region.id.action.text === undefined &&
+            actionMatches(region, action),
+        );
+        if (candidates.length === 1) {
+          this.shapeRegions.set(elementId, candidates[0]);
+          this.shapeElements.set(elementId, node);
+          node.style.pointerEvents = 'auto';
+          node.style.cursor = 'pointer';
+          for (const child of node.querySelectorAll<SVGElement>('*')) {
+            child.style.pointerEvents = 'auto';
+          }
+        }
+      }
+      const sequenceTriggers = this.triggers.filter(
+        (trigger) =>
+          trigger.id.slide_number === slideNumber &&
+          sourceMatches(trigger, shapeId, sourceShapeIndex),
       );
-      if (candidates.length === 1) {
-        this.shapeRegions.set(elementId, candidates[0]);
-        this.shapeElements.set(elementId, node);
-        node.style.pointerEvents = 'auto';
-        node.style.cursor = 'pointer';
-        for (const child of node.querySelectorAll<SVGElement>('*')) {
-          child.style.pointerEvents = 'auto';
+      const sequenceIds = new Set(sequenceTriggers.map((trigger) => trigger.id.sequence_id));
+      if (sequenceIds.size === 1 && sequenceTriggers.length > 0) {
+        const restartable = sequenceTriggers[0].restartable;
+        const groupIndex = this.viewer.getInteractiveTriggerGroup(
+          elementId,
+          sequenceTriggers.length,
+          restartable,
+        );
+        const trigger = sequenceTriggers.find((candidate) => candidate.id.group_index === groupIndex);
+        if (trigger) {
+          this.triggerRegions.set(elementId, trigger);
+          this.triggerElements.set(elementId, node);
+          node.style.pointerEvents = 'auto';
+          node.style.cursor = 'pointer';
         }
       }
     }
@@ -102,12 +129,60 @@ export class OoxmlInteractionMap {
         clientX <= bounds.right &&
         clientY >= bounds.top &&
         clientY <= bounds.bottom &&
-        isVisible(node)
+        isVisible(node) &&
+        this.isTopmostAt(node, clientX, clientY)
       ) {
         return this.shapeRegions.get(elementId)?.id ?? null;
       }
     }
     return null;
+  }
+
+  resolveTrigger(target: EventTarget | null, clientX?: number, clientY?: number): TriggerIdentity | null {
+    if (!(target instanceof Element) || !this.host.contains(target)) return null;
+    const node = target.closest<HTMLElement>('[data-element-id]');
+    const direct = node ? this.triggerRegions.get(node.dataset.elementId ?? '') : undefined;
+    if (direct && node && isVisible(node)) {
+      return clientX !== undefined && clientY !== undefined && this.isTopmostAt(node, clientX, clientY)
+        ? direct.id
+        : null;
+    }
+    if (node) return null;
+    if (clientX === undefined || clientY === undefined) return null;
+    for (const [elementId, candidate] of Array.from(this.triggerElements).reverse()) {
+      const bounds = candidate.getBoundingClientRect();
+      if (
+        clientX >= bounds.left && clientX <= bounds.right &&
+        clientY >= bounds.top && clientY <= bounds.bottom &&
+        isVisible(candidate) &&
+        this.isTopmostAt(candidate, clientX, clientY)
+      ) {
+        return this.triggerRegions.get(elementId)?.id ?? null;
+      }
+    }
+    return null;
+  }
+
+  elementIdForTrigger(identity: TriggerIdentity): string | null {
+    for (const [elementId, trigger] of this.triggerRegions) {
+      if (trigger.id === identity || triggerKey(trigger.id) === triggerKey(identity)) return elementId;
+    }
+    return null;
+  }
+
+  private isTopmostAt(node: HTMLElement, clientX: number, clientY: number): boolean {
+    let topmost: HTMLElement | null = null;
+    for (const candidate of this.host.querySelectorAll<HTMLElement>('[data-element-id]')) {
+      const bounds = candidate.getBoundingClientRect();
+      if (
+        clientX >= bounds.left && clientX <= bounds.right &&
+        clientY >= bounds.top && clientY <= bounds.bottom &&
+        isVisible(candidate)
+      ) {
+        topmost = candidate;
+      }
+    }
+    return topmost === node || (topmost !== null && node.contains(topmost));
   }
 
   probeRegions(): OoxmlProbeRegion[] {
@@ -121,6 +196,9 @@ export class OoxmlInteractionMap {
       const region = elementId ? this.shapeRegions.get(elementId) : undefined;
       if (region) {
         addProbeRegion(result, region, node);
+      } else if (elementId && this.triggerRegions.has(elementId)) {
+        const trigger = this.triggerRegions.get(elementId)!;
+        addProbeTrigger(result, trigger, node);
       } else {
         addUnmatchedProbeRegion(result, node, elementId ? this.viewer.getElementById(elementId) : undefined);
       }
@@ -144,6 +222,26 @@ function addProbeRegion(
     text: (element.textContent ?? '').trim().slice(0, 200),
     x: bounds.left + bounds.width / 2,
     y: bounds.top + bounds.height / 2,
+  });
+}
+
+function addProbeTrigger(
+  output: OoxmlProbeRegion[],
+  trigger: InteractiveTrigger,
+  element: HTMLElement,
+): void {
+  const visible = isVisible(element);
+  const bounds = visible ? visibleBounds(element) : element.getBoundingClientRect();
+  if (!bounds) return;
+  output.push({
+    shape_id: trigger.id.shape_id,
+    matched: visible,
+    action: visible ? 'trigger' : 'trigger_hidden',
+    target: `sequence=${trigger.id.sequence_id}:group=${trigger.id.group_index}`,
+    text: (element.textContent ?? '').trim().slice(0, 200),
+    x: bounds.left + bounds.width / 2,
+    y: bounds.top + bounds.height / 2,
+    trigger: trigger.id,
   });
 }
 
@@ -180,12 +278,12 @@ function positionalShapeIndex(element: PptxElement | undefined): number | null {
 }
 
 function sourceMatches(
-  region: InteractiveRegion,
+  candidate: { id: { shape_id: number }; source_shape_index: number },
   shapeId: number | null,
   sourceShapeIndex: number | null,
 ): boolean {
-  if (shapeId !== null) return region.id.shape_id === shapeId;
-  return sourceShapeIndex !== null && region.source_shape_index === sourceShapeIndex;
+  if (shapeId !== null) return candidate.id.shape_id === shapeId;
+  return sourceShapeIndex !== null && candidate.source_shape_index === sourceShapeIndex;
 }
 
 function nativeShapeId(element: PptxElement | undefined): number | null {
@@ -227,6 +325,23 @@ function anchorMatches(region: InteractiveRegion, rawTarget: string): boolean {
   return normalized === action || normalized.startsWith(`${action}?`);
 }
 
+function visibleBounds(element: HTMLElement): { left: number; right: number; top: number; bottom: number; width: number; height: number } | null {
+  const initial = element.getBoundingClientRect();
+  let left = initial.left;
+  let right = initial.right;
+  let top = initial.top;
+  let bottom = initial.bottom;
+  for (let current = element.parentElement; current; current = current.parentElement) {
+    const bounds = current.getBoundingClientRect();
+    left = Math.max(left, bounds.left);
+    right = Math.min(right, bounds.right);
+    top = Math.max(top, bounds.top);
+    bottom = Math.min(bottom, bounds.bottom);
+  }
+  if (right <= left || bottom <= top) return null;
+  return { left, right, top, bottom, width: right - left, height: bottom - top };
+}
+
 function isVisible(element: HTMLElement): boolean {
   if (element.getClientRects().length === 0) return false;
   for (let current: HTMLElement | null = element; current; current = current.parentElement) {
@@ -239,4 +354,8 @@ function isVisible(element: HTMLElement): boolean {
 
 function regionKey(region: InteractiveRegion): string {
   return JSON.stringify(region.id);
+}
+
+function triggerKey(identity: TriggerIdentity): string {
+  return JSON.stringify(identity);
 }

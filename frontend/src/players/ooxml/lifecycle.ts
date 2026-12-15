@@ -11,6 +11,7 @@ export function observationFor(
     effectId?: string;
     outcome: OoxmlOperationOutcome;
     navigation?: SemanticNavigationObservation;
+    trigger?: import('./types').TriggerIdentity;
     error?: string;
   },
 ): OoxmlPlayerObservation {
@@ -30,6 +31,7 @@ export function observationFor(
             ? { effect_id: operation.effectId, operation_outcome: operation.outcome }
             : {}),
           ...(operation.navigation ? { navigation: operation.navigation } : {}),
+          ...(operation.trigger ? { trigger: operation.trigger } : {}),
           ...(operation.error ? { error: operation.error.slice(0, 2048) } : {}),
         }
       : {}),

@@ -77,6 +77,7 @@ impl TargetOrigin {
 pub enum PlaybackOperationKind {
     NativeNext,
     NativePrevious,
+    NativeTrigger,
 }
 
 impl PlaybackOperationKind {
@@ -84,6 +85,7 @@ impl PlaybackOperationKind {
         match self {
             Self::NativeNext => "native-next",
             Self::NativePrevious => "native-previous",
+            Self::NativeTrigger => "native-trigger",
         }
     }
 }
@@ -258,6 +260,8 @@ pub enum PlaybackNavAction {
     Next,
     Previous,
     GoTo(u32),
+    /// Identity передаётся отдельно в trusted LocalStep и Coordinator source.
+    ActivateTrigger,
 }
 
 /// Итог остановки локального playback. Поля намеренно разделяют

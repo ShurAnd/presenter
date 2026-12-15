@@ -4,6 +4,8 @@ param(
     [ValidateRange(1, 65535)][int]$Port = 16132,
     [ValidateRange(30, 180)][int]$TimeoutSeconds = 90,
     [switch]$Hyperlink,
+    [switch]$Trigger,
+    [string]$TriggerText = 'TRIGGER A',
     [string]$LinkText = 'GO TO SLIDE 2',
     [int]$TargetSlide = 2,
     [int]$ShapeId = 0,
@@ -24,6 +26,8 @@ $processes = @()
 $controller = $null
 $prepare = $null
 
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -41,10 +45,27 @@ function Read-Log([string]$path) {
     if (Test-Path -LiteralPath $path) { return Get-Content -LiteralPath $path -Raw -Encoding UTF8 }
     return ''
 }
+function Save-FailureScreen([string]$Suffix = 'failure') {
+    $outDir = Join-Path $root 'review_packages\Presentator_package142_evidence'
+    New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+    $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    $bitmap = [System.Drawing.Bitmap]::new($bounds.Width, $bounds.Height)
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    $graphics.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bitmap.Size)
+    $graphics.Dispose()
+    $path = Join-Path $outDir ("multi-trigger-" + $Suffix + "-" + $PID + '.png')
+    $bitmap.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+    $bitmap.Dispose()
+    Write-Output "TRIGGER_FAILURE_SCREENSHOT $path"
+}
 function Wait-Until([scriptblock]$condition, [int]$seconds, [string]$message) {
     $deadline = (Get-Date).AddSeconds($seconds)
     while ((Get-Date) -lt $deadline) {
         if (& $condition) { return }
+        if ((Read-Log $controllerLog) -match 'EMBEDDED_PLAYER_PROBE FAIL') {
+            Save-FailureScreen
+            throw 'Controller reported EMBEDDED_PLAYER_PROBE FAIL'
+        }
         Start-Sleep -Milliseconds 250
     }
     throw $message
@@ -62,6 +83,9 @@ $env:PRESENTATOR_PROBE_FILE = $File
 if ($Hyperlink) {
     $env:PRESENTATOR_PROBE_HYPERLINK = '1'
     $env:PRESENTATOR_PROBE_HYPERLINK_TARGETS = [string]$TargetSlide
+} elseif ($Trigger) {
+    $env:PRESENTATOR_PROBE_TRIGGER = '1'
+    $env:PRESENTATOR_PROBE_TRIGGER_STAGES = '1'
 } else {
     $env:PRESENTATOR_PROBE_ANIMATION = 'long'
 }
@@ -127,6 +151,43 @@ try {
         Write-Output "HYPERLINK_GROUP_PHYSICAL_INPUT text=$LinkText shape=$ShapeId occurrence=$TextOccurrence x=$($target.x) y=$($target.y) foreground=$([HyperlinkGroupInput]::GetForegroundWindow()) controller=$($controller.MainWindowHandle)"
         Wait-Until { (Read-Log $controllerLog) -match "OOXML_HYPERLINK_GROUP_OBSERVED stage=1 target=$TargetSlide" } $TimeoutSeconds 'Native+Raster did not observe hyperlink target'
     }
+    if ($Trigger) {
+        Wait-Until { (Read-Log $controllerLog) -match 'OOXML_TRIGGER_INPUT_READY stage=1' } $TimeoutSeconds 'OOXML trigger input was not ready'
+        $controller.Refresh()
+        if ($controller.MainWindowHandle -eq 0) { throw 'Controller main window is unavailable for trigger input' }
+        [HyperlinkGroupInput]::ShowWindowAsync($controller.MainWindowHandle, 9) | Out-Null
+        [HyperlinkGroupInput]::SetForegroundWindow($controller.MainWindowHandle) | Out-Null
+        Start-Sleep -Milliseconds 250
+        if ([HyperlinkGroupInput]::GetForegroundWindow() -ne $controller.MainWindowHandle) { throw 'Controller foreground HWND was not confirmed for trigger input' }
+        $target = $null
+        $matches = [regex]::Matches((Read-Log $controllerLog), 'OOXML_HYPERLINK_TARGET (\{[^\r\n]+\})')
+        foreach ($match in $matches) {
+            $region = $match.Groups[1].Value | ConvertFrom-Json
+            if ($region.action -eq 'trigger' -and $region.matched -eq $true -and $region.text -eq $TriggerText) { $target = $region }
+        }
+        if ($null -eq $target) { throw "No current matched trigger target: $TriggerText" }
+        [HyperlinkGroupInput]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-1), 0, 0, 0, 0, 0x53) | Out-Null
+        [HyperlinkGroupInput]::SetForegroundWindow($controller.MainWindowHandle) | Out-Null
+        Start-Sleep -Milliseconds 100
+        if ([HyperlinkGroupInput]::GetForegroundWindow() -ne $controller.MainWindowHandle) { throw 'Controller foreground changed before trigger input' }
+        if (-not [HyperlinkGroupInput]::SetCursorPos([int]$target.x, [int]$target.y)) { throw 'SetCursorPos failed' }
+        Start-Sleep -Milliseconds 80
+        [HyperlinkGroupInput]::mouse_event(0x02, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 60
+        [HyperlinkGroupInput]::mouse_event(0x04, 0, 0, 0, [UIntPtr]::Zero)
+        [HyperlinkGroupInput]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-2), 0, 0, 0, 0, 0x53) | Out-Null
+        Write-Output "TRIGGER_GROUP_PHYSICAL_INPUT text=$TriggerText shape=$($target.shape_id) target=$($target.target) x=$($target.x) y=$($target.y) method=latest_current_dom_rect"
+        foreach ($captureAttempt in 1..200) {
+            $nativeInput = (Read-Log (Join-Path $profileRoot "$($agentProfiles[0])\presentator.log")) -match 'PPT_TRIGGER_INPUT'
+            $nativeInput = $nativeInput -or ((Read-Log (Join-Path $profileRoot "$($agentProfiles[1])\presentator.log")) -match 'PPT_TRIGGER_INPUT')
+            if ($nativeInput) {
+                Save-FailureScreen 'input'
+                break
+            }
+            Start-Sleep -Milliseconds 10
+        }
+        Wait-Until { (Read-Log $controllerLog) -match 'OOXML_TRIGGER_OBSERVED stage=1.*native_required=true' } $TimeoutSeconds 'Native trigger visual observation was not confirmed'
+    }
     if (-not $controller.WaitForExit($TimeoutSeconds * 1000 + 90000)) {
         throw "Real multi-Agent probe timeout. Log: $controllerLog"
     }
@@ -146,6 +207,9 @@ try {
     if (-not $Hyperlink -and $combined -notmatch 'NATIVE_NAV_ACTION_DISPATCHED') {
         throw 'No real NativeAction execution trace was found'
     }
+    if ($Trigger -and $nativeLog -notmatch 'NATIVE_TRIGGER_EXECUTED.*visual_change=true') {
+        throw 'No confirmed Native trigger visual_change=true trace was found'
+    }
     Write-Output "MULTI_AGENT_NAVIGATION OK profile=$controllerProfile agents=2 mixed=native_raster progress=$progress"
 } finally {
     if ($null -ne $controller) { Close-Owned $controller }
@@ -154,6 +218,8 @@ try {
     Remove-Item Env:PRESENTATOR_PROBE_FILE -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_HYPERLINK -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_HYPERLINK_TARGETS -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_TRIGGER -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_TRIGGER_STAGES -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_ANIMATION -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_REAL_AGENTS -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_HOLD_MS -ErrorAction SilentlyContinue

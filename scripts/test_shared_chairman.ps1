@@ -9,14 +9,15 @@ param(
     [switch]$Explicit,
     [switch]$Concurrent,
     [switch]$Burst,
-    [switch]$Hyperlink
+    [switch]$Hyperlink,
+    [switch]$Trigger
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $ExePath) { $ExePath = Join-Path $root 'target\debug\presentator.exe' }
 $ExePath = (Resolve-Path -LiteralPath $ExePath).Path
 $agentExe = if ($AgentExePath) { (Resolve-Path -LiteralPath $AgentExePath).Path } else { $ExePath }
-if ($Concurrent -or $Burst) { $Explicit = $true }
+if ($Concurrent -or $Burst -or $Trigger) { $Explicit = $true }
 $File = (Resolve-Path -LiteralPath $File).Path
 if (-not [Environment]::UserInteractive) { throw 'Interactive desktop required' }
 Add-Type -AssemblyName System.Windows.Forms
@@ -136,6 +137,10 @@ if ($Hyperlink) {
     $env:PRESENTATOR_PROBE_HYPERLINK = '1'
     $env:PRESENTATOR_PROBE_HYPERLINK_TARGETS = '3'
 }
+if ($Trigger) {
+    $env:PRESENTATOR_PROBE_TRIGGER = '1'
+    $env:PRESENTATOR_PROBE_TRIGGER_STAGES = '1'
+}
 $env:PRESENTATOR_PROBE_HOLD_MS = '300'
 try {
     $prepare = Start-Process -FilePath $ExePath -ArgumentList @(
@@ -199,6 +204,28 @@ try {
         [SharedChairmanWindow]::SetForegroundWindow($preparingHwnd) | Out-Null
         Wait-Until { (Read-Log (Join-Path $profileRoot "$preparingNative\presentator.log")) -match 'CHAIRMAN_INPUT_READY' } 30 'Explicit hotkeys were not registered with Native foreground'
     }
+    if ($Trigger) {
+        Wait-Until { (Read-Log $controllerLog) -match 'OOXML_TRIGGER_INPUT_READY stage=1' } $TimeoutSeconds 'Operator trigger input was not ready'
+        $controller.Refresh()
+        [SharedChairmanWindow]::ShowWindowAsync($controller.MainWindowHandle, 9) | Out-Null
+        [SharedChairmanWindow]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-1), 0, 0, 0, 0, 0x53) | Out-Null
+        [SharedChairmanWindow]::SetForegroundWindow($controller.MainWindowHandle) | Out-Null
+        Start-Sleep -Milliseconds 200
+        if ([SharedChairmanWindow]::GetForegroundWindow() -ne $controller.MainWindowHandle) { throw 'Controller foreground was not confirmed for Operator trigger' }
+        $target = $null
+        foreach ($match in [regex]::Matches((Read-Log $controllerLog), 'OOXML_HYPERLINK_TARGET (\{[^\r\n]+\})')) {
+            $region = $match.Groups[1].Value | ConvertFrom-Json
+            if ($region.action -eq 'trigger' -and $region.matched -eq $true -and $region.text -eq 'TRIGGER A') { $target = $region }
+        }
+        if ($null -eq $target) { throw 'Current Trigger A DOM rect is missing' }
+        [SharedChairmanWindow]::SetCursorPos([int]$target.x, [int]$target.y) | Out-Null
+        [SharedChairmanWindow]::mouse_event(0x02, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 80
+        [SharedChairmanWindow]::mouse_event(0x04, 0, 0, 0, [UIntPtr]::Zero)
+        [SharedChairmanWindow]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-2), 0, 0, 0, 0, 0x53) | Out-Null
+        Write-Output "SHARED_CHAIRMAN_OPERATOR_TRIGGER text=TRIGGER A shape=$($target.shape_id) target=$($target.target) real_input=true"
+        Wait-Until { (Read-Log $controllerLog) -match 'OOXML_TRIGGER_NATIVE_UNSUPPORTED stage=1' } $TimeoutSeconds 'Native trigger did not report its honest unsupported state'
+    }
     $physicalInputs = if ($DeferPhysical) {
         @()
     } elseif ($Burst) {
@@ -207,6 +234,8 @@ try {
         @('1:next')
     } elseif ($Hyperlink) {
         @('1:next', '2:previous', '3:hyperlink')
+    } elseif ($Trigger) {
+        @('1:next', '2:previous', '3:next', '4:previous')
     } elseif ($Animation) {
         @('1:next', '2:next')
     } else {
@@ -368,6 +397,8 @@ try {
     Remove-Item Env:PRESENTATOR_PROBE_CHAIRMAN_BURST -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_HYPERLINK -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_HYPERLINK_TARGETS -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_TRIGGER -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_TRIGGER_STAGES -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $ready -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $done -Force -ErrorAction SilentlyContinue
 }

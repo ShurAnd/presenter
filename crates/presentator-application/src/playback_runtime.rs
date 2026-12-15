@@ -266,6 +266,9 @@ impl PlaybackRuntime {
         action: PlaybackNavAction,
         show: &ShowSnapshot,
     ) -> Result<(), String> {
+        if action == PlaybackNavAction::ActivateTrigger {
+            return Err("trigger identity отсутствует в LocalStep".into());
+        }
         let current = self.active_control_lease(show, None)?;
         let (generation, group_id, material_sha256, kind) = (
             current.generation,
@@ -280,9 +283,41 @@ impl PlaybackRuntime {
             material_sha256,
             kind,
             action,
+            trigger: None,
             expires_at: Instant::now() + CONTROL_DEADLINE,
         };
         self.push_local_control_effect(id, generation, "local_step", effect)
+    }
+
+    pub fn trigger_with_id(
+        &mut self,
+        id: EffectId,
+        trigger: presentator_core::interactive::TriggerIdentity,
+        show: &ShowSnapshot,
+    ) -> Result<(), String> {
+        if !trigger.is_valid() {
+            return Err("некорректная trigger identity".into());
+        }
+        let current = self.active_control_lease(show, Some(MaterialKind::PowerPoint))?;
+        if !current
+            .identity
+            .file
+            .sha256
+            .eq_ignore_ascii_case(&trigger.presentation_sha256)
+        {
+            return Err("trigger относится к другому материалу".into());
+        }
+        let effect = PlatformEffect::LocalStep {
+            id,
+            generation: current.generation.0,
+            group_id: current.identity.group_id,
+            material_sha256: current.identity.file.sha256.clone(),
+            kind: current.identity.kind,
+            action: PlaybackNavAction::ActivateTrigger,
+            trigger: Some(trigger),
+            expires_at: Instant::now() + CONTROL_DEADLINE,
+        };
+        self.push_local_control_effect(id, current.generation, "local_trigger", effect)
     }
 
     pub fn command(

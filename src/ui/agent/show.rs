@@ -1975,12 +1975,32 @@ impl AgentShow {
             return;
         }
         let gen = current.com_gen;
+        if let crate::fleet::protocol::NativeAction::ActivateTrigger { trigger } = &action {
+            if self.status.current_slide != Some(trigger.slide_number) {
+                agent.reject_presentation(
+                    session_id,
+                    operation_id,
+                    show_id,
+                    "trigger slide не совпадает с наблюдаемым Native слайдом".into(),
+                );
+                return;
+            }
+        }
         let request_id = self.next_goto_request_id();
-        let nav = match action {
-            crate::fleet::protocol::NativeAction::Next => ppt::NavAction::Next,
-            crate::fleet::protocol::NativeAction::Previous => ppt::NavAction::Previous,
+        let action_for_log = action.clone();
+        let dispatch = match action {
+            crate::fleet::protocol::NativeAction::Next => {
+                self.host.native_action(gen, request_id, ppt::NavAction::Next)
+            }
+            crate::fleet::protocol::NativeAction::Previous => {
+                self.host.native_action(gen, request_id, ppt::NavAction::Previous)
+            }
+            crate::fleet::protocol::NativeAction::ActivateTrigger { .. } => {
+                Err("конкретный Native trigger не поддерживается этой сборкой".into())
+            }
         };
-        match self.host.native_action(gen, request_id, nav) {
+        self.status.trigger = None;
+        match dispatch {
             Ok(()) => {
                 if let Some(current) = self.current.as_mut() {
                     current.native_action_last_operation = operation_id;
@@ -1997,7 +2017,7 @@ impl AgentShow {
                 self.status.error = None;
                 self.dirty = true;
                 jlog!(
-                    "[AgentShow] NATIVE_NAV_ACTION_DISPATCHED operation={operation_id} show={show_id} gen={gen} request={request_id} action={action:?}"
+                    "[AgentShow] NATIVE_NAV_ACTION_DISPATCHED operation={operation_id} show={show_id} gen={gen} request={request_id} action={action_for_log:?}"
                 );
             }
             Err(error) => {

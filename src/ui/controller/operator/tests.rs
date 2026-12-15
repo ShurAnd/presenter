@@ -182,6 +182,7 @@ use super::*;
             state_seq: seq,
             display_mode: material::DisplayMode::Native,
             video: None,
+            trigger: None,
         };
         app.show.transitional_mut().on_status(agent, &status, now);
     }

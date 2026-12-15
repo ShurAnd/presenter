@@ -1479,6 +1479,7 @@ fn navigation_outcome_dto(
         effect_id: JsId::from_u64(navigation.effect_id),
         engine_generation: JsId::from_u64(navigation.engine_generation),
         outcome: match navigation.outcome {
+            NavigationOutcome::TriggerStarted => "trigger_started",
             NavigationOutcome::AnimationStarted => "animation_started",
             NavigationOutcome::AnimationCompleted => "animation_completed",
             NavigationOutcome::SlideChanged => "slide_changed",
