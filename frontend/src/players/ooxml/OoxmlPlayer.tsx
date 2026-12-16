@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { client } from '../../common';
-import type { PlaybackDto } from '../../types';
+import type { ParticipationAgent, PlaybackDto } from '../../types';
 import { OoxmlAdapter } from './adapter';
-import { errorMessage, isCancellation, isStaleObservationError, observationFor } from './lifecycle';
+import { attachOoxmlPlayer, errorMessage, isCancellation, isStaleObservationError, observationFor } from './lifecycle';
 import { performOoxmlOperation } from './navigation';
 import { loadOoxmlBytes } from './resources';
 import type {
@@ -18,11 +18,13 @@ export function OoxmlPlayer({
   runtimeInstanceId,
   active,
   onNext,
+  agents = [],
 }: {
   playback: PlaybackDto;
   runtimeInstanceId: string;
   active: boolean;
   onNext: () => void;
+  agents?: ParticipationAgent[];
 }) {
   const host = useRef<HTMLDivElement>(null);
   const adapter = useRef<OoxmlAdapter | null>(null);
@@ -33,7 +35,10 @@ export function OoxmlPlayer({
   const [error, setError] = useState('');
   const [state, setState] = useState<AdapterState | null>(null);
   const [presented, setPresented] = useState(false);
+  const [muteAgentId, setMuteAgentId] = useState('');
+  const muteAgentRef = useRef('');
 
+  muteAgentRef.current = muteAgentId;
   activeRef.current = active;
   closingRef.current = playback.phase === 'closing';
   nextRef.current = onNext;
@@ -50,6 +55,7 @@ export function OoxmlPlayer({
     let isPresented = false;
     let session: OoxmlPlayerSession | null = null;
     let openPromise: Promise<void>;
+    void client.ooxmlLifecycle('mount', playback.engine_generation).catch(() => {});
     const engine = new OoxmlAdapter();
     adapter.current = engine;
     engine.bind(host.current);
@@ -117,16 +123,20 @@ export function OoxmlPlayer({
     engine.onMediaInteraction = (media, control) => {
       if (!activeRef.current || !isPresented || !session) return;
       const currentSession = session;
-      void client.ooxmlMediaControl({
-        playerInstance: currentSession.player_instance,
-        activationId: crypto.randomUUID(),
-        generation: identity.generation,
-        groupId: identity.groupId,
-        showId: currentSession.show_id,
-        authorityEpoch: authorityRef.current,
-        media: media.id,
-        control,
-      }).catch((cause) => {
+      const scopedAgent = (control === 'mute' || control === 'unmute') ? muteAgentRef.current : '';
+      const request: Promise<unknown> = scopedAgent
+        ? client.embeddedMediaControl(media.id.slide_number, media.id.shape_id, control as 'mute' | 'unmute', scopedAgent)
+        : client.ooxmlMediaControl({
+          playerInstance: currentSession.player_instance,
+          activationId: crypto.randomUUID(),
+          generation: identity.generation,
+          groupId: identity.groupId,
+          showId: currentSession.show_id,
+          authorityEpoch: authorityRef.current,
+          media: media.id,
+          control,
+        });
+      void request.catch((cause) => {
         if (alive && !closed) setError(errorMessage(cause));
       });
     };
@@ -170,7 +180,7 @@ export function OoxmlPlayer({
       try {
         await client.ooxmlObserve(observation);
       } catch (cause) {
-        if (alive && !closed && !(closingRef.current && isStaleObservationError(cause))) {
+        if (alive && !closed && !isStaleObservationError(cause)) {
           setError(errorMessage(cause));
         }
       }
@@ -243,12 +253,8 @@ export function OoxmlPlayer({
 
     const run = async () => {
       try {
-        session = await client.ooxmlAttach({
-          generation: identity.generation,
-          groupId: identity.groupId,
-          materialId: identity.materialId,
-          materialSha256: identity.materialSha256,
-        });
+        session = await attachOoxmlPlayer(client, identity, () => alive && !closed);
+        void client.ooxmlLifecycle('attached', identity.generation).catch(() => {});
         if (!alive) {
           await client.ooxmlDetach(session.player_instance).catch(() => {});
           return;
@@ -287,7 +293,7 @@ export function OoxmlPlayer({
             const operations = await client.ooxmlPending(session.player_instance);
             await executeBatch(operations);
           } catch (cause) {
-            if (alive && !closed && !(closingRef.current && isStaleObservationError(cause))) {
+            if (alive && !closed && !isStaleObservationError(cause)) {
           setError(errorMessage(cause));
         }
           }
@@ -296,7 +302,8 @@ export function OoxmlPlayer({
           }
         }
       } catch (cause) {
-        if (alive && !isCancellation(cause)) {
+        void client.ooxmlLifecycle('run_failed', identity.generation).catch(() => {});
+        if (alive && !closed && !isCancellation(cause)) {
           setError(errorMessage(cause));
           const open = session?.operations.find((operation) => operation.action === 'open');
           if (open) {
@@ -312,6 +319,7 @@ export function OoxmlPlayer({
     void run();
 
     return () => {
+      void client.ooxmlLifecycle('cleanup', identity.generation).catch(() => {});
       alive = false;
       closed = true;
       unsubscribe();
@@ -358,6 +366,23 @@ export function OoxmlPlayer({
               <button type="button" onClick={() => adapter.current?.onMediaInteraction?.(media.media, 'restart')}>
                 С начала
               </button>
+              <button type="button" onClick={() => {
+                const selected = agents.find((agent) => agent.agent_id === muteAgentId);
+                const muted = muteAgentId
+                  ? selected?.embedded_muted_by_shape?.[String(media.media.id.shape_id)] === true
+                  : media.muted;
+                adapter.current?.onMediaInteraction?.(media.media, muted ? 'unmute' : 'mute');
+              }}>
+                {muteAgentId ? 'Mute / Unmute Agent' : media.muted ? 'Включить звук' : 'Выключить звук'}
+              </button>
+              {agents.some((agent) => agent.connected && agent.showing && agent.actual_display_mode === 'native' && agent.embedded_media_mute === true) && (
+                <select aria-label="Область mute" value={muteAgentId} onChange={(event) => setMuteAgentId(event.target.value)}>
+                  <option value="">Operator + Native group</option>
+                  {agents.filter((agent) => agent.connected && agent.showing && agent.actual_display_mode === 'native' && agent.embedded_media_mute === true).map((agent) => (
+                    <option key={agent.agent_id} value={agent.agent_id}>{agent.name}</option>
+                  ))}
+                </select>
+              )}
             </div>
           ))}
         </div>

@@ -255,6 +255,10 @@ export class ApplicationClient {
     });
   }
 
+  async ooxmlLifecycle(event: string, generation: string): Promise<void> {
+    await invoke('ooxml_probe_lifecycle', { event, generation });
+  }
+
   async ooxmlProbeRegions(
     playerInstance: string,
     regions: import('./players/ooxml/types').OoxmlProbeRegion[],
@@ -411,6 +415,18 @@ export class ApplicationClient {
     return this.submit({
       type: 'video_control',
       params: { agent_id: agentId ?? null, control },
+    });
+  }
+
+  async embeddedMediaControl(
+    slide: number,
+    shapeId: number,
+    control: 'mute' | 'unmute',
+    agentId: string,
+  ): Promise<CommandReceipt> {
+    return this.submit({
+      type: 'embedded_media_control',
+      params: { slide, shape_id: shapeId, control, agent_id: agentId },
     });
   }
 

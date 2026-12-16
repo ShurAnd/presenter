@@ -10,10 +10,10 @@
 | ID | Тема | Статус/ограничение |
 |---|---|---|
 | AV2-143-01 | Физический звук embedded media | **PENDING:** подтверждены decoder/Player state и position; WASAPI meter недоступен, слышимый звук не заявляется |
-| AV2-143-02 | Embedded per-device mute | **PENDING:** глобальный Windows mute заменой не является; standalone video controls не распространяются автоматически |
+| AV2-143-02 | Embedded per-device mute | **Реализовано и проверено в Debug №14.4:** group/scoped OOXML и Native `MediaFormat.Muted` readback с capability; физическая слышимость каждого устройства — PENDING. Windows endpoint не глушится |
 | AV2-143-03 | Native Chairman media input | **Unsupported:** конкретная typed identity не получена, COM Events повторно не исследовать |
-| AV2-143-04 | Release Close из FIX №14.2.1 | **PENDING/невоспроизводимый historical FAIL:** адресные Debug/Release Clean сценарии PASS (`close_ms=172/121`, `closed=true`); первая причина не установлена, production Close timeout не менялся |
-| AV2-143-05 | Media timing/reconnect/physical matrix | **PENDING:** сложные timing sequences, отдельный Restart/material-change/reconnect Lab, два физических Native Agent, multi-monitor/DPI и playhead sync не заявляются |
+| AV2-143-04 | Release Close из FIX №14.2.1 | **PENDING/невоспроизводимый historical FAIL:** прежние Clean Debug/Release PASS. В №14.4 отдельно исправлены attach race и authority claimed terminal Close; совпадение с исходным единичным FAIL без его trace не утверждается. Timeout не увеличивался |
+| AV2-143-05 | Media timing/reconnect/physical matrix | **PENDING:** сложные timing sequences, два физических Native Agent, multi-monitor/DPI и playhead sync не заявляются. Restart/material-change/restart/Restore проверены в интегрированном Debug №14.4; см. `48_INTEGRATED_INTERACTIVE_ACCEPTANCE.md` |
 
 ## Architecture v2, пакеты №2/2.1 — OOXML/Tauri
 

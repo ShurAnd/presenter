@@ -37,6 +37,7 @@ pub fn run(mode: presentator_core::AppMode) -> Result<(), String> {
             super::ipc::ooxml_player_activate_trigger,
             super::ipc::ooxml_player_media_control,
             super::ipc::ooxml_probe_regions,
+            super::ipc::ooxml_probe_lifecycle,
             super::ipc::ooxml_player_observe,
             super::ipc::ooxml_resource_bytes,
             super::ipc::pick_material_files,
@@ -321,7 +322,7 @@ fn embedded_player_probe_run(shell: Arc<ShellState>, app: tauri::AppHandle) {
     }
 }
 
-fn shared_wait_position(
+pub(super) fn shared_wait_position(
     api: &Arc<presentator_api::ApplicationApi>,
     agent_ids: &[String],
     native_id: &str,
@@ -387,7 +388,7 @@ fn shared_operator_action(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn shared_physical_action(
+pub(super) fn shared_physical_action(
     api: &Arc<presentator_api::ApplicationApi>,
     agent_ids: &[String],
     native_id: &str,
@@ -525,7 +526,7 @@ fn shared_concurrent_next(
     Ok(())
 }
 
-fn shared_chairman_probe(
+pub(super) fn shared_chairman_probe(
     api: &Arc<presentator_api::ApplicationApi>,
     agent_ids: &[String],
     generation: &str,
@@ -538,6 +539,15 @@ fn shared_chairman_probe(
         presentator_api::UserCommand::SetChairman { agent_id: native_id.clone() },
         sequence,
     )?;
+    if std::env::var_os("PRESENTATOR_PROBE_INTEGRATED").is_some() {
+        let ready = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_READY")
+            .map(PathBuf::from)
+            .ok_or("PRESENTATOR_PROBE_CHAIRMAN_READY для integrated probe не задан")?;
+        let done = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_DONE")
+            .map(PathBuf::from)
+            .ok_or("PRESENTATOR_PROBE_CHAIRMAN_DONE для integrated probe не задан")?;
+        signal_external_input(api, &ready, &done, "integrated:0:prepare-chairman")?;
+    }
     embedded_wait(api, |snapshot| {
         snapshot.active_show.as_ref().is_some_and(|show| {
             show.chairman_agent_id.as_deref() == Some(native_id.as_str())
@@ -646,7 +656,7 @@ fn shared_chairman_probe(
     Ok(())
 }
 
-fn embedded_media_action(
+pub(super) fn embedded_media_action(
     controller: &super::composition::ControllerState,
     api: &Arc<presentator_api::ApplicationApi>,
     player_instance: &str,
@@ -694,14 +704,25 @@ fn embedded_media_action(
         .last_observation()
         .and_then(|observation| observation.media)
         .ok_or_else(|| "media observation отсутствует".to_string())?;
-    if observation.playing
-        != !matches!(
-            control,
-            presentator_api::commands::MediaControlDto::Pause
-                | presentator_api::commands::MediaControlDto::Stop
-        )
-    {
+    let expected_playing = match control {
+        presentator_api::commands::MediaControlDto::Play
+        | presentator_api::commands::MediaControlDto::Resume
+        | presentator_api::commands::MediaControlDto::Restart => Some(true),
+        presentator_api::commands::MediaControlDto::Pause
+        | presentator_api::commands::MediaControlDto::Stop => Some(false),
+        presentator_api::commands::MediaControlDto::Mute
+        | presentator_api::commands::MediaControlDto::Unmute => None,
+    };
+    if expected_playing.is_some_and(|expected| observation.playing != expected) {
         return Err(format!("unexpected media state {stage}: {observation:?}"));
+    }
+    let expected_muted = match control {
+        presentator_api::commands::MediaControlDto::Mute => Some(true),
+        presentator_api::commands::MediaControlDto::Unmute => Some(false),
+        _ => None,
+    };
+    if expected_muted.is_some_and(|expected| observation.muted != Some(expected)) {
+        return Err(format!("media mute readback mismatch {stage}: {observation:?}"));
     }
     embedded_log(&format!(
         "EMBEDDED_PLAYER_PROBE OOXML_MEDIA_OBSERVED stage={stage} control={control:?} playing={} position_ms={:?} duration_ms={:?} slide={}",
@@ -1118,7 +1139,7 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
     } else {
         embedded_wait(&api, |_| super::stage::probe_video_surface_visible(), "native video surface")?;
     }
-    let generation = api.snapshot().playback.engine_generation.to_string();
+    let mut generation = api.snapshot().playback.engine_generation.to_string();
     if kind == presentator_core::material::MaterialKind::PowerPoint
         && std::env::var_os("PRESENTATOR_PROBE_GROUP").is_some()
     {
@@ -1536,7 +1557,16 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             )?;
         }
         presentator_core::material::MaterialKind::PowerPoint => {
-            if std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some() {
+            if std::env::var_os("PRESENTATOR_PROBE_INTEGRATED").is_some() {
+                generation = super::integrated_probe::run(
+                    &controller,
+                    &api,
+                    &material_id,
+                    &real_agent_ids,
+                    &generation,
+                    &mut sequence,
+                )?;
+            } else if std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some() {
                 embedded_submit(&api, presentator_api::UserCommand::GoToSlide { slide: 1 }, &mut sequence)?;
                 embedded_wait(&api, |snapshot| {
                     snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(1)
@@ -1984,12 +2014,25 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                 navigation.visual_phase_unknown,
                 navigation.last_ack_ms,
             ));
-            if navigation.requires_reconciliation
+            let expected_unknown = std::env::var_os("PRESENTATOR_PROBE_INTEGRATED").is_some()
+                && snapshot.playback.navigation_history.iter().any(|entry| {
+                    (entry.outcome == "animation_completed"
+                        && entry.before.animation_running == Some(true)
+                        && entry.before.slide == entry.after.slide
+                        && entry.before.step == entry.after.step)
+                        || (entry.outcome == "trigger_started"
+                            && matches!(entry.after.slide, Some(6) | Some(7))
+                            && entry.after.slide == entry.before.slide)
+                });
+            if (navigation.requires_reconciliation && !expected_unknown)
                 || navigation.last_outcome.as_deref().is_some_and(|outcome| {
                     outcome.contains("failed") || outcome.contains("unconfirmed")
                 })
             {
                 return Err(format!("real Agent navigation failed: {agent_id} {navigation:?}"));
+            }
+            if expected_unknown && navigation.requires_reconciliation {
+                embedded_log(&format!("INTEGRATED144_EXPECTED_UNKNOWN agent={agent_id} phase={} replay=false", navigation.phase));
             }
         }
         let raster = snapshot
@@ -2021,6 +2064,12 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         if controller.ooxml.observe(observation).is_ok() {
             return Err("позднее OOXML observation принято после Close".into());
         }
+    }
+    if kind == presentator_core::material::MaterialKind::PowerPoint
+        && std::env::var_os("PRESENTATOR_PROBE_INTEGRATED").is_some()
+    {
+        static_preview_slide(&api, &material_id, &mut sequence, 2)?;
+        embedded_log("INTEGRATED144_STATIC_PREVIEW slide=2 presented=true actions=disabled");
     }
     if let Some(second_path) = std::env::var_os("PRESENTATOR_PROBE_SECOND_FILE").map(PathBuf::from) {
         if !second_path.is_file() {
@@ -2114,7 +2163,21 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
     Ok(format!("EMBEDDED_PLAYER_PROBE OK kind={kind:?} generation={generation} closed=true"))
 }
 
-fn embedded_submit(
+pub(super) fn signal_external_input(
+    api: &presentator_api::ApplicationApi,
+    ready: &std::path::Path,
+    done: &std::path::Path,
+    token: &str,
+) -> Result<(), String> {
+    embedded_log(&format!("INTEGRATED144_INPUT_READY token={token}"));
+    std::fs::write(ready, format!("{token}\n")).map_err(|error| error.to_string())?;
+    embedded_wait(api, |_| {
+        std::fs::read_to_string(done).is_ok_and(|value| value.trim() == token)
+    }, "integrated physical input")?;
+    Ok(())
+}
+
+pub(super) fn embedded_submit(
     api: &presentator_api::ApplicationApi,
     command: presentator_api::UserCommand,
     sequence: &mut u64,
@@ -2149,7 +2212,7 @@ fn embedded_submit(
     Err(format!("embedded command {request_id}: result timeout"))
 }
 
-fn embedded_wait(
+pub(super) fn embedded_wait(
     api: &presentator_api::ApplicationApi,
     mut predicate: impl FnMut(&presentator_api::ApplicationSnapshotDto) -> bool,
     what: &str,
@@ -2164,7 +2227,7 @@ fn embedded_wait(
     Err(format!("{what}: timeout; playback={:?} preview={:?}", api.snapshot().playback, api.snapshot().preview))
 }
 
-fn embedded_log(message: &str) {
+pub(super) fn embedded_log(message: &str) {
     presentator_diagnostics::jlog!("{message}");
     println!("{message}");
 }

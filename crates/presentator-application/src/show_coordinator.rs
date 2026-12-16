@@ -451,6 +451,7 @@ pub struct Participant {
     pub native_action: bool,
     /// 6.7.3: поддерживает управление встроенным медиа Native PowerPoint.
     pub embedded_media: bool,
+    pub embedded_media_mute: bool,
     /// Подтверждённый список медиа текущего слайда; None — недоступен.
     pub current_media: Option<Vec<MediaObjectStatus>>,
     pub total_slides: Option<u32>,
@@ -510,6 +511,7 @@ impl Participant {
             absolute_click: false,
             native_action: false,
             embedded_media: false,
+            embedded_media_mute: false,
             current_media: None,
             total_slides: None,
             focus: PresentationFocus::NotApplicable,
@@ -1640,6 +1642,8 @@ pub struct ShowCoordinator {
     chairman_transfer: Option<ChairmanTransfer>,
     /// Поколение намерения назначения; отдельно от authority_epoch и intent_seq.
     chairman_intent_seq: u64,
+    /// Один ожидающий transport-отзыв прежнего Native Chairman.
+    chairman_revocation: Option<(String, u64)>,
     /// Монотонное поколение права управления; не связано с intent_seq позиции.
     authority_epoch: u64,
     /// Дополнительное время мероприятия до перезапуска Controller. Таймер
@@ -2202,14 +2206,30 @@ impl ShowCoordinator {
     }
 
     fn revoke_authority(&mut self, reason: &str) -> bool {
+        let status_error = self.active.as_ref().and_then(|active| {
+            self.chairman.as_ref().and_then(|chairman| {
+                active.participants.get(&chairman.agent_id).and_then(|participant| participant.last_status_error.clone())
+            })
+        });
         let Some(old) = self.chairman.take() else { return false };
+        self.chairman_revocation = Some((old.agent_id.clone(), old.session_id));
         self.authority_epoch = self.authority_epoch.saturating_add(1).max(1);
         jlog!(
-            "[ShowCoordinator] CHAIRMAN_REVOKE agent={} epoch={} reason={reason}",
+            "[ShowCoordinator] CHAIRMAN_REVOKE agent={} epoch={} reason={reason} status_error={status_error:?}",
             old.agent_id,
             self.authority_epoch
         );
         true
+    }
+
+    pub fn pending_chairman_revocation(&self) -> Option<(String, u64)> {
+        self.chairman_revocation.clone()
+    }
+
+    pub fn finish_chairman_revocation(&mut self, agent_id: &str, session_id: u64) {
+        if self.chairman_revocation.as_ref().is_some_and(|pending| pending.0 == agent_id && pending.1 == session_id) {
+            self.chairman_revocation = None;
+        }
     }
 
     fn fail_chairman_transfer(&mut self, reason: &str) {
@@ -2919,6 +2939,15 @@ impl ShowCoordinator {
         }) {
             return Some("материал фактического показа председателя изменился".into());
         }
+        if participant.last_status_error.as_deref()
+            == Some("фактический переход PowerPoint не подтверждён; COM-вызов ещё выполняется")
+            && participant.inflight.is_some()
+        {
+            // Это ещё выполняющаяся абсолютная операция, а не terminal outcome.
+            // Успешный terminal снимет warning тем же operation id; власть не
+            // отзывается и поэтому не восстанавливается после позднего ответа.
+            return None;
+        }
         if participant.last_status_error.is_some() {
             return Some("Native runtime председателя сообщил ошибку".into());
         }
@@ -2935,6 +2964,9 @@ impl ShowCoordinator {
             self.cancel_native_actions("session changed", Some(agent_id));
         }
         self.authorized.insert(agent_id.to_string(), session_id);
+        if self.chairman_revocation.as_ref().is_some_and(|pending| pending.0 == agent_id && pending.1 != session_id) {
+            self.chairman_revocation = None;
+        }
         let authority_changed = self.chairman.as_ref().is_some_and(|chairman| {
             chairman.agent_id == agent_id && chairman.session_id != session_id
         });
@@ -3016,6 +3048,7 @@ impl ShowCoordinator {
     /// о возможных показах сохраняются до подтверждённого состояния.
     pub fn revoke_sessions(&mut self) {
         self.abort_chairman_control("авторизованные сессии отозваны");
+        self.chairman_revocation = None;
         self.authorized.clear();
         self.cancel_native_actions("fleet sessions revoked", None);
         if let Some(active) = self.active.as_mut() {
@@ -3118,6 +3151,7 @@ impl ShowCoordinator {
         display_mode: DisplayMode,
         now: Instant,
     ) -> Result<(), String> {
+        let configured_next = self.next_display_mode(&seed.agent_id);
         let active = self
             .active
             .as_mut()
@@ -3155,9 +3189,10 @@ impl ShowCoordinator {
         }
         active.participants.insert(agent_id.clone(), participant);
         presentator_diagnostics::jlog!(
-            "[ShowCoordinator] PARTICIPANT_INCLUDED agent={agent_id} group={} intent={}",
+            "[ShowCoordinator] PARTICIPANT_INCLUDED agent={agent_id} group={} intent={} mode={display_mode:?} configured_next={:?}",
             active.group_id,
-            active.intent_seq
+            active.intent_seq,
+            configured_next
         );
         Ok(())
     }
@@ -3212,6 +3247,10 @@ impl ShowCoordinator {
     /// активного показа. По умолчанию Native.
     pub fn next_display_mode(&self, agent_id: &str) -> DisplayMode {
         self.next_display_modes.get(agent_id).copied().unwrap_or(DisplayMode::Native)
+    }
+
+    pub fn configured_display_modes(&self) -> BTreeMap<String, DisplayMode> {
+        self.next_display_modes.clone()
     }
 
     pub fn set_next_display_mode(&mut self, agent_id: &str, mode: DisplayMode) {
@@ -3357,7 +3396,9 @@ impl ShowCoordinator {
                     } else {
                         modes.get(&seed.agent_id).copied().unwrap_or(DisplayMode::Native)
                     };
-                    (seed.agent_id.clone(), Participant::new(seed, mode))
+                    let agent_id = seed.agent_id.clone();
+                    self.set_next_display_mode(&agent_id, mode);
+                    (agent_id, Participant::new(seed, mode))
                 })
                 .collect(),
             target_slide: kind.map_or(ShowPosition::NotApplicable, MaterialKind::initial_position),
@@ -4253,6 +4294,16 @@ impl ShowCoordinator {
             .and_then(|active| active.participants.get_mut(agent_id))
         {
             participant.embedded_media = supported;
+        }
+    }
+
+    pub fn update_embedded_media_mute_capability(&mut self, agent_id: &str, supported: bool) {
+        if let Some(participant) = self
+            .active
+            .as_mut()
+            .and_then(|active| active.participants.get_mut(agent_id))
+        {
+            participant.embedded_media_mute = supported;
         }
     }
 
@@ -6003,6 +6054,7 @@ impl ShowCoordinator {
         authority_epoch: u64,
         source_slide: u32,
         target_slide: u32,
+        last_viewed: bool,
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64,
     ) -> Result<u64, String> {
@@ -6027,7 +6079,11 @@ impl ShowCoordinator {
         }
         let operation = self.begin_local_navigation_inner(
             effect_id,
-            crate::playback::PlaybackNavAction::GoTo(target_slide),
+            if last_viewed {
+                crate::playback::PlaybackNavAction::GoToLastViewed(target_slide)
+            } else {
+                crate::playback::PlaybackNavAction::GoTo(target_slide)
+            },
             engine_generation,
             LocalNavigationSource::OperatorHyperlink {
                 interaction_id: interaction_id.clone(),
@@ -6058,7 +6114,11 @@ impl ShowCoordinator {
         next_operation: &mut dyn FnMut() -> u64,
     ) -> Result<u64, String> {
         let active = self.active.as_ref().ok_or("нет активной группы показа")?;
-        let show_matches = active.participants.values().any(|participant| participant.show_id == show_id);
+        let show_matches = if active.participants.is_empty() {
+            show_id == 0
+        } else {
+            active.participants.values().any(|participant| participant.show_id == show_id)
+        };
         if active.closing
             || active.group_id != group_id
             || active.local_engine_generation.0 != engine_generation
@@ -6108,7 +6168,11 @@ impl ShowCoordinator {
         next_operation: &mut dyn FnMut() -> u64,
     ) -> Result<u64, String> {
         let active = self.active.as_ref().ok_or("нет активной группы показа")?;
-        let show_matches = active.participants.values().any(|participant| participant.show_id == show_id);
+        let show_matches = if active.participants.is_empty() {
+            show_id == 0
+        } else {
+            active.participants.values().any(|participant| participant.show_id == show_id)
+        };
         if active.closing
             || active.group_id != group_id
             || active.local_engine_generation.0 != engine_generation
@@ -6154,7 +6218,7 @@ impl ShowCoordinator {
         let chairman = self.chairman.as_ref().ok_or("председатель не назначен")?;
         let valid_disposition = outcome.disposition == ChairmanNavigationDisposition::Accepted
             || (outcome.disposition == ChairmanNavigationDisposition::RequiresReconciliation
-                && matches!(action, crate::playback::PlaybackNavAction::GoTo(_)));
+                && matches!(action, crate::playback::PlaybackNavAction::GoTo(_) | crate::playback::PlaybackNavAction::GoToLastViewed(_)));
         if !valid_disposition
             || outcome.ooxml_action != Some(action)
             || chairman.agent_id != outcome.agent_id
@@ -6764,7 +6828,7 @@ impl ShowCoordinator {
                     })
                 });
                 if has_native {
-                    match self.media_control_inner(slide, shape_id, control, Some(media), next_operation) {
+                    match self.media_control_inner(slide, shape_id, control, None, Some(media), next_operation) {
                         Ok(native_plan) => {
                             let count = native_plan.media.len();
                             plan.media.extend(native_plan.media);
@@ -6850,9 +6914,39 @@ impl ShowCoordinator {
                     }
                 }
             }
+            NavigationOutcome::AnimationCompleted
+                if intent.action == crate::playback::PlaybackNavAction::Next
+                    && outcome.observation.before.animation_running == Some(true)
+                    && outcome.observation.before.slide == outcome.observation.after.slide
+                    && outcome.observation.before.step == outcome.observation.after.step =>
+            {
+                let mut ambiguous = false;
+                if let Some(active) = self.active.as_mut() {
+                    for participant in active.participants.values_mut().filter(|participant| {
+                        participant.agent_id != LOCAL_TARGET
+                            && participant.online
+                            && participant.display_mode == DisplayMode::Native
+                    }) {
+                        participant.native_navigation.visual_phase_unknown = true;
+                        participant.native_navigation.requires_reconciliation = true;
+                        participant.native_navigation.last_outcome = Some("visual_phase_unknown_explicit_completion".into());
+                        ambiguous = true;
+                    }
+                    if ambiguous {
+                        if let Some(last) = active.last_navigation.as_mut() {
+                            last.synchronization = NavigationSynchronization::VisualPhaseUnknown;
+                        }
+                    }
+                }
+                if ambiguous {
+                    plan.notice = Some(
+                        "Next завершил активную OOXML группу без нового semantic step; точная Native фаза не подтверждена, дополнительный Next не отправлен.".into(),
+                    );
+                }
+            }
             NavigationOutcome::SlideChanged | NavigationOutcome::Held
                 if semantic == NavigationOutcome::SlideChanged
-                    || matches!(intent.action, crate::playback::PlaybackNavAction::GoTo(_)) =>
+                    || matches!(intent.action, crate::playback::PlaybackNavAction::GoTo(_) | crate::playback::PlaybackNavAction::GoToLastViewed(_)) =>
             {
                 self.supersede_native_animation_actions(now);
                 let native_ids: HashSet<String> = self
@@ -6870,7 +6964,7 @@ impl ShowCoordinator {
                             .collect()
                     })
                     .unwrap_or_default();
-                let force = matches!(intent.action, crate::playback::PlaybackNavAction::GoTo(_));
+                let force = matches!(intent.action, crate::playback::PlaybackNavAction::GoTo(_) | crate::playback::PlaybackNavAction::GoToLastViewed(_));
                 let native_plan = self.change_target_inner(
                     slide,
                     None,
@@ -7261,7 +7355,18 @@ impl ShowCoordinator {
         control: MediaControl,
         next_operation: &mut dyn FnMut() -> u64
     ) -> Result<NavigationPlan, String> {
-        self.media_control_inner(slide, shape_id, control, None, next_operation)
+        self.media_control_inner(slide, shape_id, control, None, None, next_operation)
+    }
+
+    pub fn media_control_scoped(
+        &mut self,
+        slide: u32,
+        shape_id: i32,
+        control: MediaControl,
+        agent_id: Option<&str>,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> Result<NavigationPlan, String> {
+        self.media_control_inner(slide, shape_id, control, agent_id, None, next_operation)
     }
 
     fn media_control_inner(
@@ -7269,6 +7374,7 @@ impl ShowCoordinator {
         slide: u32,
         shape_id: i32,
         control: MediaControl,
+        target_agent_id: Option<&str>,
         media_identity: Option<presentator_core::interactive::MediaIdentity>,
         next_operation: &mut dyn FnMut() -> u64
     ) -> Result<NavigationPlan, String> {
@@ -7286,6 +7392,9 @@ impl ShowCoordinator {
         let mut plan = NavigationPlan::default();
         let mut skipped = 0usize;
         for participant in active.participants.values() {
+            if target_agent_id.is_some_and(|target| participant.agent_id != target) {
+                continue;
+            }
             if !participant.online || participant.display_mode != DisplayMode::Native {
                 skipped += 1;
                 continue;
@@ -7311,7 +7420,12 @@ impl ShowCoordinator {
                 continue;
             }
             let operation_id = next_operation();
-            if !participant.embedded_media {
+            let supported = if matches!(control, MediaControl::Mute | MediaControl::Unmute) {
+                participant.embedded_media_mute
+            } else {
+                participant.embedded_media
+            };
+            if !supported {
                 skipped += 1;
                 continue;
             }
@@ -7818,6 +7932,7 @@ impl ShowCoordinator {
             command.slide,
             command.shape_id,
             command.control,
+            None,
             None,
             next_operation
         )?;
@@ -9671,6 +9786,9 @@ impl ShowCoordinator {
         });
         if authority || candidate {
             self.abort_chairman_control("председатель потерял связь");
+        }
+        if self.chairman_revocation.as_ref().is_some_and(|pending| pending.0 == agent_id && pending.1 == session_id) {
+            self.chairman_revocation = None;
         }
         if let Some(active) = self.active.as_mut() {
             if let Some(participant) = active.participants.get_mut(agent_id) {

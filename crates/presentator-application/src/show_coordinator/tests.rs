@@ -65,6 +65,7 @@ use super::*;
             state: Some(presentator_fleet::protocol::MediaPlaybackState::NotStarted),
             position: Some(0),
             duration: Some(10),
+            muted: None,
             rect: [0.0, 0.0, 0.2, 0.2]
         }
     }

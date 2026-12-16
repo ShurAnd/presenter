@@ -37,6 +37,7 @@ fn command_ppt_media_is_visible_only_on_matching_slide() {
             media: (3, vec![ppt::Media {
                 id: 17, name: "clip".into(), video: true, state: 3,
                 state_known: false, pos: 0, pos_known: false, dur: 90, dur_known: true,
+                muted: None,
                 rect: [0.1, 0.2, 0.7, 0.8],
             }]),
         }),
@@ -231,6 +232,7 @@ fn ppt_media_event_reaches_current_slide() {
     let gen = a.session.show_gen;
     let media = ppt::Media { id: 18, name: "sound".into(), video: false, state: 3,
         state_known: false, pos: 0, pos_known: false, dur: 42, dur_known: true,
+        muted: None,
         rect: [0.0, 0.0, 1.0, 1.0] };
     stage8_out(&mut a, Out::Ppt { gen, ev: ppt::PptEvent::Media(1, vec![media]) });
     assert_eq!(a.slide_media().len(), 1);

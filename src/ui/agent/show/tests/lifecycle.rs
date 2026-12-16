@@ -817,6 +817,7 @@ use super::*;
             pos_known: true,
             dur: 10,
             dur_known: true,
+            muted: Some(true),
             rect: [0.0, 0.0, 1.0, 1.0]
         };
         let unknown = ppt::Media {
@@ -829,15 +830,18 @@ use super::*;
             pos_known: false,
             dur: 0,
             dur_known: false,
+            muted: None,
             rect: [0.0, 0.0, 0.0, 0.0]
         };
         let mapped = AgentShow::media_protocol_list(&[known, unknown]);
         assert_eq!(mapped[0].state, Some(crate::fleet::protocol::MediaPlaybackState::Playing));
         assert_eq!(mapped[0].position, Some(3));
         assert_eq!(mapped[0].duration, Some(10));
+        assert_eq!(mapped[0].muted, Some(true));
         assert_eq!(mapped[1].state, None);
         assert_eq!(mapped[1].position, None);
         assert_eq!(mapped[1].duration, None);
+        assert_eq!(mapped[1].muted, None);
     }
 
     #[test]

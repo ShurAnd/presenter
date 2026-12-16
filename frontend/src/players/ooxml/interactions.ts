@@ -175,7 +175,6 @@ export class OoxmlInteractionMap {
         ? direct.id
         : null;
     }
-    if (node) return null;
     if (clientX === undefined || clientY === undefined) return null;
     for (const [elementId, candidate] of Array.from(this.triggerElements).reverse()) {
       const bounds = candidate.getBoundingClientRect();
@@ -189,6 +188,21 @@ export class OoxmlInteractionMap {
       }
     }
     return null;
+  }
+
+  hasTriggerTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof Element)) return false;
+    const node = target.closest<HTMLElement>('[data-element-id]');
+    return node ? this.triggerElements.has(node.dataset.elementId ?? '') : false;
+  }
+
+  triggerDiagnostics(target: EventTarget | null, clientX: number, clientY: number): string {
+    const element = target instanceof Element ? target.closest<HTMLElement>('[data-element-id]') : null;
+    const candidates = Array.from(this.triggerElements).map(([elementId, node]) => {
+      const bounds = node.getBoundingClientRect();
+      return `${elementId}:bounds=${Math.round(bounds.left)},${Math.round(bounds.top)},${Math.round(bounds.right)},${Math.round(bounds.bottom)}:visible=${isVisible(node)}:topmost=${this.isTopmostAt(node, clientX, clientY)}`;
+    });
+    return `target=${element?.dataset.elementId ?? 'none'};${candidates.join(';')}`;
   }
 
   elementIdForTrigger(identity: TriggerIdentity): string | null {
@@ -256,6 +270,7 @@ export class OoxmlInteractionMap {
 
   probeRegions(): OoxmlProbeRegion[] {
     const result: OoxmlProbeRegion[] = [];
+    const slideNumber = this.viewer.getCurrentSlide() + 1;
     for (const anchor of this.host.querySelectorAll<HTMLElement>('[data-pptx-hyperlink]')) {
       const region = this.anchorRegions.get(anchor);
       if (region) addProbeRegion(result, region, anchor);
@@ -271,7 +286,7 @@ export class OoxmlInteractionMap {
         const trigger = this.triggerRegions.get(elementId)!;
         addProbeTrigger(result, trigger, node);
       } else {
-        addUnmatchedProbeRegion(result, node, elementId ? this.viewer.getElementById(elementId) : undefined);
+        addUnmatchedProbeRegion(result, node, elementId ? this.viewer.getElementById(elementId) : undefined, slideNumber);
       }
     }
     return result;
@@ -287,6 +302,8 @@ function addProbeRegion(
   const bounds = element.getBoundingClientRect();
   output.push({
     shape_id: region.id.shape_id,
+    slide_id: region.id.slide_id,
+    slide_number: region.id.slide_number,
     matched: true,
     action: region.id.action.action,
     target: region.target.kind,
@@ -306,6 +323,8 @@ function addProbeTrigger(
   if (!bounds) return;
   output.push({
     shape_id: trigger.id.shape_id,
+    slide_id: trigger.id.slide_id,
+    slide_number: trigger.id.slide_number,
     matched: visible,
     action: visible ? 'trigger' : 'trigger_hidden',
     target: `sequence=${trigger.id.sequence_id}:group=${trigger.id.group_index}`,
@@ -327,6 +346,8 @@ function addProbeMedia(
   const player = element.querySelector<HTMLMediaElement>('video,audio');
   output.push({
     shape_id: media.id.shape_id,
+    slide_id: media.id.slide_id,
+    slide_number: media.id.slide_number,
     matched: visible && player !== null,
     action: visible ? 'media' : 'media_hidden',
     target: `${media.kind}:${media.start_mode}:playing=${player ? !player.paused : false}:position_ms=${player ? Math.round(player.currentTime * 1000) : 0}:duration_ms=${player && Number.isFinite(player.duration) ? Math.round(player.duration * 1000) : 'unknown'}:muted=${player?.muted ?? false}`,
@@ -341,6 +362,7 @@ function addUnmatchedProbeRegion(
   output: OoxmlProbeRegion[],
   element: HTMLElement,
   model: PptxElement | undefined,
+  slideNumber: number,
 ): void {
   if (!isVisible(element)) return;
   const bounds = element.getBoundingClientRect();
@@ -352,6 +374,7 @@ function addUnmatchedProbeRegion(
   const action = model && 'actionClick' in model ? model.actionClick : undefined;
   output.push({
     shape_id: 0,
+    slide_number: slideNumber,
     matched: false,
     action: action?.action ?? '',
     target: `unmatched:native=${String(native)}:source=${String(positionalShapeIndex(model))}:id=${model?.id ?? ''}:rId=${String(action?.rId)}:target=${String(action?.targetSlideIndex)}:keys=${model ? Object.keys(model).join('.') : ''}`,

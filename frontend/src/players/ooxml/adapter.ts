@@ -51,6 +51,7 @@ export class OoxmlAdapter {
   private embeddedMedia: readonly EmbeddedMedia[] = [];
   private trackedMedia = new Set<HTMLMediaElement>();
   private lastMediaSignature = '';
+  private suppressAutoMedia = false;
   private mediaProbeAt = 0;
   private listeners = new Set<(mediaOnly?: boolean) => void>();
   private state: AdapterState = {
@@ -137,14 +138,51 @@ export class OoxmlAdapter {
       return;
     }
     let trigger = this.interactions?.resolveTrigger(event.target, event.clientX, event.clientY);
+    if (this.onProbeRegions && !trigger) {
+      this.onProbeRegions([{
+        shape_id: 0,
+        matched: false,
+        action: 'trigger_resolution',
+        target: this.interactions?.triggerDiagnostics(event.target, event.clientX, event.clientY) ?? 'no_map',
+        text: '',
+        x: event.clientX,
+        y: event.clientY,
+      }]);
+    }
     if (!trigger && event.target instanceof Element) {
       this.refreshInteractions();
       trigger = this.interactions?.resolveTrigger(event.target, event.clientX, event.clientY);
     }
-    if (!trigger || !this.onInteractiveTrigger) return;
+    if (!trigger) {
+      if (this.onProbeRegions) {
+        this.onProbeRegions([{
+          shape_id: 0,
+          matched: false,
+          action: 'trigger_unresolved',
+          target: this.interactions?.triggerDiagnostics(event.target, event.clientX, event.clientY) ?? 'no_map',
+          text: '',
+          x: event.clientX,
+          y: event.clientY,
+        }]);
+      }
+      if (this.interactions?.hasTriggerTarget(event.target)) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        this.onProbeRegions?.([{
+          shape_id: 0,
+          matched: false,
+          action: 'trigger_blocked',
+          target: 'visibility_or_z_order',
+          text: '',
+          x: event.clientX,
+          y: event.clientY,
+        }]);
+      }
+      return;
+    }
     event.preventDefault();
     event.stopImmediatePropagation();
-    this.onInteractiveTrigger(trigger);
+    if (this.onInteractiveTrigger) this.onInteractiveTrigger(trigger);
   };
 
   private canvasClickHandler = (event: MouseEvent): void => {
@@ -298,7 +336,7 @@ export class OoxmlAdapter {
           this.state.lastAction = `slide ${index + 1}`;
           this.lastRuntimeSignature = this.runtimeSignature(this.readSnapshot());
           this.refreshInteractions();
-          this.ensureAutoplay();
+          if (!this.suppressAutoMedia) this.ensureAutoplay();
           this.emit();
           this.scheduleStateRefresh();
         },
@@ -416,17 +454,20 @@ export class OoxmlAdapter {
     return this.runAction('complete');
   }
 
-  async goToSlide(index: number): Promise<ActionOutcome> {
+  async goToSlide(index: number, suppressAutoMedia = false): Promise<ActionOutcome> {
     const viewer = this.viewer;
     if (!viewer) return this.outcome('unsupported');
     const generation = this.generation;
     this.actionStartedAt = performance.now();
     const before = this.readSnapshot();
     try {
+      this.suppressAutoMedia = suppressAutoMedia;
       viewer.goToSlide(index);
       viewer.enterInContainerPresentation();
     } catch (error) {
       return this.fail(error, before);
+    } finally {
+      this.suppressAutoMedia = false;
     }
     if (generation !== this.generation) return this.outcome('cancelled', before);
     const after = this.readSnapshot();
@@ -491,6 +532,8 @@ export class OoxmlAdapter {
         await player.play();
       } else if (control === 'pause') {
         player.pause();
+      } else if (control === 'mute' || control === 'unmute') {
+        player.muted = control === 'mute';
       } else {
         player.pause();
         player.currentTime = 0;
@@ -675,6 +718,7 @@ export class OoxmlAdapter {
     this.state.lastAction = kind;
     this.state.lastOutcome = outcome;
     this.lastRuntimeSignature = this.runtimeSignature(after);
+    this.refreshInteractions();
     this.emit();
     this.scheduleStateRefresh();
     return outcome;
@@ -788,6 +832,7 @@ export class OoxmlAdapter {
       if (signature !== this.lastRuntimeSignature) {
         this.lastRuntimeSignature = signature;
         this.lastMediaSignature = mediaSignature;
+        this.refreshInteractions();
         this.emit();
       } else if (mediaSignature !== this.lastMediaSignature) {
         this.lastMediaSignature = mediaSignature;

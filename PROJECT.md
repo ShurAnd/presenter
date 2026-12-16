@@ -1,5 +1,17 @@
 # Presentator — актуальное описание проекта
 
+## Пакет №14.4 · 16 декабря 2026
+
+[Комплексная интерактивная приёмка](docs/architecture-v2/48_INTEGRATED_INTERACTIVE_ACCEPTANCE.md)
+на предоставленном 15-слайдовом fixture подтверждает Debug R0–R5 с Native+Raster и отдельный
+standalone R3 с media color phases; штатный Release и smoke R0–R5 PASS.
+Исправлены animation phase Unknown без компенсирующего Next,
+OOXML attach/identity/Close lifecycle, LastViewed Auto suppression, Chairman revocation и
+per-Agent Native/Raster rejoin. Реализован group/scoped embedded mute с OOXML/Native readback;
+физический звук устройств остаётся PENDING. Сложные Native triggers LIMITED, typed Chairman
+trigger/media Unsupported, Raster static only. Protocol 4 и Application API 1 сохранены.
+Evidence, Release smoke, ограничения и handoff №14.5 находятся в отчёте.
+
 ## Пакет №14.3 · 15 декабря 2026
 
 [Embedded PPTX Video & Audio](docs/architecture-v2/47_PPTX_EMBEDDED_MEDIA.md) добавляет
@@ -141,8 +153,9 @@ Unsupported. Полная произвольная групповая trigger sy
 Embedded video/audio из №14.3 имеют Material/Slide/Shape/relationship identity. OOXML Operator
 поддерживает Auto/Click, Play/Pause/Resume/Stop/Restart и cleanup в области слайда; Native Agent
 использует подтверждённый PowerPoint Player и scoped managed-click fallback. Native Chairman
-media input Unsupported. Подтверждена decoder/Player telemetry, физический звук и per-device mute
-не заявляются. Точной групповой синхронизации playhead и streaming нет.
+media input Unsupported. В №14.4 group/per-device mute проверен через фактический OOXML/Native
+readback с capability guard. Подтверждена decoder/Player telemetry; физический звук устройств
+и акустическая проверка mute остаются PENDING. Точной групповой синхронизации playhead и streaming нет.
 Native PowerPoint на Agent сохраняет шаги анимаций и поддерживаемые встроенные медиа.
 Raster передаёт только номер слайда и не имитирует анимации, triggers или embedded media playback.
 

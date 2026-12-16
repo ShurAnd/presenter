@@ -1635,7 +1635,7 @@ impl StageState {
                             presentator_application::playback::PlaybackNavAction::Previous => {
                                 NavAction::Previous
                             }
-                            presentator_application::playback::PlaybackNavAction::GoTo(_) => {
+                            presentator_application::playback::PlaybackNavAction::GoTo(_) | presentator_application::playback::PlaybackNavAction::GoToLastViewed(_) => {
                                 self.enqueue_result(
                                     id,
                                     generation,
@@ -2186,6 +2186,9 @@ impl StageState {
                     return Err(format!("PDF страница {page} вне диапазона 1..{}", lease.pages));
                 }
                 page as usize
+            }
+            presentator_application::playback::PlaybackNavAction::GoToLastViewed(_) => {
+                return Err("LastViewed применяется только к OOXML PowerPoint".into());
             }
             presentator_application::playback::PlaybackNavAction::ActivateTrigger => {
                 return Err("PDF не поддерживает PPTX trigger".into());

@@ -260,6 +260,8 @@ pub enum PlaybackNavAction {
     Next,
     Previous,
     GoTo(u32),
+    /// PowerPoint не запускает Auto media повторно при LastViewed.
+    GoToLastViewed(u32),
     /// Identity передаётся отдельно в trusted LocalStep и Coordinator source.
     ActivateTrigger,
     MediaControl(presentator_fleet::protocol::MediaControl),

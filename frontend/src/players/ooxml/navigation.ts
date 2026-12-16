@@ -106,7 +106,7 @@ export async function performOoxmlOperation(
             : operation.action === 'media_control' && operation.media && operation.media_control
               ? await adapter.controlMedia(operation.media, operation.media_control)
               : operation.target_slide && operation.target_slide > 0
-              ? await adapter.goToSlide(operation.target_slide - 1)
+              ? await adapter.goToSlide(operation.target_slide - 1, operation.suppress_auto_media === true)
               : null;
     if (!result) return { outcome: 'failed', error: 'Некорректное действие OOXML Player' };
     const navigation = navigationFor(adapter, result);

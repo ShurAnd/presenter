@@ -347,6 +347,7 @@ impl ShowService {
         authority_epoch: u64,
         source_slide: u32,
         target_slide: u32,
+        last_viewed: bool,
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64,
     ) -> Result<u64, String> {
@@ -360,6 +361,7 @@ impl ShowService {
             authority_epoch,
             source_slide,
             target_slide,
+            last_viewed,
             now,
             next_operation,
         )
@@ -555,15 +557,10 @@ impl ShowService {
             .chain(selected_targets.iter().cloned())
             .chain(retired.iter().map(|retired| retired.participant.agent_id.clone()))
             .collect();
-        let next_display_modes = known
-            .iter()
-            .map(|agent_id| {
-                (
-                    agent_id.clone(),
-                    self.coordinator.next_display_mode(agent_id),
-                )
-            })
-            .collect();
+        let mut next_display_modes = self.coordinator.configured_display_modes();
+        for agent_id in &known {
+            next_display_modes.entry(agent_id.clone()).or_insert(DisplayMode::Native);
+        }
         let restore_results = known
             .iter()
             .filter_map(|agent_id| {
@@ -693,6 +690,18 @@ impl ShowService {
     ) -> Result<NavigationPlan, String> {
         self.mutate()
             .media_control(slide, shape_id, control, next_operation)
+    }
+
+    pub fn media_control_scoped(
+        &mut self,
+        slide: u32,
+        shape_id: i32,
+        control: MediaControl,
+        agent_id: Option<&str>,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<NavigationPlan, String> {
+        self.mutate()
+            .media_control_scoped(slide, shape_id, control, agent_id, next_operation)
     }
 
     pub fn begin_chairman_transfer(
@@ -994,6 +1003,10 @@ impl ShowService {
                 self.mutate().update_embedded_media_capability(
                     &record.agent_id,
                     record.capabilities.supports_embedded_media(),
+                );
+                self.mutate().update_embedded_media_mute_capability(
+                    &record.agent_id,
+                    record.capabilities.supports_embedded_media_mute(),
                 );
                 outcome.changed = true;
             }
@@ -1347,6 +1360,18 @@ impl ShowService {
 
     pub fn update_embedded_media_capability(&mut self, agent_id: &str, supported: bool) {
         self.mutate().update_embedded_media_capability(agent_id, supported);
+    }
+
+    pub fn update_embedded_media_mute_capability(&mut self, agent_id: &str, supported: bool) {
+        self.mutate().update_embedded_media_mute_capability(agent_id, supported);
+    }
+
+    pub fn pending_chairman_revocation(&self) -> Option<(String, u64)> {
+        self.coordinator.pending_chairman_revocation()
+    }
+
+    pub fn finish_chairman_revocation(&mut self, agent_id: &str, session_id: u64) {
+        self.mutate().finish_chairman_revocation(agent_id, session_id);
     }
 
     pub fn on_offline(&mut self, agent_id: &str, session_id: u64) {

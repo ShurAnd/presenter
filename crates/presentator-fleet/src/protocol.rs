@@ -66,6 +66,9 @@ pub struct AgentCapabilities {
     /// PowerPoint по абсолютному Shape.Id.
     #[serde(default)]
     pub embedded_media: bool,
+    /// 14.4: адресный Muted read/write для встроенного media Shape.
+    #[serde(default)]
+    pub embedded_media_mute: bool,
     /// Явный запрос возврата в активный показ после локального выхода.
     #[serde(default)]
     pub show_return: bool,
@@ -200,6 +203,10 @@ impl AgentCapabilities {
         self.embedded_media
             && self.slide_sync
             && self.supports_remote_show(MaterialKind::PowerPoint)
+    }
+
+    pub fn supports_embedded_media_mute(&self) -> bool {
+        self.embedded_media_mute && self.supports_embedded_media()
     }
 
     /// Raster не требует PowerPoint на Agent: нужны приём PNG и реализованный
@@ -740,6 +747,8 @@ pub struct MediaObjectStatus {
     pub position: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub muted: Option<bool>,
     /// Координаты для рамок на миниатюре: лево, верх, право, низ в долях.
     #[serde(default)]
     pub rect: [f32; 4]
@@ -933,7 +942,9 @@ pub enum MediaControl {
     Pause,
     Resume,
     Stop,
-    Restart
+    Restart,
+    Mute,
+    Unmute
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2181,6 +2192,28 @@ mod raster_protocol_tests {
             ..old
         };
         assert!(new.supports_embedded_media());
+        assert!(!new.supports_embedded_media_mute());
+        let muted = AgentCapabilities {
+            embedded_media_mute: true,
+            ..new
+        };
+        assert!(muted.supports_embedded_media_mute());
+        for control in [MediaControl::Mute, MediaControl::Unmute] {
+            let message = ControllerToAgent::PresentationCommand {
+                session_id: 4,
+                command: PresentationCommand::MediaControl {
+                    operation_id: 9,
+                    show_id: 22,
+                    presentation_sha256: "a".repeat(64),
+                    slide_number: 3,
+                    shape_id: 7,
+                    control,
+                    media: None
+                }
+            };
+            assert_eq!(decode_controller::<ControllerToAgent>(&encode(&message).unwrap()).unwrap(), message);
+        }
+        assert_eq!(idle.media, None);
     }
 
     #[test]

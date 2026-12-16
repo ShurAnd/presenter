@@ -210,6 +210,17 @@ pub fn ooxml_player_media_control(
     state.controller()?.ooxml.activate_media(request)
 }
 
+#[tauri::command]
+pub fn ooxml_probe_lifecycle(event: String, generation: String) {
+    if std::env::var_os("PRESENTATOR_PROBE_INTEGRATED").is_none() {
+        return;
+    }
+    if event.len() > 80 || generation.len() > 40 || !event.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')) || !generation.bytes().all(|byte| byte.is_ascii_digit()) {
+        return;
+    }
+    presentator_diagnostics::jlog!("OOXML_UI_LIFECYCLE event={event} generation={generation}");
+}
+
 #[tauri::command(rename_all = "camelCase")]
 pub fn ooxml_probe_regions(
     webview: tauri::WebviewWindow,
@@ -219,6 +230,7 @@ pub fn ooxml_probe_regions(
     if std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_none()
         && std::env::var_os("PRESENTATOR_PROBE_TRIGGER").is_none()
         && std::env::var_os("PRESENTATOR_PROBE_MEDIA").is_none()
+        && std::env::var_os("PRESENTATOR_PROBE_INTEGRATED").is_none()
     {
         return Err(ApiError::unsupported("OOXML probe regions доступны только в interactive Lab"));
     }
@@ -234,6 +246,10 @@ pub fn ooxml_probe_regions(
         return Err(ApiError::invalid("некорректные OOXML probe regions"));
     }
     println!(
+        "EMBEDDED_PLAYER_PROBE OOXML_HYPERLINK_TARGETS count={}",
+        request.regions.len()
+    );
+    presentator_diagnostics::jlog!(
         "EMBEDDED_PLAYER_PROBE OOXML_HYPERLINK_TARGETS count={}",
         request.regions.len()
     );

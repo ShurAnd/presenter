@@ -44,6 +44,7 @@ use super::*;
                 state: Some(MediaPlaybackState::Playing),
                 position: Some(2),
                 duration: Some(10),
+                muted: None,
                 rect: [0.0, 0.0, 0.2, 0.2]
             },
             MediaObjectStatus {
@@ -53,6 +54,7 @@ use super::*;
                 state: Some(MediaPlaybackState::NotStarted),
                 position: Some(0),
                 duration: Some(10),
+                muted: None,
                 rect: [0.2, 0.0, 0.4, 0.2]
             }
         ];

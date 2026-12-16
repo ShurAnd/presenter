@@ -134,6 +134,7 @@ pub struct Media {
     pub pos: u32,
     pub dur: u32,
     pub dur_known: bool,
+    pub muted: Option<bool>,
     /// Где на слайде: лево, верх, право, низ в долях слайда — для рамок на миниатюре.
     pub rect: [f32; 4],
 }
@@ -2252,6 +2253,10 @@ mod esc_hook {
         NAVIGATION_GRAB.store(on, Ordering::SeqCst);
     }
 
+    pub fn navigation_foreground() -> bool {
+        unsafe { navigation_show_in_front() }
+    }
+
     pub fn navigation_ready() -> bool {
         NAVIGATION_GRAB.load(Ordering::SeqCst)
             && NAVIGATION_REGISTERED.load(Ordering::SeqCst) == NAVIGATION_ALL
@@ -2268,6 +2273,9 @@ mod esc_hook {
             let mut registered = false;
             let mut navigation_mask = 0u32;
             let mut navigation_partial = false;
+            let mut navigation_error_mask = 0u32;
+            let mut navigation_wait_logged = false;
+            let mut navigation_previous_grab = false;
             let mut msg: Msg = std::mem::zeroed();
             loop {
                 while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
@@ -2333,14 +2341,43 @@ mod esc_hook {
                 }
                 let navigation_grab = NAVIGATION_GRAB.load(Ordering::SeqCst);
                 let navigation_want = navigation_grab && navigation_show_in_front();
+                if navigation_grab != navigation_previous_grab {
+                    crate::jlog!(
+                        "[PptChairmanInput] HOTKEY_CAPTURE grab={navigation_grab} active={navigation_want} registered={navigation_mask}"
+                    );
+                    navigation_previous_grab = navigation_grab;
+                }
+                if navigation_grab && !navigation_want && !navigation_wait_logged {
+                    let foreground = GetForegroundWindow();
+                    let show = SHOW.load(Ordering::SeqCst);
+                    let mut foreground_pid = 0;
+                    let mut show_pid = 0;
+                    GetWindowThreadProcessId(foreground, &mut foreground_pid);
+                    GetWindowThreadProcessId(show, &mut show_pid);
+                    crate::jlog!(
+                        "[PptChairmanInput] HOTKEY_WAIT foreground={foreground:#x} foreground_pid={foreground_pid} show={show:#x} show_pid={show_pid} root={:#x} registered={navigation_mask}",
+                        GetAncestor(foreground, GA_ROOT)
+                    );
+                    navigation_wait_logged = true;
+                } else if navigation_want || !navigation_grab {
+                    navigation_wait_logged = false;
+                }
                 if !navigation_want {
                     navigation_partial = false;
+                    navigation_error_mask = 0;
                 }
                 for (id, key, _) in NAVIGATION_HOTKEYS {
                     let bit = 1u32 << (id - 2);
                     if navigation_want && !navigation_partial && navigation_mask & bit == 0 {
                         if RegisterHotKey(0, id, MOD_NOREPEAT, key) != 0 {
                             navigation_mask |= bit;
+                            navigation_error_mask &= !bit;
+                        } else if navigation_error_mask & bit == 0 {
+                            navigation_error_mask |= bit;
+                            crate::jlog!(
+                                "[PptChairmanInput] HOTKEY_REGISTER_FAILED id={id} key={key} error={} active={navigation_want}",
+                                GetLastError()
+                            );
                         }
                     } else if !navigation_want && navigation_mask & bit != 0 {
                         if UnregisterHotKey(0, id) != 0 {
@@ -2497,6 +2534,13 @@ pub fn grab_chairman_navigation(on: bool) {
 pub fn chairman_navigation_ready() -> bool {
     #[cfg(windows)]
     return esc_hook::navigation_ready();
+    #[cfg(not(windows))]
+    false
+}
+
+pub fn chairman_navigation_foreground() -> bool {
+    #[cfg(windows)]
+    return esc_hook::navigation_foreground();
     #[cfg(not(windows))]
     false
 }
@@ -4503,6 +4547,10 @@ mod com {
             i64::try_from(&self.get(name)?)
         }
 
+        pub fn bool(&self, name: &str) -> R<bool> {
+            bool::try_from(&self.get(name)?)
+        }
+
         pub fn num(&self, name: &str) -> R<f64> {
             f64::try_from(&self.get(name)?)
         }
@@ -4601,6 +4649,8 @@ mod com {
             assert_eq!(String::from_utf16(&encoded[..encoded.len() - 1]).unwrap(), text);
             assert_eq!(i64::try_from(&i(-17)).unwrap(), -17);
             assert_eq!(BSTR::try_from(&s(text)).unwrap().to_string(), text);
+            assert!(bool::try_from(&VARIANT::from(true)).unwrap());
+            assert!(!bool::try_from(&VARIANT::from(false)).unwrap());
         }
 
         #[test]
@@ -4639,6 +4689,7 @@ mod bridge {
         top: f64,
         w: f64,
         h: f64,
+        muted: Option<bool>,
         player: Option<Disp>,
     }
 
@@ -5508,12 +5559,14 @@ mod bridge {
                     let shapes = view.obj("Slide")?.obj("Shapes")?;
                     let count = shapes.int("Count").unwrap_or(0);
                     let mut found = false;
+                    let mut media_format = None;
                     for k in 1..=count {
                         let Ok(shape) = shapes.obj_at("Item", &[i(k as i32)]) else { continue };
                         if shape.int("Id").ok() != Some(shape_id as i64) {
                             continue;
                         }
-                        let media = shape.obj("MediaFormat").is_ok()
+                        let format = shape.obj("MediaFormat").ok();
+                        let media = format.is_some()
                             || shape
                                 .obj("PlaceholderFormat")
                                 .and_then(|p| p.int("ContainedType"))
@@ -5522,6 +5575,7 @@ mod bridge {
                             break;
                         }
                         found = true;
+                        media_format = format;
                         break;
                     }
                     if !found {
@@ -5529,11 +5583,34 @@ mod bridge {
                             "медиаобъект {shape_id} не найден на слайде {slide}"
                         ))));
                     }
+                    if matches!(control, MediaControl::Mute | MediaControl::Unmute) {
+                        let desired = control == MediaControl::Mute;
+                        let format = media_format.ok_or_else(|| {
+                            com::io(std::io::Error::other("MediaFormat для scoped Mute недоступен"))
+                        })?;
+                        format.put("Muted", windows::core::VARIANT::from(desired))?;
+                        let actual = format.bool("Muted")?;
+                        if actual != desired {
+                            return Err(com::io(std::io::Error::other(format!(
+                                "MediaFormat.Muted readback не совпал: expected={desired} actual={actual}"
+                            ))));
+                        }
+                        if let Some(item) = self.mlist.iter_mut().find(|item| item.id == shape_id) {
+                            item.muted = Some(actual);
+                        }
+                        crate::jlog!(
+                            "[PptRuntime] MEDIA_MUTE_READBACK gen={gen} request={request_id} slide={slide} shape={shape_id} muted={actual}"
+                        );
+                        return Ok(());
+                    }
                     let player = view.obj_at("Player", &[i(shape_id)])?;
                     let expected = match control {
                         MediaControl::Play | MediaControl::Resume | MediaControl::Restart => 0,
                         MediaControl::Pause => 1,
                         MediaControl::Stop => 2,
+                        MediaControl::Mute | MediaControl::Unmute => {
+                            return Err(com::io(std::io::Error::other("scoped Mute не использует Player.State")));
+                        }
                     };
                     let force_api_failure = cfg!(debug_assertions)
                         && control == MediaControl::Play
@@ -5552,6 +5629,9 @@ mod bridge {
                             MediaControl::Restart => {
                                 player.call("Stop", &[])?;
                                 player.call("Play", &[])?;
+                            }
+                            MediaControl::Mute | MediaControl::Unmute => {
+                                return Err(com::io(std::io::Error::other("scoped Mute не использует Player.Play/Stop")));
                             }
                         }
                     }
@@ -7229,6 +7309,7 @@ mod bridge {
                     pos_known,
                     dur: m.len,
                     dur_known: m.len_known,
+                    muted: m.muted,
                     rect: [(m.left / sw) as f32, (m.top / sh) as f32, ((m.left + m.w) / sw) as f32, ((m.top + m.h) / sh) as f32],
                 });
             }
@@ -7726,6 +7807,7 @@ mod bridge {
             }
             // MediaType: 2 — звук, 3 — видео.
             let kind = sh.int("MediaType").unwrap_or(3);
+            let muted = format.as_ref().and_then(|format| format.bool("Muted").ok());
             // Длительность — у самой фигуры: Player.Duration у PowerPoint пустой (проверено 18.10.2026).
             let length = format.and_then(|f| f.num("Length").ok());
             let len = length.map_or(0, |l| (l / 1000.0).round().max(0.0) as u32);
@@ -7739,6 +7821,7 @@ mod bridge {
                 top: sh.num("Top").unwrap_or(0.0),
                 w: sh.num("Width").unwrap_or(0.0),
                 h: sh.num("Height").unwrap_or(0.0),
+                muted,
                 player: None,
             });
         }

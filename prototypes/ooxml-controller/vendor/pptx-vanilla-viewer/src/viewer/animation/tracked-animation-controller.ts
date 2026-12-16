@@ -23,6 +23,29 @@ import {
 
 const slideGroupCounts = new WeakMap<PptxSlide, number>();
 
+function hasZeroAlpha(node: unknown): boolean {
+	if (Array.isArray(node)) return node.some(hasZeroAlpha);
+	if (!node || typeof node !== 'object') return false;
+	for (const [key, value] of Object.entries(node)) {
+		if (key.toLowerCase().endsWith(':alpha') && value && typeof value === 'object') {
+			const alpha = (value as Record<string, unknown>)['@_val'];
+			if (alpha !== undefined && Number(alpha) === 0) return true;
+		}
+		if (hasZeroAlpha(value)) return true;
+	}
+	return false;
+}
+
+function isZeroAlphaNoOpGroup(slide: PptxSlide, group: TimelineClickGroup): boolean {
+	if (group.steps.length === 0) return false;
+	return group.steps.every((step) => {
+		if (step.command || step.soundPath || step.stopSound || step.presetClass !== 'entr') return false;
+		const element = slide.elements.find((candidate) => candidate.id === step.elementId);
+		if (!element || (element.text ?? '').trim().length > 0) return false;
+		return hasZeroAlpha(element.rawXml);
+	});
+}
+
 export class TrackedPresentationAnimationController {
 	private played = 0;
 
@@ -84,7 +107,7 @@ export class TrackedPresentationAnimationController {
 			if (!group) {
 				break;
 			}
-			count += 1;
+			if (!isZeroAlphaNoOpGroup(this.slide, group)) count += 1;
 			now += 1_000_000;
 		}
 		slideGroupCounts.set(this.slide, count);
@@ -96,8 +119,15 @@ export class TrackedPresentationAnimationController {
 	}
 
 	public advance(nowMs?: number): TimelineClickGroup | null {
-		const before = this.inner.peekNext();
-		const group = this.inner.advance(nowMs);
+		let before = this.inner.peekNext();
+		let group = this.inner.advance(nowMs);
+		while (group && isZeroAlphaNoOpGroup(this.slide, group) && this.inner.hasMoreSteps()) {
+			before = this.inner.peekNext();
+			group = this.inner.advance(nowMs);
+		}
+		if (group && isZeroAlphaNoOpGroup(this.slide, group)) {
+			return null;
+		}
 		if (group && before && this.inner.peekNext() !== before) {
 			this.played += 1;
 		}

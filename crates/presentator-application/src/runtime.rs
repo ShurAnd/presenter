@@ -1961,6 +1961,10 @@ fn set_agent_show_enabled(
             raster_show: agent.capabilities.supports_raster_show(),
             chairman_ack: agent.capabilities.supports_chairman_ack(),
         };
+        presentator_diagnostics::jlog!(
+            "[Application] PARTICIPANT_INCLUDE_REQUEST agent={agent_id} mode={mode:?} configured_next={:?}",
+            active.next_display_mode(agent_id)
+        );
         match runtime
             .show
             .include_participant(seed, mode, now, registry)
@@ -2758,6 +2762,7 @@ fn handle_show_command(
             authority_epoch,
             source_slide,
             target_slide,
+            last_viewed,
         } => {
             if std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some() {
                 println!("EMBEDDED_PLAYER_PROBE OOXML_HYPERLINK_RUNTIME source={source_slide} target={target_slide} interaction={interaction_id}");
@@ -2802,15 +2807,18 @@ fn handle_show_command(
             {
                 return reject("stale hyperlink activation отклонена Runtime".into());
             }
+            let action = if last_viewed {
+                super::playback::PlaybackNavAction::GoToLastViewed(target_slide)
+            } else {
+                super::playback::PlaybackNavAction::GoTo(target_slide)
+            };
             if show.active().is_none() {
                 if show_id != 0 || !lifecycle.standalone {
                     return reject("hyperlink activation требует исходный standalone show".into());
                 }
                 let (materials, _) = runtime.materials.snapshot();
                 return match runtime.playback.command(
-                    super::playback::PlaybackCommand::Step {
-                        action: super::playback::PlaybackNavAction::GoTo(target_slide),
-                    },
+                    super::playback::PlaybackCommand::Step { action },
                     &show,
                     &materials,
                 ) {
@@ -2837,13 +2845,14 @@ fn handle_show_command(
                 authority_epoch,
                 source_slide,
                 target_slide,
+                last_viewed,
                 now,
             ) {
                 return reject(error);
             }
             if let Err(error) = runtime.playback.step_with_id(
                 effect_id,
-                super::playback::PlaybackNavAction::GoTo(target_slide),
+                action,
                 &show,
             ) {
                 runtime.show.cancel_local_navigation(
@@ -3042,12 +3051,20 @@ fn handle_show_command(
             slide,
             shape_id,
             control,
-        } => match runtime
-            .show
-            .media_control(slide, shape_id, control, now, &registry)
-        {
-            Ok(_) => CommandReply::Accepted { operation: None },
-            Err(error) => reject(error),
+            agent_id,
+        } => {
+            if agent_id.is_some()
+                && !matches!(control, presentator_fleet::protocol::MediaControl::Mute | presentator_fleet::protocol::MediaControl::Unmute)
+            {
+                return reject("scoped embedded media command поддерживает только Mute/Unmute".into());
+            }
+            match runtime
+                .show
+                .media_control_scoped(slide, shape_id, control, agent_id.as_deref(), now, &registry)
+            {
+                Ok(_) => CommandReply::Accepted { operation: None },
+                Err(error) => reject(error),
+            }
         },
         ShowCommand::SetDisplayMode {
             agent_id,

@@ -593,6 +593,7 @@ impl ShowRuntime {
         authority_epoch: u64,
         source_slide: u32,
         target_slide: u32,
+        last_viewed: bool,
         now: Instant,
     ) -> Result<u64, String> {
         let mut next = || next_presentation_id();
@@ -606,6 +607,7 @@ impl ShowRuntime {
             authority_epoch,
             source_slide,
             target_slide,
+            last_viewed,
             now,
             &mut next,
         )?;
@@ -909,8 +911,20 @@ impl ShowRuntime {
         now: Instant,
         registry: &AgentRegistry,
     ) -> Result<NavigationPlan, String> {
+        self.media_control_scoped(slide, shape_id, control, None, now, registry)
+    }
+
+    pub fn media_control_scoped(
+        &mut self,
+        slide: u32,
+        shape_id: i32,
+        control: MediaControl,
+        agent_id: Option<&str>,
+        now: Instant,
+        registry: &AgentRegistry,
+    ) -> Result<NavigationPlan, String> {
         let mut next = || next_presentation_id();
-        let plan = self.service.media_control(slide, shape_id, control, &mut next)?;
+        let plan = self.service.media_control_scoped(slide, shape_id, control, agent_id, &mut next)?;
         self.dispatch_plan(plan.clone(), registry, now, &mut next);
         Ok(plan)
     }
@@ -1161,6 +1175,10 @@ impl ShowRuntime {
             &record.agent_id,
             record.capabilities.supports_embedded_media(),
         );
+        self.service.update_embedded_media_mute_capability(
+            &record.agent_id,
+            record.capabilities.supports_embedded_media_mute(),
+        );
     }
 
     pub fn request_display_mode(
@@ -1362,6 +1380,26 @@ impl ShowRuntime {
                 None
             }
         };
+        if let Some((agent_id, session_id)) = self.service.pending_chairman_revocation() {
+            if registry.get(&agent_id).is_some_and(|record| {
+                record.state == presentator_fleet::registry::AgentConnectionState::Online
+                    && record.session_id == session_id
+            }) {
+                if let Some(sink) = self.handle.as_deref().map(|handle| handle as &dyn FleetCommandSink) {
+                    match sink.chairman_authority(&agent_id, session_id, None) {
+                        Ok(()) => {
+                            self.service.finish_chairman_revocation(&agent_id, session_id);
+                            presentator_diagnostics::jlog!(
+                                "[ShowRuntime] CHAIRMAN_REVOCATION_DISPATCH agent={agent_id} session={session_id}"
+                            );
+                        }
+                        Err(error) => {
+                            self.last_effect_error = Some(format!("отзыв председателя: {error}"));
+                        }
+                    }
+                }
+            }
+        }
         if self.service.chairman_transfer().is_none() {
             self.last_chairman_send = None;
         }

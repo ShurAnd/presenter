@@ -76,6 +76,8 @@ export interface ParticipationAgent {
   playback_state: string;
   position_seconds?: number;
   muted?: boolean;
+  embedded_muted_by_shape?: Record<string, boolean>;
+  embedded_media_mute?: boolean;
   error?: string;
   restore_available: boolean;
 }
@@ -111,6 +113,7 @@ export interface Participant {
   native_action: boolean;
   video_seek: boolean;
   embedded_media: boolean;
+  embedded_media_mute?: boolean;
   error?: string;
 }
 
@@ -279,6 +282,7 @@ export interface AgentDto {
     slide_sync: boolean;
     slide_animations: boolean;
     embedded_media: boolean;
+    embedded_media_mute?: boolean;
     raster_show: boolean;
     video_show: boolean;
     video_seek: boolean;

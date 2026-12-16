@@ -697,3 +697,26 @@ fn offline_skipped_participant_requires_reconciliation_in_aggregate_result() {
         NavigationSynchronization::RequiresReconciliation
     );
 }
+
+
+#[test]
+fn explicit_completion_without_new_step_reports_unknown_without_native_next() {
+    let (mut c, now) = multi_group();
+    let mut id = 50_000;
+    let mut next = || { id += 1; id };
+    let started = semantic(&mut c, 2001, NavigationOutcome::AnimationStarted, (1, 0, false), (1, 1, true), now, &mut next);
+    assert_eq!(started.native_actions.len(), 2);
+    let completed = semantic(&mut c, 2002, NavigationOutcome::AnimationCompleted, (1, 1, true), (1, 1, false), now, &mut next);
+    assert!(completed.native_actions.is_empty());
+    assert!(completed.commands.is_empty());
+    assert_eq!(
+        c.active().unwrap().last_navigation.as_ref().unwrap().synchronization,
+        NavigationSynchronization::VisualPhaseUnknown
+    );
+    for agent in ["a", "b"] {
+        let navigation = &c.active().unwrap().participants[agent].native_navigation;
+        assert!(navigation.visual_phase_unknown);
+        assert!(navigation.requires_reconciliation);
+        assert_eq!(navigation.last_outcome.as_deref(), Some("visual_phase_unknown_explicit_completion"));
+    }
+}

@@ -104,6 +104,8 @@ struct Lease {
     material_sha256: String,
     generation: u64,
     group_id: u64,
+    // Привязка frontend к исходной группе; актуального участника проверяет Coordinator.
+    show_id: u64,
     standalone: bool,
     slides: Vec<SlideIdentity>,
     interactive_regions: Vec<InteractiveRegion>,
@@ -288,6 +290,7 @@ impl OoxmlHost {
                     material_sha256: material_sha256.to_ascii_lowercase(),
                     generation: *generation,
                     group_id: *group_id,
+                    show_id,
                     standalone: *standalone,
                     slides,
                     interactive_regions,
@@ -307,6 +310,7 @@ impl OoxmlHost {
                     material_sha256: material_sha256.to_ascii_lowercase(),
                     target_slide: *target_slide,
                     target_click: *target_click,
+                    suppress_auto_media: false,
                     trigger: None,
                     media: None,
                     media_control: None,
@@ -323,10 +327,11 @@ impl OoxmlHost {
                 let Some(lease) = state.leases.get(generation).cloned() else {
                     return Some(Err("OOXML step относится к неизвестному resource".into()));
                 };
+                let suppress_auto_media = matches!(action, PlaybackNavAction::GoToLastViewed(_));
                 let (action, target_slide) = match action {
                     PlaybackNavAction::Next => (OoxmlPlayerAction::Next, None),
                     PlaybackNavAction::Previous => (OoxmlPlayerAction::Previous, None),
-                    PlaybackNavAction::GoTo(slide) => {
+                    PlaybackNavAction::GoTo(slide) | PlaybackNavAction::GoToLastViewed(slide) => {
                         (OoxmlPlayerAction::GoToSlide, Some(*slide))
                     }
                     PlaybackNavAction::ActivateTrigger => (OoxmlPlayerAction::ActivateTrigger, None),
@@ -345,6 +350,7 @@ impl OoxmlHost {
                 let mut operation =
                     operation_from_lease(id, action, &lease, target_slide, None, authority_epoch);
                 operation.trigger = trigger.clone();
+                operation.suppress_auto_media = suppress_auto_media;
                 operation
             }
             PlatformEffect::LocalMediaControl {
@@ -377,6 +383,8 @@ impl OoxmlHost {
                     presentator_fleet::protocol::MediaControl::Resume => presentator_api::commands::MediaControlDto::Resume,
                     presentator_fleet::protocol::MediaControl::Stop => presentator_api::commands::MediaControlDto::Stop,
                     presentator_fleet::protocol::MediaControl::Restart => presentator_api::commands::MediaControlDto::Restart,
+                    presentator_fleet::protocol::MediaControl::Mute => presentator_api::commands::MediaControlDto::Mute,
+                    presentator_fleet::protocol::MediaControl::Unmute => presentator_api::commands::MediaControlDto::Unmute,
                 });
                 operation
             }
@@ -410,6 +418,18 @@ impl OoxmlHost {
             _ => return None,
         };
         operation.show_id = show_id.into();
+        if matches!(operation.action, OoxmlPlayerAction::Open | OoxmlPlayerAction::Close | OoxmlPlayerAction::Rebind) {
+            presentator_diagnostics::jlog!(
+                "[TauriOoxml] LIFECYCLE_EFFECT action={:?} effect={} generation={} group={} leases={} players={} operations={}",
+                operation.action,
+                operation.effect_id,
+                operation.engine_generation,
+                operation.group_id,
+                state.leases.len(),
+                state.players.len(),
+                state.operations.len()
+            );
+        }
         state.operations.push_back(PendingOperation {
             operation,
             claimed_by: None,
@@ -481,7 +501,19 @@ impl OoxmlHost {
             .show
             .active()
             .and_then(|active| active.participants.values().next())
-            .map_or(0, |participant| participant.show_id);
+            .map_or(lease.show_id, |participant| participant.show_id);
+        let probe_hyperlinks = std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some()
+            || std::env::var_os("PRESENTATOR_PROBE_TRIGGER").is_some()
+            || std::env::var_os("PRESENTATOR_PROBE_MEDIA").is_some()
+            || std::env::var_os("PRESENTATOR_PROBE_INTEGRATED").is_some();
+        presentator_diagnostics::jlog!(
+            "[TauriOoxml] PROBE_SESSION player={} probe={} regions={} triggers={} media={}",
+            player_instance,
+            probe_hyperlinks,
+            lease.interactive_regions.len(),
+            lease.interactive_triggers.len(),
+            lease.embedded_media.len()
+        );
         Ok(OoxmlPlayerSession {
             player_instance,
             authority_epoch: snapshot.show.playback.authority_epoch.into(),
@@ -493,9 +525,7 @@ impl OoxmlHost {
             interactive_regions: lease.interactive_regions,
             interactive_triggers: lease.interactive_triggers,
             embedded_media: lease.embedded_media,
-            probe_hyperlinks: std::env::var_os("PRESENTATOR_PROBE_HYPERLINK").is_some()
-                || std::env::var_os("PRESENTATOR_PROBE_TRIGGER").is_some()
-                || std::env::var_os("PRESENTATOR_PROBE_MEDIA").is_some(),
+            probe_hyperlinks,
         })
     }
 
@@ -554,7 +584,25 @@ impl OoxmlHost {
         validate_position(&observation)?;
         let current_authority = self.handle.snapshot().show.playback.authority_epoch;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        accept_observation(&mut state, observation, current_authority)?;
+        if let Err(error) = accept_observation(&mut state, observation.clone(), current_authority) {
+            let operation_authority = observation.effect_id.as_ref().and_then(|effect_id| {
+                state.operations.iter()
+                    .find(|pending| pending.operation.effect_id == *effect_id)
+                    .map(|pending| pending.operation.authority_epoch.to_u64())
+            });
+            presentator_diagnostics::jlog!(
+                "[TauriOoxml] OBSERVATION_REJECTED player={} effect={:?} generation={} phase={:?} authority={} current_authority={} operation_authority={:?} error={}",
+                observation.player_instance,
+                observation.effect_id,
+                observation.engine_generation,
+                observation.phase,
+                observation.authority_epoch,
+                current_authority,
+                operation_authority,
+                error.message
+            );
+            return Err(error);
+        }
         drop(state);
         self.flush();
         Ok(())
@@ -590,8 +638,7 @@ impl OoxmlHost {
             .and_then(|active| active.participants.values().next())
             .map_or(0, |participant| participant.show_id);
         let playback = &snapshot.show.playback_lifecycle;
-        if request.show_id.to_u64() != show_id
-            || request.engine_generation.to_u64() != playback.generation.0
+        if request.engine_generation.to_u64() != playback.generation.0
             || request.group_id.to_u64() != playback.group_id
             || request.authority_epoch.to_u64() != snapshot.show.playback.authority_epoch
             || playback.engine != EngineKind::OoxmlPowerPoint
@@ -608,6 +655,7 @@ impl OoxmlHost {
         })?;
         if player.lease.generation != request.engine_generation.to_u64()
             || player.lease.group_id != request.group_id.to_u64()
+            || player.lease.show_id != request.show_id.to_u64()
             || !player
                 .lease
                 .material_sha256
@@ -692,6 +740,7 @@ impl OoxmlHost {
                 authority_epoch: request.authority_epoch.to_u64(),
                 source_slide: player.current_slide,
                 target_slide,
+                last_viewed: region.target == HyperlinkTarget::LastViewedSlide,
             });
             self.handle.try_submit(command).map_err(|error| {
                 if error.code == "runtime_busy" {
@@ -763,8 +812,7 @@ impl OoxmlHost {
             .and_then(|active| active.participants.values().next())
             .map_or(0, |participant| participant.show_id);
         let playback = &snapshot.show.playback_lifecycle;
-        if request.show_id.to_u64() != show_id
-            || request.engine_generation.to_u64() != playback.generation.0
+        if request.engine_generation.to_u64() != playback.generation.0
             || request.group_id.to_u64() != playback.group_id
             || request.authority_epoch.to_u64() != snapshot.show.playback.authority_epoch
             || playback.engine != EngineKind::OoxmlPowerPoint
@@ -781,6 +829,7 @@ impl OoxmlHost {
         })?;
         if player.lease.generation != request.engine_generation.to_u64()
             || player.lease.group_id != request.group_id.to_u64()
+            || player.lease.show_id != request.show_id.to_u64()
             || !player
                 .lease
                 .material_sha256
@@ -887,8 +936,7 @@ impl OoxmlHost {
             .and_then(|active| active.participants.values().next())
             .map_or(0, |participant| participant.show_id);
         let playback = &snapshot.show.playback_lifecycle;
-        if request.show_id.to_u64() != show_id
-            || request.engine_generation.to_u64() != playback.generation.0
+        if request.engine_generation.to_u64() != playback.generation.0
             || request.group_id.to_u64() != playback.group_id
             || request.authority_epoch.to_u64() != snapshot.show.playback.authority_epoch
             || playback.engine != EngineKind::OoxmlPowerPoint
@@ -906,6 +954,7 @@ impl OoxmlHost {
         })?;
         if player.lease.generation != request.engine_generation.to_u64()
             || player.lease.group_id != request.group_id.to_u64()
+            || player.lease.show_id != request.show_id.to_u64()
             || !player
                 .lease
                 .material_sha256
@@ -1169,11 +1218,6 @@ fn accept_observation(
     observation: OoxmlPlayerObservation,
     current_authority: u64,
 ) -> ApiResult<()> {
-    if observation.authority_epoch.to_u64() != current_authority {
-        return Err(ApiError::stale(
-            "OOXML observation относится к прежней authority epoch",
-        ));
-    }
     let player = state
         .players
         .get(&observation.player_instance)
@@ -1250,6 +1294,36 @@ fn accept_observation(
         }
     };
 
+    // Close освобождает уже выданный resource и не меняет позицию. Revoke после
+    // его dispatch не должен мешать подтверждению; все остальные observations
+    // по-прежнему требуют актуальной authority.
+    if observation.authority_epoch.to_u64() != current_authority
+        && !operation.as_ref().is_some_and(|(operation, _, _)| {
+            operation.action == OoxmlPlayerAction::Close
+                && operation.authority_epoch == observation.authority_epoch
+        })
+    {
+        return Err(ApiError::stale(
+            "OOXML observation относится к прежней authority epoch",
+        ));
+    }
+
+    if observation.phase == OoxmlPlayerPhase::Closed || observation.error.is_some() {
+        presentator_diagnostics::jlog!(
+            "[TauriOoxml] LIFECYCLE_OBSERVATION phase={:?} player={} effect={:?} generation={} group={} outcome={:?} error={:?} leases={} players={} operations={} outbound={}",
+            observation.phase,
+            observation.player_instance,
+            observation.effect_id,
+            observation.engine_generation,
+            observation.group_id,
+            observation.operation_outcome,
+            observation.error,
+            state.leases.len(),
+            state.players.len(),
+            state.operations.len(),
+            state.outbound.len()
+        );
+    }
     let phase = match observation.phase {
         OoxmlPlayerPhase::Loading => PlaybackPhase::Opening,
         OoxmlPlayerPhase::Ready | OoxmlPlayerPhase::Playing => PlaybackPhase::Active,
@@ -1334,9 +1408,14 @@ fn accept_observation(
         let action = match operation.action {
             OoxmlPlayerAction::Next => Some(PlaybackNavAction::Next),
             OoxmlPlayerAction::Previous => Some(PlaybackNavAction::Previous),
-            OoxmlPlayerAction::GoToSlide => Some(PlaybackNavAction::GoTo(
-                operation.target_slide.unwrap_or(0),
-            )),
+            OoxmlPlayerAction::GoToSlide => {
+                let slide = operation.target_slide.unwrap_or(0);
+                Some(if operation.suppress_auto_media {
+                    PlaybackNavAction::GoToLastViewed(slide)
+                } else {
+                    PlaybackNavAction::GoTo(slide)
+                })
+            },
             OoxmlPlayerAction::ActivateTrigger => Some(PlaybackNavAction::ActivateTrigger),
             OoxmlPlayerAction::MediaControl => operation.media_control.map(|control| {
                 PlaybackNavAction::MediaControl(presentator_fleet::protocol::MediaControl::from(control))
@@ -1543,6 +1622,7 @@ fn operation_from_lease(
         material_sha256: lease.material_sha256.clone(),
         target_slide,
         target_click,
+        suppress_auto_media: false,
         trigger: None,
         media: None,
         media_control: None,
@@ -1554,6 +1634,14 @@ fn claim_operations(state: &mut State, player_instance: &str) -> Vec<OoxmlPlayer
     let mut result = Vec::new();
     for pending in &mut state.operations {
         if pending.claimed_by.as_deref().is_none_or(|id| id == player_instance) {
+            if pending.claimed_by.is_none() && matches!(pending.operation.action, OoxmlPlayerAction::Open | OoxmlPlayerAction::Close | OoxmlPlayerAction::Rebind) {
+                presentator_diagnostics::jlog!(
+                    "[TauriOoxml] LIFECYCLE_CLAIM player={player_instance} action={:?} effect={} generation={}",
+                    pending.operation.action,
+                    pending.operation.effect_id,
+                    pending.operation.engine_generation
+                );
+            }
             pending.claimed_by = Some(player_instance.to_string());
             result.push(pending.operation.clone());
         }
@@ -1826,6 +1914,7 @@ mod tests {
             material_sha256: "a".repeat(64),
             generation: GENERATION,
             group_id: 11,
+            show_id: 0,
             standalone: true,
             slides: vec![
                 SlideIdentity { id: 256, number: 1, hidden: false },
@@ -2127,6 +2216,27 @@ mod tests {
         );
         assert!(state.pending_close.is_none());
         assert_eq!(state.retired.len(), 1);
+    }
+
+    #[test]
+    fn close_terminal_uses_claimed_epoch_during_revocation() {
+        let mut state = state_with_player();
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+        state.operations[0].operation.authority_epoch = 3.into();
+        claim_close(&mut state);
+        accept_observation(&mut state, close_observation(), 4).unwrap();
+        assert!(state.leases.is_empty() && state.players.is_empty());
+        assert!(state.pending_close.is_none());
+
+        let mut state = state_with_player();
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+        state.operations[0].operation.authority_epoch = 3.into();
+        claim_close(&mut state);
+        let mut wrong_epoch = close_observation();
+        wrong_epoch.authority_epoch = 2.into();
+        assert!(accept_observation(&mut state, wrong_epoch, 4).is_err());
+        assert_eq!(state.leases.len(), 1);
+        assert_eq!(state.players.len(), 1);
     }
 
     #[test]

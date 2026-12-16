@@ -4,6 +4,22 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
+## Пакет №14.4 · 16 декабря 2026
+
+Единый комплект `review_packages/package144_input/` проверен на реальном PowerPoint и текущем
+Debug Native+Raster: R0–R5 PASS, standalone R3 с красной/зелёной/синей фазами PASS;
+штатный Release и сокращённый R0–R5 smoke также PASS.
+Исправлены Unknown phase без корректирующего Next, trigger identity после scoped participation,
+LastViewed Auto suppression, bounded OOXML attach, Chairman revocation/capture, сохранение
+Native/Raster режима и terminal Close по authority выданной operation. Group/per-device embedded
+mute использует `HTMLMediaElement.muted`/Native `MediaFormat.Muted` с readback и capability;
+Windows endpoint не глушится. Raster static only, сложные Native triggers LIMITED, typed Chairman
+trigger/media Unsupported. Физические устройства, multi-monitor/DPI, pixel sync, soak и звук —
+PENDING №14.5. Раздельная матрица, исправления, evidence и handoff:
+[48_INTEGRATED_INTERACTIVE_ACCEPTANCE.md](docs/architecture-v2/48_INTEGRATED_INTERACTIVE_ACCEPTANCE.md).
+Оригиналы fixture и `reference/Clean Navigation` не изменять; координаты получать из JSON и
+актуального DOM/slide transform с foreground/HWND/PID/DPI guards. Protocol 4 и API 1 сохранены.
+
 ## Пакет №14.3 · 15 декабря 2026
 
 Embedded PPTX video/audio используют MediaIdentity (Material SHA-256, persistent slide id,

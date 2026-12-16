@@ -607,6 +607,7 @@ impl App {
                     } else if matches!(
                         action,
                         crate::application::playback::PlaybackNavAction::GoTo(_)
+                            | crate::application::playback::PlaybackNavAction::GoToLastViewed(_)
                             | crate::application::playback::PlaybackNavAction::ActivateTrigger
                             | crate::application::playback::PlaybackNavAction::MediaControl(_)
                     ) {
@@ -618,7 +619,8 @@ impl App {
                         let direction = match action {
                             crate::application::playback::PlaybackNavAction::Next => 1,
                             crate::application::playback::PlaybackNavAction::Previous => -1,
-                            crate::application::playback::PlaybackNavAction::GoTo(_) => {
+                            crate::application::playback::PlaybackNavAction::GoTo(_)
+                            | crate::application::playback::PlaybackNavAction::GoToLastViewed(_) => {
                                 unreachable!("GoTo handled above")
                             }
                             crate::application::playback::PlaybackNavAction::ActivateTrigger => {
@@ -636,7 +638,8 @@ impl App {
                                 crate::application::playback::PlaybackNavAction::Previous => {
                                     crate::engines::powerpoint::NavAction::Previous
                                 }
-                                crate::application::playback::PlaybackNavAction::GoTo(_) => {
+                                crate::application::playback::PlaybackNavAction::GoTo(_)
+                            | crate::application::playback::PlaybackNavAction::GoToLastViewed(_) => {
                                     unreachable!("GoTo handled above")
                                 }
                                 crate::application::playback::PlaybackNavAction::ActivateTrigger => {

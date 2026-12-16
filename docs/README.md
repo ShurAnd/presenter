@@ -1,5 +1,14 @@
 # Документация Presentator
 
+## Пакет №14.4 · 16 декабря 2026
+
+[Комплексная интерактивная приёмка](architecture-v2/48_INTEGRATED_INTERACTIVE_ACCEPTANCE.md)
+фиксирует единый PowerPoint/Presentator комплект, Debug R0–R5 Native+Raster, отдельные media
+color phases и сокращённый Release R0–R5 smoke PASS. Отчёт содержит исправления animation/trigger/hyperlink/media/Chairman/participation/
+Close lifecycle, group/scoped mute, раздельную матрицу и фактические evidence. Raster static only;
+complex Native triggers и typed Chairman input ограничены. Физические устройства, звук, DPI,
+pixel sync и soak — PENDING №14.5; исходные fixtures не изменяются.
+
 ## Пакет №14.3 · 15 декабря 2026
 
 [Embedded PPTX Video & Audio](architecture-v2/47_PPTX_EMBEDDED_MEDIA.md) документирует
@@ -203,6 +212,8 @@ NativeAction baseline/timeout/projection, генерация профилей, p
   hyperlink identity/input, absolute Native/Raster synchronization и external security.
 - [`46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md`](architecture-v2/46_PPTX_TRIGGERS_AND_INTERACTIVE_ANIMATIONS.md) —
   trigger identity/executors, visibility guards и Native Chairman limitations.
+- [`48_INTEGRATED_INTERACTIVE_ACCEPTANCE.md`](architecture-v2/48_INTEGRATED_INTERACTIVE_ACCEPTANCE.md) —
+  интегрированные R0–R5, исправления lifecycle, mute, evidence и handoff №14.5.
 - [`47_PPTX_EMBEDDED_MEDIA.md`](architecture-v2/47_PPTX_EMBEDDED_MEDIA.md) —
   embedded media identity/executors, Fleet lifecycle, fixtures, Close и handoff №14.4.
 - [`../prototypes/ooxml-controller/README.md`](../prototypes/ooxml-controller/README.md) —

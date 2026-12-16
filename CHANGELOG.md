@@ -4,6 +4,22 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## Пакет №14.4 · 16 декабря 2026
+
+- Единый предоставленный PPTX прошёл Debug R0–R5 с текущими Native+Raster и standalone media
+  color phases; штатный Release и smoke R0–R5 PASS. Reference PowerPoint, LastViewed Auto
+  suppression, stale callbacks и lifecycle
+  подтверждены реальными observations/screenshots.
+- Исправлены Unknown animation phase без корректирующего Next, bounded OOXML attach, interaction
+  lease после scoped participation, сохранение Native/Raster режима и terminal Close после revoke.
+- Chairman revocation теперь доставляется Agent и снимает capture; foreground registration и
+  slow COM terminal обработаны без позднего восстановления authority.
+- Group/per-device embedded mute использует OOXML `muted` и Native `MediaFormat.Muted` readback
+  с capability guards; физический звук, complex Native triggers и typed Chairman media/trigger
+  остаются PENDING/LIMITED/UNSUPPORTED. Protocol 4 и API 1 сохранены.
+- Матрица, исправления, проверки, evidence и handoff №14.5:
+  `docs/architecture-v2/48_INTEGRATED_INTERACTIVE_ACCEPTANCE.md`.
+
 ## Пакет №14.3 · 15 декабря 2026
 
 - Добавлены MediaIdentity, PPTX embedded media relationships/timing analysis и trusted

@@ -55,6 +55,33 @@ use super::*;
     }
 
     #[test]
+    fn mixed_start_preserves_modes_for_scoped_rejoin() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("a", 10), seed("b", 20)],
+            &BTreeMap::from([
+                ("a".to_string(), DisplayMode::Native),
+                ("b".to_string(), DisplayMode::Raster),
+            ]),
+        );
+        assert_eq!(c.next_display_mode("a"), DisplayMode::Native);
+        assert_eq!(c.next_display_mode("b"), DisplayMode::Raster);
+        c.exclude_participant("b");
+        c.retired.remove(&("b".into(), 20));
+        assert_eq!(crate::show::ShowSnapshot::from_coordinator(&c).next_display_mode("b"), DisplayMode::Raster);
+        let mode = crate::show::ShowSnapshot::from_coordinator(&c).next_display_mode("b");
+        c.include_participant(seed("b", 21), mode, now).unwrap();
+        assert_eq!(c.active().unwrap().participants["b"].display_mode, DisplayMode::Raster);
+        c.exclude_participant("a");
+        let mode = c.next_display_mode("a");
+        c.include_participant(seed("a", 22), mode, now).unwrap();
+        assert_eq!(c.active().unwrap().participants["a"].display_mode, DisplayMode::Native);
+    }
+
+    #[test]
     fn native_to_raster_transition_closes_old_then_opens_new_runtime_at_target() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();

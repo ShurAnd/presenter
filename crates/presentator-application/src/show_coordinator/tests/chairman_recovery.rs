@@ -142,6 +142,48 @@ use super::*;
     }
 
     #[test]
+    fn chairman_revocation_is_bounded_and_not_replayed_in_a_new_session() {
+        let (mut c, now) = chairman_group();
+        complete_assignment(&mut c, "a", now).unwrap();
+        c.cancel_chairman_transfer().unwrap();
+        assert_eq!(c.pending_chairman_revocation(), Some(("a".into(), 1)));
+        c.finish_chairman_revocation("a", 1);
+        assert_eq!(c.pending_chairman_revocation(), None);
+
+        let (mut c, now) = chairman_group();
+        complete_assignment(&mut c, "a", now).unwrap();
+        c.cancel_chairman_transfer().unwrap();
+        c.authorize_session("a", 2);
+        assert_eq!(c.pending_chairman_revocation(), None);
+
+        let (mut c, now) = chairman_group();
+        complete_assignment(&mut c, "a", now).unwrap();
+        c.on_offline("a", 1);
+        assert_eq!(c.pending_chairman_revocation(), None);
+    }
+
+    #[test]
+    fn chairman_waits_for_slow_native_terminal_without_later_authority_restore() {
+        let (mut c, now) = chairman_group();
+        complete_assignment(&mut c, "a", now).unwrap();
+        c.active.as_mut().unwrap().participants.get_mut("a").unwrap().inflight = Some((777, 2));
+        let mut pending = status(10, 1, 777, 2);
+        pending.error = Some("фактический переход PowerPoint не подтверждён; COM-вызов ещё выполняется".into());
+        c.on_status("a", &pending, now);
+        assert_eq!(c.validate_chairman(), None);
+        assert_eq!(c.control_source(), ControlSource::Chairman("a".into()));
+
+        c.on_status("a", &status(10, 2, 777, 3), now);
+        assert_eq!(c.control_source(), ControlSource::Chairman("a".into()));
+        assert!(c.active().unwrap().participants["a"].inflight.is_none());
+
+        let mut failed = status(10, 2, 778, 4);
+        failed.error = Some("переход PowerPoint не выполнен".into());
+        c.on_status("a", &failed, now);
+        assert_eq!(c.control_source(), ControlSource::Operator);
+    }
+
+    #[test]
     fn video_chairman_assigns_controls_and_revokes() {
         use presentator_fleet::protocol::{
             ChairmanVideoCommand, ChairmanVideoControl, VideoControl, VideoPhase

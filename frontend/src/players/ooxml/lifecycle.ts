@@ -1,5 +1,25 @@
-import { API_VERSION } from '../../api';
+import { API_VERSION, type ApplicationClient } from '../../api';
 import type { AdapterState, OoxmlOperationOutcome, OoxmlPlayerObservation, OoxmlPlayerPhase, OoxmlPlayerSession, SemanticNavigationObservation } from './types';
+
+export async function attachOoxmlPlayer(
+  client: Pick<ApplicationClient, 'ooxmlAttach'>,
+  identity: Parameters<ApplicationClient['ooxmlAttach']>[0],
+  alive: () => boolean,
+  timeoutMs = 60_000,
+): Promise<OoxmlPlayerSession> {
+  const deadline = Date.now() + timeoutMs;
+  let delay = 25;
+  while (alive()) {
+    try {
+      return await client.ooxmlAttach(identity);
+    } catch (cause) {
+      if (!isStaleObservationError(cause) || Date.now() >= deadline) throw cause;
+      await new Promise<void>((resolve) => setTimeout(resolve, delay));
+      delay = Math.min(100, delay * 2);
+    }
+  }
+  throw new DOMException('PPTX closed', 'AbortError');
+}
 
 export function observationFor(
   runtimeInstanceId: string,

@@ -104,6 +104,8 @@ pub enum MediaControlDto {
     Resume,
     Stop,
     Restart,
+    Mute,
+    Unmute,
 }
 
 impl From<MediaControlDto> for MediaControl {
@@ -114,6 +116,8 @@ impl From<MediaControlDto> for MediaControl {
             MediaControlDto::Resume => Self::Resume,
             MediaControlDto::Stop => Self::Stop,
             MediaControlDto::Restart => Self::Restart,
+            MediaControlDto::Mute => Self::Mute,
+            MediaControlDto::Unmute => Self::Unmute,
         }
     }
 }
@@ -333,7 +337,13 @@ pub enum UserCommand {
     ReopenStandalone,
     SetLocalPlaybackEnabled { enabled: bool },
     VideoControl { agent_id: Option<String>, control: VideoControlDto },
-    EmbeddedMediaControl { slide: u32, shape_id: i32, control: MediaControlDto },
+    EmbeddedMediaControl {
+        slide: u32,
+        shape_id: i32,
+        control: MediaControlDto,
+        #[serde(default)]
+        agent_id: Option<String>
+    },
 
     AudioAdd { tracks: Vec<MaterialFileInput> },
     AudioRemove { track_id: MaterialId },
@@ -610,11 +620,12 @@ pub fn map_user_command(
             agent_id,
             control: control.try_into()?,
         },
-        U::EmbeddedMediaControl { slide, shape_id, control } => {
+        U::EmbeddedMediaControl { slide, shape_id, control, agent_id } => {
             AppCommand::Show(ShowCommand::MediaControl {
                 slide,
                 shape_id,
                 control: control.into(),
+                agent_id,
             })
         }
         U::AudioAdd { tracks } => {

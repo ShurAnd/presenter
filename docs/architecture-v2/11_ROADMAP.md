@@ -439,6 +439,20 @@ legacy ждёт переноса регрессий в №4 и извлечен�
 - **Следующий пакет:** №14.4 требует отдельного задания после внешнего ревью. Не начинать
   OOXML Agent, Android/Linux, Merger, удаление Legacy или комплексную оптимизацию.
 
+### 14.4. Комплексная интерактивная приёмка
+
+- **Объём:** один предоставленный 15-слайдовый PPTX, PowerPoint reference, Debug R0–R5,
+  адресные исправления, group/scoped embedded mute и сокращённый Release smoke.
+- **Статус:** Debug R0–R5, standalone media color phases, штатный Release и сокращённый
+  Release R0–R5 smoke PASS. Исправлены animation Unknown
+  без корректирующего Next, interaction/attach/close lifecycle, Chairman revocation и
+  сохранение per-Agent режимов. Раздельная матрица и evidence:
+  [48_INTEGRATED_INTERACTIVE_ACCEPTANCE.md](48_INTEGRATED_INTERACTIVE_ACCEPTANCE.md).
+- **Ограничения:** физические устройства/звук, multi-monitor/DPI, pixel sync и soak — PENDING
+  №14.5. Complex Native triggers LIMITED, typed Chairman trigger/media Unsupported, Raster static.
+- **Следующий пакет:** №14.5 начинается после внешнего ревью. Не начинать OOXML Agent,
+  Android/Linux, Merger, удаление Legacy, streaming/drift correction или общий рефакторинг.
+
 ### 15. Интеграция PDF, видео и изображений
 
 - **Объём:** PDFium/Hayro, video libmpv/MFPlay, image/Raster resources в новый GUI;

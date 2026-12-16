@@ -579,3 +579,34 @@ fn operator_media_dispatches_identity_once_and_preserves_chairman() {
     assert!(c.chairman.is_some());
     assert!(c.complete_local_navigation(outcome, now, &mut next).unwrap().media.is_empty());
 }
+
+
+#[test]
+fn embedded_mute_is_capability_gated_and_scoped() {
+    let mut c = ShowCoordinator::default();
+    let now = Instant::now();
+    c.start(1, file(), vec![seed("a", 10), seed("b", 20)]);
+    for agent in ["a", "b"] {
+        c.update_embedded_media_capability(agent, true);
+        c.on_status(agent, &status_with_media(
+            if agent == "a" { 10 } else { 20 },
+            1,
+            vec![media_obj(6, false)],
+            1,
+        ), now);
+    }
+    c.update_embedded_media_mute_capability("a", true);
+    c.update_embedded_media_mute_capability("b", false);
+    let mut id = 60_000;
+    let mut next = || { id += 1; id };
+    let scoped = c.media_control_scoped(1, 6, MediaControl::Mute, Some("a"), &mut next).unwrap();
+    assert_eq!(scoped.media.len(), 1);
+    assert_eq!(scoped.media[0].agent_id, "a");
+    assert_eq!(scoped.media[0].control, MediaControl::Mute);
+    assert!(c.media_control_scoped(1, 6, MediaControl::Mute, Some("b"), &mut next).is_err());
+    assert!(c.media_control_scoped(1, 6, MediaControl::Mute, Some("missing"), &mut next).is_err());
+    let group = c.media_control(1, 6, MediaControl::Unmute, &mut next).unwrap();
+    assert_eq!(group.media.len(), 1);
+    assert_eq!(group.media[0].agent_id, "a");
+    assert_eq!(group.media[0].control, MediaControl::Unmute);
+}

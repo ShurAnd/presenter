@@ -383,6 +383,8 @@ pub struct OoxmlPlayerOperation {
     pub target_slide: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_click: Option<i32>,
+    #[serde(default)]
+    pub suppress_auto_media: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<TriggerIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -505,6 +507,10 @@ pub struct OoxmlInteractionResult {
 #[serde(deny_unknown_fields)]
 pub struct OoxmlProbeRegion {
     pub shape_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slide_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slide_number: Option<u32>,
     pub matched: bool,
     pub action: String,
     pub target: String,

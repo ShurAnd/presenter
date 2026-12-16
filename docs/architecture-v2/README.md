@@ -7,6 +7,13 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
 Обязательные правила разработки — [`../../AGENTS.md`](../../AGENTS.md).
 Компактная история — [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
+## Пакет №14.4 · 16 декабря 2026
+
+[Комплексная интерактивная приёмка](48_INTEGRATED_INTERACTIVE_ACCEPTANCE.md) содержит Debug
+R0–R5 с текущими Native+Raster, standalone media color phases и сокращённый Release smoke PASS;
+исправления identity/lifecycle и scoped mute. Отчёт разделяет OOXML/Native/Chairman/Raster, фиксирует причины и подтверждения,
+LIMITATIONS/PENDING и handoff №14.5. Физические устройства и звук не заменяются telemetry PASS.
+
 ## Пакет №14.3 · 15 декабря 2026
 
 [Embedded PPTX Video & Audio](47_PPTX_EMBEDDED_MEDIA.md) добавляет identity-bound Auto/Click

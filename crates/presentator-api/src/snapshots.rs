@@ -320,6 +320,8 @@ pub struct ParticipantDto {
     pub native_action: bool,
     pub video_seek: bool,
     pub embedded_media: bool,
+    #[serde(default)]
+    pub embedded_media_mute: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -582,6 +584,8 @@ pub struct AgentCapabilitiesDto {
     pub slide_sync: bool,
     pub slide_animations: bool,
     pub embedded_media: bool,
+    #[serde(default)]
+    pub embedded_media_mute: bool,
     pub raster_show: bool,
     pub video_show: bool,
     pub video_seek: bool,
@@ -651,6 +655,10 @@ pub struct AgentParticipationDto {
     pub position_seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub muted: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub embedded_muted_by_shape: BTreeMap<i32, bool>,
+    #[serde(default)]
+    pub embedded_media_mute: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub restore_available: bool,
@@ -1231,6 +1239,7 @@ fn application_snapshot_to_dto(snapshot: &ApplicationSnapshot) -> ApplicationSna
                         native_action: participant.native_action,
                         video_seek: participant.video_seek,
                         embedded_media: participant.embedded_media,
+                        embedded_media_mute: participant.embedded_media_mute,
                         error: participant
                             .error
                             .clone()
@@ -1780,6 +1789,7 @@ fn fleet_to_dto(snapshot: &ApplicationSnapshot) -> FleetDto {
                     slide_sync: agent.capabilities.slide_sync,
                     slide_animations: agent.capabilities.slide_animations,
                     embedded_media: agent.capabilities.embedded_media,
+                    embedded_media_mute: agent.capabilities.supports_embedded_media_mute(),
                     raster_show: agent.capabilities.supports_raster_show(),
                     video_show: agent.capabilities.video_show,
                     video_seek: agent.capabilities.video_seek,
@@ -1939,6 +1949,12 @@ fn participation_to_dto(snapshot: &ApplicationSnapshot) -> ParticipationDto {
                 playback_state,
                 position_seconds: video.and_then(|video| video.position),
                 muted: video.map(|video| video.muted_confirmed.unwrap_or(video.muted_desired)),
+                embedded_muted_by_shape: participant.map(|participant| {
+                    participant.current_media.as_ref().into_iter().flatten()
+                        .filter_map(|media| media.muted.map(|muted| (media.shape_id, muted)))
+                        .collect()
+                }).unwrap_or_default(),
+                embedded_media_mute: participant.is_some_and(|participant| participant.embedded_media_mute),
                 error: participant
                     .and_then(|participant| {
                         participant

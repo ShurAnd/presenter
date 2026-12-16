@@ -507,6 +507,7 @@ use super::*;
             state: Some(MediaPlaybackState::Playing),
             position: Some(1),
             duration: Some(10),
+            muted: None,
             rect: [0.0; 4]
         }]);
         assert!(show.chairman_media_command(5, MediaControl::Pause).is_err());
@@ -880,7 +881,7 @@ use super::*;
         show.clear_chairman_authority();
         assert!(show.interactive_pending.is_empty());
         assert!(show.next_interactive_intent().is_none());
-        assert!(show.explicit_capture_latched, "offline intercepted key не становится локальным Next");
+        assert!(!show.explicit_capture_latched, "offline не сохраняет перехват клавиш");
         show.queue_chairman_explicit_action(ppt::NavAction::Next);
         assert!(show.interactive_pending.is_empty());
         assert!(show.native_action_inflight.is_empty());

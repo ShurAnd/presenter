@@ -184,6 +184,7 @@ pub enum ShowCommand {
         authority_epoch: u64,
         source_slide: u32,
         target_slide: u32,
+        last_viewed: bool,
     },
     ActivateTrigger {
         interaction_id: String,
@@ -219,6 +220,7 @@ pub enum ShowCommand {
         slide: u32,
         shape_id: i32,
         control: MediaControl,
+        agent_id: Option<String>,
     },
     SetDisplayMode {
         agent_id: String,

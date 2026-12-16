@@ -746,6 +746,13 @@ impl AgentShow {
         if receipt == self.chairman_receipt {
             return;
         }
+        jlog!(
+            "[AgentShow] CHAIRMAN_RECEIPT receipt={receipt} previous={} epoch={:?} present={} capture={}",
+            self.chairman_receipt,
+            authority.as_ref().map(|state| state.authority_epoch),
+            authority.is_some(),
+            self.explicit_capture_latched
+        );
         self.chairman_receipt = receipt;
         if authority.is_some() && self.chairman_authority == authority {
             // Повторная доставка того же поколения: сохраняем базовую позицию
@@ -798,6 +805,7 @@ impl AgentShow {
         self.chairman_media_sequence = 0;
         match authority {
             None => {
+                ppt::grab_chairman_navigation(false);
                 self.chairman_ack = Some(ChairmanAuthorityAck {
                     state: None,
                     applied: true,
@@ -860,6 +868,8 @@ impl AgentShow {
         self.chairman_pending = None;
         self.chairman_input_mode = ChairmanInputMode::Observation;
         self.chairman_explicit_since = None;
+        self.explicit_capture_latched = false;
+        ppt::grab_chairman_navigation(false);
         self.cancel_interactive_intents("fleet session unavailable");
         self.chairman_ack = None;
         self.chairman_receipt = 0;
@@ -933,6 +943,13 @@ impl AgentShow {
         };
         if !self.chairman_runtime_matches(&authority) {
             self.chairman_explicit_since = None;
+            return;
+        }
+        if !ppt::chairman_navigation_foreground() {
+            // Пока оператор работает в Controller, захват глобальных клавиш
+            // не запрашивается. Registration timeout отсчитывается только после
+            // активации именно текущего Native show.
+            self.chairman_explicit_since = Some(Instant::now());
             return;
         }
         if ppt::chairman_navigation_ready() {
@@ -4721,6 +4738,13 @@ impl AgentShow {
                 if current_match {
                     self.status.operation_id = request_id;
                     self.status.error = result.err();
+                    if let Some(error) = self.status.error.as_deref() {
+                        jlog!(
+                            "[AgentShow] MEDIA_COMPLETED_FAILED request={request_id} slide={:?} current={:?} reason={error}",
+                            self.media_slide,
+                            self.status.current_slide
+                        );
+                    }
                     self.dirty = true;
                 }
             }
@@ -5038,6 +5062,7 @@ impl AgentShow {
                 }),
                 position: item.pos_known.then_some(item.pos),
                 duration: item.dur_known.then_some(item.dur),
+                muted: item.muted,
                 rect: item.rect
             })
             .collect()
@@ -5058,12 +5083,13 @@ impl AgentShow {
             if let Some(media) = next.as_ref() {
                 for item in media {
                     jlog!(
-                        "[AgentShow] MEDIA_STATUS slide={:?} shape={} state={:?} position={:?} duration={:?}",
+                        "[AgentShow] MEDIA_STATUS slide={:?} shape={} state={:?} position={:?} duration={:?} muted={:?}",
                         self.status.current_slide,
                         item.shape_id,
                         item.state,
                         item.position,
-                        item.duration
+                        item.duration,
+                        item.muted
                     );
                 }
             }

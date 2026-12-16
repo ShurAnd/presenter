@@ -472,6 +472,7 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
                 runtimeInstanceId={s.runtime_instance_id}
                 active={active}
                 onNext={() => step(true)}
+                agents={s.participation.agents}
               />
             </Suspense>
           ) : video && live ? (

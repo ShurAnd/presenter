@@ -43,6 +43,7 @@ export interface OoxmlPlayerOperation {
   material_sha256: string;
   target_slide?: number;
   target_click?: number;
+  suppress_auto_media?: boolean;
   trigger?: TriggerIdentity;
   media?: MediaIdentity;
   media_control?: EmbeddedMediaControl;
@@ -132,7 +133,7 @@ export interface MediaIdentity {
 
 export type EmbeddedMediaKind = 'video' | 'audio';
 export type EmbeddedMediaStartMode = 'auto' | 'click' | 'sequence' | 'unknown';
-export type EmbeddedMediaControl = 'play' | 'pause' | 'resume' | 'stop' | 'restart';
+export type EmbeddedMediaControl = 'play' | 'pause' | 'resume' | 'stop' | 'restart' | 'mute' | 'unmute';
 
 export interface EmbeddedMedia {
   id: MediaIdentity;
@@ -181,6 +182,8 @@ export interface OoxmlPlayerSession {
 
 export interface OoxmlProbeRegion {
   shape_id: number;
+  slide_id?: number;
+  slide_number?: number;
   matched: boolean;
   action: string;
   target: string;

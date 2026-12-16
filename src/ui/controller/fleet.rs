@@ -2869,6 +2869,7 @@ impl App {
             slide,
             shape_id,
             control,
+            agent_id: None,
         }) {
             crate::application::commands::CommandReply::Accepted { .. } => {
                 self.ui.status.clear();

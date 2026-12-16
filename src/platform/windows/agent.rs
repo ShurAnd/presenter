@@ -24,6 +24,7 @@ fn capabilities() -> AgentCapabilities {
         slide_sync: true,
         slide_animations: true,
         embedded_media: true,
+        embedded_media_mute: true,
         show_return: true,
         raster_slides: true,
         raster_show: true,
