@@ -4,6 +4,23 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## FIX №14.4.1 · 16 декабря 2026
+
+- Исправлены standalone MP4 lifecycle и смена PPTX → Video: video больше не попадает в PowerPoint
+  PreviewOpen, а `detach` после фактического закрытия WebView завершает совпадающий pending
+  OOXML Close. Close Preparing/Error, stale callback rejection и повторный Open проверены на
+  оригинальном MP4 владельца и Native+Raster Agent.
+- Автоматическая анимация получила guarded Native completion: один Next только при активной
+  OOXML группе и совпадающем baseline slide. Previous при Native ClickIndex=0/None не уходит
+  на другой слайд; baseline/фактическое расхождение получает один absolute recovery.
+- Проверки на исходных PPTX/MP4: 53 выбранных unit regressions, standalone video transitions,
+  Debug Native+Raster auto-chain/Previous/rapid navigation и workspace/frontend checks PASS.
+  Штатная Release и адресные сценарии на оригинальных материалах также PASS; EXE SHA-256
+  `94c2a25f101340be26150d20177d56d3ec9e6544cfe90196a5adb1114b691b69`.
+  Произвольная auto-phase остаётся UNKNOWN при отсутствии readback; физическая повторная приёмка
+  владельца PENDING. Первопричины, Release/evidence и ограничения:
+  `docs/architecture-v2/49_RUNTIME_STABILITY.md`.
+
 ## Пакет №14.4 · 16 декабря 2026
 
 - Единый предоставленный PPTX прошёл Debug R0–R5 с текущими Native+Raster и standalone media

@@ -1,5 +1,12 @@
 # Документация Presentator
 
+## FIX №14.4.1 · 16 декабря 2026
+
+[Runtime Stability](architecture-v2/49_RUNTIME_STABILITY.md) документирует отдельные первопричины
+standalone video deadlock и animation divergence, guarded Native completion, Previous boundary,
+один absolute recovery, оригинальные PPTX/MP4 evidence и ограничение UNKNOWN auto-phase. Отчёт
+содержит Debug/Release проверки, время, HEAD/SHA/diff и handoff для повторной приёмки владельца.
+
 ## Пакет №14.4 · 16 декабря 2026
 
 [Комплексная интерактивная приёмка](architecture-v2/48_INTEGRATED_INTERACTIVE_ACCEPTANCE.md)

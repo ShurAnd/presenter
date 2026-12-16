@@ -4,6 +4,21 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
+## FIX №14.4.1 · 16 декабря 2026
+
+Standalone MP4 больше не направляется в PowerPoint PreviewOpen. OOXML `detach` после фактического
+`engine.close()` завершает только совпадающий pending Close, сохраняя lease при обычном reload.
+Close Preparing/Error, stale callback rejection и повторный Open проверены на оригинальном MP4 и
+Native+Raster Agent. Automatic completion использует один guarded Native Next при активной OOXML
+группе и совпадающем baseline slide; Previous при ClickIndex=0/None удерживается, а baseline/
+фактическое расхождение получает один absolute recovery. Исходный PPTX прошёл Debug auto-chain/
+Previous/rapid и 53 выбранных unit regressions PASS. Произвольная auto-phase остаётся UNKNOWN,
+повторная физическая приёмка владельца PENDING. Первопричины, Release/evidence и handoff:
+[49_RUNTIME_STABILITY.md](docs/architecture-v2/49_RUNTIME_STABILITY.md). Protocol 4 и API 1 сохранены.
+Штатная Release-сборка и адресные video/auto-chain/Previous/rapid сценарии на оригинальных
+материалах PASS; EXE 107784192 bytes, SHA-256
+`94c2a25f101340be26150d20177d56d3ec9e6544cfe90196a5adb1114b691b69`.
+
 ## Пакет №14.4 · 16 декабря 2026
 
 Единый комплект `review_packages/package144_input/` проверен на реальном PowerPoint и текущем

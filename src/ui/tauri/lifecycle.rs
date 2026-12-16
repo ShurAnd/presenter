@@ -1057,18 +1057,66 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         presentator_api::UserCommand::StartShow { material_id: material_id.clone() }
     };
     embedded_submit(&api, start_command, &mut sequence)?;
-    if kind == presentator_core::material::MaterialKind::PowerPoint
+    if matches!(kind, presentator_core::material::MaterialKind::PowerPoint | presentator_core::material::MaterialKind::Video)
         && std::env::var_os("PRESENTATOR_PROBE_CLOSE_DURING_OPEN").is_some()
     {
         embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
         embedded_wait(&api, |snapshot| {
             snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle
-        }, "OOXML Close during Open")?;
-        let (leases, players, operations) = controller.ooxml.diagnostics();
-        if leases != 0 || players != 0 || operations != 0 {
-            return Err("Close во время OOXML Open оставил pending resources".into());
+        }, "embedded Close during Open")?;
+        if kind == presentator_core::material::MaterialKind::PowerPoint {
+            let (leases, players, operations) = controller.ooxml.diagnostics();
+            if leases != 0 || players != 0 || operations != 0 {
+                return Err("Close во время OOXML Open оставил pending resources".into());
+            }
         }
-        return Ok("EMBEDDED_PLAYER_PROBE OK kind=PowerPoint close_during_open=true".into());
+        return Ok(format!("EMBEDDED_PLAYER_PROBE OK kind={kind:?} close_during_open=true"));
+    }
+    if kind == presentator_core::material::MaterialKind::Video
+        && std::env::var_os("PRESENTATOR_PROBE_VIDEO_ERROR").is_some()
+    {
+        embedded_wait(&api, |snapshot| {
+            snapshot.playback.engine_generation.to_u64() != 0
+                && snapshot.playback.material_sha256.len() == 64
+        }, "video Open generation")?;
+        let failed_generation = api.snapshot().playback.engine_generation;
+        let injected = controller.stage.lock().unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .is_some_and(|stage| stage.probe_send_video_event(
+                failed_generation.to_u64(),
+                crate::engines::video::VideoEvent::Error("инжектированная ошибка локального открытия видео".into()),
+            ));
+        if !injected {
+            return Err("не удалось инжектировать VideoEvent::Error".into());
+        }
+        embedded_wait(&api, |snapshot| {
+            snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Failed
+        }, "video Open Failed")?;
+        embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
+        embedded_wait(&api, |snapshot| {
+            snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle
+        }, "video Close after Open failure")?;
+        let stale_injected = controller.stage.lock().unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .is_some_and(|stage| stage.probe_send_video_event(
+                failed_generation.to_u64(),
+                crate::engines::video::VideoEvent::Ready(1.0),
+            ));
+        if !stale_injected {
+            return Err("не удалось инжектировать stale VideoEvent::Ready".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if api.snapshot().playback.phase != presentator_api::PlaybackPhaseDto::Idle {
+            return Err("stale video callback вернул закрытый показ из Idle".into());
+        }
+        embedded_submit(&api, presentator_api::UserCommand::StartShow {
+            material_id: material_id.clone(),
+        }, &mut sequence)?;
+        embedded_wait(&api, |snapshot| {
+            snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
+                && snapshot.playback.engine_generation != failed_generation
+        }, "video reopen after Open failure")?;
+        embedded_log("EMBEDDED_PLAYER_PROBE VIDEO_ERROR_CLOSE stale_rejected=true reopen=true");
     }
     embedded_wait(&api, |snapshot| {
         snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
@@ -1557,7 +1605,9 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             )?;
         }
         presentator_core::material::MaterialKind::PowerPoint => {
-            if std::env::var_os("PRESENTATOR_PROBE_INTEGRATED").is_some() {
+            if std::env::var_os("PRESENTATOR_PROBE_RUNTIME_STABILITY").is_some() {
+                runtime_stability_probe(&controller, &api, &real_agent_ids, &mut sequence)?;
+            } else if std::env::var_os("PRESENTATOR_PROBE_INTEGRATED").is_some() {
                 generation = super::integrated_probe::run(
                     &controller,
                     &api,
@@ -1629,6 +1679,8 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                 // Trigger probe выше сам задаёт ordinary Next/Previous matrix.
             } else if std::env::var_os("PRESENTATOR_PROBE_MEDIA").is_some() {
                 embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_LIFECYCLE ordinary_next=not_required");
+            } else if std::env::var_os("PRESENTATOR_PROBE_SWITCH_BEFORE_CLOSE").is_some() {
+                embedded_log("EMBEDDED_PLAYER_PROBE MATERIAL_SWITCH ordinary_navigation=not_required");
             } else if let Some(animation) = std::env::var_os("PRESENTATOR_PROBE_ANIMATION") {
                 let automatic = animation == "auto";
                 let count = if automatic { 2 } else { 3 };
@@ -2014,7 +2066,8 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                 navigation.visual_phase_unknown,
                 navigation.last_ack_ms,
             ));
-            let expected_unknown = std::env::var_os("PRESENTATOR_PROBE_INTEGRATED").is_some()
+            let expected_unknown = std::env::var_os("PRESENTATOR_PROBE_RUNTIME_STABILITY").is_some()
+                || (std::env::var_os("PRESENTATOR_PROBE_INTEGRATED").is_some()
                 && snapshot.playback.navigation_history.iter().any(|entry| {
                     (entry.outcome == "animation_completed"
                         && entry.before.animation_running == Some(true)
@@ -2023,7 +2076,7 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                         || (entry.outcome == "trigger_started"
                             && matches!(entry.after.slide, Some(6) | Some(7))
                             && entry.after.slide == entry.before.slide)
-                });
+                }));
             if (navigation.requires_reconciliation && !expected_unknown)
                 || navigation.last_outcome.as_deref().is_some_and(|outcome| {
                     outcome.contains("failed") || outcome.contains("unconfirmed")
@@ -2044,6 +2097,79 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         if raster.operation_id.is_some() {
             return Err("Raster Agent получил NativeAction".into());
         }
+    }
+    let direct_switch = std::env::var_os("PRESENTATOR_PROBE_SECOND_FILE").is_some()
+        && std::env::var_os("PRESENTATOR_PROBE_SWITCH_BEFORE_CLOSE").is_some();
+    if direct_switch {
+        let second_path = PathBuf::from(std::env::var_os("PRESENTATOR_PROBE_SECOND_FILE").expect("checked"));
+        if !second_path.is_file() {
+            return Err("второй probe material не существует".into());
+        }
+        let second_name = second_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .ok_or_else(|| "второй probe material без имени".to_string())?;
+        let second_kind = presentator_core::material::MaterialKind::from_name(&second_name)
+            .ok_or_else(|| "второй probe material имеет неизвестный формат".to_string())?;
+        embedded_submit(&api, presentator_api::UserCommand::AddMaterials {
+            files: vec![presentator_api::commands::MaterialFileInput {
+                path: second_path,
+                name: Some(second_name.clone()),
+            }],
+        }, &mut sequence)?;
+        embedded_wait(&api, |snapshot| {
+            snapshot.materials.items.iter().any(|material| {
+                material.name == second_name
+                    && material.status == presentator_api::PreparationStatusDto::Ready
+                    && material.sha256.is_some()
+            })
+        }, "direct-switch second material preparation")?;
+        let second_id = api.snapshot().materials.items.into_iter()
+            .find(|material| material.name == second_name)
+            .map(|material| material.id)
+            .ok_or_else(|| "второй MaterialId потерян".to_string())?;
+        if real_agents {
+            embedded_wait(&api, |snapshot| {
+                snapshot.materials.items.iter().find(|material| material.id == second_id).is_some_and(|material| {
+                    real_agent_ids.iter().all(|agent_id| {
+                        material.agents.get(agent_id).is_some_and(|readiness| readiness.ready)
+                    })
+                })
+            }, "direct-switch second material Agent readiness")?;
+        }
+        embedded_submit(&api, presentator_api::UserCommand::StartShow {
+            material_id: second_id,
+        }, &mut sequence)?;
+        embedded_wait(&api, |snapshot| {
+            snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
+        }, "direct-switch second material Active")?;
+        if second_kind == presentator_core::material::MaterialKind::Video {
+            if api.snapshot().playback.engine != "video" {
+                return Err("direct-switch MP4 не использует video engine".into());
+            }
+            embedded_wait(&api, |_| super::stage::probe_video_surface_visible(), "direct-switch native video surface")?;
+        }
+        if real_agents {
+            embedded_wait(&api, |snapshot| {
+                real_agent_ids.iter().all(|agent_id| {
+                    snapshot.participation.agents.iter()
+                        .find(|agent| &agent.agent_id == agent_id)
+                        .is_some_and(|agent| agent.showing)
+                })
+            }, "direct-switch real Agents Shown")?;
+        }
+        embedded_log(&format!("EMBEDDED_PLAYER_PROBE DIRECT_SWITCH from={kind:?} to={second_kind:?} active=true"));
+        embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
+        embedded_wait(&api, |snapshot| {
+            snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle
+        }, "direct-switch second material Close")?;
+        embedded_submit(&api, presentator_api::UserCommand::StartShow {
+            material_id: material_id.clone(),
+        }, &mut sequence)?;
+        embedded_wait(&api, |snapshot| {
+            snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
+        }, "direct-switch first material reopen")?;
+        embedded_log("EMBEDDED_PLAYER_PROBE DIRECT_SWITCH close_second=true reopen_first=true");
     }
     let close_started = std::time::Instant::now();
     embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
@@ -2071,7 +2197,8 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         static_preview_slide(&api, &material_id, &mut sequence, 2)?;
         embedded_log("INTEGRATED144_STATIC_PREVIEW slide=2 presented=true actions=disabled");
     }
-    if let Some(second_path) = std::env::var_os("PRESENTATOR_PROBE_SECOND_FILE").map(PathBuf::from) {
+    if !direct_switch {
+        if let Some(second_path) = std::env::var_os("PRESENTATOR_PROBE_SECOND_FILE").map(PathBuf::from) {
         if !second_path.is_file() {
             return Err("второй probe material не существует".into());
         }
@@ -2145,6 +2272,7 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle
         }, "first material second Close")?;
         embedded_log("EMBEDDED_PLAYER_PROBE MATERIAL_SWITCH A_B_A closed=true");
+        }
     }
     if super::stage::probe_window_visible() || super::stage::probe_video_surface_visible() {
         return Err("после Close осталась видимая native surface".into());
@@ -2161,6 +2289,176 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         }
     }
     Ok(format!("EMBEDDED_PLAYER_PROBE OK kind={kind:?} generation={generation} closed=true"))
+}
+
+fn runtime_stability_agents(
+    api: &Arc<presentator_api::ApplicationApi>,
+    agent_ids: &[String],
+    slide: u32,
+) -> Result<(), String> {
+    embedded_wait(api, |snapshot| {
+        agent_ids.iter().all(|agent_id| {
+            snapshot.participation.agents.iter()
+                .find(|agent| &agent.agent_id == agent_id)
+                .is_some_and(|agent| agent.showing && agent.current_slide == Some(slide))
+        })
+    }, "runtime-stability Agent slide")
+}
+
+fn runtime_stability_native_terminal(
+    api: &Arc<presentator_api::ApplicationApi>,
+    agent_id: &str,
+    effect_id: u64,
+) -> Result<(), String> {
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.last_navigation.as_ref().is_some_and(|navigation| {
+            navigation.effect_id.to_u64() == effect_id
+        })
+    }, "runtime-stability navigation projection")?;
+    let intent = api.snapshot().playback.last_navigation.as_ref()
+        .map(|navigation| navigation.operation_id.clone())
+        .ok_or_else(|| "runtime-stability navigation intent отсутствует".to_string())?;
+    embedded_log(&format!("RUNTIME1441_WAIT_NATIVE agent={agent_id} intent={}", intent.to_u64()));
+    let logged = std::cell::Cell::new(false);
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.agent_navigation.iter()
+            .find(|navigation| navigation.agent_id == agent_id)
+            .is_some_and(|navigation| {
+                if !logged.get() && navigation.last_ack_ms.is_some() {
+                    logged.set(true);
+                    embedded_log(&format!(
+                        "RUNTIME1441_NATIVE_CANDIDATE agent={} intent={:?} queue={} ack={:?}",
+                        navigation.agent_id,
+                        navigation.navigation_intent_id.as_ref().map(|id| id.to_u64()),
+                        navigation.queue_depth,
+                        navigation.last_ack_ms,
+                    ));
+                }
+                navigation.navigation_intent_id.as_ref().map(|id| id.to_u64())
+                    == Some(intent.to_u64())
+                    && navigation.queue_depth == 0
+                    && navigation.last_ack_ms.is_some()
+                    && matches!(navigation.phase.as_str(),
+                        "animation_step_observed"
+                            | "visual_phase_unknown"
+                            | "requires_reconciliation"
+                            | "slide_observed"
+                            | "action_completed"
+                    )
+            })
+    }, "runtime-stability Native terminal")
+}
+
+fn runtime_stability_next(
+    controller: &super::composition::ControllerState,
+    api: &Arc<presentator_api::ApplicationApi>,
+    native_id: &str,
+    agent_ids: &[String],
+    sequence: &mut u64,
+    slide: u32,
+    allow_started: bool,
+) -> Result<(), String> {
+    let before = controller.ooxml.last_observation();
+    embedded_submit(api, presentator_api::UserCommand::Next, sequence)?;
+    embedded_wait(api, |_| {
+        controller.ooxml.last_observation().is_some_and(|observation| {
+            Some(observation.clone()) != before
+                && observation.effect_id.is_some()
+                && observation.navigation.is_some()
+        })
+    }, "runtime-stability Next terminal")?;
+    let observation = controller.ooxml.last_observation()
+        .ok_or_else(|| "runtime-stability Next observation потеряна".to_string())?;
+    let effect_id = observation.effect_id.as_ref()
+        .map(|id| id.to_u64())
+        .ok_or_else(|| "runtime-stability Next EffectId отсутствует".to_string())?;
+    let outcome = observation.navigation.as_ref().map(|navigation| navigation.outcome);
+    if outcome != Some(presentator_engine_api::NavigationOutcome::AnimationCompleted)
+        && !(allow_started && outcome == Some(presentator_engine_api::NavigationOutcome::AnimationStarted))
+    {
+        return Err(format!("ожидалось animation start/completion на слайде {slide}, получен {outcome:?}"));
+    }
+    runtime_stability_native_terminal(api, native_id, effect_id)?;
+    runtime_stability_agents(api, agent_ids, slide)?;
+    embedded_log(&format!("RUNTIME1441_AUTO_STEP slide={slide} native={slide} outcome={outcome:?} relative_replay=0"));
+    Ok(())
+}
+
+fn runtime_stability_probe(
+    controller: &super::composition::ControllerState,
+    api: &Arc<presentator_api::ApplicationApi>,
+    agent_ids: &[String],
+    sequence: &mut u64,
+) -> Result<(), String> {
+    let native_id = agent_ids.first().map(String::as_str)
+        .ok_or_else(|| "runtime-stability требует Native+Raster Agent".to_string())?;
+    embedded_submit(api, presentator_api::UserCommand::GoToSlide { slide: 2 }, sequence)?;
+    runtime_stability_agents(api, agent_ids, 2)?;
+    embedded_wait(api, |_| {
+        controller.ooxml.last_observation().is_some_and(|observation| {
+            observation.observed_slide == Some(2) && observation.animation_running == Some(true)
+        })
+    }, "runtime-stability automatic animation on slide 2")?;
+    runtime_stability_next(controller, api, native_id, agent_ids, sequence, 2, false)?;
+
+    embedded_submit(api, presentator_api::UserCommand::GoToSlide { slide: 5 }, sequence)?;
+    runtime_stability_agents(api, agent_ids, 5)?;
+    for index in 0..2 {
+        if index > 0
+            && controller.ooxml.last_observation().and_then(|observation| observation.animation_running)
+                != Some(true)
+        {
+            break;
+        }
+        runtime_stability_next(controller, api, native_id, agent_ids, sequence, 5, true)?;
+    }
+
+    embedded_submit(api, presentator_api::UserCommand::GoToSlide { slide: 8 }, sequence)?;
+    runtime_stability_agents(api, agent_ids, 8)?;
+    embedded_wait(api, |_| {
+        controller.ooxml.last_observation().is_some_and(|observation| {
+            observation.observed_slide == Some(8) && observation.animation_running == Some(false)
+        })
+    }, "runtime-stability completed automatic animation on slide 8")?;
+    let before = controller.ooxml.last_observation();
+    embedded_submit(api, presentator_api::UserCommand::Previous, sequence)?;
+    embedded_wait(api, |_| {
+        controller.ooxml.last_observation().is_some_and(|observation| {
+            Some(observation.clone()) != before
+                && observation.effect_id.is_some()
+                && observation.navigation.is_some_and(|navigation| {
+                    navigation.outcome == presentator_engine_api::NavigationOutcome::PreviousStep
+                })
+        })
+    }, "runtime-stability PreviousStep on slide 8")?;
+    if api.snapshot().playback.last_navigation.as_ref().is_some_and(|navigation| navigation.native_action_count != 0) {
+        return Err("PreviousStep при Native ClickIndex=0 отправил относительный Previous".into());
+    }
+    runtime_stability_agents(api, agent_ids, 8)?;
+    embedded_log("RUNTIME1441_PREVIOUS_BOUNDARY operator=8 native=8 relative_previous=false");
+
+    embedded_submit(api, presentator_api::UserCommand::Previous, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(7)
+    }, "runtime-stability second Previous slide 7")?;
+    runtime_stability_agents(api, agent_ids, 7)?;
+    embedded_log("RUNTIME1441_PREVIOUS_SLIDE operator=7 native=7 absolute=true");
+
+    embedded_submit(api, presentator_api::UserCommand::GoToSlide { slide: 2 }, sequence)?;
+    runtime_stability_agents(api, agent_ids, 2)?;
+    embedded_submit(api, presentator_api::UserCommand::Next, sequence)?;
+    embedded_submit(api, presentator_api::UserCommand::Previous, sequence)?;
+    embedded_submit(api, presentator_api::UserCommand::Next, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.pending_local_navigation == Some(0)
+            && controller.ooxml.diagnostics().2 == 0
+    }, "runtime-stability rapid Next/Previous/Next")?;
+    let final_slide = api.snapshot().playback.observed.as_ref()
+        .and_then(|position| position.slide)
+        .ok_or_else(|| "runtime-stability final slide неизвестен".to_string())?;
+    runtime_stability_agents(api, agent_ids, final_slide)?;
+    embedded_log(&format!("RUNTIME1441_RAPID final_slide={final_slide} queues=0 native_match=true"));
+    Ok(())
 }
 
 pub(super) fn signal_external_input(

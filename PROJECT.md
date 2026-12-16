@@ -1,5 +1,21 @@
 # Presentator — актуальное описание проекта
 
+## FIX №14.4.1 · 16 декабря 2026
+
+[Runtime Stability](docs/architecture-v2/49_RUNTIME_STABILITY.md) исправляет переход PPTX → standalone
+MP4 и зависание Close: video исключён из PowerPoint Preview routing, а совпадающий pending OOXML
+Close завершается после фактического `engine.close()`/`detach`. Close Preparing/Error, stale callback
+guards и повторный Open подтверждены на оригинальном MP4 и Native+Raster Agent.
+
+Automatic completion использует один guarded Native Next при активной OOXML группе и совпадающем
+baseline slide. Previous при Native ClickIndex=0/None не выполняется; baseline/фактическое слайд-
+расхождение получает один absolute recovery через существующий ACK lifecycle. Бесконечных
+относительных коррекций нет. Исходный PPTX владельца прошёл Debug auto-chain/Previous/rapid и 53
+выбранных unit regressions PASS. Штатная Release и адресные сценарии на оригинальных материалах
+также PASS; EXE SHA-256 `94c2a25f101340be26150d20177d56d3ec9e6544cfe90196a5adb1114b691b69`.
+Произвольная auto-phase остаётся UNKNOWN, повторная физическая приёмка владельца PENDING.
+Protocol 4 и Application API 1 сохранены.
+
 ## Пакет №14.4 · 16 декабря 2026
 
 [Комплексная интерактивная приёмка](docs/architecture-v2/48_INTEGRATED_INTERACTIVE_ACCEPTANCE.md)

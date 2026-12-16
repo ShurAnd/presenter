@@ -537,13 +537,11 @@ impl OoxmlHost {
 
     pub fn detach(&self, request: OoxmlPlayerRequest) -> ApiResult<()> {
         self.validate_player_request(&request)?;
+        let current_authority = self.handle.snapshot().show.playback.authority_epoch;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        state.players.remove(&request.player_instance);
-        for operation in &mut state.operations {
-            if operation.claimed_by.as_deref() == Some(request.player_instance.as_str()) {
-                operation.claimed_by = None;
-            }
-        }
+        detach_player(&mut state, &request, current_authority)?;
+        drop(state);
+        self.flush();
         Ok(())
     }
 
@@ -1211,6 +1209,77 @@ fn promote_close_intent(state: &mut State) {
             .extend(vec![command], OutboundPriority::Critical)
             .expect("close capacity checked");
     }
+}
+
+fn detach_player(
+    state: &mut State,
+    request: &OoxmlPlayerRequest,
+    current_authority: u64,
+) -> ApiResult<()> {
+    let player_instance = request.player_instance.as_str();
+    let generation = state.players.get(player_instance).map(|player| player.lease.generation);
+    let close = generation.and_then(|generation| {
+        let pending_close = state.pending_close.as_ref().filter(|intent| {
+            intent.generation == generation && intent.terminal.is_none()
+        })?;
+        let effect_id = pending_close.physical_effect_id?;
+        state.operations.iter().position(|pending| {
+            pending.operation.action == OoxmlPlayerAction::Close
+                && pending.operation.effect_id.to_u64() == effect_id
+        })
+    });
+    if let Some(index) = close {
+        // Frontend вызывает detach только после destroyViewer/engine.close.
+        // Поэтому исчезнувший WebView player может подтвердить именно уже
+        // запрошенный Close, но обычный detach для reload сохраняет lease.
+        let operation = state.operations[index].operation.clone();
+        let material_id = operation
+            .material_id
+            .ok_or_else(|| ApiError::invalid("OOXML Close без MaterialId"))?;
+        let previous_claim = state.operations[index].claimed_by.clone();
+        state.operations[index].claimed_by = Some(player_instance.to_string());
+        let observation = OoxmlPlayerObservation {
+            api_version: request.api_version,
+            runtime_instance_id: request.runtime_instance_id.clone(),
+            player_instance: player_instance.to_string(),
+            material_id,
+            material_sha256: operation.material_sha256.clone(),
+            engine_generation: operation.engine_generation.clone(),
+            group_id: operation.group_id,
+            authority_epoch: operation.authority_epoch,
+            effect_id: Some(operation.effect_id.clone()),
+            operation_outcome: Some(OoxmlOperationOutcome::Completed),
+            phase: OoxmlPlayerPhase::Closed,
+            observed_slide: None,
+            total_slides: None,
+            observed_step: None,
+            step_count: None,
+            animation_running: None,
+            navigation: None,
+            trigger: None,
+            media: None,
+            error: None,
+        };
+        if let Err(error) = accept_observation(state, observation, current_authority) {
+            if let Some(pending) = state.operations.get_mut(index) {
+                pending.claimed_by = previous_claim;
+            }
+            return Err(error);
+        }
+        presentator_diagnostics::jlog!(
+            "[TauriOoxml] LIFECYCLE_DETACH_CLOSE player={} effect={} generation={}",
+            player_instance,
+            operation.effect_id,
+            operation.engine_generation
+        );
+    }
+    state.players.remove(player_instance);
+    for operation in &mut state.operations {
+        if operation.claimed_by.as_deref() == Some(player_instance) {
+            operation.claimed_by = None;
+        }
+    }
+    Ok(())
 }
 
 fn accept_observation(
@@ -2036,6 +2105,47 @@ mod tests {
             .outbound
             .extend(commands, OutboundPriority::Normal)
             .unwrap();
+    }
+
+    fn player_request() -> OoxmlPlayerRequest {
+        OoxmlPlayerRequest {
+            api_version: presentator_api::APPLICATION_API_VERSION,
+            runtime_instance_id: 1.into(),
+            player_instance: PLAYER.into(),
+        }
+    }
+
+    #[test]
+    fn detach_after_viewer_close_completes_unclaimed_pending_close() {
+        let mut state = state_with_player();
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+        state.operations[0].operation.authority_epoch = 9.into();
+
+        detach_player(&mut state, &player_request(), 12).unwrap();
+
+        assert!(state.leases.is_empty());
+        assert!(state.players.is_empty());
+        assert!(state.operations.is_empty());
+        assert!(state.pending_close.is_none());
+        assert_eq!(results(&state), vec![(CLOSE_ID, GENERATION, EffectStatus::Completed)]);
+        assert!(state.outbound.critical.iter().any(|command| matches!(
+            command,
+            AppCommand::Show(ShowCommand::LocalEngine(observation))
+                if observation.phase == PlaybackPhase::Idle
+                    && observation.generation == EngineGeneration(GENERATION)
+        )));
+    }
+
+    #[test]
+    fn ordinary_detach_preserves_lease_for_reattach() {
+        let mut state = state_with_player();
+
+        detach_player(&mut state, &player_request(), 3).unwrap();
+
+        assert!(state.players.is_empty());
+        assert_eq!(state.leases.len(), 1);
+        assert!(state.pending_close.is_none());
+        assert!(results(&state).is_empty());
     }
 
     #[test]

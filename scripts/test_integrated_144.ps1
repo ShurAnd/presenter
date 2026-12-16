@@ -568,11 +568,17 @@ try {
         throw "Integrated probe failed: $detail; exit=$($controller.ExitCode)"
     }
     foreach ($route in ([string]$Routes -split '[,\s]+')) {
-        if ($route -and $log -notmatch ('INTEGRATED144_ROUTE ' + [regex]::Escape($route) + ' pass')) {
+        if ($route -and $route -ne 'SWITCH' -and $log -notmatch ('INTEGRATED144_ROUTE ' + [regex]::Escape($route) + ' pass')) {
             throw "Integrated route did not pass: $route"
         }
     }
-    if ($log -notmatch 'EMBEDDED_PLAYER_PROBE MATERIAL_SWITCH A_B_A closed=true') { throw 'A-B-A lifecycle missing' }
+    if ($env:PRESENTATOR_PROBE_SWITCH_BEFORE_CLOSE) {
+        if ($log -notmatch 'EMBEDDED_PLAYER_PROBE DIRECT_SWITCH close_second=true reopen_first=true') {
+            throw 'Direct PPTX-to-video switch lifecycle missing'
+        }
+    } elseif ($log -notmatch 'EMBEDDED_PLAYER_PROBE MATERIAL_SWITCH A_B_A closed=true') {
+        throw 'A-B-A lifecycle missing'
+    }
     if ($log -notmatch 'INTEGRATED144_STATIC_PREVIEW slide=2 presented=true') { throw 'Static preview after Close missing' }
     if (-not $Standalone) {
         Get-NativeContext -AllowClosed | Out-Null
@@ -628,7 +634,8 @@ try {
         'PRESENTATOR_PROBE_INTEGRATED_ROUTES', 'PRESENTATOR_PROBE_INTEGRATED_SMOKE',
         'PRESENTATOR_PROBE_INTEGRATED_CONCURRENT_ONLY', 'PRESENTATOR_PROBE_INTEGRATED_PHASES',
         'PRESENTATOR_PROBE_REAL_AGENTS', 'PRESENTATOR_PROBE_CHAIRMAN_READY', 'PRESENTATOR_PROBE_CHAIRMAN_DONE',
-        'PRESENTATOR_PROBE_CHAIRMAN_CLEAN', 'PRESENTATOR_PROBE_CHAIRMAN_EXPLICIT', 'PRESENTATOR_PROBE_HOLD_MS'
+        'PRESENTATOR_PROBE_CHAIRMAN_CLEAN', 'PRESENTATOR_PROBE_CHAIRMAN_EXPLICIT', 'PRESENTATOR_PROBE_HOLD_MS',
+        'PRESENTATOR_PROBE_SWITCH_BEFORE_CLOSE', 'PRESENTATOR_PROBE_RUNTIME_STABILITY'
     )) { Remove-Item ("Env:" + $name) -ErrorAction SilentlyContinue }
 }
 if ($outcome -ne 'PASS') { exit 1 }

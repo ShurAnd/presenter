@@ -900,6 +900,12 @@ pub enum NativeActionSendState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SemanticNativeGuard {
+    AnimationCompletion { slide: u32 },
+    PreviousStep { slide: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeActionResult {
     ActionCompleted,
     SlideObserved,
@@ -1568,6 +1574,60 @@ fn queue_native_correction(
         status.click_index
     );
     true
+}
+
+fn queue_absolute_slide_recovery(
+    active: &mut ActiveShow,
+    agent_id: &str,
+    actual_slide: u32,
+    now: Instant,
+    next_operation: &mut dyn FnMut() -> u64,
+) -> Option<SlideCommand> {
+    let target_slide = active.target_slide.index()?;
+    let participant = active.participants.get_mut(agent_id)?;
+    if !participant.online
+        || participant.locally_closed
+        || participant.display_mode != DisplayMode::Native
+        || !participant.slide_sync
+        || participant.phase != PresentationPhase::Shown
+        || participant.actual_show_id != Some(participant.show_id)
+        || participant.pending.is_some()
+    {
+        return None;
+    }
+    let operation_id = next_operation();
+    participant.pending = Some(PendingSlide {
+        operation_id,
+        target_slide,
+        target_click: None,
+        absolute_click: false,
+        sent: true,
+        accepted: false,
+        deadline: now + SLIDE_CONFIRM_TIMEOUT,
+        error: None,
+        force: true,
+    });
+    participant.inflight = Some((operation_id, target_slide));
+    participant.inflight_click = None;
+    participant.native_navigation.requires_reconciliation = true;
+    participant.native_navigation.visual_phase_unknown = true;
+    participant.native_navigation.last_outcome = Some("absolute_slide_recovery".into());
+    jlog!(
+        "[ShowCoordinator] NATIVE_ABSOLUTE_RECOVERY agent={} operation={} actual={} target={} relative_replay=false",
+        agent_id,
+        operation_id,
+        actual_slide,
+        target_slide
+    );
+    Some(SlideCommand {
+        agent_id: participant.agent_id.clone(),
+        session_id: participant.session_id,
+        show_id: participant.show_id,
+        operation_id,
+        position: ShowPosition::Indexed(target_slide),
+        click_index: None,
+        absolute_click: false,
+    })
 }
 
 fn record_navigation(active: &mut ActiveShow, snapshot: NavigationIntentSnapshot) {
@@ -6835,7 +6895,7 @@ impl ShowCoordinator {
                             plan.notice = native_plan.notice;
                             if let Some(last) = self.active.as_mut().and_then(|active| active.last_navigation.as_mut()) {
                                 last.native_action_count = count;
-                                last.synchronization = if count > 0 {
+                                last.synchronization = if count > 0 || !plan.commands.is_empty() {
                                     NavigationSynchronization::ActionSent
                                 } else {
                                     NavigationSynchronization::NotRequired
@@ -6882,20 +6942,26 @@ impl ShowCoordinator {
                     if let Some(active) = self.active.as_mut() {
                         active.semantic_native_intent = Some(intent.operation_id);
                     }
-                    match self.native_action(action, now, next_operation) {
+                    let guard = (semantic == NavigationOutcome::PreviousStep).then_some(
+                        SemanticNativeGuard::PreviousStep {
+                            slide: outcome.observation.before.slide.unwrap_or(slide),
+                        },
+                    );
+                    match self.native_action_inner(action, guard, now, next_operation) {
                         Ok(native_plan) => {
                             let count = self.active.as_ref().map_or(0, |active| {
                                 active.native_actions.iter().filter(|tracking| {
                                     tracking.navigation_intent_id == Some(intent.operation_id)
                                 }).count()
                             });
+                            plan.commands.extend(native_plan.commands);
                             plan.native_actions.extend(native_plan.native_actions);
                             if native_plan.notice.is_some() {
                                 plan.notice = native_plan.notice;
                             }
                             if let Some(last) = self.active.as_mut().and_then(|active| active.last_navigation.as_mut()) {
                                 last.native_action_count = count;
-                                last.synchronization = if count > 0 {
+                                last.synchronization = if count > 0 || !plan.commands.is_empty() {
                                     NavigationSynchronization::ActionSent
                                 } else {
                                     NavigationSynchronization::NotRequired
@@ -6920,28 +6986,64 @@ impl ShowCoordinator {
                     && outcome.observation.before.slide == outcome.observation.after.slide
                     && outcome.observation.before.step == outcome.observation.after.step =>
             {
-                let mut ambiguous = false;
-                if let Some(active) = self.active.as_mut() {
-                    for participant in active.participants.values_mut().filter(|participant| {
+                let has_direct_native = self.active.as_ref().is_some_and(|active| {
+                    active.participants.values().any(|participant| {
                         participant.agent_id != LOCAL_TARGET
                             && participant.online
                             && participant.display_mode == DisplayMode::Native
-                    }) {
-                        participant.native_navigation.visual_phase_unknown = true;
-                        participant.native_navigation.requires_reconciliation = true;
-                        participant.native_navigation.last_outcome = Some("visual_phase_unknown_explicit_completion".into());
-                        ambiguous = true;
+                            && participant.slide_sync
+                            && participant.native_action
+                    })
+                });
+                if !has_direct_native {
+                    if let Some(last) = self.active.as_mut().and_then(|active| active.last_navigation.as_mut()) {
+                        last.synchronization = NavigationSynchronization::Unconfirmed;
                     }
-                    if ambiguous {
-                        if let Some(last) = active.last_navigation.as_mut() {
-                            last.synchronization = NavigationSynchronization::VisualPhaseUnknown;
+                    plan.notice = Some(
+                        "Нет Native Agent с NativeAction capability; досрочное завершение автоматической анимации не подтверждено.".into(),
+                    );
+                } else {
+                    if let Some(active) = self.active.as_mut() {
+                        active.semantic_native_intent = Some(intent.operation_id);
+                    }
+                    match self.native_action_inner(
+                        presentator_fleet::protocol::NativeAction::Next,
+                        Some(SemanticNativeGuard::AnimationCompletion {
+                            slide: outcome.observation.before.slide.unwrap_or(slide),
+                        }),
+                        now,
+                        next_operation,
+                    ) {
+                        Ok(native_plan) => {
+                            let count = self.active.as_ref().map_or(0, |active| {
+                                active.native_actions.iter().filter(|tracking| {
+                                    tracking.navigation_intent_id == Some(intent.operation_id)
+                                }).count()
+                            });
+                            plan.commands.extend(native_plan.commands);
+                            plan.native_actions.extend(native_plan.native_actions);
+                            if native_plan.notice.is_some() {
+                                plan.notice = native_plan.notice;
+                            }
+                            if let Some(last) = self.active.as_mut().and_then(|active| active.last_navigation.as_mut()) {
+                                last.native_action_count = count;
+                                last.synchronization = if count > 0 || !plan.commands.is_empty() {
+                                    NavigationSynchronization::ActionSent
+                                } else {
+                                    NavigationSynchronization::NotRequired
+                                };
+                            }
+                        }
+                        Err(error) => {
+                            if let Some(active) = self.active.as_mut() {
+                                if let Some(last) = active.last_navigation.as_mut() {
+                                    last.synchronization = NavigationSynchronization::VisualPhaseUnknown;
+                                }
+                                active.native_action_outcome = Some(error.clone());
+                            }
+                            plan.notice = Some(error);
                         }
                     }
-                }
-                if ambiguous {
-                    plan.notice = Some(
-                        "Next завершил активную OOXML группу без нового semantic step; точная Native фаза не подтверждена, дополнительный Next не отправлен.".into(),
-                    );
                 }
             }
             NavigationOutcome::SlideChanged | NavigationOutcome::Held
@@ -7018,6 +7120,16 @@ impl ShowCoordinator {
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64
     ) -> Result<NavigationPlan, String> {
+        self.native_action_inner(action, None, now, next_operation)
+    }
+
+    fn native_action_inner(
+        &mut self,
+        action: presentator_fleet::protocol::NativeAction,
+        guard: Option<SemanticNativeGuard>,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64
+    ) -> Result<NavigationPlan, String> {
         let active = self.active.as_mut().ok_or("нет активной группы показа")?;
         if active.closing {
             return Err("группа показа закрывается".into());
@@ -7045,6 +7157,9 @@ impl ShowCoordinator {
                 .iter()
                 .all(|participant| !participant.native_action)
         {
+            if guard.is_some() {
+                return Err("нет Native Agent с подтверждённым sequential animation route".into());
+            }
             return match action {
                 presentator_fleet::protocol::NativeAction::Next => self.next(now, next_operation),
                 presentator_fleet::protocol::NativeAction::Previous => self.prev(now, next_operation),
@@ -7081,6 +7196,8 @@ impl ShowCoordinator {
             }
         }
         let mut recipients = Vec::new();
+        let mut recovery_requests = Vec::new();
+        let mut guarded_recovery = Vec::new();
         let mut skipped = 0usize;
         for participant in active.participants.values_mut() {
             if participant.agent_id == LOCAL_TARGET
@@ -7115,6 +7232,49 @@ impl ShowCoordinator {
                     .is_none_or(|file| !file.sha256.eq_ignore_ascii_case(&material_sha))
             {
                 skipped += 1;
+                continue;
+            }
+            let guard_allows = match guard {
+                None => true,
+                Some(SemanticNativeGuard::AnimationCompletion { slide }) => {
+                    participant.current_position.and_then(ShowPosition::index) == Some(slide)
+                }
+                Some(SemanticNativeGuard::PreviousStep { slide }) => {
+                    participant.current_position.and_then(ShowPosition::index) == Some(slide)
+                        && participant.current_click.is_some_and(|click| click > 0)
+                }
+            };
+            if !guard_allows {
+                skipped += 1;
+                participant.native_navigation.visual_phase_unknown = true;
+                participant.native_navigation.requires_reconciliation = true;
+                participant.native_navigation.last_outcome = Some(match guard {
+                    Some(SemanticNativeGuard::AnimationCompletion { .. }) => {
+                        "completion_baseline_slide_mismatch".into()
+                    }
+                    Some(SemanticNativeGuard::PreviousStep { .. }) => {
+                        "previous_step_native_boundary".into()
+                    }
+                    None => unreachable!("guard checked"),
+                });
+                if let Some(intent) = navigation_intent_id {
+                    active.native_intent_participants
+                        .get_mut(&intent)
+                        .expect("navigation participants initialized")
+                        .insert(participant.agent_id.clone(), NativeIntentParticipantState::Skipped);
+                }
+                let expected_slide = match guard {
+                    Some(SemanticNativeGuard::AnimationCompletion { slide }
+                    | SemanticNativeGuard::PreviousStep { slide }) => Some(slide),
+                    None => None,
+                };
+                let actual_slide = participant.current_position.and_then(ShowPosition::index);
+                if actual_slide != expected_slide {
+                    recovery_requests.push((
+                        participant.agent_id.clone(),
+                        actual_slide.unwrap_or(0),
+                    ));
+                }
                 continue;
             }
             let agent_queue = active
@@ -7170,6 +7330,17 @@ impl ShowCoordinator {
             });
             recipients.push(participant.agent_id.clone());
         }
+        for (agent_id, actual_slide) in recovery_requests {
+            if let Some(command) = queue_absolute_slide_recovery(
+                active,
+                &agent_id,
+                actual_slide,
+                now,
+                next_operation,
+            ) {
+                guarded_recovery.push(command);
+            }
+        }
         if let Some(intent) = navigation_intent_id {
             let participants = active.native_intent_participants.get_mut(&intent).expect("navigation participants initialized");
             for (agent, state) in participants.iter_mut() {
@@ -7179,13 +7350,15 @@ impl ShowCoordinator {
                 if matches!(*state, NativeIntentParticipantState::Skipped) {
                     if let Some(participant) = active.participants.get_mut(agent) {
                         participant.native_navigation.requires_reconciliation = true;
-                        participant.native_navigation.last_outcome = Some("skipped".into());
+                        if guard.is_none() {
+                            participant.native_navigation.last_outcome = Some("skipped".into());
+                        }
                     }
                 }
             }
             refresh_navigation_synchronization(active, intent);
         }
-        if recipients.is_empty() {
+        if recipients.is_empty() && guarded_recovery.is_empty() {
             return Err(if matches!(action, presentator_fleet::protocol::NativeAction::ActivateTrigger { .. }) {
                 "нет готовых Native Agent с trigger executor capability".into()
             } else {
@@ -7194,6 +7367,7 @@ impl ShowCoordinator {
         }
         active.native_action_outcome = None;
         let mut plan = self.pump_native_actions(None, now);
+        plan.commands.extend(guarded_recovery);
         if skipped > 0 {
             plan.notice = Some(format!(
                 "Прямое Native-действие пропущено для {skipped} участников без готовности, capability или свободной per-Agent queue"
@@ -8560,12 +8734,15 @@ impl ShowCoordinator {
         finish_native_action(active, tracking_index, result, now);
         let unexpected_slide = matches!(
             semantic.map(|(outcome, _)| outcome),
-            Some(NavigationOutcome::AnimationStarted | NavigationOutcome::PreviousStep | NavigationOutcome::TriggerStarted)
+            Some(NavigationOutcome::AnimationStarted | NavigationOutcome::AnimationCompleted | NavigationOutcome::PreviousStep | NavigationOutcome::TriggerStarted)
         ) && tracking.baseline_slide != Some(slide);
         if unexpected_slide {
             cancel_queued_native_actions(active, Some(agent_id), now);
             if let Some(participant) = active.participants.get_mut(agent_id) {
                 participant.native_navigation.requires_reconciliation = true;
+            }
+            if let Some(command) = queue_absolute_slide_recovery(active, agent_id, slide, now, next_operation) {
+                plan.commands.push(command);
             }
         }
         let correction_queued = if result == NativeActionResult::VisualPhaseUnknown && !unexpected_slide {

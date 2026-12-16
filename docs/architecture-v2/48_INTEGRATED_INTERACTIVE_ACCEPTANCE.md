@@ -195,8 +195,10 @@ static preview и A→Clean→A. R5 clean Close `121 ms`, финальный med
 - External media blocked; streaming, clock/drift/playhead synchronization и восстановление
   playhead после reconnect не заявляются. Recovery не replay старые действия.
 - Полная PowerPoint fidelity, arbitrary codecs/corpus и сложные media timing не подтверждены.
-- Два старых short standalone video FAIL не перерабатывались: связи с PPTX embedded
-  lifecycle и простого воспроизводимого входа в этом пакете не найдено.
+- Два старых short standalone video FAIL в этом пакете не перерабатывались. Последующая
+  физическая проверка владельца дала воспроизводимый PPTX → standalone MP4 сценарий;
+  первопричины Preview routing и OOXML detach/Close исправлены в FIX №14.4.1, см.
+  `49_RUNTIME_STABILITY.md`.
 - Полный `cargo test`, Clippy, audit, полный Fleet Lab, Vinteo smoke, старые Agent и
   mixed-version EXE не запускались по ограничениям задания.
 

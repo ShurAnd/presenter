@@ -619,7 +619,7 @@ use super::*;
     }
 
     #[test]
-    fn ooxml_last_animation_completion_does_not_advance_native_or_raster() {
+    fn ooxml_active_animation_completion_uses_guarded_native_next_without_raster_step() {
         let (mut c, now) = ooxml_group(true);
         let mut id = 1000;
         let mut next = || { id += 1; id };
@@ -657,9 +657,15 @@ use super::*;
             now,
             &mut next,
         ).unwrap();
-        assert!(completed.native_actions.is_empty());
-        assert!(completed.commands.is_empty(), "completion не переключает Raster и не завершает Native вторым Next");
+        assert_eq!(completed.native_actions.len(), 1);
+        assert_eq!(completed.native_actions[0].action, presentator_fleet::protocol::NativeAction::Next);
+        assert!(completed.commands.is_empty(), "completion не переключает Raster");
         assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
+        c.on_status(
+            "native",
+            &status_click(10, 1, 1, 1, completed.native_actions[0].operation_id, 3),
+            now,
+        );
 
         c.begin_local_navigation(103, crate::playback::PlaybackNavAction::Next, 7, now, &mut next)
             .unwrap();
@@ -720,6 +726,7 @@ use super::*;
             assert!(!c.active().unwrap().closing);
         }
 
+        c.on_status("native", &status_click(10, 1, 1, 1, 0, 2), now);
         c.begin_local_navigation(203, crate::playback::PlaybackNavAction::Previous, 7, now, &mut next)
             .unwrap();
         let previous = c.complete_local_navigation(

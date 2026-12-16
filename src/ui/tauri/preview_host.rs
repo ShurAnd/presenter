@@ -136,7 +136,19 @@ fn run_preview_host(
 
         let snapshot = handle.snapshot();
         let preview = snapshot.preview.clone();
-        if preview.ready
+        if matches!(preview.kind, Some(MaterialKind::Video | MaterialKind::Audio)) {
+            if !last_sha.is_empty() && last_sha != preview.sha256 {
+                presentator_diagnostics::jlog!(
+                    "[TauriPreview] NON_SLIDE_PREVIEW kind={:?} com_open=false",
+                    preview.kind
+                );
+            }
+            if engine.material().is_some() {
+                engine.clear_material();
+            }
+            last_sha.clear();
+            last_target = 0;
+        } else if preview.ready
             && !preview.sha256.is_empty()
             && preview.path.as_ref().is_some_and(|path| path.is_file())
         {
@@ -399,6 +411,14 @@ fn dispatch_actions(
                         })
                         .map_err(|error| format!("image: {error}")),
                     Some(MaterialKind::Pdf) => pdf.open(generation, request_id, path),
+                    Some(MaterialKind::Video | MaterialKind::Audio) => {
+                        engine.on_open(
+                            generation,
+                            request_id,
+                            Err("video/audio не используют слайдовый PreviewOpen".into()),
+                        );
+                        Ok(())
+                    }
                     _ => ppt.preview_open(generation, request_id, &path, &sha256),
                 };
                 if let Err(error) = result {
@@ -429,6 +449,17 @@ fn dispatch_actions(
                                 ctx,
                                 &key,
                                 Err("image decoded without COM".into()),
+                            );
+                        }
+                    }
+                    Some(MaterialKind::Video | MaterialKind::Audio) => {
+                        if let Some(key) = engine.pending_export_key(generation, request_id) {
+                            engine.on_rendered(
+                                generation,
+                                request_id,
+                                ctx,
+                                &key,
+                                Err("video/audio не используют слайдовый PreviewExport".into()),
                             );
                         }
                     }
