@@ -331,6 +331,7 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
         m && p.target_material_id === m.id ? (p.page ?? browse) : browse,
         total,
       );
+  const stoppedVideo = video && live && s.playback.video?.stopped === true;
   const resource =
     m &&
     !video &&
@@ -489,7 +490,7 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
                 agents={s.participation.agents}
               />
             </Suspense>
-          ) : video && live ? (
+          ) : video && live && !stoppedVideo ? (
             <NativeVideoSurface active={active} />
           ) : resource && valid && preview.url ? (
             <img

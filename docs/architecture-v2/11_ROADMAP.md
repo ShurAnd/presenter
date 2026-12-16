@@ -478,6 +478,25 @@ legacy ждёт переноса регрессий в №4 и извлечен�
 - **Следующий пакет:** №14.5 начинается после внешнего ревью и ручной приёмки. Не начинать OOXML Agent,
   Android/Linux, Merger, удаление Legacy, streaming/drift correction или общий рефакторинг.
 
+### 14.4.3. Playback Consistency & Runtime Recovery
+
+- **Объём:** согласованная PPTX navigation/Previous/Sync, PDF Operator preview, локальный Close,
+  Video Stop/static preview, Audio Drag & Drop и Agent Clock/Timer.
+- **Статус:** реализация, адресная Debug-приёмка и штатный Release smoke завершены;
+  физическая приёмка владельца PENDING.
+  Приоритетный final Previous отклонён реальным COM readback (`GotoClick(-2)` дал ClickIndex=0/4);
+  оба движка используют разрешённую initial-phase семантику. Unknown mapping остаётся LIMITED/UNKNOWN.
+- **Результат:** PDF Opening→Active получает bounded absolute target; быстрые переходы coalesced
+  без stale кадров. OOXML detach/Close, pending operations, явный Close retry и audio worker release
+  связаны с фактическими terminal observations. Stop сохраняет prepared video и static preview.
+  Audio Drop использует существующий плеер, SceneService — существующий Fleet/Agent route.
+- **Проверки и ограничения:** выбранные Rust/frontend regressions, исходные PPTX/MP4/PDF и
+  Native+Raster локальный стенд; same-host двойной `screenClass` HWND остаётся FAIL/PENDING.
+  Физические Agent, звук и Explorer Drag & Drop требуют ручной приёмки. Полный отчёт:
+  [51_PLAYBACK_CONSISTENCY.md](51_PLAYBACK_CONSISTENCY.md).
+- **Следующий пакет:** №14.5 начинается после внешнего ревью и ручной приёмки. Не начинать OOXML Agent,
+  Android/Linux, Merger, удаление Legacy, streaming/drift correction или общий рефакторинг.
+
 ### 15. Интеграция PDF, видео и изображений
 
 - **Объём:** PDFium/Hayro, video libmpv/MFPlay, image/Raster resources в новый GUI;

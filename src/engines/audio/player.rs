@@ -375,6 +375,10 @@ impl crate::application::audio::AudioPort for Player {
         self.message.clone()
     }
 
+    fn shutdown(&mut self) -> bool {
+        self.engine.take().is_none_or(|audio| audio.stop_async())
+    }
+
     fn tracks(&self) -> Vec<crate::application::audio::AudioTrackView> {
         self.tracks
             .iter()

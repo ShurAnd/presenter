@@ -1,5 +1,34 @@
 # Presentator — актуальное описание проекта
 
+## FIX №14.4.3 · 17 декабря 2026
+
+[Playback Consistency & Runtime Recovery](docs/architecture-v2/51_PLAYBACK_CONSISTENCY.md)
+объединяет PPTX navigation вокруг accepted OOXML цели и доказанного per-Agent semantic→Native
+mapping: применяется absolute `GotoClickAbsolute`, а не лишний relative Next. Previous между
+слайдами использует initial phase на PSE и Native; приоритетная final фаза не подтверждена
+реальным `GotoClick(-2)` (COM OK, ClickIndex=0/4). Automatic intermediate phase — LIMITED/UNKNOWN,
+Sync сохраняет Operator/Chairman и не приравнивает Raster slide-only к animation sync.
+
+PDF после Video/Opening получает авторитетную страницу через существующий PlaybackRuntime и
+bounded absolute LocalStep. Быстрые переходы coalesced, stale renders получают terminal Cancelled,
+Operator/Agent и progressive LARGE preview подтверждаются отдельно. OOXML Close после фактического
+detach завершает совпадающий lease; pending Stage operations получают terminal, повторный Close
+после Unconfirmed ограничен. Audio worker подтверждает завершение; `material_save_failed` остаётся
+отдельной задачей backlog.
+
+Video Stop сохраняет prepared показ, сбрасывает позицию/звук и показывает существующий static
+thumbnail без бесконечного Preparing. Start/Pause/Resume/Restart и Close различны. Tauri Drop
+разводит аудио в существующий плеер и материалы в презентации по действующим форматам, без
+autoplay и смены вкладки. Agent Clock/Timer снова используют SceneService/Fleet с registry и
+`show_enabled`; Background/material priority/CloseScene/reconnect сохранены.
+
+Адресные regressions, frontend checks, Application API 40 scenarios, probes и Debug на исходных
+PPTX/MP4/494-page PDF с локальным Native+Raster стендом PASS. Физическая приёмка владельца,
+слышимый звук, Explorer Drop и arbitrary auto-phase PENDING. Same-host PDF→PPTX получил FAIL из-за
+двух одинаковых `screenClass` HWND у одного PID; это не считается PASS. Protocol 4 и API 1 сохранены.
+Штатная Release-сборка и адресный Release smoke PASS; EXE 109752320 bytes, SHA-256
+`c9bd01571a8ca6ecaae9e964a99c3700b4c8735bbbc54b586e17085b6fa5b268`.
+
 ## FIX №14.4.2 · 16 декабря 2026
 
 [Fleet Setup GUI & Playback Polish](docs/architecture-v2/50_FLEET_SETUP_AND_PLAYBACK_POLISH.md)

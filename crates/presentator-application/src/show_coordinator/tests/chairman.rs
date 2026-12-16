@@ -1284,6 +1284,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     #[test]
     fn explicit_chairman_two_next_actions_are_ordered_deduplicated_and_dispatched() {
         let (mut c, now) = chairman_group();
+        c.on_status("a", &status_click(10, 1, 0, 3, 0, 2), now);
         complete_assignment(&mut c, "a", now).unwrap();
         enable_explicit_chairman(&mut c);
         let mut id = 20_000;

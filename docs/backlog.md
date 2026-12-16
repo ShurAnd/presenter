@@ -3,6 +3,20 @@
 Обновлено для пакета №3 (7.6.4.4, 7.6.5, 7.6.4.5): этапы 6.2, 6.3, сокращённый 6.6, видео 6.4.1–6.4.4, анализ PPTX 6.7.1, шаги Native-анимаций 6.7.2, встроенное медиа 6.7.3, финальная интеграция 6.7.4, интерактивная групповая навигация локального PowerPoint Controller 6.7.5, визуальный HOTFIX анимаций 6.7.6, управление групповым показом, надёжная передача файлов и восстановление после reconnect завершены. Аудио 6.5 отложено. Сохранены технический долг Fleet, результаты ручной приёмки, задачи Vinteo и прежние сетевые задачи. Квадратики вместо символов (пункт 3.0.1) закрыты в 3.0.2:
 `scripts/scan_ui_symbols.py` чист, прогонять его перед каждым релизом.
 
+## Architecture v2, FIX №14.4.3 — Playback Consistency & Runtime Recovery
+
+Первопричины, семантика Previous/Video Stop, освобождение ресурсов и адресные проверки:
+`architecture-v2/51_PLAYBACK_CONSISTENCY.md`.
+
+| ID | Тема | Статус/ограничение |
+|---|---|---|
+| AV2-1443-01 | Automatic/сложные PPTX phases | **LIMITED/UNKNOWN:** absolute Native ClickIndex используется только при доказанном ACK mapping. Промежуточная auto-phase не считается синхронизированной по одному номеру слайда; ручная Sync доступна без blind Next |
+| AV2-1443-02 | Физическая приёмка playback | **OWNER PENDING:** rapid PPTX, Previous с четырьмя OnClick, большой PDF с клавиатурой/миниатюрами, Video Stop без слышимого остаточного звука, Close Preparing/Error и сцены на физических Agent |
+| AV2-1443-03 | Same-host Native identity | **PENDING/FAIL стенда:** при PDF→PPTX один PID имел два `screenClass` HWND и получил `ambiguous_or_unconfirmed`. Не присваивать HWND только по PID; проверить на отдельных физических Agent |
+| AV2-1443-04 | Физический Drag & Drop | **OWNER PENDING:** routing MP3/WAV/multiple/mixed и duplicate paths проверен frontend selftests; реальные Explorer Drop в список/центр/Player, одиночное добавление и отсутствие autoplay проверяются владельцем |
+| AV2-1443-05 | `chairman_media_targets_selected_shape_without_loop` | **Отдельный FAIL:** assertion `оператор не конкурирует с председателем` в `chairman.rs:640` пропущен в адресном наборе; media route не затрагивался, baseline отдельно не запускался |
+| AV2-1443-06 | Повторный autosave без пути мероприятия | **P2 без изменений:** `material_save_failed` остаётся отдельной задачей AV2-1442-05 и не относится к подтверждению освобождения player/audio |
+
 ## Architecture v2, FIX №14.4.2 — Fleet Setup GUI & Playback Polish
 
 Первопричины, изменения и адресные проверки:

@@ -4,7 +4,8 @@ use std::sync::mpsc::Receiver;
 
 fn mock() -> (Audio, Receiver<ACmd>) {
     let (tx, rx) = channel();
-    (Audio { tx }, rx)
+    let (_done_tx, done) = channel();
+    (Audio { tx, done }, rx)
 }
 
 #[test]
@@ -76,4 +77,10 @@ fn audio_dropping_control_handle_closes_command_channel() {
     drop(audio);
     assert!(matches!(rx.recv().unwrap(), ACmd::Volume(65)));
     assert!(rx.recv().is_err());
+}
+
+#[test]
+fn audio_stop_async_confirms_worker_release() {
+    let audio = Audio::start(74, |_| {});
+    assert!(audio.stop_async());
 }

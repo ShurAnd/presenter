@@ -1817,19 +1817,7 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             }
         }
         presentator_core::material::MaterialKind::Pdf => {
-            let next_started = std::time::Instant::now();
-            embedded_submit(&api, presentator_api::UserCommand::Next, &mut sequence)?;
-            embedded_wait(&api, |snapshot| snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(2), "PDF Next")?;
-            embedded_wait(&api, |snapshot| snapshot.preview.page == Some(2) && snapshot.preview.presented, "PDF page 2 presentation")?;
-            let next_ms = next_started.elapsed().as_millis();
-            let goto_started = std::time::Instant::now();
-            embedded_submit(&api, presentator_api::UserCommand::GoToSlide { slide: 3 }, &mut sequence)?;
-            embedded_wait(&api, |snapshot| snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(3), "PDF GoTo")?;
-            embedded_wait(&api, |snapshot| snapshot.preview.page == Some(3) && snapshot.preview.presented, "PDF page 3 presentation")?;
-            embedded_log(&format!(
-                "EMBEDDED_PLAYER_PROBE PDF_NAV next=2 goto=3 presented=true next_ms={next_ms} goto_ms={}",
-                goto_started.elapsed().as_millis()
-            ));
+            embedded_pdf_navigation(&api, &mut sequence, &real_agent_ids, "initial")?;
         }
         presentator_core::material::MaterialKind::Video => {
             embedded_submit(&api, presentator_api::UserCommand::VideoControl { agent_id: None, control: presentator_api::commands::VideoControlDto::Start }, &mut sequence)?;
@@ -1894,7 +1882,17 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             embedded_wait(&api, |snapshot| snapshot.playback.video.as_ref().is_some_and(|video| video.playing), "video Restart")?;
             embedded_submit(&api, presentator_api::UserCommand::VideoControl { agent_id: None, control: presentator_api::commands::VideoControlDto::Stop }, &mut sequence)?;
             embedded_wait(&api, |snapshot| snapshot.playback.video.as_ref().is_some_and(|video| video.stopped), "video Stop")?;
-            embedded_log("EMBEDDED_PLAYER_PROBE VIDEO_STOP observed=true");
+            runtime_stability_capture(&api, &real_agent_ids, "runtime:capture:video-stop")?;
+            embedded_submit(&api, presentator_api::UserCommand::VideoControl { agent_id: None, control: presentator_api::commands::VideoControlDto::Start }, &mut sequence)?;
+            embedded_wait(&api, |snapshot| snapshot.playback.video.as_ref().is_some_and(|video| video.playing), "video Start after Stop")?;
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            embedded_submit(&api, presentator_api::UserCommand::VideoControl { agent_id: None, control: presentator_api::commands::VideoControlDto::Restart }, &mut sequence)?;
+            embedded_wait(&api, |snapshot| snapshot.playback.video.as_ref().is_some_and(|video| {
+                video.playing && video.position_seconds <= 1.0
+            }), "video Restart after Stop")?;
+            embedded_submit(&api, presentator_api::UserCommand::VideoControl { agent_id: None, control: presentator_api::commands::VideoControlDto::Stop }, &mut sequence)?;
+            embedded_wait(&api, |snapshot| snapshot.playback.video.as_ref().is_some_and(|video| video.stopped), "video second Stop")?;
+            embedded_log("EMBEDDED_PLAYER_PROBE VIDEO_STOP observed=true static_preview=true start_after_stop=true restart=true");
         }
         _ => {}
     }
@@ -2141,10 +2139,19 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             }, "direct-switch second material Agent readiness")?;
         }
         embedded_submit(&api, presentator_api::UserCommand::StartShow {
-            material_id: second_id,
+            material_id: second_id.clone(),
         }, &mut sequence)?;
         embedded_wait(&api, |snapshot| {
+            let engine_matches = match second_kind {
+                presentator_core::material::MaterialKind::PowerPoint => snapshot.playback.engine == "ooxml-powerpoint",
+                presentator_core::material::MaterialKind::Pdf => snapshot.playback.engine == "pdf",
+                presentator_core::material::MaterialKind::Image => snapshot.playback.engine == "image",
+                presentator_core::material::MaterialKind::Video => snapshot.playback.engine == "video",
+                presentator_core::material::MaterialKind::Audio => false,
+            };
             snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
+                && snapshot.playback.material_id.as_ref() == Some(&second_id)
+                && engine_matches
         }, "direct-switch second material Active")?;
         if second_kind == presentator_core::material::MaterialKind::Video {
             if api.snapshot().playback.engine != "video" {
@@ -2161,6 +2168,9 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                 })
             }, "direct-switch real Agents Shown")?;
         }
+        if second_kind == presentator_core::material::MaterialKind::Pdf {
+            embedded_pdf_navigation(&api, &mut sequence, &real_agent_ids, "after_material_switch")?;
+        }
         embedded_log(&format!("EMBEDDED_PLAYER_PROBE DIRECT_SWITCH from={kind:?} to={second_kind:?} active=true"));
         embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
         embedded_wait(&api, |snapshot| {
@@ -2176,6 +2186,9 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
     }
     let close_started = std::time::Instant::now();
     embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
+    if std::env::var_os("PRESENTATOR_PROBE_REPEATED_CLOSE").is_some() {
+        embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
+    }
     embedded_wait(&api, |snapshot| snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle, "embedded Close")?;
     embedded_log(&format!(
         "EMBEDDED_PLAYER_PROBE CLOSE close_ms={}",
@@ -2264,12 +2277,15 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         }, "second material Close")?;
         embedded_submit(
             &api,
-            presentator_api::UserCommand::StartShow { material_id },
+            presentator_api::UserCommand::StartShow { material_id: material_id.clone() },
             &mut sequence,
         )?;
         embedded_wait(&api, |snapshot| {
             snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
         }, "first material reopen")?;
+        if kind == presentator_core::material::MaterialKind::Pdf {
+            embedded_pdf_navigation(&api, &mut sequence, &real_agent_ids, "after_pptx_return")?;
+        }
         embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
         embedded_wait(&api, |snapshot| {
             snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle
@@ -2291,7 +2307,191 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             ));
         }
     }
+    if let Some(path) = std::env::var_os("PRESENTATOR_PROBE_AUDIO").map(PathBuf::from) {
+        embedded_audio_probe(&api, path, &mut sequence)?;
+    }
+    if real_agents && std::env::var_os("PRESENTATOR_PROBE_SCENES").is_some() {
+        embedded_scene_probe(&api, &material_id, &real_agent_ids, &mut sequence)?;
+        if kind == presentator_core::material::MaterialKind::PowerPoint
+            && controller.ooxml.diagnostics() != (0, 0, 0)
+        {
+            return Err("Scene lifecycle оставил OOXML resource после Close".into());
+        }
+    }
     Ok(format!("EMBEDDED_PLAYER_PROBE OK kind={kind:?} generation={generation} closed=true"))
+}
+
+fn embedded_wait_scene(
+    api: &Arc<presentator_api::ApplicationApi>,
+    agent_ids: &[String],
+    kind: presentator_api::commands::SceneKindDto,
+) -> Result<(), String> {
+    embedded_wait(api, |snapshot| {
+        snapshot.scene.kind == Some(kind)
+            && agent_ids.iter().all(|agent_id| {
+                snapshot.scene.targets.get(agent_id).is_some_and(|target| {
+                    target.confirmed == Some(kind) && !target.pending && target.error.is_none()
+                })
+            })
+    }, "Agent scene applied")
+}
+
+fn embedded_scene_probe(
+    api: &Arc<presentator_api::ApplicationApi>,
+    material_id: &presentator_api::JsId,
+    agent_ids: &[String],
+    sequence: &mut u64,
+) -> Result<(), String> {
+    use presentator_api::commands::SceneKindDto;
+    let native = &agent_ids[0];
+    let excluded = &agent_ids[1];
+    embedded_submit(api, presentator_api::UserCommand::SetAgentShowEnabled {
+        agent_id: excluded.clone(),
+        enabled: false,
+    }, sequence)?;
+    for kind in [SceneKindDto::Background, SceneKindDto::Clock] {
+        embedded_submit(api, presentator_api::UserCommand::ShowScene { kind }, sequence)?;
+        embedded_wait_scene(api, std::slice::from_ref(native), kind)?;
+        if api.snapshot().scene.targets.get(excluded).is_some_and(|target| {
+            target.confirmed == Some(kind) && kind != SceneKindDto::Background
+        }) {
+            return Err("исключённый Agent получил новую сцену".into());
+        }
+    }
+    runtime_stability_capture(api, agent_ids, "runtime:capture:scene-clock")?;
+    embedded_submit(api, presentator_api::UserCommand::SetAgentShowEnabled {
+        agent_id: excluded.clone(),
+        enabled: true,
+    }, sequence)?;
+    embedded_submit(api, presentator_api::UserCommand::SetTimer {
+        countdown: true,
+        seconds: 90,
+    }, sequence)?;
+    embedded_submit(api, presentator_api::UserCommand::RunTimer { run: true }, sequence)?;
+    embedded_submit(api, presentator_api::UserCommand::ShowScene { kind: SceneKindDto::Timer }, sequence)?;
+    embedded_wait_scene(api, agent_ids, SceneKindDto::Timer)?;
+    runtime_stability_capture(api, agent_ids, "runtime:capture:scene-timer")?;
+    embedded_submit(api, presentator_api::UserCommand::ShowScene { kind: SceneKindDto::Background }, sequence)?;
+    embedded_wait_scene(api, agent_ids, SceneKindDto::Background)?;
+
+    embedded_submit(api, presentator_api::UserCommand::StartShow {
+        material_id: material_id.clone(),
+    }, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
+            && agent_ids.iter().all(|agent_id| {
+                snapshot.participation.agents.iter()
+                    .find(|agent| &agent.agent_id == agent_id)
+                    .is_some_and(|agent| agent.showing)
+            })
+    }, "material after scene")?;
+    embedded_submit(api, presentator_api::UserCommand::ShowScene { kind: SceneKindDto::Clock }, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle
+    }, "scene closes current material")?;
+    embedded_wait_scene(api, agent_ids, SceneKindDto::Clock)?;
+    embedded_submit(api, presentator_api::UserCommand::CloseScene, sequence)?;
+    embedded_wait_scene(api, agent_ids, SceneKindDto::Background)?;
+    embedded_log("EMBEDDED_PLAYER_PROBE SCENES background_clock_timer_background=true exclusion=true material_priority=true close_scene=true applied=true");
+    Ok(())
+}
+
+fn embedded_audio_probe(
+    api: &Arc<presentator_api::ApplicationApi>,
+    path: PathBuf,
+    sequence: &mut u64,
+) -> Result<(), String> {
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| "audio probe filename отсутствует".to_string())?;
+    embedded_submit(api, presentator_api::UserCommand::AudioAdd {
+        tracks: vec![presentator_api::commands::MaterialFileInput {
+            path,
+            name: Some(name.clone()),
+        }],
+    }, sequence)?;
+    let track_id = embedded_wait_value(api, |snapshot| {
+        snapshot.audio.tracks.iter().find(|track| track.name == name)
+            .map(|track| track.id.clone())
+    }, "audio playlist addition")?;
+    if api.snapshot().audio.state != presentator_api::AudioStateDto::Stopped {
+        return Err("добавление аудио запустило воспроизведение".into());
+    }
+    embedded_submit(api, presentator_api::UserCommand::AudioPlay {
+        track_id: track_id.clone(),
+    }, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.audio.current_id.as_ref() == Some(&track_id)
+            && snapshot.audio.state == presentator_api::AudioStateDto::Playing
+            && snapshot.audio.position_seconds > 0
+    }, "audio decoder playback")?;
+    embedded_submit(api, presentator_api::UserCommand::AudioStop, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.audio.state == presentator_api::AudioStateDto::Stopped
+    }, "audio Stop")?;
+    embedded_submit(api, presentator_api::UserCommand::AudioRemove { track_id }, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.audio.tracks.iter().all(|track| track.name != name)
+    }, "audio playlist removal")?;
+    embedded_log("EMBEDDED_PLAYER_PROBE AUDIO_ADD no_autoplay=true decoder_progress=true stop=true");
+    Ok(())
+}
+
+fn embedded_pdf_navigation(
+    api: &Arc<presentator_api::ApplicationApi>,
+    sequence: &mut u64,
+    agent_ids: &[String],
+    label: &str,
+) -> Result<(), String> {
+    let next_started = std::time::Instant::now();
+    embedded_submit(api, presentator_api::UserCommand::Next, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(2)
+    }, "PDF Next")?;
+    embedded_wait(api, |snapshot| {
+        snapshot.preview.page == Some(2) && snapshot.preview.presented
+    }, "PDF page 2 presentation")?;
+    embedded_wait(api, |snapshot| {
+        agent_ids.iter().all(|agent_id| {
+            snapshot.participation.agents.iter()
+                .find(|agent| &agent.agent_id == agent_id)
+                .is_some_and(|agent| agent.current_slide == Some(2))
+        })
+    }, "PDF Agent page 2")?;
+    let next_ms = next_started.elapsed().as_millis();
+    let goto_started = std::time::Instant::now();
+    embedded_submit(api, presentator_api::UserCommand::GoToSlide { slide: 3 }, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(3)
+    }, "PDF GoTo")?;
+    embedded_wait(api, |snapshot| {
+        snapshot.preview.page == Some(3) && snapshot.preview.presented
+    }, "PDF page 3 presentation")?;
+    embedded_wait(api, |snapshot| {
+        agent_ids.iter().all(|agent_id| {
+            snapshot.participation.agents.iter()
+                .find(|agent| &agent.agent_id == agent_id)
+                .is_some_and(|agent| agent.current_slide == Some(3))
+        })
+    }, "PDF Agent page 3")?;
+    embedded_submit(api, presentator_api::UserCommand::Next, sequence)?;
+    embedded_submit(api, presentator_api::UserCommand::Next, sequence)?;
+    embedded_submit(api, presentator_api::UserCommand::Previous, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(4)
+            && snapshot.preview.page == Some(4)
+            && snapshot.preview.presented
+            && agent_ids.iter().all(|agent_id| {
+                snapshot.participation.agents.iter()
+                    .find(|agent| &agent.agent_id == agent_id)
+                    .is_some_and(|agent| agent.current_slide == Some(4))
+            })
+    }, "PDF rapid Next Next Previous")?;
+    embedded_log(&format!(
+        "EMBEDDED_PLAYER_PROBE PDF_NAV label={label} next=2 goto=3 rapid_final=4 presented=true agents={} next_ms={next_ms} goto_ms={}",
+        agent_ids.len(),
+        goto_started.elapsed().as_millis(),
+    ));
+    Ok(())
 }
 
 fn runtime_stability_agents(
@@ -2308,6 +2508,78 @@ fn runtime_stability_agents(
     }, "runtime-stability Agent slide")
 }
 
+fn runtime_stability_native_metadata_ready(
+    api: &Arc<presentator_api::ApplicationApi>,
+    native_id: &str,
+    slide: u32,
+) -> Result<(), String> {
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.agent_navigation.iter()
+            .find(|navigation| navigation.agent_id == native_id)
+            .is_some_and(|navigation| {
+                navigation.observed.slide == Some(slide)
+                    && navigation.observed.step_count.is_some_and(|count| count > 0)
+            })
+            && snapshot.participation.agents.iter()
+                .find(|agent| agent.agent_id == native_id)
+                .is_some_and(|agent| !agent.pending)
+    }, "runtime-stability Native animation metadata")
+}
+
+fn runtime_stability_native_initial_previous(
+    api: &Arc<presentator_api::ApplicationApi>,
+    native_id: &str,
+) -> Result<(), String> {
+    let operator = api.snapshot().playback.observed.clone()
+        .ok_or_else(|| "runtime-stability Previous Operator position отсутствует".to_string())?;
+    let automatic_phase = operator.click.is_some_and(|step| step > 0);
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.agent_navigation.iter()
+            .find(|navigation| navigation.agent_id == native_id)
+            .is_some_and(|navigation| {
+                let position_matches = navigation.observed.slide == operator.slide
+                    && (navigation.observed.step == Some(0)
+                        || navigation.observed.step == operator.click);
+                let phase_is_honest = if automatic_phase {
+                    !navigation.semantic_native_mapping_known
+                        || navigation.visual_phase_unknown
+                        || navigation.requires_reconciliation
+                } else {
+                    !navigation.requires_reconciliation
+                };
+                position_matches && phase_is_honest
+            })
+    }, "runtime-stability Native initial/limited phase after Previous")?;
+    let navigation = api.snapshot().playback.agent_navigation.into_iter()
+        .find(|navigation| navigation.agent_id == native_id)
+        .ok_or_else(|| "runtime-stability Native projection потеряна".to_string())?;
+    embedded_log(&format!(
+        "RUNTIME1443_PREVIOUS_INITIAL operator_step={:?} native_click={:?} automatic_limited={} mapping_known={}",
+        operator.click,
+        navigation.observed.step,
+        automatic_phase,
+        navigation.semantic_native_mapping_known,
+    ));
+    Ok(())
+}
+
+fn runtime_stability_capture(
+    api: &presentator_api::ApplicationApi,
+    agent_ids: &[String],
+    token: &str,
+) -> Result<(), String> {
+    if agent_ids.is_empty() {
+        return Ok(());
+    }
+    let ready = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_READY")
+        .map(PathBuf::from)
+        .ok_or_else(|| "runtime capture ready path отсутствует".to_string())?;
+    let done = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_DONE")
+        .map(PathBuf::from)
+        .ok_or_else(|| "runtime capture done path отсутствует".to_string())?;
+    signal_external_input(api, &ready, &done, token)
+}
+
 fn runtime_stability_native_terminal(
     api: &Arc<presentator_api::ApplicationApi>,
     agent_id: &str,
@@ -2318,9 +2590,34 @@ fn runtime_stability_native_terminal(
             navigation.effect_id.to_u64() == effect_id
         })
     }, "runtime-stability navigation projection")?;
-    let intent = api.snapshot().playback.last_navigation.as_ref()
-        .map(|navigation| navigation.operation_id.clone())
-        .ok_or_else(|| "runtime-stability navigation intent отсутствует".to_string())?;
+    let current = api.snapshot().playback.last_navigation.clone()
+        .ok_or_else(|| "runtime-stability navigation projection отсутствует".to_string())?;
+    if current.native_action_count == 0 {
+        let target = current.after.clone();
+        embedded_wait(api, |snapshot| {
+            snapshot.playback.agent_navigation.iter()
+                .find(|navigation| navigation.agent_id == agent_id)
+                .is_some_and(|navigation| {
+                    navigation.queue_depth == 0
+                        && navigation.observed.slide == target.slide
+                        && navigation.observed.step == target.step
+                        && snapshot.participation.agents.iter()
+                            .find(|agent| agent.agent_id == agent_id)
+                            .is_some_and(|agent| !agent.pending)
+                })
+        }, "runtime-stability absolute/no-op Native target")?;
+        let navigation = api.snapshot().playback.agent_navigation.into_iter()
+            .find(|navigation| navigation.agent_id == agent_id)
+            .ok_or_else(|| "runtime-stability Native projection потеряна".to_string())?;
+        embedded_log(&format!(
+            "RUNTIME1443_NATIVE_TARGET intent={} phase={} limited={} relative_replay=0",
+            current.operation_id.to_u64(),
+            navigation.phase,
+            navigation.visual_phase_unknown,
+        ));
+        return Ok(());
+    }
+    let intent = current.operation_id;
     embedded_log(&format!("RUNTIME1441_WAIT_NATIVE agent={agent_id} intent={}", intent.to_u64()));
     let logged = std::cell::Cell::new(false);
     embedded_wait(api, |snapshot| {
@@ -2406,6 +2703,7 @@ fn runtime_stability_probe(
 
     embedded_submit(api, presentator_api::UserCommand::GoToSlide { slide: 5 }, sequence)?;
     runtime_stability_agents(api, agent_ids, 5)?;
+    runtime_stability_native_metadata_ready(api, native_id, 5)?;
     for index in 0..2 {
         if index > 0
             && controller.ooxml.last_observation().and_then(|observation| observation.animation_running)
@@ -2445,12 +2743,20 @@ fn runtime_stability_probe(
         snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(7)
     }, "runtime-stability second Previous slide 7")?;
     runtime_stability_agents(api, agent_ids, 7)?;
-    embedded_log("RUNTIME1441_PREVIOUS_SLIDE operator=7 native=7 absolute=true");
+    runtime_stability_native_initial_previous(api, native_id)?;
+    runtime_stability_capture(api, agent_ids, "runtime:capture:previous-initial")?;
+    let automatic_phase = api.snapshot().playback.observed.as_ref()
+        .and_then(|position| position.click).is_some_and(|step| step > 0);
+    embedded_log(&format!("RUNTIME1443_PREVIOUS_SLIDE operator=7 native=7 absolute=true automatic_phase_limited={automatic_phase}"));
 
     embedded_submit(api, presentator_api::UserCommand::GoToSlide { slide: 2 }, sequence)?;
     runtime_stability_agents(api, agent_ids, 2)?;
     embedded_submit(api, presentator_api::UserCommand::Next, sequence)?;
+    std::thread::sleep(std::time::Duration::from_millis(75));
     embedded_submit(api, presentator_api::UserCommand::Previous, sequence)?;
+    std::thread::sleep(std::time::Duration::from_millis(125));
+    embedded_submit(api, presentator_api::UserCommand::Next, sequence)?;
+    std::thread::sleep(std::time::Duration::from_millis(50));
     embedded_submit(api, presentator_api::UserCommand::Next, sequence)?;
     embedded_wait(api, |snapshot| {
         snapshot.playback.pending_local_navigation == Some(0)
@@ -2460,7 +2766,8 @@ fn runtime_stability_probe(
         .and_then(|position| position.slide)
         .ok_or_else(|| "runtime-stability final slide неизвестен".to_string())?;
     runtime_stability_agents(api, agent_ids, final_slide)?;
-    embedded_log(&format!("RUNTIME1441_RAPID final_slide={final_slide} queues=0 native_match=true"));
+    runtime_stability_capture(api, agent_ids, "runtime:capture:rapid-final")?;
+    embedded_log(&format!("RUNTIME1443_RAPID final_slide={final_slide} queues=0 native_match=true intervals_ms=75,125,50"));
     if std::env::var_os("PRESENTATOR_PROBE_RESYNC").is_some() {
         embedded_submit(api, presentator_api::UserCommand::Synchronize, sequence)?;
         embedded_wait(api, |snapshot| {
@@ -2538,6 +2845,21 @@ pub(super) fn embedded_submit(
         .map_err(|error| error.message)?;
     }
     Err(format!("embedded command {request_id}: result timeout"))
+}
+
+fn embedded_wait_value<T>(
+    api: &presentator_api::ApplicationApi,
+    mut select: impl FnMut(&presentator_api::ApplicationSnapshotDto) -> Option<T>,
+    what: &str,
+) -> Result<T, String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    while std::time::Instant::now() < deadline {
+        if let Some(value) = select(&api.snapshot()) {
+            return Ok(value);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Err(format!("{what}: timeout"))
 }
 
 pub(super) fn embedded_wait(

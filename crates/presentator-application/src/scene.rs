@@ -391,6 +391,24 @@ impl SceneService {
             .collect()
     }
 
+    pub fn scope_with_enabled(
+        &self,
+        show: &ShowSnapshot,
+        registry: &AgentRegistry,
+        enabled: impl Fn(&str) -> bool,
+    ) -> Vec<(String, u64)> {
+        let mut scope = self.scope(show, registry);
+        if show.active().is_none() && show.selected_targets.is_empty() {
+            scope = registry
+                .agents()
+                .iter()
+                .map(|record| (record.agent_id.clone(), record.session_id))
+                .collect();
+        }
+        scope.retain(|(agent_id, _)| enabled(agent_id));
+        scope
+    }
+
     fn scene_state(&self, kind: SceneKind) -> SceneState {
         let revision = crate::show::next_presentation_id();
         SceneState {
@@ -1167,6 +1185,28 @@ mod tests {
             }),
             revision,
         }
+    }
+
+    #[test]
+    fn scope_with_enabled_uses_automatic_policy_and_manual_exclusion() {
+        let service = SceneService::default();
+        let show = ShowSnapshot::default();
+        let mut registry = AgentRegistry::default();
+        for (id, session) in [("a", 1), ("b", 2)] {
+            let mut record = presentator_fleet::registry::AgentRecord::new(id, id);
+            record.state = AgentConnectionState::Online;
+            record.session_id = session;
+            registry.upsert(record);
+        }
+        let scope = service.scope_with_enabled(&show, &registry, |_| true);
+        assert_eq!(scope, vec![("a".into(), 1), ("b".into(), 2)]);
+        let scope = service.scope_with_enabled(&show, &registry, |id| id != "b");
+        assert_eq!(scope, vec![("a".into(), 1)]);
+
+        let mut selected = ShowSnapshot::default();
+        selected.selected_targets.insert("b".into());
+        let scope = service.scope_with_enabled(&selected, &registry, |_| true);
+        assert_eq!(scope, vec![("b".into(), 2)]);
     }
 
     #[test]

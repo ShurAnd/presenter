@@ -129,6 +129,7 @@ pub struct PlaybackRuntime {
     /// собственного предела runtime перестаёт повторять доставку и честно
     /// сообщает о неизвестном освобождении.
     close_deferred_since: Option<Instant>,
+    pdf_target_sent: Option<(EngineGeneration, u32)>,
     last_error: Option<String>,
     last_effect_status: Option<String>,
     dirty: bool,
@@ -153,6 +154,7 @@ impl PlaybackRuntime {
             pending_rebind: None,
             pending_open_since: None,
             close_deferred_since: None,
+            pdf_target_sent: None,
             last_error: None,
             last_effect_status: None,
             dirty: true,
@@ -457,6 +459,7 @@ impl PlaybackRuntime {
                 self.standalone = None;
                 self.clear_pending_open();
                 self.request_close(&reason, Instant::now());
+                self.retry_unconfirmed_close(&reason, Instant::now());
                 self.dirty = true;
                 Ok(())
             }
@@ -532,6 +535,7 @@ impl PlaybackRuntime {
                     }
                     self.suppression = None;
                     self.ensure_open(intent, now);
+                    self.sync_pdf_target(active);
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -822,6 +826,42 @@ impl PlaybackRuntime {
             generation.0
         );
         Ok(())
+    }
+
+    fn sync_pdf_target(&mut self, active: &ShowSnapshot) {
+        let Some(target) = active.playback.desired.slide else { return };
+        if active.closing || active.kind != Some(MaterialKind::Pdf) {
+            return;
+        }
+        let Some(current) = self.current.as_ref() else { return };
+        if current.phase != PlaybackPhase::Active
+            || current.identity.kind != MaterialKind::Pdf
+            || current.identity.group_id != active.group_id
+            || !current.identity.file.sha256.eq_ignore_ascii_case(&active.material.sha256)
+        {
+            return;
+        }
+        let generation = current.generation;
+        if current.target.slide == Some(target) {
+            if self.pdf_target_sent == Some((generation, target)) {
+                self.pdf_target_sent = None;
+            }
+            return;
+        }
+        if self.pdf_target_sent == Some((generation, target))
+            || self.pending_effects.values().any(|pending| {
+                pending.generation == generation && pending.kind == "local_step"
+            })
+        {
+            return;
+        }
+        match self.step(PlaybackNavAction::GoTo(target), active) {
+            Ok(_) => self.pdf_target_sent = Some((generation, target)),
+            Err(error) => {
+                self.last_error = Some(format!("локальный PDF не достиг целевой страницы: {error}"));
+                self.dirty = true;
+            }
+        }
     }
 
     fn active_intent(
@@ -1139,6 +1179,60 @@ impl PlaybackRuntime {
         }
     }
 
+    fn retry_unconfirmed_close(&mut self, reason: &str, now: Instant) {
+        if self.current.is_some() {
+            return;
+        }
+        let Some(closing) = self.closing.as_ref() else {
+            return;
+        };
+        if !closing.unconfirmed {
+            return;
+        }
+        if self.pending_effects.len() >= MAX_PENDING_EFFECTS {
+            self.last_error = Some("очередь playback effects заполнена при повторном close".into());
+            self.dirty = true;
+            return;
+        }
+        let identity = closing.identity.clone();
+        let generation = closing.generation;
+        let effect_id = next_effect_id();
+        let effect = PlatformEffect::LocalClose {
+            id: effect_id,
+            generation: generation.0,
+            group_id: identity.group_id,
+            material_sha256: identity.file.sha256.clone(),
+            kind: identity.kind,
+            reason: format!("retry:{reason}"),
+            expires_at: now + CLOSE_DEADLINE,
+        };
+        match self.effects.try_send(effect) {
+            Ok(()) => {
+                if let Some(closing) = self.closing.as_mut() {
+                    closing.deadline = now + CLOSE_DEADLINE;
+                    closing.unconfirmed = false;
+                }
+                self.pending_effects.insert(
+                    effect_id,
+                    PendingPlaybackEffect {
+                        generation,
+                        kind: "local_close",
+                        deadline: now + CLOSE_DEADLINE,
+                    },
+                );
+                self.last_effect_status = Some("local_close: retry queued".into());
+                self.last_error = None;
+            }
+            Err(TrySendError::Full(_)) => {
+                self.last_error = Some("очередь platform effects заполнена при повторном close".into());
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.last_error = Some("канал platform effects закрыт: повторный close не доставлен".into());
+            }
+        }
+        self.dirty = true;
+    }
+
     fn request_close(&mut self, reason: &str, now: Instant) {
         self.pending_rebind = None;
         let Some(current) = self.current.take() else {
@@ -1299,5 +1393,153 @@ impl PlaybackRuntime {
             self.last_effect_status = Some(format!("{}: unconfirmed", pending.kind));
             self.dirty = true;
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity(sha: &str, group_id: u64) -> EngineIdentity {
+        EngineIdentity {
+            group_id,
+            material_id: Some(7),
+            file: FileMeta {
+                sha256: sha.into(),
+                size: 1,
+                name: "probe.pdf".into(),
+            },
+            kind: MaterialKind::Pdf,
+            path: PathBuf::from("probe.pdf"),
+            total_hint: Some(1),
+            standalone: false,
+        }
+    }
+
+    #[test]
+    fn explicit_close_retries_only_unconfirmed_identity_and_releases_pending_open() {
+        let (effects, rx) = std::sync::mpsc::sync_channel(4);
+        let mut runtime = PlaybackRuntime::new(effects, crate::effects::new_cancelled_effect_set());
+        let now = Instant::now();
+        runtime.closing = Some(ClosingLease {
+            identity: identity("a", 11),
+            generation: EngineGeneration(21),
+            engine: EngineKind::Pdf,
+            deadline: now,
+            unconfirmed: false,
+        });
+        let show = ShowSnapshot::default();
+        let materials = MaterialSnapshot::default();
+        runtime.command(PlaybackCommand::CloseCurrent { reason: "repeat".into() }, &show, &materials)
+            .unwrap();
+        assert!(rx.try_recv().is_err(), "ordinary Closing duplicated");
+
+        runtime.closing.as_mut().unwrap().unconfirmed = true;
+        runtime.command(PlaybackCommand::CloseCurrent { reason: "retry".into() }, &show, &materials)
+            .unwrap();
+        let first = match rx.recv().unwrap() {
+            PlatformEffect::LocalClose { id, generation, group_id, material_sha256, .. } => {
+                assert_eq!((generation, group_id, material_sha256.as_str()), (21, 11, "a"));
+                id
+            }
+            _ => panic!("expected retried LocalClose"),
+        };
+        assert!(!runtime.closing.as_ref().unwrap().unconfirmed);
+        runtime.complete_effect(&PlatformEffectResult {
+            id: first,
+            generation: 21,
+            status: EffectStatus::Unconfirmed,
+            error: Some("probe".into()),
+        });
+        assert!(runtime.closing.as_ref().unwrap().unconfirmed);
+
+        runtime.command(PlaybackCommand::CloseCurrent { reason: "retry-again".into() }, &show, &materials)
+            .unwrap();
+        let second = match rx.recv().unwrap() {
+            PlatformEffect::LocalClose { id, generation, .. } => {
+                assert_eq!(generation, 21);
+                id
+            }
+            _ => panic!("expected second LocalClose"),
+        };
+        assert_ne!(first, second);
+        runtime.pending_open = Some(OpenIntent {
+            identity: identity("b", 12),
+            target: PlaybackPosition::default(),
+            generation: Some(EngineGeneration(22)),
+        });
+        runtime.complete_effect(&PlatformEffectResult {
+            id: second,
+            generation: 21,
+            status: EffectStatus::Completed,
+            error: None,
+        });
+        assert!(runtime.closing.is_none());
+        assert!(matches!(rx.recv().unwrap(), PlatformEffect::LocalOpen { generation: 22, material_sha256, .. } if material_sha256 == "b"));
+    }
+
+    #[test]
+    fn pdf_opening_target_is_recovered_once_per_target_without_stale_replay() {
+        let (effects, rx) = std::sync::mpsc::sync_channel(4);
+        let mut runtime = PlaybackRuntime::new(effects, crate::effects::new_cancelled_effect_set());
+        let identity = identity("pdf-a", 11);
+        runtime.current = Some(EngineLease {
+            identity: identity.clone(),
+            generation: EngineGeneration(21),
+            engine: EngineKind::Pdf,
+            phase: PlaybackPhase::Opening,
+            target: PlaybackPosition { slide: Some(1), click: None, click_count: None },
+            video: None,
+        });
+        let mut show = ShowSnapshot::default();
+        show.group_id = 11;
+        show.kind = Some(MaterialKind::Pdf);
+        show.material = identity.file;
+        show.target_slide = presentator_core::material::ShowPosition::Indexed(2);
+        show.playback.desired = PlaybackPosition { slide: Some(2), click: None, click_count: None };
+        runtime.sync_pdf_target(&show);
+        assert!(rx.try_recv().is_err());
+
+        runtime.current.as_mut().unwrap().phase = PlaybackPhase::Active;
+        runtime.sync_pdf_target(&show);
+        let first = match rx.recv().unwrap() {
+            PlatformEffect::LocalStep { id, generation, action: PlaybackNavAction::GoTo(2), .. } => {
+                assert_eq!(generation, 21);
+                id
+            }
+            _ => panic!("expected absolute PDF target after Opening"),
+        };
+        runtime.complete_effect(&PlatformEffectResult {
+            id: first,
+            generation: 21,
+            status: EffectStatus::Cancelled,
+            error: Some("probe".into()),
+        });
+        runtime.sync_pdf_target(&show);
+        assert!(rx.try_recv().is_err(), "failed deferred target retried indefinitely");
+
+        show.target_slide = presentator_core::material::ShowPosition::Indexed(3);
+        show.playback.desired.slide = Some(3);
+        runtime.sync_pdf_target(&show);
+        match rx.recv().unwrap() {
+            PlatformEffect::LocalStep { generation, action: PlaybackNavAction::GoTo(3), .. } => {
+                assert_eq!(generation, 21);
+            }
+            _ => panic!("new explicit PDF target was lost"),
+        }
+        runtime.observe_local_engine(&LocalEngineObservation {
+            group_id: 11,
+            material_sha256: "pdf-a".into(),
+            generation: EngineGeneration(21),
+            kind: EngineKind::Pdf,
+            phase: PlaybackPhase::Active,
+            position: Some(PlaybackPosition { slide: Some(3), click: None, click_count: None }),
+            video: None,
+            authority_epoch: 0,
+        });
+        runtime.sync_pdf_target(&show);
+        assert_eq!(runtime.current.as_ref().unwrap().target.slide, Some(3));
+        assert!(runtime.pdf_target_sent.is_none());
     }
 }

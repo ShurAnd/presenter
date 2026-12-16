@@ -4,6 +4,27 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## FIX №14.4.3 · 17 декабря 2026
+
+- Быстрые PPTX Next/Previous переведены на accepted semantic target и доказанный per-Agent
+  absolute ClickIndex; AnimationCompleted без целевого mapping не запускает следующий Native effect.
+- Previous между слайдами открывает начальную фазу на PSE и Native: реальный `GotoClick(-2)`
+  не подтвердил финальную фазу (ClickIndex=0/4). Auto/unknown phases честно LIMITED/UNKNOWN;
+  ручная Sync использует существующий Restore/ACK и не двигает Operator.
+- PDF при Opening сохраняет авторитетную цель до Active через bounded absolute LocalStep;
+  быстрые страницы coalesced, stale renders получают terminal Cancelled. Проверен исходный
+  494-страничный PDF и переходы от Video/Image/PPTX.
+- OOXML Close после detach, Stage pending operations, явный повторный Close и Audio shutdown
+  получили identity-bound terminal lifecycle. Stop standalone video сохраняет prepared ресурс,
+  показывает static первый кадр и позволяет повторный Start; Close освобождает ресурсы.
+- Tauri Drag & Drop разводит аудио/материалы через существующие сервисы без дублей и autoplay;
+  Agent Clock/Timer используют существующий SceneService и participation policy.
+- Выбранные Rust/frontend regressions, API/probes и исходные PPTX/MP4/PDF Debug PASS. Физические
+  Agent/звук/Explorer Drop PENDING; same-host ambiguous HWND и отдельный Chairman media assertion
+  зафиксированы. Отчёт: `docs/architecture-v2/51_PLAYBACK_CONSISTENCY.md`.
+- Штатная Release и адресный smoke PASS; EXE 109752320 bytes, SHA-256
+  `c9bd01571a8ca6ecaae9e964a99c3700b4c8735bbbc54b586e17085b6fa5b268`.
+
 ## FIX №14.4.2 · 16 декабря 2026
 
 - Быстрые Next/Previous защищены от relative NativeAction с устаревшим baseline во время absolute

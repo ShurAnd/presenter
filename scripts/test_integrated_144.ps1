@@ -69,6 +69,16 @@ public static class Integrated144Window {
         }, IntPtr.Zero);
         return found;
     }
+    public static IntPtr FindVisibleClass(uint wanted, string wantedClass) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((hwnd, param) => {
+            uint pid; GetWindowThreadProcessId(hwnd, out pid);
+            var text = new StringBuilder(64); GetClassNameW(hwnd, text, 64);
+            if (pid == wanted && IsWindowVisible(hwnd) && text.ToString() == wantedClass) { found = hwnd; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
     public struct RECT { public int Left, Top, Right, Bottom; }
     public struct POINT { public int X, Y; }
 }
@@ -491,6 +501,32 @@ try {
                     Invoke-NativeKey $parts[1]
                 } elseif ($parts.Count -eq 2 -and $parts[1] -eq 'hyperlink') {
                     Invoke-NativeLink
+                } elseif ($parts.Count -eq 3 -and $parts[0] -eq 'runtime' -and $parts[1] -eq 'capture') {
+                    $controllerHwnd = Enter-ControllerForeground
+                    Save-Window $controllerHwnd ($parts[2] + '-operator')
+                    $runtimeWindows = @()
+                    if ($parts[2] -notmatch '^(scene|video)-') {
+                        $runtimeNative = Get-NativeContext
+                        $runtimeWindows = @($runtimeNative.Hwnd)
+                    } else {
+                        foreach ($owned in $processes) {
+                            foreach ($class in @('PresentatorAgentNativeStage', 'PresentatorVideo')) {
+                                $runtimeHwnd = [Integrated144Window]::FindVisibleClass([uint32]$owned.Id, $class)
+                                if ($runtimeHwnd -ne [IntPtr]::Zero) { $runtimeWindows += $runtimeHwnd }
+                            }
+                        }
+                    }
+                    if ($runtimeWindows.Count -eq 0 -or $runtimeWindows[0] -eq [IntPtr]::Zero) { throw "Owned Agent stage not found for $($parts[2])" }
+                    for ($index = 0; $index -lt $runtimeWindows.Count; $index++) {
+                        $runtimeHwnd = $runtimeWindows[$index]
+                        [Integrated144Window]::ShowWindowAsync($runtimeHwnd, 9) | Out-Null
+                        [Integrated144Window]::SetWindowPos($runtimeHwnd, [IntPtr]::new(-1), 0, 0, 0, 0, 0x53) | Out-Null
+                        Start-Sleep -Milliseconds 150
+                        $suffix = if ($index -eq 0) { '-native' } else { "-native-$($index + 1)" }
+                        Save-Window $runtimeHwnd ($parts[2] + $suffix)
+                        [Integrated144Window]::SetWindowPos($runtimeHwnd, [IntPtr]::new(-2), 0, 0, 0, 0, 0x53) | Out-Null
+                    }
+                    Write-Output "RUNTIME1443_CAPTURE name=$($parts[2]) operator_native=true count=$($runtimeWindows.Count)"
                 } elseif ($parts.Count -ge 3 -and $parts[0] -eq 'integrated') {
                     $action = $parts[2]
                     if ($action -eq 'click') {
@@ -561,7 +597,7 @@ try {
     }
     $controller.WaitForExit()
     $log = Read-Log $controllerLog
-    if (($null -ne $controller.ExitCode -and $controller.ExitCode -ne 0) -or $log -notmatch 'EMBEDDED_PLAYER_PROBE OK kind=PowerPoint') {
+    if (($null -ne $controller.ExitCode -and $controller.ExitCode -ne 0) -or $log -notmatch 'EMBEDDED_PLAYER_PROBE OK kind=') {
         $match = [regex]::Match($log, 'EMBEDDED_PLAYER_PROBE FAIL: ([^\r\n]+)')
         $detail = if ($match.Success) { $match.Groups[1].Value } else { 'terminal OK marker missing' }
         if ($detail.Length -gt 600) { $detail = $detail.Substring(0, 600) }
@@ -579,8 +615,8 @@ try {
     } elseif ($log -notmatch 'EMBEDDED_PLAYER_PROBE MATERIAL_SWITCH A_B_A closed=true') {
         throw 'A-B-A lifecycle missing'
     }
-    if ($log -notmatch 'INTEGRATED144_STATIC_PREVIEW slide=2 presented=true') { throw 'Static preview after Close missing' }
-    if (-not $Standalone) {
+    if ($File -match '\.pptx$' -and $log -notmatch 'INTEGRATED144_STATIC_PREVIEW slide=2 presented=true') { throw 'Static preview after Close missing' }
+    if (-not $Standalone -and $File -match '\.pptx$') {
         Get-NativeContext -AllowClosed | Out-Null
         $nativeLog = Read-Log (Join-Path $profileRoot "$nativeProfile\presentator.log")
         $rasterIndex = if ($nativeIndex -eq 0) { 1 } else { 0 }
@@ -635,7 +671,9 @@ try {
         'PRESENTATOR_PROBE_INTEGRATED_CONCURRENT_ONLY', 'PRESENTATOR_PROBE_INTEGRATED_PHASES',
         'PRESENTATOR_PROBE_REAL_AGENTS', 'PRESENTATOR_PROBE_CHAIRMAN_READY', 'PRESENTATOR_PROBE_CHAIRMAN_DONE',
         'PRESENTATOR_PROBE_CHAIRMAN_CLEAN', 'PRESENTATOR_PROBE_CHAIRMAN_EXPLICIT', 'PRESENTATOR_PROBE_HOLD_MS',
-        'PRESENTATOR_PROBE_SWITCH_BEFORE_CLOSE', 'PRESENTATOR_PROBE_RUNTIME_STABILITY'
+        'PRESENTATOR_PROBE_SWITCH_BEFORE_CLOSE', 'PRESENTATOR_PROBE_RUNTIME_STABILITY',
+        'PRESENTATOR_PROBE_RESYNC', 'PRESENTATOR_PROBE_SCENES', 'PRESENTATOR_PROBE_AUDIO',
+        'PRESENTATOR_PROBE_REPEATED_CLOSE'
     )) { Remove-Item ("Env:" + $name) -ErrorAction SilentlyContinue }
 }
 if ($outcome -ne 'PASS') { exit 1 }

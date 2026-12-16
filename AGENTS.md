@@ -4,6 +4,33 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
+## FIX №14.4.3 · 17 декабря 2026
+
+Playback Consistency & Runtime Recovery. PPTX Next/Previous используют целевое accepted OOXML
+состояние: доказанный per-Agent semantic→Native ClickIndex mapping исполняется через существующий
+absolute `GotoClickAbsolute`; `AnimationCompleted` без соответствующей цели не запускает следующий
+Native effect. Межслайдовый Previous открывает initial phase на обоих движках: реальный
+`GotoClick(-2)` дал COM OK, но `ClickIndex=0/4`, поэтому выбран согласованный резервный вариант.
+Неизвестная automatic phase остаётся LIMITED/UNKNOWN с ручной Sync, без blind correction.
+
+PDF Opening→Active сохраняет авторитетную цель через один identity-bound absolute LocalStep;
+быстрые переходы coalesced по `want_page`, stale renders отменяются. OOXML Close учитывает
+фактический viewer.detach в обоих порядках; Stage terminal-отменяет pending operations, явный
+повторный Close ограниченно повторяет Unconfirmed той же generation. Audio worker подтверждает
+освобождение. Video Stop сохраняет prepared показ и переключает Operator на статический первый
+кадр с правильной ориентацией. Tauri Drop разделяет audio/material через существующие AudioService
+и MaterialService без autoplay/дублей; Agent Clock/Timer используют существующий SceneService,
+registry и participation policy.
+
+Адресные Rust/frontend regressions, Application API 40 сценариев, Stage/executor и реальные
+Native+Raster исходные PPTX/MP4/494-page PDF Debug PASS. Физические Agent, звук, Explorer Drop,
+произвольная auto-phase — PENDING; same-host два одинаковых `screenClass` HWND дали отдельный
+FAIL по identity, который не выдаётся за PASS. Отдельный Chairman media assertion сохранён в
+backlog. Protocol 4 и API 1 сохранены. Первопричины, проверки, ресурсы и handoff:
+[51_PLAYBACK_CONSISTENCY.md](docs/architecture-v2/51_PLAYBACK_CONSISTENCY.md).
+Штатная Release-сборка и адресный Release smoke PASS; EXE 109752320 bytes, SHA-256
+`c9bd01571a8ca6ecaae9e964a99c3700b4c8735bbbc54b586e17085b6fa5b268`.
+
 ## FIX №14.4.2 · 16 декабря 2026
 
 Fleet Setup GUI & Playback Polish. Быстрые Next/Previous больше не исполняют relative NativeAction

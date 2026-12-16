@@ -65,6 +65,9 @@ pub trait AudioPort {
     fn info(&self) -> AudioInfo;
     fn message(&self) -> Option<String>;
     fn tracks(&self) -> Vec<AudioTrackView>;
+    fn shutdown(&mut self) -> bool {
+        true
+    }
 }
 
 pub trait AudioPortFactory: Send + Sync {
@@ -219,14 +222,14 @@ impl AudioService {
     pub fn shutdown(&mut self) -> AudioShutdownReport {
         let info_before = self.player.info();
         let _ = self.player.apply(PlayerCommand::Stop);
+        let release_confirmed = self.player.shutdown();
         self.touch();
         AudioShutdownReport {
             tracks: info_before.tracks.len(),
             // Stop posted не считается физическим завершением mpv.
             state: info_before.state,
             stop_posted: true,
-            // Audio engine не выдаёт подтверждения освобождения libmpv.
-            release_confirmed: false,
+            release_confirmed,
             message: self.player.message(),
         }
     }

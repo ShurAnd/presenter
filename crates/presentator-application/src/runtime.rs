@@ -1539,7 +1539,9 @@ fn handle_scene_command(
     let now = Instant::now();
     let show = runtime.show.snapshot();
     let registry = runtime.fleet.snapshot().registry;
-    let scope = runtime.scene.scope(&show, &registry);
+    let scope = runtime.scene.scope_with_enabled(&show, &registry, |agent_id| {
+        runtime.participation.show_enabled(agent_id)
+    });
     match command {
         SceneCommand::SetLocal { screen } => {
             runtime.scene.set_local(screen);

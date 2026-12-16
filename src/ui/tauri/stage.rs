@@ -1371,6 +1371,12 @@ impl StageState {
                                 lease.want_page = None;
                             }
                             set_probe_observed_slide(Some(lease.current));
+                            presentator_diagnostics::jlog!(
+                                "[TauriStage] PDF_PAGE_OBSERVED generation={} page={} requested={:?}",
+                                current.generation,
+                                page,
+                                lease.want_page,
+                            );
                             update = Some((
                                 current.generation,
                                 current.group_id,
@@ -1683,7 +1689,25 @@ impl StageState {
                         }
                     }
                     MaterialKind::Pdf => {
+                        let previous_want = self.current.as_ref().and_then(|current| {
+                            match &current.backend {
+                                StageBackend::Pdf(lease) => lease.want_page,
+                                _ => None,
+                            }
+                        });
                         let next = self.pdf_step(action);
+                        let current_want = self.current.as_ref().and_then(|current| {
+                            match &current.backend {
+                                StageBackend::Pdf(lease) => lease.want_page,
+                                _ => None,
+                            }
+                        });
+                        if previous_want.is_some() && previous_want != current_want {
+                            self.cancel_pdf_renders(
+                                generation,
+                                "PDF render заменён более новым navigation intent",
+                            );
+                        }
                         match next {
                             Ok(Some(page)) => {
                                 self.enqueue_result(id, generation, EffectStatus::Dispatched, None);
@@ -1859,6 +1883,7 @@ impl StageState {
             );
             return;
         }
+        self.cancel_pending_operations(generation);
         let mut release_rx = None;
         let mut immediate = false;
         let ppt_hwnd = match &current.backend {
@@ -2171,15 +2196,13 @@ impl StageState {
         let StageBackend::Pdf(lease) = &mut current.backend else {
             return Err("активный ресурс не PDF".into());
         };
-        if lease.want_page.is_some() {
-            return Err("предыдущий переход PDF ещё не подтверждён".into());
-        }
+        let base = lease.want_page.unwrap_or(lease.current);
         let next = match action {
             presentator_application::playback::PlaybackNavAction::Next => {
-                (lease.current as usize + 1).min(lease.pages)
+                (base as usize + 1).min(lease.pages)
             }
             presentator_application::playback::PlaybackNavAction::Previous => {
-                (lease.current as usize).saturating_sub(1).max(1)
+                (base as usize).saturating_sub(1).max(1)
             }
             presentator_application::playback::PlaybackNavAction::GoTo(page) => {
                 if page == 0 || page as usize > lease.pages {
@@ -2197,9 +2220,10 @@ impl StageState {
                 return Err("PDF не поддерживает PPTX media action".into());
             }
         } as u32;
-        if next == lease.current {
+        if next == base {
             return Ok(None);
         }
+        let cancel_render = next == lease.current;
         let source = self
             .handle
             .snapshot()
@@ -2214,7 +2238,6 @@ impl StageState {
             })
             .map(|material| material.src.clone())
             .ok_or_else(|| "PDF source потерян".to_string())?;
-        lease.want_page = Some(next);
         let key = presentator_engines::pdf::PageKey {
             id: next as u64,
             page: (next - 1) as usize,
@@ -2223,8 +2246,74 @@ impl StageState {
             thumb: false,
             view: presentator_engines::pdf::FULL_VIEW,
         };
+        if cancel_render {
+            lease.want_page = None;
+            lease.renderer.want(&source, Vec::new());
+            return Ok(None);
+        }
+        lease.want_page = Some(next);
+        presentator_diagnostics::jlog!(
+            "[TauriStage] PDF_NAV_REQUEST generation={} current={} target={} engine={:?}",
+            current.generation,
+            lease.current,
+            next,
+            lease.renderer.engine(),
+        );
         lease.renderer.want(&source, vec![key]);
         Ok(Some(next))
+    }
+
+    fn cancel_pdf_renders(&mut self, generation: u64, reason: &str) {
+        let mut cancelled = Vec::new();
+        let mut index = 0;
+        while index < self.pending_render.len() {
+            if self.pending_render[index].1 == generation {
+                cancelled.push(self.pending_render.remove(index).0);
+            } else {
+                index += 1;
+            }
+        }
+        for id in cancelled {
+            self.enqueue_result(id, generation, EffectStatus::Cancelled, Some(reason.into()));
+        }
+    }
+
+    fn cancel_pending_operations(&mut self, generation: u64) {
+        self.cancel_pdf_renders(generation, "операция отменена закрытием локального ресурса");
+        let mut steps = Vec::new();
+        let mut index = 0;
+        while index < self.pending_steps.len() {
+            if self.pending_steps[index].generation == generation {
+                steps.push(self.pending_steps.remove(index).effect_id);
+            } else {
+                index += 1;
+            }
+        }
+        for id in steps {
+            self.enqueue_result(
+                id,
+                generation,
+                EffectStatus::Cancelled,
+                Some("операция отменена закрытием локального ресурса".into()),
+            );
+        }
+        let mut video = Vec::new();
+        let mut index = 0;
+        while index < self.pending_video.len() {
+            if self.pending_video[index].generation == generation {
+                video.push(self.pending_video.remove(index).effect_id);
+            } else {
+                index += 1;
+            }
+        }
+        for id in video {
+            self.enqueue_result(
+                id,
+                generation,
+                EffectStatus::Cancelled,
+                Some("операция отменена закрытием локального ресурса".into()),
+            );
+        }
     }
 
     fn video_control(

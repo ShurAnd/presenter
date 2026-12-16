@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { SnapshotStore } from './store';
 import type { CommandReceipt, Snapshot } from './types';
-import { isMaterialPanelDrop, type DropRect } from './dragDrop';
+import { isMaterialPanelDrop, partitionDroppedFiles, type DropRect } from './dragDrop';
 import { client, Context, type DialogName, type Send, Icon, tr, usePref } from './common';
 import { Presentations } from './Presentations';
 import { Player, Vinteo } from './Media';
@@ -87,11 +87,16 @@ export default function App() {
           const inside = isMaterialPanelDrop(payload.position, rect, window.devicePixelRatio);
           setDropActive(payload.type === 'drop' ? false : inside);
           setDropRect(payload.type === 'drop' ? null : inside ? rect : null);
-          if (payload.type === 'drop' && inside) {
-            const files = payload.paths.filter((path) => path.trim().length > 0);
-            if (files.length) {
+          if (payload.type === 'drop') {
+            const files = partitionDroppedFiles(payload.paths);
+            if (files.materials.length) {
               void dropSend.current?.('add_materials', {
-                files: files.map((path) => ({ path })),
+                files: files.materials.map((path) => ({ path })),
+              });
+            }
+            if (files.audio.length) {
+              void dropSend.current?.('audio_add', {
+                tracks: files.audio.map((path) => ({ path })),
               });
             }
           }

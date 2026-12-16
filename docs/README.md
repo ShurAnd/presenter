@@ -1,5 +1,13 @@
 # Документация Presentator
 
+## FIX №14.4.3 · 17 декабря 2026
+
+[Playback Consistency & Runtime Recovery](architecture-v2/51_PLAYBACK_CONSISTENCY.md)
+документирует абсолютную PPTX phase recovery, initial-phase Previous, PDF Opening/rapid navigation,
+OOXML detach/Close, Video Stop→static preview, Audio Drag & Drop и Agent Clock/Timer. Содержит
+реальные Native+Raster evidence, terminal release markers, ограничения UNKNOWN/LIMITED, same-host
+HWND FAIL и физический чек-лист владельца. Protocol 4 и Application API 1 сохранены.
+
 ## FIX №14.4.2 · 16 декабря 2026
 
 [Fleet Setup GUI & Playback Polish](architecture-v2/50_FLEET_SETUP_AND_PLAYBACK_POLISH.md)

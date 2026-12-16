@@ -5,7 +5,7 @@
 pub(crate) mod player;
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 
 pub use presentator_engine_api::{AudioEvent, Deck};
 
@@ -24,18 +24,24 @@ pub const FADE_SECS: f64 = 2.0;
 /// Пока жив этот объект — жив поток звука. При уничтожении звук обрывается.
 pub struct Audio {
     tx: Sender<ACmd>,
+    done: Receiver<()>,
 }
 
 impl Audio {
     pub fn start(volume: u8, on_event: impl Fn(AudioEvent) + Send + 'static) -> Audio {
         let (tx, rx) = channel();
+        let (done_tx, done_rx) = channel();
         #[cfg(windows)]
-        std::thread::spawn(move || win::run(rx, volume, on_event));
+        std::thread::spawn(move || {
+            win::run(rx, volume, on_event);
+            let _ = done_tx.send(());
+        });
         #[cfg(not(windows))]
         {
             let _ = (rx, volume, on_event);
+            drop(done_tx);
         }
-        Audio { tx }
+        Audio { tx, done: done_rx }
     }
 
     fn send(&self, c: ACmd) {
@@ -67,6 +73,19 @@ impl Audio {
     /// Громкость обоих проигрывателей, 0–100.
     pub fn volume(&self, v: u8) {
         self.send(ACmd::Volume(v));
+    }
+
+    pub fn stop_async(self) -> bool {
+        #[cfg(windows)]
+        {
+            let Self { tx, done } = self;
+            drop(tx);
+            done.recv_timeout(std::time::Duration::from_secs(5)).is_ok()
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
     }
 }
 

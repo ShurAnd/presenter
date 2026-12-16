@@ -330,7 +330,7 @@ pub async fn pick_material_files(kind: Option<String>) -> Result<Vec<String>, Ap
     tauri::async_runtime::spawn_blocking(move || {
         let dialog = rfd::FileDialog::new();
         let picker = match kind.as_deref() {
-            Some("audio") => dialog.add_filter("Аудио", &["mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "opus"]),
+            Some("audio") => dialog.add_filter("Аудио", presentator_core::material::MaterialKind::Audio.extensions()),
             Some("event") => return dialog.add_filter("Мероприятие", &["json"])
                 .pick_file().into_iter().map(|p| p.to_string_lossy().into_owned()).collect(),
             _ => dialog.add_filter(

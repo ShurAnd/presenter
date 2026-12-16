@@ -7,6 +7,15 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
 Обязательные правила разработки — [`../../AGENTS.md`](../../AGENTS.md).
 Компактная история — [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
+## FIX №14.4.3 · 17 декабря 2026
+
+[Playback Consistency & Runtime Recovery](51_PLAYBACK_CONSISTENCY.md) фиксирует целевую
+PPTX semantic→Native recovery с доказанным mapping, initial-phase Previous на обоих движках,
+PDF Opening/rapid target recovery, terminal Close/detach, Video Stop со static preview,
+Audio Drag & Drop и Agent Clock/Timer. Оригинальные PPTX/MP4/PDF прошли адресные Debug-сценарии;
+арbitrary automatic phase LIMITED/UNKNOWN. Same-host ambiguous HWND и физическая приёмка —
+отдельные PENDING. Protocol 4 и Application API 1 сохранены.
+
 ## Пакет №14.4 · 16 декабря 2026
 
 [Комплексная интерактивная приёмка](48_INTEGRATED_INTERACTIVE_ACCEPTANCE.md) содержит Debug

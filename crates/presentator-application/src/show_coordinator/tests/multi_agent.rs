@@ -353,7 +353,7 @@ fn confirmed_same_click_gets_one_bounded_correction_not_blind_next() {
 }
 
 #[test]
-fn newer_intent_suppresses_stale_correction_and_completion_uses_current_intent() {
+fn newer_intent_suppresses_stale_correction_and_unmapped_completion_is_withheld() {
     let (mut c, now) = multi_group();
     let mut id = 17_000;
     let mut next = || { id += 1; id };
@@ -363,18 +363,29 @@ fn newer_intent_suppresses_stale_correction_and_completion_uses_current_intent()
     let op_a = first.native_actions.iter().find(|command| command.agent_id == "a").unwrap().operation_id;
     ack(&mut c, "a", 10, op_a, 1, 0, 2, now, &mut next);
     assert!(!c.active().unwrap().native_actions.iter().any(|tracking| tracking.correction));
-    assert!(c.active().unwrap().native_actions.iter().any(|tracking| tracking.navigation_intent_id != Some(701)));
     let completed = semantic(&mut c, 703, NavigationOutcome::AnimationCompleted, (1, 2, true), (1, 2, false), now, &mut next);
-    assert_eq!(completed.native_actions.len(), 1, "dispatch содержит только ранее ожидавший intent 702");
+    assert!(completed.native_actions.is_empty());
     assert!(completed.commands.is_empty());
-    let last_intent = c.active().unwrap().last_navigation.as_ref().map(|last| last.operation_id);
-    let dispatched = completed.native_actions[0].operation_id;
-    assert!(c.active().unwrap().native_actions.iter().any(|tracking| {
-        tracking.operation_id == dispatched && tracking.navigation_intent_id != last_intent
-    }));
-    assert!(c.active().unwrap().native_actions.iter().any(|tracking| {
-        tracking.navigation_intent_id == last_intent && tracking.send_state == NativeActionSendState::Queued
-    }));
+    // Первый pump снимает устаревший head; следующий scheduler turn не должен
+    // отправить появившийся после него unmapped completion.
+    let follow_up = c.pump_native_actions(Some("a"), now);
+    assert!(follow_up.native_actions.is_empty() && follow_up.commands.is_empty());
+    assert!(
+        c.active().unwrap().native_actions.iter().all(|tracking| {
+            tracking.authority_agent != "a"
+        }),
+        "unexpected Agent A backlog: {:?}; participant={:?}; pending={:?}; inflight={:?}",
+        c.active().unwrap().native_actions,
+        c.active().unwrap().participants["a"].native_navigation,
+        c.active().unwrap().participants["a"].pending,
+        c.active().unwrap().participants["a"].inflight,
+    );
+    assert!(c.active().unwrap().participants["a"].native_navigation.requires_reconciliation);
+    assert_eq!(
+        c.active().unwrap().last_navigation.as_ref().map(|last| last.effect_id),
+        Some(703),
+        "unmapped completion не воскрешает прежний relative intent"
+    );
 }
 
 #[test]
@@ -717,7 +728,7 @@ fn offline_skipped_participant_requires_reconciliation_in_aggregate_result() {
 
 
 #[test]
-fn explicit_completion_sends_one_guarded_next_without_blind_follow_up() {
+fn explicit_completion_does_not_launch_next_after_target_reached() {
     let (mut c, now) = multi_group();
     let mut id = 50_000;
     let mut next = || { id += 1; id };
@@ -728,34 +739,25 @@ fn explicit_completion_sends_one_guarded_next_without_blind_follow_up() {
         ack(&mut c, &command.agent_id, show_id, command.operation_id, 1, 1, 2, now, &mut next);
     }
     let completed = semantic(&mut c, 2002, NavigationOutcome::AnimationCompleted, (1, 1, true), (1, 1, false), now, &mut next);
-    assert_eq!(
-        completed.native_actions.len(),
-        2,
-        "outcome={:?} a={:?} b={:?}",
+    assert!(
+        completed.native_actions.is_empty() && completed.commands.is_empty(),
+        "достигнутый semantic target не запускает следующий Native effect: {:?}",
         c.active().unwrap().native_action_outcome,
-        c.active().unwrap().participants["a"].native_navigation,
-        c.active().unwrap().participants["b"].native_navigation,
     );
-    assert!(completed.commands.is_empty());
-    assert!(completed.native_actions.iter().all(|command| {
-        command.action == presentator_fleet::protocol::NativeAction::Next
-    }));
     assert_eq!(
         c.active().unwrap().last_navigation.as_ref().unwrap().synchronization,
-        NavigationSynchronization::ActionSent
+        NavigationSynchronization::VisualPhaseUnknown
     );
-    let operation = completed.native_actions.iter().find(|command| command.agent_id == "a").unwrap().operation_id;
-    let terminal = ack(&mut c, "a", 10, operation, 1, 1, 3, now, &mut next);
-    assert!(terminal.native_actions.is_empty());
-    assert!(terminal.commands.is_empty());
-    let navigation = &c.active().unwrap().participants["a"].native_navigation;
-    assert!(navigation.visual_phase_unknown);
-    assert!(navigation.requires_reconciliation);
-    assert_eq!(navigation.correction_attempts, 0);
+    for agent in ["a", "b"] {
+        let navigation = &c.active().unwrap().participants[agent].native_navigation;
+        assert!(navigation.visual_phase_unknown);
+        assert!(navigation.requires_reconciliation);
+        assert_eq!(navigation.correction_attempts, 0);
+    }
 }
 
 #[test]
-fn previous_step_at_native_boundary_is_withheld() {
+fn previous_step_at_native_initial_boundary_is_confirmed_noop() {
     let (mut c, now) = multi_group();
     let mut id = 51_000;
     let mut next = || { id += 1; id };
@@ -777,9 +779,9 @@ fn previous_step_at_native_boundary_is_withheld() {
     assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
     for agent in ["a", "b"] {
         let navigation = &c.active().unwrap().participants[agent].native_navigation;
-        assert!(navigation.visual_phase_unknown);
-        assert!(navigation.requires_reconciliation);
-        assert_eq!(navigation.last_outcome.as_deref(), Some("previous_step_native_boundary"));
+        assert!(!navigation.visual_phase_unknown);
+        assert!(!navigation.requires_reconciliation);
+        assert_eq!(navigation.last_outcome.as_deref(), Some("semantic_target_already_observed"));
     }
 }
 
@@ -821,18 +823,19 @@ fn native_unexpected_slide_gets_one_absolute_recovery_without_relative_replay() 
     let (mut c, now) = multi_group();
     for agent in ["a", "b"] {
         c.on_status(agent, &status_click(if agent == "a" { 10 } else { 20 }, 1, 1, 4, 0, 2), now);
+        remember_semantic_click(c.active.as_mut().unwrap().participants.get_mut(agent).unwrap(), 1, 1, 1);
     }
     let mut id = 52_000;
     let mut next = || { id += 1; id };
-    c.begin_local_navigation(2201, crate::playback::PlaybackNavAction::Previous, 7, now, &mut next)
+    c.begin_local_navigation(2201, crate::playback::PlaybackNavAction::Next, 7, now, &mut next)
         .unwrap();
     let plan = c.complete_local_navigation(
         local_outcome(
             2201,
-            crate::playback::PlaybackNavAction::Previous,
-            NavigationOutcome::PreviousStep,
+            crate::playback::PlaybackNavAction::Next,
+            NavigationOutcome::AnimationStarted,
             (1, 1, false),
-            (1, 0, false),
+            (1, 2, true),
         ),
         now,
         &mut next,
@@ -843,8 +846,8 @@ fn native_unexpected_slide_gets_one_absolute_recovery_without_relative_replay() 
     assert!(recovery.native_actions.is_empty());
     assert_eq!(recovery.commands.len(), 1);
     assert_eq!(recovery.commands[0].position, ShowPosition::Indexed(1));
-    assert_eq!(recovery.commands[0].click_index, Some(0));
-    assert!(recovery.commands[0].absolute_click);
+    assert_eq!(recovery.commands[0].click_index, None);
+    assert!(!recovery.commands[0].absolute_click);
     assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
     assert!(c.active().unwrap().participants["a"].native_navigation.requires_reconciliation);
     let duplicate = ack(&mut c, "a", 10, operation, 2, 0, 4, now, &mut next);
@@ -958,4 +961,147 @@ fn initial_completion_uses_zero_native_baseline_without_index_equivalence() {
     assert_eq!(plan.native_actions.len(), 2);
     assert!(plan.native_actions.iter().all(|command| command.action == presentator_fleet::protocol::NativeAction::Next));
     assert!(plan.commands.is_empty());
+}
+
+
+#[test]
+fn semantic_next_at_native_last_click_is_withheld() {
+    let (mut c, now) = multi_group();
+    for agent in ["a", "b"] {
+        let participant = c.active.as_mut().unwrap().participants.get_mut(agent).unwrap();
+        participant.current_click = Some(4);
+        participant.current_click_count = Some(4);
+        remember_semantic_click(participant, 1, 4, 4);
+    }
+    let mut id = 65_000;
+    let mut next = || { id += 1; id };
+    let plan = semantic(
+        &mut c,
+        3401,
+        NavigationOutcome::AnimationStarted,
+        (1, 4, false),
+        (1, 5, true),
+        now,
+        &mut next,
+    );
+    assert!(plan.native_actions.is_empty());
+    assert!(plan.commands.is_empty());
+    assert!(c.active().unwrap().native_actions.is_empty());
+    for agent in ["a", "b"] {
+        let participant = &c.active().unwrap().participants[agent];
+        assert_eq!(participant.current_position, Some(ShowPosition::Indexed(1)));
+        assert_eq!(participant.current_click, Some(4));
+        assert!(participant.native_navigation.requires_reconciliation);
+        assert_eq!(participant.native_navigation.last_outcome.as_deref(), Some("stale_native_baseline"));
+    }
+}
+
+#[test]
+fn proven_semantic_target_uses_absolute_click_instead_of_relative_next() {
+    let (mut c, now) = multi_group();
+    for agent in ["a", "b"] {
+        let participant = c.active.as_mut().unwrap().participants.get_mut(agent).unwrap();
+        participant.current_click = Some(1);
+        remember_semantic_click(participant, 1, 1, 1);
+        remember_semantic_click(participant, 1, 2, 2);
+    }
+    let mut id = 66_000;
+    let mut next = || { id += 1; id };
+    let plan = semantic(
+        &mut c,
+        3501,
+        NavigationOutcome::AnimationStarted,
+        (1, 1, false),
+        (1, 2, true),
+        now,
+        &mut next,
+    );
+    assert!(plan.native_actions.is_empty());
+    assert_eq!(plan.commands.len(), 2);
+    assert!(plan.commands.iter().all(|command| {
+        command.position == ShowPosition::Indexed(1)
+            && command.click_index == Some(2)
+            && command.absolute_click
+    }));
+    for command in &plan.commands {
+        let show_id = if command.agent_id == "a" { 10 } else { 20 };
+        ack(&mut c, &command.agent_id, show_id, command.operation_id, 1, 2, 10, now, &mut next);
+    }
+    for agent in ["a", "b"] {
+        assert!(!c.active().unwrap().participants[agent].native_navigation.requires_reconciliation);
+    }
+}
+
+#[test]
+fn completed_semantic_target_does_not_launch_another_native_effect() {
+    let (mut c, now) = multi_group();
+    for agent in ["a", "b"] {
+        let participant = c.active.as_mut().unwrap().participants.get_mut(agent).unwrap();
+        participant.current_click = Some(1);
+        remember_semantic_click(participant, 1, 1, 1);
+    }
+    let mut id = 67_000;
+    let mut next = || { id += 1; id };
+    let plan = semantic(
+        &mut c,
+        3601,
+        NavigationOutcome::AnimationCompleted,
+        (1, 1, true),
+        (1, 1, false),
+        now,
+        &mut next,
+    );
+    assert!(plan.native_actions.is_empty());
+    assert!(plan.commands.is_empty());
+    for agent in ["a", "b"] {
+        let navigation = &c.active().unwrap().participants[agent].native_navigation;
+        assert!(navigation.requires_reconciliation);
+        assert!(navigation.visual_phase_unknown);
+    }
+}
+
+#[test]
+fn previous_slide_uses_initial_native_phase() {
+    let (mut c, now) = multi_group();
+    {
+        let active = c.active.as_mut().unwrap();
+        active.target_slide = ShowPosition::Indexed(2);
+        active.operator_observed = Some(PlaybackPosition {
+            slide: Some(2),
+            click: Some(0),
+            click_count: Some(0),
+        });
+        for agent in ["a", "b"] {
+            let participant = active.participants.get_mut(agent).unwrap();
+            participant.current_position = Some(ShowPosition::Indexed(2));
+            participant.current_click = Some(0);
+            participant.current_click_count = Some(0);
+        }
+    }
+    c.on_status("raster", &raster_status(30, 2, 0, 2), now);
+    let mut id = 68_000;
+    let mut next = || { id += 1; id };
+    c.begin_local_navigation(3701, crate::playback::PlaybackNavAction::Previous, 7, now, &mut next)
+        .unwrap();
+    let plan = c.complete_local_navigation(
+        local_outcome(
+            3701,
+            crate::playback::PlaybackNavAction::Previous,
+            NavigationOutcome::SlideChanged,
+            (2, 0, false),
+            (1, 0, false),
+        ),
+        now,
+        &mut next,
+    ).unwrap();
+    let native: Vec<_> = plan.commands.iter().filter(|command| command.agent_id != "raster").collect();
+    assert_eq!(native.len(), 2);
+    assert!(native.iter().all(|command| {
+        command.position == ShowPosition::Indexed(1)
+            && command.click_index == Some(0)
+            && command.absolute_click
+    }));
+    assert!(plan.commands.iter().any(|command| {
+        command.agent_id == "raster" && command.click_index.is_none()
+    }));
 }

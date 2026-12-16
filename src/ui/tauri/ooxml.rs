@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use presentator_api::{
@@ -168,6 +168,9 @@ struct CloseIntent {
 struct State {
     leases: BTreeMap<u64, Lease>,
     retired: BTreeMap<u64, Lease>,
+    /// Viewer уже уничтожен frontend cleanup, но application Close ещё не
+    /// доставлен. Reattach снимает эту отметку до исполнения новых operations.
+    detached: BTreeSet<u64>,
     players: BTreeMap<String, Player>,
     operations: VecDeque<PendingOperation>,
     outbound: OutboundQueue,
@@ -470,6 +473,7 @@ impl OoxmlHost {
         {
             return Err(ApiError::stale("OOXML attach identity не совпадает с lease"));
         }
+        state.detached.remove(&request.engine_generation.to_u64());
         state.next_player = state.next_player.saturating_add(1).max(1);
         let player_instance = format!(
             "ooxml-{}-{}",
@@ -1147,13 +1151,26 @@ fn apply_close(state: &mut State, id: u64, generation: u64) -> Result<(), String
     state.operations.retain(|pending| {
         pending.operation.engine_generation.to_u64() != generation
     });
-    let physical_effect_id = lease.map(|lease| {
-        state.operations.push_back(PendingOperation {
-            operation: operation_from_lease(&id, OoxmlPlayerAction::Close, &lease, None, None, 0),
-            claimed_by: None,
+    let viewer_closed = state.detached.remove(&generation)
+        && lease.as_ref().is_some_and(|lease| {
+            !state.players.values().any(|player| {
+                player.lease.generation == lease.generation
+            })
         });
-        id
-    });
+    let physical_effect_id = if viewer_closed {
+        // detach вызывается только после engine.close/destroyViewer. Если Close
+        // пришёл позже detach, повторный player для него не требуется.
+        retire_lease(state, generation);
+        None
+    } else {
+        lease.map(|lease| {
+            state.operations.push_back(PendingOperation {
+                operation: operation_from_lease(&id, OoxmlPlayerAction::Close, &lease, None, None, 0),
+                claimed_by: None,
+            });
+            id
+        })
+    };
     state.pending_close = Some(CloseIntent {
         generation,
         cancelled,
@@ -1272,6 +1289,14 @@ fn detach_player(
             operation.effect_id,
             operation.engine_generation
         );
+    }
+    if let Some(generation) = generation.filter(|generation| state.leases.contains_key(generation)) {
+        state.detached.insert(generation);
+        while state.detached.len() > 128 {
+            if let Some(oldest) = state.detached.iter().next().copied() {
+                state.detached.remove(&oldest);
+            }
+        }
     }
     state.players.remove(player_instance);
     for operation in &mut state.operations {
@@ -2146,6 +2171,22 @@ mod tests {
         assert_eq!(state.leases.len(), 1);
         assert!(state.pending_close.is_none());
         assert!(results(&state).is_empty());
+    }
+
+    #[test]
+    fn close_after_viewer_detach_completes_without_requiring_a_player() {
+        let mut state = state_with_player();
+        detach_player(&mut state, &player_request(), 3).unwrap();
+        assert!(state.detached.contains(&GENERATION));
+
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+
+        assert!(state.leases.is_empty());
+        assert!(state.players.is_empty());
+        assert!(state.operations.is_empty());
+        assert!(state.pending_close.is_none());
+        assert_eq!(results(&state), vec![(CLOSE_ID, GENERATION, EffectStatus::Completed)]);
+        assert!(state.retired.contains_key(&GENERATION));
     }
 
     #[test]

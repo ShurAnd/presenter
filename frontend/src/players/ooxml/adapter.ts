@@ -644,8 +644,22 @@ export class OoxmlAdapter {
     const before = this.readSnapshot();
     try {
       if (action === 'next') viewer.next();
-      else if (action === 'previous') viewer.prev();
-      else viewer.completeCurrentStep();
+      else if (action === 'previous') {
+        viewer.prev();
+        const reverse = this.readSnapshot();
+        if (
+          before &&
+          reverse &&
+          reverse.slideIndex !== before.slideIndex &&
+          reverse.isSeededCompleted
+        ) {
+          // Единая межслайдовая Previous semantics: Native и OOXML открывают
+          // предыдущий слайд с начальной, а не финальной animation phase.
+          // Существующий seeded replay сбрасывает также визуальные styles;
+          // одного goToSlide на уже выбранном слайде для этого недостаточно.
+          viewer.prev();
+        }
+      } else viewer.completeCurrentStep();
     } catch (error) {
       return this.fail(error, before);
     }
