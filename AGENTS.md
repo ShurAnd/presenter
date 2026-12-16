@@ -4,6 +4,24 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
+## FIX №14.4.2 · 16 декабря 2026
+
+Fleet Setup GUI & Playback Polish. Быстрые Next/Previous больше не исполняют relative NativeAction
+с устаревшим baseline во время absolute recovery. Подтверждённые OOXML semantic step → Native
+ClickIndex mappings используются для absolute phase recovery; initial completion допускается только
+при Native ClickIndex=0 и OOXML step=1. Кнопка «Синхронизировать» под центральным превью использует
+тот же Restore/ACK lifecycle, per-Agent dedup и честные Restored/AlreadyHealthy/LIMITED/UNKNOWN.
+Agent Win32 stage скрывает курсор по `WM_SETCURSOR` во всех неинтерактивных состояниях без
+ShowCursor/global counter. Static video thumbnail исправлен по фактическому `MF_MT_DEFAULT_STRIDE`.
+Tauri Fleet Setup поддерживает server/bind/advertised, enrollment file/native clipboard, invitations,
+pending/trust и безопасную замену сертификата без секретов в snapshots. Protocol 4 и API 1 сохранены.
+56 coordinator regressions, video orientation regression, probes и real Native+Raster runtime/resync
+PASS; физический импорт/подключение Agent, pixel auto-phase и повторная приёмка владельца PENDING.
+Первопричины, проверки, Release/evidence и handoff:
+[50_FLEET_SETUP_AND_PLAYBACK_POLISH.md](docs/architecture-v2/50_FLEET_SETUP_AND_PLAYBACK_POLISH.md).
+Штатная Release-сборка PASS; EXE 108033536 bytes, SHA-256
+`bee840fbe72741547101b4d34beb76778bc27d9cb584ac4bc85979eff3935492`.
+
 ## FIX №14.4.1 · 16 декабря 2026
 
 Standalone MP4 больше не направляется в PowerPoint PreviewOpen. OOXML `detach` после фактического

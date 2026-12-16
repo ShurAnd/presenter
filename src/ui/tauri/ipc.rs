@@ -3,8 +3,9 @@
 
 use std::sync::Arc;
 
+use presentator_api::commands::UserWorkflowAdapter;
 use presentator_api::{
-    ApiError, ApiErrorCode, ApiResult, ApplicationSnapshotDto, CancelCommandRequest,
+    ApiError, ApiErrorCode, ApiResult, ApiVersioned, ApplicationSnapshotDto, CancelCommandRequest,
     CancellationReceipt, CommandReceipt, CommandRequest, CommandResultRequest, LifecycleStatusDto,
     OoxmlPlayerAttachRequest, OoxmlPlayerInteractionRequest, OoxmlPlayerObservation,
     OoxmlPlayerMediaRequest, OoxmlPlayerRequest, OoxmlPlayerSession, OoxmlPlayerOperation,
@@ -296,6 +297,30 @@ pub async fn ooxml_resource_bytes(
     controller.ooxml.validate_resource(&request)?;
     let api = controller.api.clone();
     tauri::async_runtime::spawn_blocking(move || resources::ooxml_bytes(&api, request))
+        .await
+        .map_err(join_error)?
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub fn fleet_setup_snapshot(
+    state: ManagedState<'_>,
+    request: ApiVersioned<()>,
+) -> ApiResult<presentator_api::FleetSetupSnapshot> {
+    let controller = state.controller()?;
+    request.validate(controller.api.runtime_instance_id().to_u64())?;
+    controller.workflow.fleet_setup_snapshot()
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn fleet_setup_execute(
+    state: ManagedState<'_>,
+    request: ApiVersioned<presentator_api::FleetSetupCommand>,
+) -> Result<presentator_api::FleetSetupOutcome, ApiError> {
+    let controller = state.controller()?;
+    request.validate(controller.api.runtime_instance_id().to_u64())?;
+    let workflow = controller.workflow.clone();
+    let command = request.payload;
+    tauri::async_runtime::spawn_blocking(move || workflow.fleet_setup_execute(command))
         .await
         .map_err(join_error)?
 }

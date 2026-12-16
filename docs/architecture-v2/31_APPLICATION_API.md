@@ -621,3 +621,35 @@ ClickIndex; `semantic_native_mapping_known=false` делает это огран
 - Fleet остаётся Protocol 4 с двусторонне согласованными capabilities. Подробный wire contract,
   compatibility matrix, проверки и ограничения:
   `44_FLEET_INTERACTIVE_CONTROL_EXTENSION.md`.
+
+
+## 23. FIX №14.4.2 — PPTX resync projection и Fleet Setup trusted IPC
+
+Application API остаётся версией **1**, Fleet Protocol — **4**, `.fleet` — **2**.
+
+- `ActiveShowDto` получил optional-compatible `restore_results: BTreeMap<AgentId, RestoreResultDto>`.
+  Каждый результат содержит `outcome` (`already_healthy`, `restored`, `in_progress`, `unavailable`,
+  `impossible`, `unconfirmed`) и `detail`. Это фактический per-Agent Restore/Synchronize lifecycle,
+  включая LIMITED/UNKNOWN для недоказанной automatic phase. Сетевые ACK и ClickIndex сами по себе
+  не объявляются полной визуальной синхронизацией.
+- Существующий `UserCommand::synchronize` теперь использует accepted OOXML position и подтверждённые
+  semantic step → Native ClickIndex mappings. Повтор с тем же intent watermark не создаёт конкурирующую
+  recovery. Новый материал, generation, authority или intent делает прежнюю recovery устаревшей.
+- Добавлены trusted Tauri IPC `fleet_setup_snapshot` и `fleet_setup_execute` поверх существующего
+  `UserWorkflowAdapter`. Оба принимают `ApiVersioned` и проверяют `runtime_instance_id`.
+  Snapshot содержит server/bind/advertised/IPv4, public certificate fingerprint/expiry, invitations
+  без token hash, pending/trust без individual secrets. Приватные ключи, enrollment token, DPAPI-blob
+  и Agent HMAC в snapshot не входят.
+- `FleetSetupCommand` покрывает `save_server`, `set_manual_approval`, `export_enrollment`,
+  `revoke_invite`, `revoke_all_invites`, `approve_pending`, `reject_pending`, `rename_device`,
+  `set_device_blocked`, `remove_device`, `replace_certificate`. Start/stop Fleet продолжают использовать
+  существующие `UserCommand::start_fleet/stop_fleet` и единственную transport composition.
+- `export_enrollment` выполняется только по явному действию и возвращает outcome/snapshot, а не token.
+  Destination либо `.fleet`, либо native Windows clipboard выбирается ровно один. Отмена file picker
+  не создаёт приглашение; build/write/clipboard ошибка удаляет созданное приглашение. Содержимое файла
+  остаётся `.fleet` v2 с Protocol 4 и совместимо с существующим Agent text import.
+- Async `ControllerHandle` rename/disconnect/remove публикуют отправку операции, а не ложный terminal
+  success. TLS replacement требует остановленный server и явное подтверждение, использует backups и
+  rollback. Fleet Registry/Runtime/transport остаются единственными.
+
+Подробности, проверки и ограничения: `50_FLEET_SETUP_AND_PLAYBACK_POLISH.md`.

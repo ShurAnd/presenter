@@ -453,6 +453,31 @@ legacy ждёт переноса регрессий в №4 и извлечен�
 - **Следующий пакет:** №14.5 начинается после внешнего ревью. Не начинать OOXML Agent,
   Android/Linux, Merger, удаление Legacy, streaming/drift correction или общий рефакторинг.
 
+### 14.4.1. Runtime Stability: Animation Sync & Standalone Video
+
+- **Статус:** технически завершён в проверенном объёме. Standalone MP4 lifecycle и OOXML detach/Close
+  исправлены; guarded automatic completion и Previous boundary получили один absolute recovery.
+  Оригинальные PPTX/MP4 прошли адресные Debug/Release сценарии и 53 regressions. Произвольная
+  auto-phase остаётся UNKNOWN, повторная физическая приёмка владельца PENDING. Отчёт:
+  [49_RUNTIME_STABILITY.md](49_RUNTIME_STABILITY.md).
+
+### 14.4.2. Fleet Setup GUI & Playback Polish
+
+- **Объём:** быстрые Next/Previous и animation recovery, явная PPTX-синхронизация, Agent cursor,
+  static video orientation и минималистичный Fleet Setup в Tauri Operator.
+- **Статус:** технически завершён в проверенном объёме. Relative NativeAction с устаревшим baseline
+  удерживается во время absolute recovery; initial completion использует только Native ClickIndex=0
+  и OOXML step=1, остальные фазы требуют доказанный mapping. Кнопка «Синхронизировать» использует
+  существующий Restore/ACK lifecycle и per-Agent dedup. Agent stage скрывает курсор по `WM_SETCURSOR`.
+  Static thumbnail исправлен по `MF_MT_DEFAULT_STRIDE`. Fleet Setup поддерживает server/enrollment/
+  trust/TLS без секретов в snapshot. Protocol 4 и API 1 сохранены.
+- **Проверки:** 56 coordinator regressions, video orientation regression, workspace/frontend/probes,
+  real Native+Raster runtime/resync PASS. Физический импорт/подключение Agent, arbitrary auto-phase,
+  multi-monitor/DPI и повторная приёмка владельца — PENDING. Отчёт:
+  [50_FLEET_SETUP_AND_PLAYBACK_POLISH.md](50_FLEET_SETUP_AND_PLAYBACK_POLISH.md).
+- **Следующий пакет:** №14.5 начинается после внешнего ревью и ручной приёмки. Не начинать OOXML Agent,
+  Android/Linux, Merger, удаление Legacy, streaming/drift correction или общий рефакторинг.
+
 ### 15. Интеграция PDF, видео и изображений
 
 - **Объём:** PDFium/Hayro, video libmpv/MFPlay, image/Raster resources в новый GUI;

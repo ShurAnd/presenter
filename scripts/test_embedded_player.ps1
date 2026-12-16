@@ -127,6 +127,8 @@ try {
             $metric = Measure-Tree 3
             Wait-Marker 'EMBEDDED_PLAYER_PROBE VIDEO_SEEK'
             Save-Main (Join-Path $root "docs\screenshots\$Prefix-seek.png")
+            Wait-Marker 'EMBEDDED_PLAYER_PROBE VIDEO_STOP'
+            Save-Main (Join-Path $root "docs\screenshots\$Prefix-stop.png")
         }
     }
     Wait-Marker 'EMBEDDED_PLAYER_PROBE OK'

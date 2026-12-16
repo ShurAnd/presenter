@@ -326,6 +326,30 @@ pub struct ParticipantDto {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreResultDto {
+    pub outcome: String,
+    pub detail: String,
+}
+
+impl From<presentator_application::show_coordinator::RestoreResult> for RestoreResultDto {
+    fn from(value: presentator_application::show_coordinator::RestoreResult) -> Self {
+        use presentator_application::show_coordinator::RestoreOutcome;
+        let outcome = match value.outcome {
+            RestoreOutcome::AlreadyHealthy => "already_healthy",
+            RestoreOutcome::Restored => "restored",
+            RestoreOutcome::InProgress => "in_progress",
+            RestoreOutcome::Unavailable => "unavailable",
+            RestoreOutcome::Impossible => "impossible",
+            RestoreOutcome::Unconfirmed => "unconfirmed",
+        };
+        Self {
+            outcome: outcome.into(),
+            detail: value.detail,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActiveShowDto {
     pub group_id: GroupId,
@@ -341,6 +365,8 @@ pub struct ActiveShowDto {
     pub total_slides: Option<u32>,
     pub closing: bool,
     pub restoring: bool,
+    #[serde(default)]
+    pub restore_results: BTreeMap<String, RestoreResultDto>,
     pub participants: BTreeMap<String, ParticipantDto>,
     pub retired_count: usize,
     pub pending_confirmations: usize,
@@ -1207,6 +1233,12 @@ fn application_snapshot_to_dto(snapshot: &ApplicationSnapshot) -> ApplicationSna
         total_slides: show.total_slides,
         closing: show.closing,
         restoring: show.restoring,
+        restore_results: show
+            .restore_results
+            .clone()
+            .into_iter()
+            .map(|(agent_id, result)| (agent_id, result.into()))
+            .collect(),
         participants: show
             .participants
             .values()

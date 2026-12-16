@@ -424,9 +424,9 @@ fn extract_first_frame(
                     "некорректный буфер кадра: stride={stride}, len={buffer_len}, {width}x{height}"
                 ));
             }
-            // Для RGB32 положительный stride в Media Foundation означает
-            // нижнюю строку первой; отрицательный — верхнюю.
-            let bottom_up = stride > 0;
+            // MF_MT_DEFAULT_STRIDE: положительный — top-down, отрицательный —
+            // bottom-up. Это отличается от знака biHeight в GDI BITMAPINFO.
+            let bottom_up = stride < 0;
             let mut rgba = vec![0u8; row_bytes * height as usize];
             for y in 0..height as usize {
                 let src_y = if bottom_up {
@@ -555,6 +555,23 @@ mod tests {
         assert!(thumb.width > 0 && thumb.height > 0);
         assert_eq!(thumb.rgba.len(), thumb.width as usize * thumb.height as usize * 4);
         assert!(thumb.width <= THUMB_MAX_W && thumb.height <= THUMB_MAX_H);
+        let pixel = |x: u32, y: u32| {
+            let offset = (y as usize * thumb.width as usize + x as usize) * 4;
+            &thumb.rgba[offset..offset + 3]
+        };
+        let dark_top = (0..thumb.height / 4)
+            .flat_map(|y| (0..thumb.width / 4).map(move |x| (x, y)))
+            .filter(|&(x, y)| pixel(x, y).iter().all(|channel| *channel < 128))
+            .count();
+        let red_bottom = (thumb.height * 3 / 4..thumb.height)
+            .flat_map(|y| (0..thumb.width / 4).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let rgb = pixel(x, y);
+                rgb[0] > 200 && rgb[1] < 64 && rgb[2] < 64
+            })
+            .count();
+        assert!(dark_top > 64, "TOP timestamp background должен остаться сверху");
+        assert!(red_bottom > 64, "BOTTOM left red field должен остаться снизу");
         let _ = thumbs.stop_async();
     }
 

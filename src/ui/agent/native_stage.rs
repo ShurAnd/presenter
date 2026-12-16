@@ -37,9 +37,10 @@ mod imp {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        PeekMessageW, RegisterClassW, SetForegroundWindow, ShowWindow, TranslateMessage,
+        PeekMessageW, RegisterClassW, SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage,
         CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, MSG, PM_REMOVE, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
-        SW_SHOW, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_PAINT, WNDCLASSW,
+        SW_SHOW, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_PAINT, WM_SETCURSOR,
+        WNDCLASSW,
         WS_EX_TOPMOST, WS_POPUP,
     };
 
@@ -428,6 +429,13 @@ mod imp {
         lparam: LPARAM,
     ) -> LRESULT {
         match message {
+            WM_SETCURSOR => {
+                // Это окно всегда неинтерактивная демонстрационная поверхность.
+                // SetCursor действует только на курсор над этим HWND и не меняет
+                // системный ShowCursor counter или интерактивные окна настроек.
+                unsafe { SetCursor(None) };
+                LRESULT(1)
+            }
             WM_CLOSE => {
                 push_input(hwnd, NativeStageInput::Close);
                 close_requested().store(true, Ordering::SeqCst);
@@ -557,6 +565,9 @@ pub(crate) fn restore_main(_hwnd: isize) {}
 pub fn native_stage_probe() -> Result<String, String> {
     #[cfg(windows)]
     {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursor, SendMessageW, SetCursor, WM_SETCURSOR};
+
         let image = image::load_from_memory(include_bytes!("../../../assets/icon_256.png"))
             .map_err(|error| error.to_string())?
             .to_rgba8();
@@ -576,12 +587,26 @@ pub fn native_stage_probe() -> Result<String, String> {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let hwnd = stage.hwnd();
+        let previous_cursor = unsafe { GetCursor() };
+        unsafe {
+            SendMessageW(
+                windows::Win32::Foundation::HWND(hwnd as *mut _),
+                WM_SETCURSOR,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+        let cursor_hidden = unsafe { GetCursor().0.is_null() };
+        unsafe { SetCursor(previous_cursor) };
         stage.destroy();
         if !painted {
             return Err("native Agent stage не подтвердил WM_PAINT".into());
         }
+        if !cursor_hidden {
+            return Err("native Agent stage не скрыл курсор по WM_SETCURSOR".into());
+        }
         return Ok(format!(
-            "AGENT_STAGE_PROBE OK surface=win32_gdi frame={}x{} wm_paint=confirmed hwnd_released={}",
+            "AGENT_STAGE_PROBE OK surface=win32_gdi frame={}x{} wm_paint=confirmed cursor_hidden=true hwnd_released={}",
             size[0], size[1], hwnd
         ));
     }

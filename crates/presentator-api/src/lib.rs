@@ -6,6 +6,7 @@
 pub mod commands;
 pub mod error;
 pub mod events;
+pub mod fleet_setup;
 pub mod identity;
 pub mod lifecycle;
 pub mod probe;
@@ -19,6 +20,7 @@ pub mod version;
 pub use commands::{map_user_command, UserCommand, UserWorkflowAdapter};
 pub use error::{ApiError, ApiErrorCode, ApiResult};
 pub use events::{EventBatch, EventEnvelope, EventSubscription, FrontendEvent, OperationOutcomeDto};
+pub use fleet_setup::*;
 pub use identity::*;
 pub use lifecycle::{ApplicationRuntimeOwner, LifecycleStatusDto};
 pub use resources::{

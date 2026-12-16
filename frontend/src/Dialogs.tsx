@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button, client, type DialogName, tr, usePref, useUI } from './common';
 import { Credentials, Volume } from './Media';
+import { FleetSetup } from './FleetSetup';
 import { selected } from './Presentations';
 import { RoleModeSettings } from './RoleModeSettings';
 import { requestRoleSwitch } from './roleSwitch';
@@ -17,7 +18,10 @@ function Sync() {
     [raster, A] = useState(false);
   return (
     <>
-      <b>Fleet · {s.fleet.server_running ? s.fleet.server_address : 'Остановлен'}</b>
+      <FleetSetup />
+      <details className="fleet-section">
+        <summary>Синхронизация файлов и offline export</summary>
+        <div className="stack">
       <div className="row wrap">
         <label>
           Потоки
@@ -39,15 +43,6 @@ function Sync() {
         <button onClick={() => send('set_sync_limits', { limits })}>Применить</button>
       </div>
       <div className="row wrap">
-        <button
-          onClick={() =>
-            s.fleet.server_running
-              ? send('stop_fleet')
-              : send('start_fleet', { input: { sync: limits } })
-          }
-        >
-          {s.fleet.server_running ? 'Остановить' : 'Запустить'} Fleet
-        </button>
         <button onClick={() => (sync.active ? send('stop_sync') : send('start_sync', { limits }))}>
           {sync.active ? 'Остановить' : 'Начать'} синхронизацию
         </button>
@@ -109,6 +104,8 @@ function Sync() {
         {tr(o.state)} {o.error || o.warnings.join(' ')}{' '}
         {o.progress && o.progress.done + ' / ' + o.progress.total + ' · ' + o.progress.message}
       </span>
+        </div>
+      </details>
     </>
   );
 }

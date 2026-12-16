@@ -40,6 +40,8 @@ pub fn run(mode: presentator_core::AppMode) -> Result<(), String> {
             super::ipc::ooxml_probe_lifecycle,
             super::ipc::ooxml_player_observe,
             super::ipc::ooxml_resource_bytes,
+            super::ipc::fleet_setup_snapshot,
+            super::ipc::fleet_setup_execute,
             super::ipc::pick_material_files,
             super::ipc::pick_save_path,
             super::ipc::request_shutdown,
@@ -1892,6 +1894,7 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             embedded_wait(&api, |snapshot| snapshot.playback.video.as_ref().is_some_and(|video| video.playing), "video Restart")?;
             embedded_submit(&api, presentator_api::UserCommand::VideoControl { agent_id: None, control: presentator_api::commands::VideoControlDto::Stop }, &mut sequence)?;
             embedded_wait(&api, |snapshot| snapshot.playback.video.as_ref().is_some_and(|video| video.stopped), "video Stop")?;
+            embedded_log("EMBEDDED_PLAYER_PROBE VIDEO_STOP observed=true");
         }
         _ => {}
     }
@@ -2458,6 +2461,33 @@ fn runtime_stability_probe(
         .ok_or_else(|| "runtime-stability final slide неизвестен".to_string())?;
     runtime_stability_agents(api, agent_ids, final_slide)?;
     embedded_log(&format!("RUNTIME1441_RAPID final_slide={final_slide} queues=0 native_match=true"));
+    if std::env::var_os("PRESENTATOR_PROBE_RESYNC").is_some() {
+        embedded_submit(api, presentator_api::UserCommand::Synchronize, sequence)?;
+        embedded_wait(api, |snapshot| {
+            snapshot.active_show.as_ref().is_some_and(|show| {
+                !show.restoring
+                    && agent_ids.iter().all(|agent_id| {
+                        show.restore_results.get(agent_id).is_some_and(|result| {
+                            result.outcome != "in_progress" && !result.detail.is_empty()
+                        })
+                    })
+            })
+        }, "runtime-stability manual resync terminal")?;
+        let after = api.snapshot();
+        if after.playback.observed.as_ref().and_then(|position| position.slide) != Some(final_slide) {
+            return Err("manual resync изменил слайд Operator".into());
+        }
+        if let Some(show) = after.active_show.as_ref() {
+            for agent_id in agent_ids {
+                if let Some(result) = show.restore_results.get(agent_id) {
+                    embedded_log(&format!(
+                        "RUNTIME1442_RESYNC agent={} outcome={} detail={}",
+                        agent_id, result.outcome, result.detail
+                    ));
+                }
+            }
+        }
+    }
     Ok(())
 }
 

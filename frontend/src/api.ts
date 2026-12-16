@@ -5,6 +5,7 @@ import type {
   OoxmlPlayerSession,
   OoxmlResourceRef,
 } from './players/ooxml/types';
+import type { FleetSetupCommand, FleetSetupOutcome, FleetSetupSnapshot } from './fleetSetupTypes';
 import type {
   CommandReceipt,
   EventBatch,
@@ -466,6 +467,26 @@ export class ApplicationClient {
 
   async stopFleet(): Promise<CommandReceipt> {
     return this.submit({ type: 'stop_fleet', params: {} });
+  }
+
+  async fleetSetupSnapshot(): Promise<FleetSetupSnapshot> {
+    return invoke<FleetSetupSnapshot>('fleet_setup_snapshot', {
+      request: {
+        api_version: API_VERSION,
+        runtime_instance_id: await this.runtimeInstance(),
+        payload: null,
+      },
+    });
+  }
+
+  async fleetSetupExecute(command: FleetSetupCommand): Promise<FleetSetupOutcome> {
+    return invoke<FleetSetupOutcome>('fleet_setup_execute', {
+      request: {
+        api_version: API_VERSION,
+        runtime_instance_id: await this.runtimeInstance(),
+        payload: command,
+      },
+    });
   }
 
   async continueRecovery(finish: boolean): Promise<CommandReceipt> {

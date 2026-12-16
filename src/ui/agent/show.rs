@@ -1373,6 +1373,7 @@ impl AgentShow {
             let _ = navigation_tx.send(AgentShowEvent::ChairmanNavigation(action));
         });
         let (bg_tx, bg_rx) = channel();
+        video::set_cursor(false);
         Self {
             host,
             pdf: None,

@@ -317,7 +317,8 @@ fn slide_change_supersedes_relative_actions_and_waits_for_sent_operation() {
     assert!(after_ack.native_actions.is_empty(), "старый Next не повторяется");
     assert_eq!(after_ack.commands.len(), 1);
     assert_eq!(after_ack.commands[0].position, ShowPosition::Indexed(2));
-    assert_eq!(after_ack.commands[0].click_index, None);
+    assert_eq!(after_ack.commands[0].click_index, Some(0));
+    assert!(after_ack.commands[0].absolute_click);
     let pumped = c.pump_native_actions(Some("a"), now);
     assert!(pumped.native_actions.is_empty() && pumped.commands.is_empty());
     assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(2));
@@ -547,8 +548,15 @@ fn buffered_slide_change_and_next_animation_use_separate_ordered_dispatch_turns(
     assert_eq!(slide.commands.len(), 3, "два Native и один Raster получают absolute slide первым turn");
     let animation = c.drain_local_navigation(now, &mut next).unwrap();
     assert!(animation.commands.is_empty());
-    assert_eq!(animation.native_actions.len(), 2, "следующий AnimationStarted отправляется вторым turn");
-    assert!(animation.native_actions.iter().all(|command| command.action == presentator_fleet::protocol::NativeAction::Next));
+    assert!(animation.native_actions.is_empty(), "Next ждёт ACK абсолютной смены слайда");
+    assert_eq!(c.active().unwrap().native_actions.len(), 2);
+    for agent in ["a", "b"] {
+        let operation = slide.commands.iter().find(|command| command.agent_id == agent).unwrap().operation_id;
+        ack(&mut c, agent, if agent == "a" { 10 } else { 20 }, operation, 2, 0, 10, now, &mut next);
+    }
+    let dispatched = c.pump_native_actions(None, now);
+    assert_eq!(dispatched.native_actions.len(), 2, "после absolute ACK выполняется отложенный AnimationStarted");
+    assert!(dispatched.native_actions.iter().all(|command| command.action == presentator_fleet::protocol::NativeAction::Next));
 }
 
 #[test]
@@ -835,10 +843,119 @@ fn native_unexpected_slide_gets_one_absolute_recovery_without_relative_replay() 
     assert!(recovery.native_actions.is_empty());
     assert_eq!(recovery.commands.len(), 1);
     assert_eq!(recovery.commands[0].position, ShowPosition::Indexed(1));
-    assert_eq!(recovery.commands[0].click_index, None);
+    assert_eq!(recovery.commands[0].click_index, Some(0));
+    assert!(recovery.commands[0].absolute_click);
     assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
     assert!(c.active().unwrap().participants["a"].native_navigation.requires_reconciliation);
     let duplicate = ack(&mut c, "a", 10, operation, 2, 0, 4, now, &mut next);
     assert!(duplicate.commands.is_empty());
     assert!(duplicate.native_actions.is_empty());
+}
+
+
+#[test]
+fn absolute_recovery_cancels_stale_step_correction() {
+    let (mut c, now) = multi_group();
+    let mut id = 60_000;
+    let mut next = || { id += 1; id };
+    let started = semantic(&mut c, 3001, NavigationOutcome::AnimationStarted, (1, 0, false), (1, 1, true), now, &mut next);
+    sent(&mut c, &started, now);
+    let operation = started.native_actions.iter().find(|command| command.agent_id == "a").unwrap().operation_id;
+    ack(&mut c, "a", 10, operation, 1, 0, 2, now, &mut next);
+    assert!(c.active().unwrap().native_actions.iter().any(|tracking| tracking.correction));
+
+    let recovery = {
+        let active = c.active.as_mut().unwrap();
+        queue_absolute_slide_recovery(active, "a", 2, now, &mut next).unwrap()
+    };
+    assert!(c.active().unwrap().native_actions.iter().all(|tracking| {
+        tracking.authority_agent != "a" || !tracking.correction
+    }));
+    ack(&mut c, "a", 10, recovery.operation_id, 1, 0, 3, now, &mut next);
+    let pumped = c.pump_native_actions(Some("a"), now);
+    assert!(pumped.native_actions.is_empty());
+    assert!(c.active().unwrap().native_actions.iter().all(|tracking| tracking.authority_agent != "a"));
+}
+
+#[test]
+fn manual_sync_uses_learned_absolute_click_only_for_diverged_agent() {
+    let (mut c, now) = multi_group();
+    let mut id = 61_000;
+    let mut next = || { id += 1; id };
+    let started = semantic(&mut c, 3101, NavigationOutcome::AnimationStarted, (1, 0, false), (1, 1, true), now, &mut next);
+    sent(&mut c, &started, now);
+    for command in &started.native_actions {
+        let show_id = if command.agent_id == "a" { 10 } else { 20 };
+        ack(&mut c, &command.agent_id, show_id, command.operation_id, 1, 1, 2, now, &mut next);
+    }
+    c.active.as_mut().unwrap().last_navigation.as_mut().unwrap().after.animation_running = Some(false);
+    {
+        let participant = c.active.as_mut().unwrap().participants.get_mut("a").unwrap();
+        participant.current_click = Some(0);
+        participant.native_navigation.requires_reconciliation = true;
+        participant.native_navigation.visual_phase_unknown = true;
+    }
+    let plan = c.synchronize(now, &mut next).unwrap();
+    assert_eq!(plan.commands.len(), 1);
+    assert_eq!(plan.commands[0].agent_id, "a");
+    assert_eq!(plan.commands[0].click_index, Some(1));
+    assert!(plan.commands[0].absolute_click);
+    let duplicate = c.synchronize(now, &mut next).unwrap();
+    assert!(duplicate.commands.is_empty());
+    assert!(duplicate.native_actions.is_empty());
+
+    let operation = plan.commands[0].operation_id;
+    ack(&mut c, "a", 10, operation, 1, 1, 3, now, &mut next);
+    c.restore_tick(now);
+    assert_eq!(c.restore_result("a").unwrap().outcome, RestoreOutcome::Restored);
+    assert_eq!(c.active().unwrap().participants["a"].semantic_clicks.get(&(1, 1)), Some(&1));
+}
+
+#[test]
+fn manual_sync_without_mapping_is_unknown_and_never_guesses_next() {
+    let (mut c, now) = multi_group();
+    let mut id = 62_000;
+    let mut next = || { id += 1; id };
+    {
+        let active = c.active.as_mut().unwrap();
+        active.local_ooxml = true;
+        active.operator_observed = Some(PlaybackPosition { slide: Some(1), click: Some(2), click_count: Some(4) });
+        active.last_navigation.as_mut().map(|navigation| {
+            navigation.after.step = Some(2);
+            navigation.after.animation_running = Some(false);
+        });
+    }
+    let plan = c.synchronize(now, &mut next).unwrap();
+    assert!(plan.commands.is_empty());
+    assert!(plan.native_actions.is_empty());
+    for agent in ["a", "b"] {
+        assert_eq!(c.restore_result(agent).unwrap().outcome, RestoreOutcome::Unconfirmed);
+        assert!(c.restore_result(agent).unwrap().detail.contains("UNKNOWN"));
+    }
+}
+
+#[test]
+fn completion_without_proven_baseline_is_withheld() {
+    let (mut c, now) = multi_group();
+    let mut id = 63_000;
+    let mut next = || { id += 1; id };
+    let plan = semantic(&mut c, 3201, NavigationOutcome::AnimationCompleted, (1, 2, true), (1, 2, false), now, &mut next);
+    assert!(plan.native_actions.is_empty());
+    assert!(plan.commands.is_empty());
+    assert!(c.active().unwrap().native_actions.is_empty());
+    for agent in ["a", "b"] {
+        assert_eq!(c.active().unwrap().participants[agent].native_navigation.last_outcome.as_deref(), Some("stale_native_baseline"));
+    }
+}
+
+
+#[test]
+fn initial_completion_uses_zero_native_baseline_without_index_equivalence() {
+    let (mut c, now) = multi_group();
+    let mut id = 64_000;
+    let mut next = || { id += 1; id };
+    let plan = semantic(&mut c, 3301, NavigationOutcome::AnimationCompleted, (1, 1, true), (1, 1, false), now, &mut next);
+    assert_eq!(plan.native_actions.len(), 2);
+    assert!(plan.native_actions.iter().all(|command| command.action == presentator_fleet::protocol::NativeAction::Next));
+    assert!(plan.commands.is_empty());
 }

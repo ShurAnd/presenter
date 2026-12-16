@@ -25,6 +25,7 @@ pub use presentator_core::material::LOCAL_TARGET;
 pub const MAX_NATIVE_ACTIONS: usize = 32;
 pub const MAX_NATIVE_ACTIONS_PER_AGENT: usize = 4;
 const MAX_NATIVE_ACTION_HISTORY: usize = 64;
+const MAX_SEMANTIC_CLICK_MAPPINGS: usize = 512;
 const MAX_NATIVE_CORRECTIONS: u8 = 1;
 /// Прямое действие не повторяется автоматически: если подтверждение не
 /// пришло, результат считается неизвестным, а операция освобождает очередь.
@@ -80,6 +81,10 @@ struct RestoreOperation {
     started_at: Instant,
     deadline: Instant,
     action_required: bool,
+    intent_seq: u64,
+    ooxml_sync: bool,
+    target_click: Option<i32>,
+    animation_running: Option<bool>,
     result: RestoreResult
 }
 
@@ -91,6 +96,10 @@ impl RestoreOperation {
             started_at: now,
             deadline: now + RESTORE_CONFIRM_TIMEOUT,
             action_required: false,
+            intent_seq: 0,
+            ooxml_sync: false,
+            target_click: None,
+            animation_running: None,
             result: RestoreResult {
                 outcome: RestoreOutcome::InProgress,
                 detail: "Проверка фактического состояния показа".into()
@@ -444,6 +453,9 @@ pub struct Participant {
     pub current_click_count: Option<i32>,
     /// Agent поддерживает GoToClick/ClickIndex. Raster и старые Agent — false.
     pub animation_sync: bool,
+    /// Подтверждённые соответствия OOXML semantic step и Native ClickIndex
+    /// для этого участника и материала. Числовые индексы движков не отождествляются.
+    pub semantic_clicks: BTreeMap<(u32, i32), i32>,
     /// 7.6.4.4: Agent понимает абсолютный `GoToClick` без последовательных
     /// Next/Previous. Старые Agent получают безопасный последовательный fallback.
     pub absolute_click: bool,
@@ -508,6 +520,7 @@ impl Participant {
             current_click: None,
             current_click_count: None,
             animation_sync: false,
+            semantic_clicks: BTreeMap::new(),
             absolute_click: false,
             native_action: false,
             embedded_media: false,
@@ -1292,6 +1305,57 @@ fn finish_native_action(
     }
 }
 
+fn semantic_native_click(participant: &Participant, slide: u32, step: i32) -> Option<i32> {
+    if step == 0 {
+        // Абсолютный GoToSlide/GotoClick(0) имеет подтверждённую начальную
+        // фазу. Остальные соответствия изучаются только по ACK semantic intent.
+        Some(0)
+    } else {
+        participant.semantic_clicks.get(&(slide, step)).copied()
+    }
+}
+
+fn current_ooxml_step(active: &ActiveShow) -> Option<(u32, i32)> {
+    let observed = active.operator_observed?;
+    Some((observed.slide?, observed.click?))
+}
+
+fn current_ooxml_animation_running(active: &ActiveShow) -> Option<bool> {
+    let (slide, step) = current_ooxml_step(active)?;
+    active.last_navigation.as_ref().and_then(|navigation| {
+        (navigation.outcome.is_confirmed_action()
+            && navigation.after.slide == Some(slide)
+            && navigation.after.step == Some(step))
+        .then_some(navigation.after.animation_running)
+        .flatten()
+    })
+}
+
+fn ooxml_recovery_click(active: &ActiveShow, participant: &Participant) -> Option<i32> {
+    if !participant.animation_sync
+        || !participant.absolute_click
+        || participant.display_mode != DisplayMode::Native
+    {
+        return None;
+    }
+    let (slide, step) = current_ooxml_step(active)?;
+    (active.target_slide.index() == Some(slide))
+        .then(|| semantic_native_click(participant, slide, step))
+        .flatten()
+}
+
+fn remember_semantic_click(participant: &mut Participant, slide: u32, step: i32, click: i32) {
+    if step < 0 || click < 0 {
+        return;
+    }
+    if participant.semantic_clicks.len() >= MAX_SEMANTIC_CLICK_MAPPINGS
+        && !participant.semantic_clicks.contains_key(&(slide, step))
+    {
+        participant.semantic_clicks.clear();
+    }
+    participant.semantic_clicks.insert((slide, step), click);
+}
+
 fn pump_native_action(
     active: &mut ActiveShow,
     agent_id: &str,
@@ -1300,6 +1364,8 @@ fn pump_native_action(
 ) {
     let Some(participant) = active.participants.get(agent_id) else { return };
     if participant.native_navigation.inflight.is_some()
+        || participant.pending.is_some()
+        || participant.inflight.is_some()
         || !participant.online
         || participant.phase != PresentationPhase::Shown
         || participant.locally_closed
@@ -1320,6 +1386,66 @@ fn pump_native_action(
             participant.current_click,
         )
     };
+    let tracking = active.native_actions[index].clone();
+    if let Some(intent_id) = tracking.navigation_intent_id {
+        if let Some(navigation) = active
+            .navigation_history
+            .iter()
+            .find(|navigation| navigation.operation_id == intent_id)
+            .cloned()
+        {
+            let participant = active.participants.get(agent_id).expect("participant checked");
+            let sequential = matches!(
+                navigation.outcome,
+                NavigationOutcome::AnimationStarted
+                    | NavigationOutcome::AnimationCompleted
+                    | NavigationOutcome::PreviousStep
+            );
+            let expected_click = (navigation.outcome == NavigationOutcome::AnimationCompleted)
+                .then(|| {
+                    navigation.before.slide.and_then(|slide| {
+                        navigation.before.step.and_then(|step| {
+                            semantic_native_click(participant, slide, step)
+                        })
+                    })
+                })
+                .flatten();
+            let click_valid = match navigation.outcome {
+                NavigationOutcome::AnimationCompleted => {
+                    let initial_completion = navigation.before.step == Some(1)
+                        && baseline_click == Some(0);
+                    let mapped_completion = expected_click.is_some()
+                        && expected_click == baseline_click;
+                    initial_completion || mapped_completion
+                }
+                NavigationOutcome::PreviousStep => baseline_click.is_some_and(|click| click > 0),
+                NavigationOutcome::AnimationStarted => baseline_click.is_some(),
+                _ => true,
+            };
+            let baseline_valid = navigation.before.slide == baseline_slide
+                && (!sequential || click_valid);
+            if !baseline_valid {
+                finish_native_action(active, index, NativeActionResult::Cancelled, now);
+                if let Some(participant) = active.participants.get_mut(agent_id) {
+                    participant.native_navigation.requires_reconciliation = true;
+                    participant.native_navigation.visual_phase_unknown = true;
+                    participant.native_navigation.last_outcome = Some("stale_native_baseline".into());
+                }
+                refresh_navigation_synchronization(active, intent_id);
+                jlog!(
+                    "[ShowCoordinator] NATIVE_STALE_BASELINE_WITHHELD agent={} operation={} intent={} expected={:?}/{:?} actual={:?}/{:?}",
+                    agent_id,
+                    tracking.operation_id,
+                    intent_id,
+                    navigation.before.slide,
+                    expected_click,
+                    baseline_slide,
+                    baseline_click
+                );
+                return;
+            }
+        }
+    }
     let command = {
         let tracking = &mut active.native_actions[index];
         tracking.baseline_slide = baseline_slide;
@@ -1521,6 +1647,9 @@ fn queue_native_correction(
             .get(&tracking.authority_agent)
             .is_some_and(|participant| {
                 participant.animation_sync
+                    && participant.pending.is_none()
+                    && participant.inflight.is_none()
+                    && !participant.native_navigation.requires_reconciliation
                     && participant.native_navigation.correction_attempts < MAX_NATIVE_CORRECTIONS
             });
     if !no_progress
@@ -1584,6 +1713,21 @@ fn queue_absolute_slide_recovery(
     next_operation: &mut dyn FnMut() -> u64,
 ) -> Option<SlideCommand> {
     let target_slide = active.target_slide.index()?;
+    let target_click = active.participants.get(agent_id).and_then(|participant| {
+        if active.local_ooxml {
+            ooxml_recovery_click(active, participant)
+        } else {
+            active.target_click.filter(|_| {
+                participant.animation_sync && participant.display_mode == DisplayMode::Native
+            })
+        }
+    });
+    cancel_queued_native_actions(active, Some(agent_id), now);
+    for tracking in &mut active.native_actions {
+        if tracking.authority_agent == agent_id {
+            tracking.superseded = true;
+        }
+    }
     let participant = active.participants.get_mut(agent_id)?;
     if !participant.online
         || participant.locally_closed
@@ -1599,8 +1743,8 @@ fn queue_absolute_slide_recovery(
     participant.pending = Some(PendingSlide {
         operation_id,
         target_slide,
-        target_click: None,
-        absolute_click: false,
+        target_click,
+        absolute_click: target_click.is_some() && participant.absolute_click,
         sent: true,
         accepted: false,
         deadline: now + SLIDE_CONFIRM_TIMEOUT,
@@ -1608,16 +1752,17 @@ fn queue_absolute_slide_recovery(
         force: true,
     });
     participant.inflight = Some((operation_id, target_slide));
-    participant.inflight_click = None;
+    participant.inflight_click = target_click;
     participant.native_navigation.requires_reconciliation = true;
     participant.native_navigation.visual_phase_unknown = true;
     participant.native_navigation.last_outcome = Some("absolute_slide_recovery".into());
     jlog!(
-        "[ShowCoordinator] NATIVE_ABSOLUTE_RECOVERY agent={} operation={} actual={} target={} relative_replay=false",
+        "[ShowCoordinator] NATIVE_ABSOLUTE_RECOVERY agent={} operation={} actual={} target={} click={:?} relative_replay=false",
         agent_id,
         operation_id,
         actual_slide,
-        target_slide
+        target_slide,
+        target_click
     );
     Some(SlideCommand {
         agent_id: participant.agent_id.clone(),
@@ -1625,8 +1770,8 @@ fn queue_absolute_slide_recovery(
         show_id: participant.show_id,
         operation_id,
         position: ShowPosition::Indexed(target_slide),
-        click_index: None,
-        absolute_click: false,
+        click_index: target_click,
+        absolute_click: target_click.is_some() && participant.absolute_click,
     })
 }
 
@@ -5097,6 +5242,10 @@ impl ShowCoordinator {
                             || participant.pending.is_some()
                             || participant.inflight.is_some()
                             || participant.last_status_error.is_some()
+                            || (active.local_ooxml
+                                && participant.display_mode == DisplayMode::Native
+                                && (participant.native_navigation.requires_reconciliation
+                                    || participant.native_navigation.visual_phase_unknown))
                             || !matches!(
                                 participant.focus,
                                 PresentationFocus::Confirmed | PresentationFocus::NotApplicable
@@ -5148,7 +5297,7 @@ impl ShowCoordinator {
                 }
             }
         }
-        let plan = if navigation.is_empty() {
+        let mut plan = if navigation.is_empty() {
             NavigationPlan::default()
         } else {
             let (target, click, click_count) = self
@@ -5171,6 +5320,24 @@ impl ShowCoordinator {
                 TargetOrigin::Recovery,
             )?
         };
+        if let Some(active) = self.active.as_mut().filter(|active| active.local_ooxml) {
+            for command in &mut plan.commands {
+                let Some(click) = active.participants.get(&command.agent_id)
+                    .filter(|participant| participant.display_mode == DisplayMode::Native)
+                    .and_then(|participant| ooxml_recovery_click(active, participant))
+                else { continue };
+                let participant = active.participants.get_mut(&command.agent_id).expect("participant checked");
+                command.click_index = Some(click);
+                command.absolute_click = participant.absolute_click;
+                if participant.pending.as_ref().is_some_and(|pending| pending.operation_id == command.operation_id) {
+                    if let Some(pending) = participant.pending.as_mut() {
+                        pending.target_click = Some(click);
+                        pending.absolute_click = command.absolute_click;
+                    }
+                    participant.inflight_click = Some(click);
+                }
+            }
+        }
         self.restore_tick(now);
         Ok(plan)
     }
@@ -5470,6 +5637,35 @@ impl ShowCoordinator {
                 let detail = transition.error.clone().or_else(|| participant.error.clone())
                     .unwrap_or_else(|| "не удалось восстановить назначенный режим Native/Raster".into());
                 Some((RestoreOutcome::Unconfirmed, detail))
+            } else if operation.ooxml_sync && operation.intent_seq != active.intent_seq {
+                Some((
+                    RestoreOutcome::Unconfirmed,
+                    "Recovery устарело после новой навигации; новый показ не изменён".into(),
+                ))
+            } else if operation.ooxml_sync
+                && ooxml_sync_participant_ready(active, participant, operation.target_click)
+            {
+                let native = participant.display_mode == DisplayMode::Native;
+                let exact = !native
+                    || (operation.target_click.is_some()
+                        && !participant.native_navigation.requires_reconciliation
+                        && !participant.native_navigation.visual_phase_unknown
+                        && operation.animation_running != Some(true));
+                if exact {
+                    Some((
+                        if operation.action_required { RestoreOutcome::Restored } else { RestoreOutcome::AlreadyHealthy },
+                        "Слайд и поддерживаемая animation phase подтверждены фактическим readback".into(),
+                    ))
+                } else {
+                    Some((
+                        RestoreOutcome::Unconfirmed,
+                        if native && operation.target_click.is_none() {
+                            "UNKNOWN: слайд подтверждён; точный OOXML→Native animation mapping отсутствует".into()
+                        } else {
+                            "LIMITED: слайд/ClickIndex подтверждены; промежуточная automatic phase не заявляется".into()
+                        },
+                    ))
+                }
             } else if restore_participant_ready(active, participant) {
                 let animation_unknown = active.local_ooxml
                     && active.kind == Some(MaterialKind::PowerPoint)
@@ -7067,13 +7263,14 @@ impl ShowCoordinator {
                     })
                     .unwrap_or_default();
                 let force = matches!(intent.action, crate::playback::PlaybackNavAction::GoTo(_) | crate::playback::PlaybackNavAction::GoToLastViewed(_));
+                let initial_click = (outcome.observation.after.step == Some(0)).then_some(0);
                 let native_plan = self.change_target_inner(
                     slide,
-                    None,
+                    initial_click,
                     None,
                     false,
                     force,
-                    false,
+                    initial_click.is_some(),
                     now,
                     next_operation,
                     None,
@@ -7693,6 +7890,201 @@ impl ShowCoordinator {
         }
     }
 
+    fn synchronize_ooxml(
+        &mut self,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Result<NavigationPlan, String> {
+        let active = self.active.as_mut().ok_or("нет активной группы показа")?;
+        let (slide, step) = current_ooxml_step(active)
+            .ok_or("OOXML Player ещё не подтвердил текущий semantic step")?;
+        if active.target_slide.index() != Some(slide) {
+            return Err("OOXML target и accepted snapshot различаются; дождитесь текущей навигации".into());
+        }
+        let animation_running = current_ooxml_animation_running(active);
+        if self.restore_operations.values().any(|operation| {
+            operation.group_id == active.group_id
+                && operation.material_sha256 == active.material.sha256
+                && operation.intent_seq == active.intent_seq
+                && operation.ooxml_sync
+                && operation.result.outcome == RestoreOutcome::InProgress
+        }) {
+            return Ok(NavigationPlan {
+                notice: Some("Синхронизация PPTX уже выполняется; повторная recovery не создана".into()),
+                ..NavigationPlan::default()
+            });
+        }
+        for operation in self.restore_operations.values_mut().filter(|operation| {
+            operation.ooxml_sync && operation.result.outcome == RestoreOutcome::InProgress
+        }) {
+            operation.result = RestoreResult {
+                outcome: RestoreOutcome::Unconfirmed,
+                detail: "Прежняя ручная синхронизация устарела после нового intent".into(),
+            };
+        }
+        active.intent_seq = active.intent_seq.saturating_add(1);
+        let intent_seq = active.intent_seq;
+        let group_id = active.group_id;
+        let material_sha256 = active.material.sha256.clone();
+        let material_size = active.material.size;
+        active.target_origin = TargetOrigin::Synchronization;
+        active.target_changed_at = Some(now);
+        let ids: Vec<String> = active.participants.keys().cloned().collect();
+        let mut started = Vec::new();
+        for agent_id in ids {
+            if agent_id == LOCAL_TARGET {
+                continue;
+            }
+            let duplicate = self.restore_operations.get(&agent_id).is_some_and(|operation| {
+                operation.group_id == group_id
+                    && operation.material_sha256 == material_sha256
+                    && operation.intent_seq == intent_seq
+                    && operation.ooxml_sync
+                    && operation.result.outcome == RestoreOutcome::InProgress
+            });
+            if duplicate {
+                continue;
+            }
+            let mut operation = RestoreOperation::new(group_id, material_sha256.clone(), now);
+            operation.intent_seq = intent_seq;
+            operation.ooxml_sync = true;
+            operation.animation_running = animation_running;
+            operation.result.detail = "Проверка accepted OOXML position и фактических Agent states".into();
+            self.restore_operations.insert(agent_id.clone(), operation);
+            started.push(agent_id);
+        }
+        let mut plan = NavigationPlan::default();
+        let mut queued = 0usize;
+        for agent_id in started {
+            let Some(active) = self.active.as_mut() else { break };
+            let target_click = active.participants.get(&agent_id)
+                .and_then(|participant| ooxml_recovery_click(active, participant));
+            if let Some(operation) = self.restore_operations.get_mut(&agent_id) {
+                operation.target_click = target_click;
+            }
+            let offline = active.participants.get(&agent_id).is_none_or(|participant| !participant.online);
+            if offline {
+                if let Some(operation) = self.restore_operations.get_mut(&agent_id) {
+                    operation.result = RestoreResult {
+                        outcome: RestoreOutcome::Unavailable,
+                        detail: "Устройство недоступно; команда не поставлена в очередь".into(),
+                    };
+                }
+                continue;
+            }
+            let participant = active.participants.get_mut(&agent_id).expect("participant checked");
+            let runtime_pending = participant.recovery.is_some()
+                || participant.display_transition.is_some()
+                || participant.locally_closed
+                || participant.phase != PresentationPhase::Shown
+                || participant.actual_show_id != Some(participant.show_id)
+                || participant.actual_material.as_ref().is_none_or(|file| {
+                    !file.sha256.eq_ignore_ascii_case(&material_sha256)
+                        || file.size != material_size
+                });
+            if runtime_pending {
+                if let Some(operation) = self.restore_operations.get_mut(&agent_id) {
+                    operation.action_required = true;
+                    operation.result.detail = "Ожидание существующего runtime recovery; второй Open не создан".into();
+                }
+                continue;
+            }
+            let native_backlog = participant.native_navigation.inflight.is_some()
+                || active.native_actions.iter().any(|tracking| tracking.authority_agent == agent_id);
+            let slide_ok = participant.current_position == Some(ShowPosition::Indexed(slide));
+            let click_ok = target_click.is_none_or(|click| participant.current_click == Some(click));
+            let confirmed = slide_ok
+                && click_ok
+                && !native_backlog
+                && participant.pending.is_none()
+                && participant.inflight.is_none()
+                && !participant.native_navigation.requires_reconciliation
+                && !participant.native_navigation.visual_phase_unknown;
+            let already_confirmed = confirmed
+                && (participant.display_mode == DisplayMode::Raster || target_click.is_some());
+            if already_confirmed {
+                let limited = animation_running == Some(true)
+                    && participant.display_mode == DisplayMode::Native;
+                if let Some(operation) = self.restore_operations.get_mut(&agent_id) {
+                    operation.result = RestoreResult {
+                        outcome: if limited { RestoreOutcome::Unconfirmed } else { RestoreOutcome::AlreadyHealthy },
+                        detail: if limited {
+                            "LIMITED: ClickIndex подтверждён; промежуточный кадр автоматической анимации не подтверждён".into()
+                        } else {
+                            "Подтверждённые слайд и animation phase уже совпадают; команда не отправлена".into()
+                        },
+                    };
+                }
+                continue;
+            }
+            if slide_ok && target_click.is_none() && participant.display_mode == DisplayMode::Native {
+                if let Some(operation) = self.restore_operations.get_mut(&agent_id) {
+                    operation.result = RestoreResult {
+                        outcome: RestoreOutcome::Unconfirmed,
+                        detail: "UNKNOWN: нет подтверждённого OOXML→Native ClickIndex mapping; относительный Next не отправлен".into(),
+                    };
+                }
+                participant.native_navigation.requires_reconciliation = true;
+                participant.native_navigation.visual_phase_unknown = true;
+                continue;
+            }
+            cancel_queued_native_actions(active, Some(&agent_id), now);
+            for tracking in &mut active.native_actions {
+                if tracking.authority_agent == agent_id {
+                    tracking.superseded = true;
+                }
+            }
+            let participant = active.participants.get_mut(&agent_id).expect("participant checked");
+            let operation_id = next_operation();
+            let timeout = if participant.display_mode == DisplayMode::Raster {
+                RASTER_CONFIRM_TIMEOUT
+            } else {
+                SLIDE_CONFIRM_TIMEOUT
+            };
+            participant.pending = Some(PendingSlide {
+                operation_id,
+                target_slide: slide,
+                target_click,
+                absolute_click: target_click.is_some() && participant.absolute_click,
+                sent: false,
+                accepted: false,
+                deadline: now + timeout,
+                error: None,
+                force: true,
+            });
+            participant.native_navigation.requires_reconciliation = true;
+            participant.native_navigation.visual_phase_unknown = true;
+            participant.native_navigation.last_outcome = Some("manual_absolute_sync_queued".into());
+            send_pending(participant, &mut plan);
+            queued += 1;
+            if let Some(operation) = self.restore_operations.get_mut(&agent_id) {
+                operation.action_required = true;
+                operation.result.detail = if target_click.is_some() {
+                    "Absolute slide+ClickIndex recovery поставлен после текущей Native operation".into()
+                } else {
+                    "LIMITED: восстанавливается слайд; animation mapping неизвестен".into()
+                };
+            }
+            jlog!(
+                "[ShowCoordinator] OOXML_MANUAL_SYNC agent={} operation={} intent_seq={} slide={} semantic_step={} click={:?} running={:?}",
+                agent_id,
+                operation_id,
+                intent_seq,
+                slide,
+                step,
+                target_click,
+                animation_running
+            );
+        }
+        plan.notice = Some(if queued == 0 {
+            "Синхронизация PPTX: дополнительные команды не потребовались; смотрите результат по устройствам".into()
+        } else {
+            format!("Синхронизация PPTX: подготовлено absolute recovery для {queued} участников")
+        });
+        self.restore_tick(now);
+        Ok(plan)
+    }
+
     /// 7.6.4.4.1: ручная синхронизация проверяет всех участников, но
     /// отправляет команды только тем, у кого подтверждена рассинхронизация.
     /// Целевая позиция группы и сохранённый шаг не сбрасываются. Исправный
@@ -7703,6 +8095,11 @@ impl ShowCoordinator {
             if active.closing {
                 return Err("группа показа закрывается".into());
             }
+        }
+        if self.active.as_ref().is_some_and(|active| {
+            active.local_ooxml && active.kind == Some(MaterialKind::PowerPoint)
+        }) {
+            return self.synchronize_ooxml(now, next_operation);
         }
         // Явная синхронизация — разрешённая ручная повторная попытка после
         // ошибки recovery/переключения. Самопроизвольного цикла здесь нет.
@@ -8720,6 +9117,18 @@ impl ShowCoordinator {
             }
             None => NativeActionResult::ActionCompleted,
         };
+        if result == NativeActionResult::AnimationStepObserved && !tracking.superseded {
+            if let Some(step) = active.last_navigation.as_ref().and_then(|navigation| {
+                (navigation.operation_id == tracking.navigation_intent_id?
+                    && navigation.after.slide == Some(slide))
+                .then_some(navigation.after.step)
+                .flatten()
+            }) {
+                if let Some(participant) = active.participants.get_mut(agent_id) {
+                    remember_semantic_click(participant, slide, step, click.unwrap_or(-1));
+                }
+            }
+        }
         if self.chairman.as_ref().is_some_and(|chairman| {
             chairman.agent_id == agent_id
                 && chairman.session_id == status.session_id
@@ -8915,12 +9324,33 @@ impl ShowCoordinator {
         });
         if active_matches {
             let active = self.active.as_mut().expect("active checked");
+            let confirmed_ooxml_click = active.participants.get(agent_id).and_then(|participant| {
+                let pending = participant.pending.as_ref()?;
+                let target_click = pending.target_click?;
+                let (operator_slide, operator_step) = current_ooxml_step(active)?;
+                let current_target_click = ooxml_recovery_click(active, participant)?;
+                (active.local_ooxml
+                    && current_target_click == target_click
+                    && pending.operation_id == status.operation_id
+                    && status.confirmed
+                    && status.phase == PresentationPhase::Shown
+                    && status.current_slide == Some(pending.target_slide)
+                    && status.click_index == Some(target_click)
+                    && operator_slide == pending.target_slide)
+                .then_some((pending.target_slide, operator_step, target_click))
+            });
             let closing = active.closing;
             let participant = active.participants.get_mut(agent_id).expect("participant checked");
             if !session_matches(participant, status, trusted_session)
                 || !apply_status(participant, status, active.kind)
             {
                 return plan;
+            }
+            if let Some((slide, step, click)) = confirmed_ooxml_click {
+                remember_semantic_click(participant, slide, step, click);
+                participant.native_navigation.requires_reconciliation = false;
+                participant.native_navigation.visual_phase_unknown = false;
+                participant.native_navigation.last_outcome = Some("absolute_animation_observed".into());
             }
             if status.confirmed && status.phase == PresentationPhase::Shown {
                 participant.locally_closed = false;
@@ -9182,16 +9612,19 @@ impl ShowCoordinator {
             });
         self.apply_retired_status(agent_id, status, trusted_session);
         let recovery_click = self.active.as_ref().and_then(|active| {
-            active
-                .participants
-                .get(agent_id)
-                .filter(|_| active.kind == Some(MaterialKind::PowerPoint) && !active.local_ooxml)
-                .and_then(|participant| {
+            active.participants.get(agent_id).and_then(|participant| {
+                if active.kind != Some(MaterialKind::PowerPoint) {
+                    return None;
+                }
+                if active.local_ooxml {
+                    ooxml_recovery_click(active, participant)
+                } else {
                     active.target_click.filter(|_| {
                         participant.animation_sync
                             && participant.display_mode == DisplayMode::Native
                     })
-                })
+                }
+            })
         });
         let Some(active) = self.active.as_mut() else { return plan };
         let Some(participant) = active.participants.get_mut(agent_id) else { return plan };
@@ -10296,6 +10729,32 @@ fn video_restore_detail(
     }
 }
 
+fn ooxml_sync_participant_ready(
+    active: &ActiveShow,
+    participant: &Participant,
+    target_click: Option<i32>,
+) -> bool {
+    participant.online
+        && participant.phase == PresentationPhase::Shown
+        && participant.actual_show_id == Some(participant.show_id)
+        && participant.actual_display_mode == Some(participant.display_mode)
+        && participant.actual_material.as_ref().is_some_and(|file| {
+            file.sha256.eq_ignore_ascii_case(&active.material.sha256)
+                && file.size == active.material.size
+        })
+        && active.target_slide.index().is_some_and(|slide| {
+            participant.current_position == Some(ShowPosition::Indexed(slide))
+        })
+        && target_click.is_none_or(|click| participant.current_click == Some(click))
+        && participant.pending.is_none()
+        && participant.inflight.is_none()
+        && participant.native_navigation.inflight.is_none()
+        && !active.native_actions.iter().any(|tracking| tracking.authority_agent == participant.agent_id)
+        && participant.recovery.is_none()
+        && participant.display_transition.is_none()
+        && participant.last_status_error.is_none()
+}
+
 fn restore_participant_ready(active: &ActiveShow, participant: &Participant) -> bool {
     participant.online
         && participant.phase == PresentationPhase::Shown
@@ -10309,7 +10768,11 @@ fn restore_participant_ready(active: &ActiveShow, participant: &Participant) -> 
             let click = if participant.animation_sync
                 && participant.display_mode == DisplayMode::Native
             {
-                active.target_click
+                if active.local_ooxml {
+                    ooxml_recovery_click(active, participant)
+                } else {
+                    active.target_click
+                }
             } else {
                 None
             };
@@ -10513,6 +10976,7 @@ fn send_pending(participant: &mut Participant, plan: &mut NavigationPlan) {
         || participant.phase != PresentationPhase::Shown
         || !participant.online
         || participant.native_navigation.inflight.is_some()
+        || (participant.inflight.is_some() && pending.force)
     {
         return;
     }

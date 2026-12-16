@@ -42,6 +42,8 @@ use crate::ui::tauri::ooxml::OoxmlHost;
 use crate::ui::tauri::preview_host::PreviewHost;
 use crate::ui::tauri::stage::{StageHost, StageSender, VideoSurfaceUpdate};
 
+mod fleet_setup;
+
 /// Runtime-bounded material and platform effect dispatch. Local platform
 /// effects are forwarded to the dedicated Windows stage host thread.
 pub struct EffectHost {
@@ -476,6 +478,7 @@ pub struct WorkflowAdapter {
     slides_root: PathBuf,
     preview_root: PathBuf,
     fleet: Mutex<Option<Arc<presentator_fleet::ControllerHandle>>>,
+    setup: Mutex<fleet_setup::FleetSetupState>,
 }
 
 impl WorkflowAdapter {
@@ -492,6 +495,7 @@ impl WorkflowAdapter {
             slides_root,
             preview_root,
             fleet: Mutex::new(None),
+            setup: Mutex::new(fleet_setup::FleetSetupState::default()),
         }
     }
 
@@ -737,6 +741,7 @@ impl UserWorkflowAdapter for WorkflowAdapter {
                 format!("реестр доверия Controller: {error}"),
             )
         })?;
+        self.remember_fleet_security(&identity, &security);
         if !self.handle.snapshot().sync.active {
             match self.handle.submit(AppCommand::Sync(SyncCommand::Start {
                 max_parallel: input.sync.max_parallel,
@@ -791,11 +796,26 @@ impl UserWorkflowAdapter for WorkflowAdapter {
     }
 
     fn stop_fleet(&self) -> ApiResult<AppCommand> {
-        if let Some(handle) = self.fleet_handle() {
+        let handle = match self.fleet.lock() {
+            Ok(mut slot) => slot.take(),
+            Err(error) => error.into_inner().take(),
+        };
+        if let Some(handle) = handle {
             handle.stop();
         }
         let _ = self.handle.submit(AppCommand::Sync(SyncCommand::Stop));
         Ok(AppCommand::Fleet(FleetCommand::Detach { clear: true }))
+    }
+
+    fn fleet_setup_snapshot(&self) -> ApiResult<presentator_api::FleetSetupSnapshot> {
+        WorkflowAdapter::fleet_setup_snapshot(self)
+    }
+
+    fn fleet_setup_execute(
+        &self,
+        command: presentator_api::FleetSetupCommand,
+    ) -> ApiResult<presentator_api::FleetSetupOutcome> {
+        WorkflowAdapter::fleet_setup_execute(self, command)
     }
 
     fn continue_recovery(&self, finish: bool) -> ApiResult<AppCommand> {
@@ -1057,6 +1077,7 @@ pub struct FrontendReadyReport {
 /// state; reload WebView не вызывает `ControllerState::start` повторно.
 pub struct ControllerState {
     pub api: Arc<ApplicationApi>,
+    pub workflow: Arc<WorkflowAdapter>,
     handle: Arc<ApplicationHandle>,
     pub events: EventRegistry,
     pub host: Mutex<Option<EffectHost>>,
@@ -1212,6 +1233,7 @@ impl ControllerState {
         cleanup.handle.take();
         Ok(Arc::new(Self {
             api,
+            workflow: adapter,
             handle,
             events: EventRegistry::default(),
             host: Mutex::new(cleanup.host.take()),

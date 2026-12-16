@@ -4,6 +4,28 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## FIX №14.4.2 · 16 декабря 2026
+
+- Быстрые Next/Previous защищены от relative NativeAction с устаревшим baseline во время absolute
+  recovery. Initial automatic completion допускается только при Native ClickIndex=0 и OOXML step=1;
+  последующие completion требуют доказанный semantic mapping. Absolute recovery восстанавливает
+  начальную и изученную animation phase вместо безусловного ClickIndex=0.
+- Добавлена кнопка «Синхронизировать» с refresh-cw под центральным превью: accepted OOXML snapshot,
+  per-Agent dedup, absolute ClickIndex по подтверждённому mapping, slide-only Raster и компактные
+  Restored/AlreadyHealthy/LIMITED/UNKNOWN без blind Next или повторных recovery.
+- Agent stage скрывает курсор по `WM_SETCURSOR` на Idle/PDF/Image/Video/Raster/чёрном экране и при
+  возврате к фону; настройки/Operator/Native PowerPoint managed clicks сохраняют интерактивность.
+- Static video thumbnail исправлен по `MF_MT_DEFAULT_STRIDE`: positive top-down, negative bottom-up.
+  Live libmpv и сетевой playback не изменены; asymmetric TOP/BOTTOM regression PASS.
+- Новый Tauri Fleet Setup переносит server/bind/advertised и локальные IPv4, enrollment .fleet/native
+  clipboard, приглашения, pending/trust и TLS replacement с backup/rollback. Secrets не попадают в
+  snapshot/logs. Protocol 4 и Application API 1 сохранены.
+- 56 coordinator regressions, video orientation regression, workspace/frontend checks, probes и
+  real Native+Raster runtime/resync PASS. Штатная Release и адресный Release smoke PASS; EXE SHA-256
+  `bee840fbe72741547101b4d34beb76778bc27d9cb584ac4bc85979eff3935492`.
+  Физический импорт/подключение Agent и повторная приёмка владельца PENDING. Первопричины, evidence и handoff:
+  `docs/architecture-v2/50_FLEET_SETUP_AND_PLAYBACK_POLISH.md`.
+
 ## FIX №14.4.1 · 16 декабря 2026
 
 - Исправлены standalone MP4 lifecycle и смена PPTX → Video: video больше не попадает в PowerPoint

@@ -1182,3 +1182,49 @@ body:has(main.dark) .role-switch-overlay {
   padding: 4px 8px;
   font: inherit;
 }
+
+.fleet-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px 12px;
+}
+.fleet-form label {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  color: var(--muted);
+}
+.fleet-form input,
+.fleet-form select {
+  width: 100%;
+}
+.fleet-wide {
+  grid-column: 1 / -1;
+}
+.fleet-section > summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+.fleet-section > summary > small {
+  margin-left: 6px;
+}
+.fleet-section[open] > summary {
+  margin-bottom: 9px;
+}
+.fleet-trust-row input {
+  flex: 1;
+  min-width: 120px;
+}
+.fingerprint {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+@media (max-width: 520px) {
+  .fleet-form {
+    grid-template-columns: 1fr;
+  }
+  .fleet-wide {
+    grid-column: auto;
+  }
+}

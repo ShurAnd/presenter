@@ -1,5 +1,25 @@
 # Presentator — актуальное описание проекта
 
+## FIX №14.4.2 · 16 декабря 2026
+
+[Fleet Setup GUI & Playback Polish](docs/architecture-v2/50_FLEET_SETUP_AND_PLAYBACK_POLISH.md)
+исправляет гонки быстрых Next/Previous и восстановление animation phase. Relative NativeAction не
+исполняется с устаревшим baseline во время absolute recovery; initial completion разрешён только
+при Native ClickIndex=0 и OOXML step=1, последующие completion требуют подтверждённый mapping.
+Кнопка «Синхронизировать» под центральным превью использует существующий Restore/ACK lifecycle,
+per-Agent dedup и absolute ClickIndex только при доказанном OOXML mapping; Raster получает slide only.
+Agent Win32 stage скрывает курсор по `WM_SETCURSOR`, включая Idle и возврат к фону; настройки и
+смена роли сохраняют обычный интерактивный курсор. Static video thumbnail больше не переворачивается:
+`MF_MT_DEFAULT_STRIDE` трактуется по Media Foundation (positive top-down, negative bottom-up).
+Tauri Fleet Setup содержит server/bind/advertised, локальные IPv4, enrollment .fleet/native clipboard,
+приглашения, pending/trust и TLS replacement с rollback. Snapshot и журналы не содержат токены,
+приватные ключи или individual credentials. Protocol 4 и Application API 1 сохранены.
+56 coordinator regressions, video orientation regression, workspace/frontend/probes и real
+Native+Raster runtime/resync PASS. Штатная Release и адресный Release smoke также PASS; EXE SHA-256
+`bee840fbe72741547101b4d34beb76778bc27d9cb584ac4bc85979eff3935492`.
+Физический импорт/подключение Agent, arbitrary auto-phase,
+multi-monitor/DPI и повторная приёмка владельца — PENDING.
+
 ## FIX №14.4.1 · 16 декабря 2026
 
 [Runtime Stability](docs/architecture-v2/49_RUNTIME_STABILITY.md) исправляет переход PPTX → standalone

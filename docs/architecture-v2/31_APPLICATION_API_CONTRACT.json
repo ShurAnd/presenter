@@ -229,7 +229,20 @@
     "ooxml_step_is_native_click_index": false,
     "position_is_requested_seek": false,
     "periodic_publish_max_hz": 4,
-    "publish_on_state_change": true
+    "publish_on_state_change": true,
+    "active_show_restore_results": "per-Agent outcome/detail from the existing Restore/Synchronize ACK lifecycle; LIMITED/UNKNOWN is not visual PASS"
+  },
+  "fleet_setup": {
+    "ipc": ["fleet_setup_snapshot", "fleet_setup_execute"],
+    "request_identity": "ApiVersioned with runtime_instance_id",
+    "adapter": "existing UserWorkflowAdapter and single Fleet transport composition",
+    "public_snapshot": ["server_running", "listen", "port", "advertised_address", "local_ipv4", "controller_name", "invitation_name", "expiry_hours", "max_registrations", "manual_approval", "connected_agents", "certificate fingerprint/notAfter", "invites", "pending", "trusted"],
+    "commands": ["save_server", "set_manual_approval", "export_enrollment", "revoke_invite", "revoke_all_invites", "approve_pending", "reject_pending", "rename_device", "set_device_blocked", "remove_device", "replace_certificate"],
+    "enrollment_export": "explicit file destination or native Windows clipboard; cancellation creates no invitation; export failure removes it",
+    "secrets_in_snapshots_telemetry_or_logs": false,
+    "fleet_protocol_version": 4,
+    "enrollment_file_format_version": 2,
+    "application_api_version": 1
   },
   "resources": {
     "preview": {

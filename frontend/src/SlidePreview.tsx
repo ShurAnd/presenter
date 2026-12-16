@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useLayoutEffect, lazy, Suspense } from 'react';
 import { usePreviewResource } from './usePreviewResource';
 import { previewResourceKey } from './preview';
-import { Button, client, Slider, tr, useUI } from './common';
+import { Button, client, Icon, Slider, tr, useUI } from './common';
 import type { Material } from './types';
 import type { Commands } from './commands';
 
@@ -343,6 +343,20 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
   const preview = usePreviewResource(client, resource);
   const valid = resource && preview.key === previewResourceKey(resource);
   const canGo = !!slides && (!live || nav.go_to.available);
+  const syncResults = Object.values(g?.restore_results ?? {});
+  const syncResult = syncResults.find((result) => result.outcome === 'in_progress')
+    ?? syncResults.find((result) => ['unconfirmed', 'impossible', 'unavailable'].includes(result.outcome))
+    ?? syncResults.find((result) => result.outcome === 'restored')
+    ?? syncResults[0];
+  const syncText = syncResult?.outcome === 'in_progress'
+    ? 'Синхронизация…'
+    : syncResult?.outcome === 'restored'
+      ? 'Синхронизировано'
+      : syncResult?.outcome === 'already_healthy'
+        ? 'Уже синхронизировано'
+        : syncResult
+          ? 'Фаза не подтверждена'
+          : '';
   function go(n: number) {
     if (!canGo || !Number.isInteger(n) || n < 1 || n > total) return;
     if (live) void send('go_to_slide', { slide: n });
@@ -564,6 +578,26 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
             <Button title="Далее" ready={live ? nav.next : page < total} action={() => step(true)}>
               →
             </Button>
+            {ooxml && (
+              <>
+                <Button
+                  title="Синхронизировать показ с Operator"
+                  ready={s.readiness.can_synchronize}
+                  action={() => send('synchronize')}
+                >
+                  <Icon name="sync" />
+                  <span>Синхронизировать</span>
+                </Button>
+                {syncResult && (
+                  <small
+                    className={syncResult.outcome === 'in_progress' ? 'muted' : syncResult.outcome === 'restored' || syncResult.outcome === 'already_healthy' ? 'ok' : 'warn'}
+                    title={syncResult.detail}
+                  >
+                    {syncText}
+                  </small>
+                )}
+              </>
+            )}
           </div>
         )}
         {video && live && s.playback.video && (

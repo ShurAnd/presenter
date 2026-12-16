@@ -423,6 +423,21 @@ pub trait UserWorkflowAdapter: Send + Sync {
         ))
     }
 
+    fn fleet_setup_snapshot(&self) -> ApiResult<crate::fleet_setup::FleetSetupSnapshot> {
+        Err(ApiError::unsupported(
+            "Fleet Setup требует desktop security and transport composition adapter",
+        ))
+    }
+
+    fn fleet_setup_execute(
+        &self,
+        _command: crate::fleet_setup::FleetSetupCommand,
+    ) -> ApiResult<crate::fleet_setup::FleetSetupOutcome> {
+        Err(ApiError::unsupported(
+            "Fleet Setup требует desktop security and transport composition adapter",
+        ))
+    }
+
     fn offline_import(&self, _package_path: PathBuf) -> ApiResult<AppCommand> {
         Err(ApiError::unsupported(
             "offline import принадлежит Agent composition и требует legacy adapter",

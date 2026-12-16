@@ -1,5 +1,13 @@
 # Документация Presentator
 
+## FIX №14.4.2 · 16 декабря 2026
+
+[Fleet Setup GUI & Playback Polish](architecture-v2/50_FLEET_SETUP_AND_PLAYBACK_POLISH.md)
+документирует гонки быстрых Next/Previous, принудительную PPTX-синхронизацию с semantic mapping,
+скрытие курсора Agent, причину вертикального flip static video thumbnail и новый Fleet Setup GUI.
+Отчёт содержит backend trusted IPC, .fleet/native clipboard, trust/TLS lifecycle, screenshots обеих
+тем, Debug/Release evidence и owner PENDING для импорта и физических Agent. Protocol 4 и API 1 сохранены.
+
 ## FIX №14.4.1 · 16 декабря 2026
 
 [Runtime Stability](architecture-v2/49_RUNTIME_STABILITY.md) документирует отдельные первопричины

@@ -117,6 +117,11 @@ export interface Participant {
   error?: string;
 }
 
+export interface RestoreResult {
+  outcome: 'already_healthy' | 'restored' | 'in_progress' | 'unavailable' | 'impossible' | 'unconfirmed';
+  detail: string;
+}
+
 export interface ActiveShow {
   group_id: JsId;
   intent_seq: JsId;
@@ -129,6 +134,7 @@ export interface ActiveShow {
   total_slides?: number;
   closing: boolean;
   restoring: boolean;
+  restore_results?: Record<string, RestoreResult>;
   participants: Record<string, Participant>;
   retired_count: number;
   pending_confirmations: number;
