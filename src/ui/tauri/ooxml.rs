@@ -1625,7 +1625,7 @@ fn resolve_hyperlink_slide(player: &Player, target: &HyperlinkTarget) -> Option<
     }
 }
 
-fn analyze_interactive_metadata(
+pub(crate) fn analyze_interactive_metadata(
     source: &std::path::Path,
     material_sha256: &str,
 ) -> (Vec<SlideIdentity>, Vec<InteractiveRegion>, Vec<InteractiveTrigger>, Vec<EmbeddedMedia>) {

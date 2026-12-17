@@ -283,3 +283,16 @@ Controller и не отправила Open. Старое фото Stage4, пер
 - Legacy и зависимости сохранены для сравнения. Удаление — только после функциональной
   и физической приёмки.
 - №11.4 должен отдельно решить локальный показ Controller; текущий StageHost не затронут.
+
+
+## Дополнение №14.4.5 — PSE Agent и часы
+
+Agent Settings содержит сохраняемый «Движок PPTX»: Native, PSE или Raster. Он применяется к
+следующему показу; forced selection Operator не перезаписывает профиль. Во время PSE AgentApp
+использует общий `OoxmlPlayer` с Agent transport, `controls=false`, fullscreen selected monitor
+и скрытым курсором. Нативный фон скрывается на время PSE и восстанавливается после Closed.
+PSE bridge не является отдельным renderer и не открывает frontend доступ к cache paths.
+
+Обычные часы используют 24-часовой `HH:mm`; таймер сохраняет секунды. Нативный WM_PAINT использует
+offscreen bitmap + BitBlt, overlay-only update не пересоздаёт RGBA→BGRA копию. Scene ACK отправляется
+после фактически нарисованного frame. Подробные проверки и PENDING: `53_PSE_AGENT_ENGINE_SELECTION.md`.

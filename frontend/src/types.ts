@@ -155,6 +155,7 @@ export interface PlaybackDto {
   authority_epoch: JsId;
   phase: string;
   standalone: boolean;
+  forced_display_mode?: 'native' | 'pse' | 'raster';
   pending_open: boolean;
   closing: boolean;
   suppressed: boolean;
@@ -202,6 +203,7 @@ export interface AgentNavigationDto {
   agent_id: string;
   session_id: JsId;
   show_id: JsId;
+  display_mode: 'native' | 'pse' | 'raster';
   operation_id?: JsId;
   navigation_intent_id?: JsId;
   phase: string;

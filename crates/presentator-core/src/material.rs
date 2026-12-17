@@ -115,6 +115,8 @@ pub enum DisplayMode {
     /// Существующий Native runtime: PowerPoint, PDF или изображение.
     #[default]
     Native,
+    /// Общий Presentator Slide Engine без Microsoft PowerPoint/COM.
+    Pse,
     /// Последовательность статических PNG, подготовленных Controller.
     Raster
 }
@@ -122,8 +124,9 @@ pub enum DisplayMode {
 impl DisplayMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Native => "PPTX",
-            Self::Raster => "Картинки"
+            Self::Native => "Native",
+            Self::Pse => "PSE",
+            Self::Raster => "Raster"
         }
     }
 
@@ -131,7 +134,7 @@ impl DisplayMode {
     pub fn applies_to(self, kind: Option<MaterialKind>) -> bool {
         match self {
             Self::Native => kind.is_some(),
-            Self::Raster => kind == Some(MaterialKind::PowerPoint)
+            Self::Pse | Self::Raster => kind == Some(MaterialKind::PowerPoint)
         }
     }
 }

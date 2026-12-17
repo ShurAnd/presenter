@@ -29,10 +29,11 @@ mod imp {
     use std::sync::{Mutex, OnceLock};
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-        InvalidateRect, SelectObject, SetBkMode, SetTextColor, StretchDIBits, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FW_BOLD,
-        HDC, HFONT, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+        CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
+        SelectObject, SetBkMode, SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FW_BOLD, HDC, HFONT, PAINTSTRUCT,
+        SRCCOPY, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -166,24 +167,29 @@ mod imp {
                 .unwrap_or_else(|error| error.into_inner())
                 .get(&(self.hwnd.0 as isize))
                 .is_some_and(|surface| surface.overlay != overlay || surface.cover != cover);
-            if identity != self.source || overlay_changed || self.frame_id == 0 {
+            let source_changed = identity != self.source || self.frame_id == 0;
+            if source_changed || overlay_changed {
                 self.source = identity;
                 self.frame_id = self.frame_id.wrapping_add(1).max(1);
                 painted_frames()
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .remove(&(self.hwnd.0 as isize));
-                let (width, height, bgra) = frame.map_or((0, 0, Vec::new()), |frame| {
-                    let mut bgra = Vec::with_capacity(frame.rgba.len());
-                    for pixel in frame.rgba.chunks_exact(4) {
-                        bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
-                    }
-                    (frame.size[0] as u32, frame.size[1] as u32, bgra)
-                });
-                surfaces()
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .insert(
+                let mut surfaces = surfaces().lock().unwrap_or_else(|error| error.into_inner());
+                if let Some(surface) = surfaces.get_mut(&(self.hwnd.0 as isize)) {
+                    surface.frame_id = self.frame_id;
+                    surface.cover = cover;
+                    surface.overlay = overlay.clone();
+                }
+                if source_changed {
+                    let (width, height, bgra) = frame.map_or((0, 0, Vec::new()), |frame| {
+                        let mut bgra = Vec::with_capacity(frame.rgba.len());
+                        for pixel in frame.rgba.chunks_exact(4) {
+                            bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+                        }
+                        (frame.size[0] as u32, frame.size[1] as u32, bgra)
+                    });
+                    surfaces.insert(
                         self.hwnd.0 as isize,
                         Surface {
                             frame_id: self.frame_id,
@@ -194,6 +200,7 @@ mod imp {
                             overlay,
                         },
                     );
+                }
                 unsafe {
                     let _ = InvalidateRect(self.hwnd, None, false);
                 }
@@ -208,6 +215,10 @@ mod imp {
                 }
             }
             Ok(self.painted_id == self.frame_id && self.frame_id != 0)
+        }
+
+        pub(crate) fn is_painted(&self) -> bool {
+            self.visible && self.painted_id == self.frame_id && self.frame_id != 0
         }
 
         pub(crate) fn focus(&self) {
@@ -462,19 +473,42 @@ mod imp {
                     let hdc = BeginPaint(hwnd, &mut paint);
                     let mut rect = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rect);
+                    let width = rect.right - rect.left;
+                    let height = rect.bottom - rect.top;
+                    let buffer = if width > 0 && height > 0 {
+                        let dc = CreateCompatibleDC(hdc);
+                        let bitmap = CreateCompatibleBitmap(hdc, width, height);
+                        if dc.0.is_null() || bitmap.0.is_null() {
+                            if !bitmap.0.is_null() { let _ = DeleteObject(bitmap); }
+                            if !dc.0.is_null() { let _ = DeleteDC(dc); }
+                            None
+                        } else {
+                            let old = SelectObject(dc, bitmap);
+                            Some((dc, bitmap, old))
+                        }
+                    } else {
+                        None
+                    };
+                    let target = buffer.as_ref().map_or(hdc, |(dc, _, _)| *dc);
                     let brush = CreateSolidBrush(COLORREF(0x00c8_6f1f));
-                    let _ = FillRect(hdc, &rect, brush);
+                    let _ = FillRect(target, &rect, brush);
                     let _ = DeleteObject(brush);
                     if let Ok(surfaces) = surfaces().lock() {
                         if let Some(surface) = surfaces.get(&(hwnd.0 as isize)) {
-                            let image_drawn = draw_image(hdc, &rect, surface);
+                            let image_drawn = draw_image(target, &rect, surface);
                             if let Some(overlay) = &surface.overlay {
-                                draw_overlay(hdc, &rect, overlay);
+                                draw_overlay(target, &rect, overlay);
                             }
                             if image_drawn {
                                 painted = surface.frame_id;
                             }
                         }
+                    }
+                    if let Some((dc, bitmap, old)) = buffer {
+                        let _ = BitBlt(hdc, 0, 0, width, height, dc, 0, 0, SRCCOPY);
+                        let _ = SelectObject(dc, old);
+                        let _ = DeleteObject(bitmap);
+                        let _ = DeleteDC(dc);
                     }
                     let _ = EndPaint(hwnd, &paint);
                 }
@@ -547,6 +581,7 @@ impl NativeStage {
     ) -> Result<bool, String> {
         Ok(true)
     }
+    pub(crate) fn is_painted(&self) -> bool { true }
     pub(crate) fn focus(&self) {}
     pub(crate) fn hide(&mut self) {}
     pub(crate) fn pump(&mut self) -> Vec<NativeStageInput> {

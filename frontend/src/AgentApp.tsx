@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { Component, Suspense, useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+import { OoxmlPlayer } from './players/ooxml/OoxmlPlayer';
 import { AgentClient } from './agentApi';
 import type { AgentCommandReceipt, AgentSnapshot } from './agentTypes';
 import { RoleModeSettings } from './RoleModeSettings';
@@ -64,6 +66,20 @@ function Progress({ value, text }: { value: number; text: string }) {
   );
 }
 
+class PseErrorBoundary extends Component<{ children: ReactNode }, { message: string }> {
+  state = { message: '' };
+  static getDerivedStateFromError(error: unknown) {
+    return { message: String(error) };
+  }
+  componentDidCatch(error: unknown) {
+    void client.reportPseError(String(error));
+  }
+  render() {
+    if (this.state.message) return <span className="ooxml-status bad" role="alert">{this.state.message}</span>;
+    return this.props.children;
+  }
+}
+
 export default function AgentApp() {
   const [snapshot, setSnapshot] = useState<AgentSnapshot | null>(null);
   const [error, setError] = useState('');
@@ -75,6 +91,7 @@ export default function AgentApp() {
   const [address, setAddress] = useState('');
   const [port, setPort] = useState(0);
   const [reconnect, setReconnect] = useState(true);
+  const [pptxMode, setPptxMode] = useState('native');
   const [manual, setManual] = useState(false);
   const [enrollmentText, setEnrollmentText] = useState('');
   const [clearConfirm, setClearConfirm] = useState(false);
@@ -96,6 +113,7 @@ export default function AgentApp() {
         setAddress(next.device.address);
         setPort(next.device.port);
         setReconnect(next.connection.auto_reconnect);
+        setPptxMode(next.device.pptx_display_mode);
       }
     };
     const run = async () => {
@@ -145,6 +163,12 @@ export default function AgentApp() {
     return () => window.clearTimeout(id);
   }, [notice]);
 
+  const pseActive = snapshot?.presentation.active === true
+    && snapshot.presentation.display_mode.toLowerCase() === 'pse';
+  useEffect(() => {
+    void client.setPseStage(pseActive).catch((reason) => setError(`PSE stage: ${String(reason)}`));
+  }, [pseActive]);
+
   if (!snapshot) {
     return <main className="agent boot">{error || 'Запуск Agent Runtime…'}</main>;
   }
@@ -161,6 +185,46 @@ export default function AgentApp() {
   const importPercent = s.import.progress?.total
     ? s.import.progress.done / s.import.progress.total
     : 0;
+
+  if (pseActive) {
+    const chairmanActive = p.phase === 'shown'
+      && s.chairman.authority?.show_id === p.show_id;
+    const chairmanAction = (action: 'next' | 'previous') => {
+      if (chairmanActive) void run({ type: 'chairman_action', action });
+    };
+    return (
+      <main
+        className={`agent agent-pse ${dark ? 'dark' : ''}`}
+        data-agent-pse="true"
+        tabIndex={0}
+        onKeyDown={(event) => {
+          if (event.key === 'ArrowRight' || event.key === 'PageDown' || event.key === ' ') chairmanAction('next');
+          if (event.key === 'ArrowLeft' || event.key === 'PageUp') chairmanAction('previous');
+        }}
+      >
+        <PseErrorBoundary>
+          <Suspense fallback={<span className="ooxml-status">Загрузка PSE…</span>}>
+            <OoxmlPlayer
+            playback={{
+              material_id: p.show_id,
+              material_sha256: p.file?.sha256 ?? '',
+              engine_generation: p.engine_generation,
+              group_id: p.show_id,
+              authority_epoch: s.chairman.authority?.authority_epoch ?? '0',
+              phase: p.phase as import('./types').PlaybackDto['phase'],
+            }}
+            runtimeInstanceId={s.device.pse_runtime_instance_id}
+            active={chairmanActive}
+            onNext={() => chairmanAction('next')}
+            transport={client}
+            controls={false}
+          />
+          </Suspense>
+        </PseErrorBoundary>
+        {error && <span className="ooxml-status bad" role="alert">{error}</span>}
+      </main>
+    );
+  }
 
   async function run(command: Record<string, unknown>, success?: string): Promise<boolean> {
     setBusy(true);
@@ -200,6 +264,7 @@ export default function AgentApp() {
       server: address,
       port,
       auto_reconnect: reconnect,
+      pptx_display_mode: pptxMode,
     }, 'Настройки сохранены')) {
       draftsReady.current = false;
     }
@@ -278,7 +343,7 @@ export default function AgentApp() {
             <div className="agent-material">{p.file?.name || 'Материал не выбран'}</div>
             <div className="agent-show-state">
               <span>{phase}</span>
-              {p.active && <b>{p.display_mode.toLowerCase() === 'raster' ? 'Raster' : 'Native'}</b>}
+              {p.active && <b>{({ native: 'Native', pse: 'PSE', raster: 'Raster' } as Record<string, string>)[p.display_mode.toLowerCase()] ?? p.display_mode}</b>}
             </div>
             {p.phase === 'shown' && !video && !isImage && (
               <p>{isPdf ? 'Страница' : 'Слайд'} {p.current_slide ?? '—'} / {p.total_slides ?? '—'}</p>
@@ -345,6 +410,17 @@ export default function AgentApp() {
         {tab === 'settings' && <>
           <section className="agent-card">
             <RoleModeSettings currentRole="agent" onRequest={switchToController} />
+          </section>
+          <section className="agent-card agent-form">
+            <strong>Движок PPTX</strong>
+            <label>Используется при следующем показе
+              <select value={pptxMode} onChange={(event) => setPptxMode(event.target.value)}>
+                <option value="native">Microsoft PowerPoint (Native)</option>
+                <option value="pse">Presentator (PSE)</option>
+                <option value="raster">Статический показ (Raster)</option>
+              </select>
+            </label>
+            <small>Принудительный выбор Operator не меняет эту локальную настройку.</small>
           </section>
           <section className="agent-card agent-form">
             <strong>Подключение</strong>

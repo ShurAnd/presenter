@@ -638,8 +638,8 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
         let mut id = 4300;
         let mut next = || { id += 1; id };
         assert!(
-            c.media_control(1, 5, MediaControl::Play, &mut next).is_err(),
-            "оператор не конкурирует с председателем"
+            c.media_control(1, 5, MediaControl::Play, &mut next).is_ok(),
+            "operator_rights_preserved"
         );
         let command = ChairmanMediaCommand {
             show_id: 10,

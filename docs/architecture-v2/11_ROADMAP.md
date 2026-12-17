@@ -771,3 +771,20 @@ Debug/Release probes, остаточные циклы и рекомендуем�
 [25_MODULE_REORGANIZATION.md](25_MODULE_REORGANIZATION.md). Пакет №7 выполнен в
 границах первых независимых crates; пакет №8, Tauri/React и production OOXML не
 начаты и требуют отдельного задания.
+
+
+## Пакет №14.4.5 — выполнен в адресно проверенном объёме
+
+PSE подключён к Agent через общий с Operator OOXML Player, pinned viewer и отдельные trusted
+transports. Добавлены Native/PSE/Raster preference на Agent и forced selection на Operator с
+фиксацией фактического режима при новом показе. Protocol 4 и Application API 1 сохранены;
+identity/session/generation/authority, accepted-only FIFO, anti-echo, recovery и Close priority
+остаются в существующих Runtime/Coordinator.
+
+Адресные regressions, frontend selftests, Application API 40 scenarios, Agent probes и реальные
+Debug PSE/mixed/lifecycle/interactive/scene сценарии PASS. Часы Agent используют `HH:mm`, timer
+сохраняет секунды, offscreen WM_PAINT и drawn-frame ACK устраняют мерцание и преждевременный ACK.
+
+Физические устройства/звук/soak/multi-monitor/DPI и PSE Chairman keyboard input остаются OWNER
+PENDING. Следующий пакет №14.5 не начинать до внешнего ревью и приёмки. Отчёт, ресурсы и evidence:
+[53_PSE_AGENT_ENGINE_SELECTION.md](53_PSE_AGENT_ENGINE_SELECTION.md).

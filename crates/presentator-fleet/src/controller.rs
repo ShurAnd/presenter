@@ -15,7 +15,7 @@ use super::tls::ControllerIdentity;
 use super::trust::{AuthCheck, EnrollmentAttempt, EnrollmentDecision, EnrollmentFailure, SecurityStore, SessionState};
 use super::ControllerSettings;
 use presentator_diagnostics::jlog;
-use presentator_core::material::MaterialKind;
+use presentator_core::material::{DisplayMode, MaterialKind};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -497,7 +497,11 @@ impl ControllerHandle {
     }
 
     pub fn open_presentation(&self, targets: Vec<(String, u64)>, operation_id: u64, show_id: u64, file: FileMeta) -> Result<(), String> {
-        self.send_presentation(targets, PresentationCommand::Open { operation_id, show_id, file })
+        self.open_presentation_with_mode(targets, operation_id, show_id, file, DisplayMode::Native)
+    }
+
+    pub fn open_presentation_with_mode(&self, targets: Vec<(String, u64)>, operation_id: u64, show_id: u64, file: FileMeta, display_mode: DisplayMode) -> Result<(), String> {
+        self.send_presentation(targets, PresentationCommand::Open { operation_id, show_id, file, display_mode })
     }
 
     pub fn open_raster_presentation(
@@ -543,6 +547,10 @@ impl ControllerHandle {
 
     pub fn go_to_slide(&self, targets: Vec<(String, u64)>, operation_id: u64, show_id: u64, slide_number: u32) -> Result<(), String> {
         self.send_presentation(targets, PresentationCommand::GoToSlide { operation_id, show_id, slide_number })
+    }
+
+    pub fn pse_go_to(&self, targets: Vec<(String, u64)>, operation_id: u64, show_id: u64, slide_number: u32, semantic_step: Option<i32>) -> Result<(), String> {
+        self.send_presentation(targets, PresentationCommand::PseGoTo { operation_id, show_id, slide_number, semantic_step })
     }
 
     /// 6.7.3: абсолютное управление встроенным медиа Native PowerPoint.
@@ -2396,6 +2404,7 @@ async fn establish(
     record.app_version = hello.app_version.clone();
     record.protocol_version = hello.protocol_version;
     record.capabilities = hello.capabilities.clone();
+    record.preferred_display_mode = hello.preferred_display_mode;
     record.computer = hello.computer.clone();
     record.os_version = hello.os_version.clone();
     record.arch = hello.arch.clone();

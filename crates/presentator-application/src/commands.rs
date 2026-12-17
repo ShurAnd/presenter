@@ -227,6 +227,9 @@ pub enum ShowCommand {
         mode: DisplayMode,
         active: bool,
     },
+    SetForcedDisplayMode {
+        mode: Option<DisplayMode>,
+    },
     SetTargetSelected {
         agent_id: String,
         selected: bool,

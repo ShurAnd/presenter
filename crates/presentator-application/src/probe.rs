@@ -749,6 +749,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             display_mode: DisplayMode::Native,
             video: None,
             trigger: None,
+            semantic_step: None,
+            semantic_step_count: None,
+            semantic_animation_running: None,
         };
         let _ = show.on_status_reconciled(
             "show-a",
@@ -935,6 +938,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 display_mode: DisplayMode::Native,
                 video: None,
                 trigger: None,
+            semantic_step: None,
+            semantic_step_count: None,
+            semantic_animation_running: None,
             };
             let _ = show.on_status_reconciled(
                 agent_id,
@@ -2320,6 +2326,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     playback_error: None,
                 }),
                 trigger: None,
+            semantic_step: None,
+            semantic_step_count: None,
+            semantic_animation_running: None,
             };
             cap_event_tx
                 .send(presentator_fleet::FleetEvent::PresentationState {
@@ -2503,6 +2512,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 display_mode: DisplayMode::Native,
                 video: None,
                 trigger: None,
+            semantic_step: None,
+            semantic_step_count: None,
+            semantic_animation_running: None,
             };
             cap_event_tx
                 .send(presentator_fleet::FleetEvent::PresentationState {
@@ -2668,6 +2680,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             display_mode: DisplayMode::Native,
             video: None,
             trigger: None,
+            semantic_step: None,
+            semantic_step_count: None,
+            semantic_animation_running: None,
         };
         cap_event_tx
             .send(presentator_fleet::FleetEvent::PresentationState {
@@ -3022,6 +3037,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             display_mode: DisplayMode::Native,
             video: None,
             trigger: None,
+            semantic_step: None,
+            semantic_step_count: None,
+            semantic_animation_running: None,
         };
         cap_event_tx
             .send(presentator_fleet::FleetEvent::PresentationState {
@@ -3102,6 +3120,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 display_mode: DisplayMode::Native,
                 video: None,
                 trigger: None,
+            semantic_step: None,
+            semantic_step_count: None,
+            semantic_animation_running: None,
             };
             cap_event_tx
                 .send(presentator_fleet::FleetEvent::PresentationState {

@@ -56,7 +56,7 @@ function Device({ a, m }: { a: ParticipationAgent; m?: Material }) {
         <b className="cut grow">{a.name || id}{chairman ? ' · Председатель' : ''}</b>
         <small className={err || a.close_unconfirmed ? 'bad' : ''}>
           {err ? '⚠ ' : a.pending ? '… ' : a.close_confirmed ? '■ ' : a.ready ? '✓ ' : ''}
-          {a.connected ? (a.actual_display_mode ?? '—') : '—'} ·{' '}
+          {a.connected ? (({ native: 'Native', pse: 'PSE', raster: 'Raster' } as Record<string, string>)[a.actual_display_mode ?? ''] ?? a.actual_display_mode ?? '—') : '—'} ·{' '}
           {a.actual_state_known && a.connected ? (a.current_slide ?? '—') : '?'}
         </small>
         <input
@@ -97,7 +97,7 @@ function Device({ a, m }: { a: ParticipationAgent; m?: Material }) {
           >
             Восстановить
           </Button>
-          {(['native', 'raster'] as const).map((mode) => (
+          {(['native', 'pse', 'raster'] as const).map((mode) => (
             <button
               key={mode}
               onClick={() => send('set_display_mode', { agent_id: id, mode, active: !!p })}
@@ -322,6 +322,20 @@ export function Presentations({ active }: { active: boolean }) {
               </div>
               <h3>Управление показом</h3>
               <div className="block stack">
+                <label>Движок PPTX для группы
+                  <select
+                    value={s.playback.forced_display_mode ?? ''}
+                    onChange={(event) => send('set_forced_display_mode', {
+                      mode: (event.target.value || null) as 'native' | 'pse' | 'raster' | null,
+                    })}
+                  >
+                    <option value="">По настройкам агентов</option>
+                    <option value="native">Принудительно Native</option>
+                    <option value="pse">Принудительно PSE</option>
+                    <option value="raster">Принудительно Raster</option>
+                  </select>
+                </label>
+                <small>Применяется к следующему запуску PPTX; активный показ не перезапускается.</small>
                 <Button
                   style="primary"
                   ready={m?.status === 'ready' ? r.can_start : false}

@@ -4,7 +4,8 @@ param(
     [ValidateRange(1, 65535)][int]$Port = 16133,
     [ValidateRange(60, 240)][int]$TimeoutSeconds = 150,
     [switch]$ExplicitChairman,
-    [switch]$Hyperlink
+    [switch]$Hyperlink,
+    [switch]$Pse
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,6 +19,7 @@ $controllerProfile = New-TestProfileName "recovery133-$stamp-$PID"
 $profileRoot = Join-Path $env:APPDATA 'presenter\profiles'
 $controllerLog = Join-Path $profileRoot "$controllerProfile\presentator.log"
 $agentProfiles = @("$controllerProfile-lab-agent-01", "$controllerProfile-lab-agent-02")
+$modeList = @($(if ($Pse) { 'pse' } else { 'native' }), 'raster')
 $signal = Join-Path $root "target\package133-recovery-$PID.signal"
 $ack = Join-Path $root "target\package133-recovery-$PID.ack"
 $chairmanReady = Join-Path $root "target\package140-recovery-chairman-$PID.ready"
@@ -96,6 +98,7 @@ public static class RecoveryChairmanWindow {
 
 $env:PRESENTATOR_PROBE_FILE = $File
 $env:PRESENTATOR_PROBE_REAL_AGENTS = '1'
+$env:PRESENTATOR_PROBE_AUTO_GROUP = '1'
 $env:PRESENTATOR_PROBE_HOLD_MS = '200'
 $env:PRESENTATOR_PROBE_RECOVERY_SIGNAL = $signal
 $env:PRESENTATOR_PROBE_RECOVERY_ACK = $ack
@@ -132,12 +135,15 @@ try {
         '--mode', 'controller', '--profile', $controllerProfile, '--embedded-player-probe'
     ) -PassThru
     Start-Sleep -Milliseconds 700
-    foreach ($profile in $agentProfiles) {
+    for ($index = 0; $index -lt $agentProfiles.Count; $index += 1) {
+        $profile = $agentProfiles[$index]
+        $env:PRESENTATOR_LAB_AGENT_DISPLAY_MODE = $modeList[$index]
         $agent = Start-Process -FilePath $ExePath -ArgumentList @(
             '--mode', 'agent', '--profile', $profile, '--auto-connect', '--lab'
         ) -PassThru
         $processes += $agent
     }
+    Remove-Item Env:PRESENTATOR_LAB_AGENT_DISPLAY_MODE -ErrorAction SilentlyContinue
     if ($Hyperlink) {
         Wait-Until { (Read-Log $controllerLog) -match 'OOXML_HYPERLINK_INPUT_READY stage=1' } $TimeoutSeconds 'Recovery hyperlink input was not ready'
         $controller.Refresh()
@@ -170,10 +176,11 @@ try {
         (Read-Log $controllerLog) -match $readyPattern
     } $TimeoutSeconds 'Mixed Native+Raster show and requested Chairman authority did not become ready'
 
-    $nativeIndex = if ((Read-Log (Join-Path $profileRoot "$($agentProfiles[0])\presentator.log")) -match 'COM_OPEN') { 0 } else { 1 }
+    $nativeIndex = if ($Pse) { 0 } elseif ((Read-Log (Join-Path $profileRoot "$($agentProfiles[0])\presentator.log")) -match 'COM_OPEN') { 0 } else { 1 }
     $controllerLogText = Read-Log $controllerLog
-    $nativeMatch = [regex]::Match($controllerLogText, 'REAL_AGENTS native=(\S+)')
-    if (-not $nativeMatch.Success) { throw 'Native AgentId marker is missing' }
+    $wantedMode = if ($Pse) { 'Pse' } else { 'Native' }
+    $nativeMatch = [regex]::Match($controllerLogText, "AGENT_ENGINE agent=(\S+) selected=Some\($wantedMode\)")
+    if (-not $nativeMatch.Success) { throw "Controlled AgentId marker is missing for $wantedMode" }
     $nativeId = $nativeMatch.Groups[1].Value
     Close-Owned $processes[$nativeIndex]
     Wait-Until {
@@ -182,9 +189,11 @@ try {
     Set-Content -LiteralPath $signal -Value 'stopped' -Encoding ASCII
     Wait-Until { Test-Path -LiteralPath $ack -PathType Leaf } 30 'Probe did not apply target while Agent was offline'
 
+    $env:PRESENTATOR_LAB_AGENT_DISPLAY_MODE = $modeList[$nativeIndex]
     $restarted = Start-Process -FilePath $ExePath -ArgumentList @(
         '--mode', 'agent', '--profile', $agentProfiles[$nativeIndex], '--auto-connect', '--lab'
     ) -PassThru
+    Remove-Item Env:PRESENTATOR_LAB_AGENT_DISPLAY_MODE -ErrorAction SilentlyContinue
     $processes += $restarted
 
     if ($ExplicitChairman) {
@@ -229,7 +238,7 @@ try {
     if ($ExplicitChairman -and $log -notmatch 'RECOVERY_CHAIRMAN new_authority=true explicit_next=4 stale_replay=false') {
         throw 'Recovered Chairman did not continue explicit navigation'
     }
-    Write-Output "MULTI_AGENT_RECOVERY OK profile=$controllerProfile agents=2 mixed=native_raster restart=same_profile target=$recoveryTarget ooxml_generation=same explicit_chairman=$ExplicitChairman hyperlink=$Hyperlink source_link_replay=false"
+    Write-Output "MULTI_AGENT_RECOVERY OK profile=$controllerProfile agents=2 mixed=$($modeList -join '_') restart=same_profile target=$recoveryTarget ooxml_generation=same explicit_chairman=$ExplicitChairman hyperlink=$Hyperlink source_link_replay=false"
 } finally {
     if ($null -ne $controller) { Close-Owned $controller }
     foreach ($process in $processes) { Close-Owned $process }
@@ -237,6 +246,7 @@ try {
     Remove-Item -LiteralPath $signal, $ack, $chairmanReady, $chairmanDone -Force -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_FILE -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_REAL_AGENTS -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_AUTO_GROUP -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_HOLD_MS -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_RECOVERY_SIGNAL -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_RECOVERY_ACK -ErrorAction SilentlyContinue

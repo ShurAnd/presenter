@@ -438,8 +438,8 @@ pub struct Participant {
     pub chairman_video: bool,
     /// Agent принимает абсолютную групповую перемотку видео.
     pub video_seek: bool,
-    /// Способ показа, выбранный для этого участника. У локального Controller
-    /// всегда Native; удалённые участники могут использовать Raster.
+    /// Способ показа, выбранный для этого участника. Удалённые участники могут
+    /// использовать Native, PSE или Raster; локальный Controller использует PSE.
     pub display_mode: DisplayMode,
     /// Фактический способ из последнего подтверждённого статуса Agent.
     pub actual_display_mode: Option<DisplayMode>,
@@ -451,6 +451,10 @@ pub struct Participant {
     /// 6.7.2: фактический шаг обычных анимаций Native PowerPoint.
     pub current_click: Option<i32>,
     pub current_click_count: Option<i32>,
+    /// Фактическая semantic phase PSE, отделённая от PowerPoint ClickIndex.
+    pub current_semantic_step: Option<i32>,
+    pub current_semantic_step_count: Option<i32>,
+    pub current_semantic_animation_running: Option<bool>,
     /// Agent поддерживает GoToClick/ClickIndex. Raster и старые Agent — false.
     pub animation_sync: bool,
     /// Подтверждённые соответствия OOXML semantic step и Native ClickIndex
@@ -461,7 +465,7 @@ pub struct Participant {
     pub absolute_click: bool,
     /// 6.6.4: Agent принимает прямое Native-действие Next/Previous.
     pub native_action: bool,
-    /// 6.7.3: поддерживает управление встроенным медиа Native PowerPoint.
+    /// 6.7.3: поддерживает управление встроенным медиа Native/PSE.
     pub embedded_media: bool,
     pub embedded_media_mute: bool,
     /// Подтверждённый список медиа текущего слайда; None — недоступен.
@@ -519,6 +523,9 @@ impl Participant {
             current_position: None,
             current_click: None,
             current_click_count: None,
+            current_semantic_step: None,
+            current_semantic_step_count: None,
+            current_semantic_animation_running: None,
             animation_sync: false,
             semantic_clicks: BTreeMap::new(),
             absolute_click: false,
@@ -663,6 +670,9 @@ impl Participant {
             Some(-2) => {
                 self.current_click.is_some()
                     && self.current_click == self.current_click_count
+            }
+            Some(click) if self.display_mode == DisplayMode::Pse => {
+                self.current_semantic_step == Some(click)
             }
             Some(click) => self.current_click == Some(click)
         }
@@ -1327,6 +1337,14 @@ fn current_ooxml_step(active: &ActiveShow) -> Option<(u32, i32)> {
     Some((observed.slide?, observed.click?))
 }
 
+fn confirmed_animation_step(participant: &Participant) -> Option<i32> {
+    match participant.display_mode {
+        DisplayMode::Native => participant.current_click,
+        DisplayMode::Pse => participant.current_semantic_step,
+        DisplayMode::Raster => None,
+    }
+}
+
 fn current_ooxml_animation_running(active: &ActiveShow) -> Option<bool> {
     let (slide, step) = current_ooxml_step(active)?;
     active.last_navigation.as_ref().and_then(|navigation| {
@@ -1428,6 +1446,23 @@ fn pump_native_action(
                 NativeSequentialDecision::Dispatch
             } else if navigation.before.slide != baseline_slide {
                 NativeSequentialDecision::Withhold("slide_mismatch")
+            } else if participant.display_mode == DisplayMode::Pse {
+                let current_step = confirmed_animation_step(participant);
+                if navigation.outcome == NavigationOutcome::PreviousStep
+                    && current_step.is_some_and(|step| step <= 0)
+                {
+                    NativeSequentialDecision::Withhold("previous_pse_boundary")
+                } else if navigation.outcome == NavigationOutcome::AnimationStarted
+                    && current_step.zip(participant.current_semantic_step_count).is_some_and(
+                        |(step, count)| count > 0 && step >= count,
+                    )
+                {
+                    NativeSequentialDecision::Withhold("pse_last_step")
+                } else if current_step == navigation.before.step {
+                    NativeSequentialDecision::Dispatch
+                } else {
+                    NativeSequentialDecision::AwaitClickCount
+                }
             } else {
                 match navigation.outcome {
                     NavigationOutcome::AnimationCompleted => {
@@ -1528,6 +1563,7 @@ fn pump_native_action(
                 }
             }
             if navigation.outcome == NavigationOutcome::AnimationStarted
+                && participant.display_mode == DisplayMode::Native
                 && before_click.is_none()
                 && !legacy_relative
             {
@@ -1818,7 +1854,11 @@ fn queue_absolute_slide_recovery(
     let target_slide = active.target_slide.index()?;
     let target_click = active.participants.get(agent_id).and_then(|participant| {
         if active.local_ooxml {
-            ooxml_recovery_click(active, participant)
+            if participant.display_mode == DisplayMode::Pse {
+                current_ooxml_step(active).map(|(_, step)| step)
+            } else {
+                ooxml_recovery_click(active, participant)
+            }
         } else {
             active.target_click.filter(|_| {
                 participant.animation_sync && participant.display_mode == DisplayMode::Native
@@ -1834,7 +1874,7 @@ fn queue_absolute_slide_recovery(
     let participant = active.participants.get_mut(agent_id)?;
     if !participant.online
         || participant.locally_closed
-        || participant.display_mode != DisplayMode::Native
+        || !matches!(participant.display_mode, DisplayMode::Native | DisplayMode::Pse)
         || !participant.slide_sync
         || participant.phase != PresentationPhase::Shown
         || participant.actual_show_id != Some(participant.show_id)
@@ -1849,7 +1889,9 @@ fn queue_absolute_slide_recovery(
         operation_id,
         target_slide,
         target_click,
-        absolute_click: target_click.is_some() && participant.absolute_click,
+        absolute_click: target_click.is_some()
+            && participant.absolute_click
+            && participant.display_mode == DisplayMode::Native,
         sent: false,
         accepted: false,
         deadline: now + SLIDE_CONFIRM_TIMEOUT,
@@ -1954,6 +1996,8 @@ pub struct ShowCoordinator {
     /// Выбранный оператором режим для следующего запуска. Не является режимом
     /// активной группы и не подменяет желаемые режимы участников.
     next_display_modes: BTreeMap<String, DisplayMode>,
+    /// Глобальный forced mode применяется только к следующему PPTX показу.
+    forced_display_mode: Option<DisplayMode>,
     /// Явные операции 8.8. Ключ — участник активной группы; результаты не
     /// переносятся на другой group_id или материал.
     restore_operations: BTreeMap<String, RestoreOperation>
@@ -2237,6 +2281,7 @@ impl ShowCoordinator {
                     agent_id: participant.agent_id.clone(),
                     session_id: participant.session_id,
                     show_id: participant.show_id,
+                    display_mode: participant.display_mode,
                     operation_id: tracking.map_or_else(
                         || terminal.map(|terminal| terminal.tracking.operation_id),
                         |tracking| Some(tracking.operation_id),
@@ -2250,13 +2295,19 @@ impl ShowCoordinator {
                     target_slide: active.target_slide.index(),
                     observed: NavigationPosition {
                         slide: participant.current_position.and_then(ShowPosition::index),
-                        step: (participant.display_mode == DisplayMode::Native)
-                            .then_some(participant.current_click)
+                        step: match participant.display_mode {
+                            DisplayMode::Native => participant.current_click,
+                            DisplayMode::Pse => participant.current_semantic_step,
+                            DisplayMode::Raster => None,
+                        },
+                        step_count: match participant.display_mode {
+                            DisplayMode::Native => participant.current_click_count,
+                            DisplayMode::Pse => participant.current_semantic_step_count,
+                            DisplayMode::Raster => None,
+                        },
+                        animation_running: (participant.display_mode == DisplayMode::Pse)
+                            .then_some(participant.current_semantic_animation_running)
                             .flatten(),
-                        step_count: (participant.display_mode == DisplayMode::Native)
-                            .then_some(participant.current_click_count)
-                            .flatten(),
-                        animation_running: None,
                     },
                     semantic_native_mapping_known: !active.local_ooxml
                         || participant.display_mode != DisplayMode::Native
@@ -2448,10 +2499,10 @@ impl ShowCoordinator {
             }) {
                 return Ok(false);
             }
-            // Председатель PowerPoint всегда Native. Остальные участники
-            // сохраняют назначенные оператором режимы Native/Raster.
+            // PSE имеет собственный typed Chairman executor. Raster не получает
+            // полномочия; существующий Native participant не перезапускается.
             let modes: Vec<(String, DisplayMode)> = if kind == MaterialKind::PowerPoint
-                && participant.display_mode != DisplayMode::Native
+                && !matches!(participant.display_mode, DisplayMode::Native | DisplayMode::Pse)
             {
                 vec![(agent_id.to_string(), DisplayMode::Native)]
             } else {
@@ -2633,8 +2684,8 @@ impl ShowCoordinator {
             } else {
                 None
             }
-        } else if participant.display_mode != DisplayMode::Native {
-            Some("кандидат переключён из Native".to_string())
+        } else if !matches!(participant.display_mode, DisplayMode::Native | DisplayMode::Pse) {
+            Some("кандидат переключён в режим без Chairman executor".to_string())
         } else {
             None
         };
@@ -2839,8 +2890,8 @@ impl ShowCoordinator {
         if participant.phase != PresentationPhase::Shown {
             return Err("фактический показ кандидата ещё не подтверждён".into());
         }
-        if participant.actual_display_mode != Some(DisplayMode::Native) {
-            return Err("кандидат ещё не показывает Native".into());
+        if !matches!(participant.actual_display_mode, Some(DisplayMode::Native | DisplayMode::Pse)) {
+            return Err("кандидат ещё не показывает Native/PSE".into());
         }
         if participant.current_position != Some(active.target_slide) {
             return Err("кандидат ещё не на актуальной целевой позиции".into());
@@ -2939,7 +2990,7 @@ impl ShowCoordinator {
         }
     }
 
-    /// Agent подтвердил применение/отзыв только после проверки Native runtime.
+    /// Agent подтвердил применение/отзыв только после проверки Native/PSE runtime.
     /// Краткая форма для тестов; UI использует `on_chairman_ack_reconciled`,
     /// чтобы принять фактическую позицию председателя и сразу разослать её.
     #[cfg(any(test, debug_assertions))]
@@ -3055,10 +3106,10 @@ impl ShowCoordinator {
                     return Err("VideoRuntime кандидата не подтверждён".into());
                 }
             } else if participant.phase != PresentationPhase::Shown
-                || participant.actual_display_mode != Some(DisplayMode::Native)
+                || !matches!(participant.actual_display_mode, Some(DisplayMode::Native | DisplayMode::Pse))
                 || participant.last_status_error.is_some()
             {
-                return Err("Native runtime кандидата не подтверждён".into());
+                return Err("Native/PSE runtime кандидата не подтверждён".into());
             }
         }
         if !ack.applied {
@@ -3177,7 +3228,7 @@ impl ShowCoordinator {
         Ok(())
     }
 
-    /// Проверить, что право всё ещё относится к живому Native-показу.
+    /// Проверить, что право всё ещё относится к живому Native/PSE показу.
     pub fn validate_chairman(&mut self) -> Option<String> {
         let reason = self.chairman_invalidation_reason();
         if let Some(reason) = &reason {
@@ -3246,10 +3297,10 @@ impl ShowCoordinator {
         if participant.phase != PresentationPhase::Shown {
             return Some("показ председателя не подтверждён".into());
         }
-        if participant.display_mode != DisplayMode::Native
-            || participant.actual_display_mode != Some(DisplayMode::Native)
+        if !matches!(participant.display_mode, DisplayMode::Native | DisplayMode::Pse)
+            || !matches!(participant.actual_display_mode, Some(DisplayMode::Native | DisplayMode::Pse))
         {
-            return Some("председатель больше не показывает Native".into());
+            return Some("председатель больше не показывает Native/PSE".into());
         }
         if participant.show_id != chairman.show_id
             || participant.actual_show_id != Some(chairman.show_id)
@@ -3572,6 +3623,24 @@ impl ShowCoordinator {
         self.next_display_modes.get(agent_id).copied().unwrap_or(DisplayMode::Native)
     }
 
+    pub fn forced_display_mode(&self) -> Option<DisplayMode> {
+        self.forced_display_mode
+    }
+
+    pub fn set_forced_display_mode(&mut self, mode: Option<DisplayMode>) {
+        self.forced_display_mode = mode;
+    }
+
+    pub fn next_display_mode_for(
+        &self,
+        agent_id: &str,
+        agent_preference: DisplayMode,
+    ) -> DisplayMode {
+        self.forced_display_mode
+            .or_else(|| self.next_display_modes.get(agent_id).copied())
+            .unwrap_or(agent_preference)
+    }
+
     pub fn configured_display_modes(&self) -> BTreeMap<String, DisplayMode> {
         self.next_display_modes.clone()
     }
@@ -3714,13 +3783,10 @@ impl ShowCoordinator {
                 .map(|seed| {
                     let mode = if kind != Some(MaterialKind::PowerPoint) {
                         DisplayMode::Native
-                    } else if preserve.as_deref() == Some(seed.agent_id.as_str()) {
-                        DisplayMode::Native
                     } else {
                         modes.get(&seed.agent_id).copied().unwrap_or(DisplayMode::Native)
                     };
                     let agent_id = seed.agent_id.clone();
-                    self.set_next_display_mode(&agent_id, mode);
                     (agent_id, Participant::new(seed, mode))
                 })
                 .collect(),
@@ -4551,6 +4617,46 @@ impl ShowCoordinator {
         }
     }
 
+    pub fn apply_agent_capabilities(&mut self, record: &presentator_fleet::registry::AgentRecord) {
+        self.authorize_session(&record.agent_id, record.session_id);
+        let mode = self.active.as_ref().and_then(|active| {
+            active.participants.get(&record.agent_id).map(|participant| participant.display_mode)
+        }).unwrap_or(DisplayMode::Native);
+        self.update_remote_capabilities(
+            &record.agent_id,
+            record.capabilities.slide_sync,
+            record.capabilities.supports_chairman_control_for(mode),
+            record.capabilities.supports_raster_show(),
+            record.capabilities.supports_chairman_ack_for(mode),
+        );
+        self.update_video_chairman_capability(
+            &record.agent_id,
+            record.capabilities.supports_video_chairman(),
+        );
+        self.update_video_seek_capability(
+            &record.agent_id,
+            record.capabilities.supports_video_seek(),
+        );
+        self.update_slide_animation_capability(
+            &record.agent_id,
+            record.capabilities.supports_slide_animations_for(mode),
+        );
+        self.update_native_action_capability(
+            &record.agent_id,
+            record.capabilities.supports_native_action_for(mode),
+        );
+        self.update_interactive_capabilities(&record.agent_id, &record.capabilities);
+        self.update_absolute_click_capability(&record.agent_id, record.capabilities.absolute_click);
+        self.update_embedded_media_capability(
+            &record.agent_id,
+            record.capabilities.supports_embedded_media_for(mode),
+        );
+        self.update_embedded_media_mute_capability(
+            &record.agent_id,
+            record.capabilities.supports_embedded_media_mute_for(mode),
+        );
+    }
+
     /// Отдельное capability председателя видео согласуется независимо от
     /// PowerPoint chairman_control.
     /// 6.7.2: подтверждённая возможность GoToClick/ClickIndex. Raster не
@@ -4598,14 +4704,15 @@ impl ShowCoordinator {
             .as_mut()
             .and_then(|active| active.participants.get_mut(agent_id))
         {
+            let mode = participant.display_mode;
             participant.interactive_intent = capabilities.supports_interactive_intent();
-            participant.chairman_explicit_input = capabilities.supports_chairman_explicit_input();
+            participant.chairman_explicit_input = capabilities.supports_chairman_explicit_input_for(mode);
             participant.interactive_next = capabilities
-                .supports_interactive_action(&InteractiveAction::Next);
+                .supports_interactive_action_for(mode, &InteractiveAction::Next);
             participant.interactive_previous = capabilities
-                .supports_interactive_action(&InteractiveAction::Previous);
+                .supports_interactive_action_for(mode, &InteractiveAction::Previous);
             participant.interactive_go_to_slide = capabilities
-                .supports_interactive_action(&InteractiveAction::GoToSlide { slide_number: 1 });
+                .supports_interactive_action_for(mode, &InteractiveAction::GoToSlide { slide_number: 1 });
             participant.native_trigger = capabilities.native_trigger;
         }
     }
@@ -7199,7 +7306,7 @@ impl ShowCoordinator {
                 let has_native = self.active.as_ref().is_some_and(|active| {
                     active.participants.values().any(|participant| {
                         participant.agent_id != LOCAL_TARGET
-                            && participant.display_mode == DisplayMode::Native
+                            && matches!(participant.display_mode, DisplayMode::Native | DisplayMode::Pse)
                     })
                 });
                 if has_native {
@@ -7234,7 +7341,7 @@ impl ShowCoordinator {
                     active.participants.values().any(|participant| {
                         participant.agent_id != LOCAL_TARGET
                             && participant.online
-                            && participant.display_mode == DisplayMode::Native
+                            && matches!(participant.display_mode, DisplayMode::Native | DisplayMode::Pse)
                             && participant.slide_sync
                             && participant.native_action
                     })
@@ -7301,7 +7408,7 @@ impl ShowCoordinator {
                     active.participants.values().any(|participant| {
                         participant.agent_id != LOCAL_TARGET
                             && participant.online
-                            && participant.display_mode == DisplayMode::Native
+                            && matches!(participant.display_mode, DisplayMode::Native | DisplayMode::Pse)
                             && participant.slide_sync
                             && participant.native_action
                     })
@@ -7369,7 +7476,7 @@ impl ShowCoordinator {
                             .values()
                             .filter(|participant| {
                                 participant.agent_id != LOCAL_TARGET
-                                    && participant.display_mode == DisplayMode::Native
+                                    && matches!(participant.display_mode, DisplayMode::Native | DisplayMode::Pse)
                             })
                             .map(|participant| participant.agent_id.clone())
                             .collect()
@@ -7495,7 +7602,7 @@ impl ShowCoordinator {
             .filter(|participant| {
                 participant.agent_id != LOCAL_TARGET
                     && participant.online
-                    && participant.display_mode == DisplayMode::Native
+                    && matches!(participant.display_mode, DisplayMode::Native | DisplayMode::Pse)
                     && participant.slide_sync
             })
             .collect();
@@ -7530,7 +7637,7 @@ impl ShowCoordinator {
             let participants = active.native_intent_participants.entry(intent).or_default();
             for participant in active.participants.values() {
                 let required = participant.agent_id != LOCAL_TARGET
-                    && participant.display_mode == DisplayMode::Native
+                    && matches!(participant.display_mode, DisplayMode::Native | DisplayMode::Pse)
                     && participant.slide_sync;
                 participants.insert(
                     participant.agent_id.clone(),
@@ -7562,6 +7669,16 @@ impl ShowCoordinator {
             || active.last_navigation.as_ref().is_some_and(|navigation| {
                 navigation.outcome == NavigationOutcome::AnimationCompleted
             });
+        let semantic_before = navigation_intent_id.and_then(|intent| {
+            active.navigation_history.iter().rev().find(|navigation| {
+                navigation.operation_id == intent
+            }).map(|navigation| navigation.before)
+        });
+        let semantic_after = navigation_intent_id.and_then(|intent| {
+            active.navigation_history.iter().rev().find(|navigation| {
+                navigation.operation_id == intent
+            }).map(|navigation| navigation.after)
+        });
         let mut recipients = Vec::new();
         let mut recovery_requests = Vec::new();
         let mut guarded_recovery = Vec::new();
@@ -7570,7 +7687,7 @@ impl ShowCoordinator {
         let mut skipped = 0usize;
         for participant in active.participants.values_mut() {
             if participant.agent_id == LOCAL_TARGET
-                || participant.display_mode != DisplayMode::Native
+                || !matches!(participant.display_mode, DisplayMode::Native | DisplayMode::Pse)
                 || !participant.slide_sync
             {
                 continue;
@@ -7587,7 +7704,8 @@ impl ShowCoordinator {
             }
             if !participant.native_action
                 || (matches!(action, presentator_fleet::protocol::NativeAction::ActivateTrigger { .. })
-                    && !participant.native_trigger)
+                    && !participant.native_trigger
+                    && participant.display_mode != DisplayMode::Pse)
             {
                 skipped += 1;
                 continue;
@@ -7602,6 +7720,60 @@ impl ShowCoordinator {
             {
                 skipped += 1;
                 continue;
+            }
+            if participant.display_mode == DisplayMode::Pse {
+                if let Some(after) = semantic_after {
+                    let pending_work = participant.pending.is_some()
+                        || participant.inflight.is_some()
+                        || participant.native_navigation.inflight.is_some()
+                        || active.native_actions.iter().any(|tracking| {
+                            tracking.authority_agent == participant.agent_id
+                        });
+                    let position_matches = after.slide.is_some_and(|slide| {
+                        participant.current_position == Some(ShowPosition::Indexed(slide))
+                    }) && after.step == participant.current_semantic_step;
+                    let running_matches = after.animation_running.is_none_or(|running| {
+                        participant.current_semantic_animation_running == Some(running)
+                    });
+                    if position_matches
+                        && running_matches
+                        && !pending_work
+                        && !matches!(action, presentator_fleet::protocol::NativeAction::ActivateTrigger { .. })
+                    {
+                        satisfied += 1;
+                        participant.native_navigation.requires_reconciliation = false;
+                        participant.native_navigation.visual_phase_unknown = false;
+                        participant.native_navigation.last_outcome =
+                            Some("pse_semantic_target_already_observed".into());
+                        if let Some(intent) = navigation_intent_id {
+                            active.native_intent_participants
+                                .get_mut(&intent)
+                                .expect("navigation participants initialized")
+                                .insert(
+                                    participant.agent_id.clone(),
+                                    NativeIntentParticipantState::Terminal(
+                                        NativeActionResult::AnimationStepObserved,
+                                    ),
+                                );
+                        }
+                        continue;
+                    }
+                    let before_mismatch = semantic_before.is_some_and(|before| {
+                        before.step != participant.current_semantic_step
+                            || before.slide != participant.current_position.and_then(ShowPosition::index)
+                    });
+                    if !pending_work
+                        && before_mismatch
+                        && after.slide.is_some()
+                        && after.step.is_some()
+                    {
+                        recovery_requests.push((
+                            participant.agent_id.clone(),
+                            participant.current_position.and_then(ShowPosition::index).unwrap_or(0),
+                        ));
+                        continue;
+                    }
+                }
             }
             if let (Some(target_slide), Some(target_click)) = (
                 semantic_slide,
@@ -7664,7 +7836,7 @@ impl ShowCoordinator {
                 }
                 Some(SemanticNativeGuard::PreviousStep { slide }) => {
                     participant.current_position.and_then(ShowPosition::index) == Some(slide)
-                        && participant.current_click.is_some_and(|click| click > 0)
+                        && confirmed_animation_step(participant).is_some_and(|click| click > 0)
                 }
             };
             if !guard_allows {
@@ -7993,7 +8165,7 @@ impl ShowCoordinator {
     ) -> Result<NavigationPlan, String> {
         let active = self.active.as_ref().ok_or("нет активной группы показа")?;
         if active.kind != Some(MaterialKind::PowerPoint) {
-            return Err("встроенное медиа доступно только для Native PowerPoint".into());
+            return Err("встроенное медиа доступно только для Native/PSE".into());
         }
         if active.closing {
             return Err("группа показа закрывается".into());
@@ -8008,7 +8180,9 @@ impl ShowCoordinator {
             if target_agent_id.is_some_and(|target| participant.agent_id != target) {
                 continue;
             }
-            if !participant.online || participant.display_mode != DisplayMode::Native {
+            if !participant.online
+                || !matches!(participant.display_mode, DisplayMode::Native | DisplayMode::Pse)
+            {
                 skipped += 1;
                 continue;
             }
@@ -8056,7 +8230,7 @@ impl ShowCoordinator {
         }
         if plan.media.is_empty() {
             return Err(if skipped > 0 {
-                "нет Native-участников с подтверждённым медиаобъектом".into()
+                "нет Native/PSE участников с подтверждённым медиаобъектом".into()
             } else {
                 "медиаобъект не найден на текущем слайде".into()
             });
@@ -9344,7 +9518,26 @@ impl ShowCoordinator {
         let semantic = active.navigation_history.iter().rev().find(|navigation| {
             tracking.navigation_intent_id == Some(navigation.operation_id)
         }).map(|navigation| (navigation.outcome, navigation.after.slide));
-        let result = match semantic.map(|(outcome, _)| outcome) {
+        let pse_result = active.navigation_history.iter().rev().find(|navigation| {
+            tracking.navigation_intent_id == Some(navigation.operation_id)
+        }).and_then(|navigation| {
+            let after = navigation.after;
+            let matches = status.display_mode == DisplayMode::Pse
+                && after.slide == Some(slide)
+                && after.step == status.semantic_step
+                && after.animation_running.is_none_or(|running| {
+                    status.semantic_animation_running == Some(running)
+                });
+            matches.then_some(match navigation.outcome {
+                NavigationOutcome::SlideChanged => NativeActionResult::SlideObserved,
+                NavigationOutcome::TriggerStarted => NativeActionResult::TriggerObserved,
+                _ => NativeActionResult::AnimationStepObserved,
+            })
+        });
+        let result = if let Some(result) = pse_result {
+            result
+        } else {
+            match semantic.map(|(outcome, _)| outcome) {
             Some(NavigationOutcome::SlideChanged) if semantic.and_then(|(_, slide)| slide) == Some(slide) => {
                 NativeActionResult::SlideObserved
             }
@@ -9379,16 +9572,25 @@ impl ShowCoordinator {
             None if active.target_slide == ShowPosition::Indexed(slide) => {
                 NativeActionResult::SlideObserved
             }
-            None => NativeActionResult::ActionCompleted,
+                None => NativeActionResult::ActionCompleted,
+            }
         };
         if result == NativeActionResult::AnimationStepObserved && !tracking.superseded {
             if let Some(step) = active.navigation_history.iter().rev().find(|navigation| {
                 Some(navigation.operation_id) == tracking.navigation_intent_id
                     && navigation.after.slide == Some(slide)
             }).and_then(|navigation| navigation.after.step) {
-                if let Some(participant) = active.participants.get_mut(agent_id) {
+                if let Some(participant) = active.participants.get_mut(agent_id).filter(|participant| {
+                    participant.display_mode == DisplayMode::Native
+                }) {
                     remember_semantic_click(participant, slide, step, click.unwrap_or(-1));
                 }
+            }
+        }
+        if pse_result.is_some() && tracking.intent_seq == active.intent_seq && !tracking.superseded {
+            if let Some(participant) = active.participants.get_mut(agent_id) {
+                participant.native_navigation.requires_reconciliation = false;
+                participant.native_navigation.visual_phase_unknown = false;
             }
         }
         if self.chairman.as_ref().is_some_and(|chairman| {
@@ -11131,10 +11333,24 @@ fn apply_status(participant: &mut Participant, status: &PresentationStatus, kind
         participant.current_click = status.click_index;
         participant.current_click_count = status.click_count;
         participant.current_media = status.media.clone();
+        participant.current_semantic_step = None;
+        participant.current_semantic_step_count = None;
+        participant.current_semantic_animation_running = None;
     } else {
         participant.current_click = None;
         participant.current_click_count = None;
-        participant.current_media = None;
+        participant.current_media = (status.display_mode == DisplayMode::Pse)
+            .then_some(status.media.clone())
+            .flatten();
+        participant.current_semantic_step = (status.display_mode == DisplayMode::Pse)
+            .then_some(status.semantic_step)
+            .flatten();
+        participant.current_semantic_step_count = (status.display_mode == DisplayMode::Pse)
+            .then_some(status.semantic_step_count)
+            .flatten();
+        participant.current_semantic_animation_running = (status.display_mode == DisplayMode::Pse)
+            .then_some(status.semantic_animation_running)
+            .flatten();
     }
     participant.total_slides = status.total_slides;
     participant.focus = status.focus;
@@ -11167,7 +11383,10 @@ fn apply_status(participant: &mut Participant, status: &PresentationStatus, kind
                     participant.current_click.is_some()
                         && participant.current_click == participant.current_click_count
                 }
-                Some(click) => participant.current_click == Some(click)
+                Some(click) if participant.display_mode == DisplayMode::Pse => {
+                participant.current_semantic_step == Some(click)
+            }
+            Some(click) => participant.current_click == Some(click)
             };
             if success
                 && current_position == Some(ShowPosition::Indexed(pending.target_slide))
@@ -11191,6 +11410,9 @@ fn apply_status(participant: &mut Participant, status: &PresentationStatus, kind
             Some(-2) => {
                 participant.current_click.is_some()
                     && participant.current_click == participant.current_click_count
+            }
+            Some(click) if participant.display_mode == DisplayMode::Pse => {
+                participant.current_semantic_step == Some(click)
             }
             Some(click) => participant.current_click == Some(click)
         };

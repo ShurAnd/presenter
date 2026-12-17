@@ -1527,6 +1527,7 @@ fn build_hello(
         os_version: platform.os_version.clone(),
         primary_screen: platform.primary_screen.clone(),
         capabilities: platform.capabilities.clone(),
+        preferred_display_mode: settings.pptx_display_mode,
         manual,
     }
 }
@@ -1784,11 +1785,14 @@ async fn run_once(
             controller_resume_transfer &= resume_transfer;
             controller_interactive &= interactive_intent && platform.capabilities.supports_interactive_intent();
             controller_chairman_explicit &= chairman_explicit_input
-                && platform.capabilities.supports_chairman_explicit_input();
+                && (platform.capabilities.supports_chairman_explicit_input()
+                    || platform.capabilities.supports_chairman_explicit_input_for(presentator_core::material::DisplayMode::Pse));
             controller_interactive_next &= interactive_next
-                && platform.capabilities.supports_interactive_action(&super::protocol::InteractiveAction::Next);
+                && (platform.capabilities.supports_interactive_action(&super::protocol::InteractiveAction::Next)
+                    || platform.capabilities.supports_interactive_action_for(presentator_core::material::DisplayMode::Pse, &super::protocol::InteractiveAction::Next));
             controller_interactive_previous &= interactive_previous
-                && platform.capabilities.supports_interactive_action(&super::protocol::InteractiveAction::Previous);
+                && (platform.capabilities.supports_interactive_action(&super::protocol::InteractiveAction::Previous)
+                    || platform.capabilities.supports_interactive_action_for(presentator_core::material::DisplayMode::Pse, &super::protocol::InteractiveAction::Previous));
             controller_interactive_go_to &= interactive_go_to_slide
                 && platform.capabilities.interactive_go_to_slide;
             controller_interactive_hyperlink &= interactive_hyperlink

@@ -2,6 +2,7 @@
 //! Не содержит полный Controller, локальный аудиоплеер и Vinteo.
 
 pub(crate) mod native_stage;
+pub(crate) mod pse;
 pub(crate) mod runtime;
 pub(crate) mod show;
 pub(crate) mod stage;
@@ -51,6 +52,7 @@ pub(crate) struct AgentApp {
     cache_import_error: String,
     cache_import_details: bool,
     show: agent_show::AgentShow,
+    pse: std::sync::Arc<pse::PseBridge>,
     show_done: Option<std::sync::mpsc::Receiver<()>>,
     show_return: Option<fleet::protocol::ShowReturnState>,
     return_requested: Option<(u64, u64, u64, Instant)>,
@@ -85,11 +87,33 @@ impl AgentApp {
         main_hwnd: isize,
         wake: std::sync::Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
+        Self::new_runtime_with_pse(auto_connect, main_hwnd, wake, pse::PseBridge::new_unique())
+    }
+
+    pub(crate) fn new_runtime_with_pse(
+        auto_connect: bool,
+        main_hwnd: isize,
+        wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+        pse: std::sync::Arc<pse::PseBridge>,
+    ) -> Self {
         let dark = load_main_config().dark;
         let path = fleet::settings_path();
         let mut cfg = fleet::config::load_for_profile(&path, false, crate::storage::profile::is_active());
         if cfg.ensure_agent_id() {
             let _ = fleet::config::save_section(&path, &cfg, fleet::config::FleetSection::Agent, &presentator_platform_windows::WindowsFileLockProvider);
+        }
+        if crate::storage::profile::is_lab() {
+            if let Ok(mode) = std::env::var("PRESENTATOR_LAB_AGENT_DISPLAY_MODE") {
+                cfg.agent.pptx_display_mode = match mode.to_ascii_lowercase().as_str() {
+                    "pse" => presentator_core::material::DisplayMode::Pse,
+                    "raster" => presentator_core::material::DisplayMode::Raster,
+                    _ => presentator_core::material::DisplayMode::Native,
+                };
+                presentator_diagnostics::jlog!(
+                    "[Agent] PPTX_LAB_PREFERENCE mode={:?}",
+                    cfg.agent.pptx_display_mode
+                );
+            }
         }
         let (cache, cache_error, cache_count, cache_bytes) = match fleet::transfer::Cache::open_with_limits(
             &crate::storage::profile::data_dir().join("cache"),
@@ -135,7 +159,8 @@ impl AgentApp {
             cache_import: crate::application::offline::OfflineImportService::default(),
             cache_import_error: String::new(),
             cache_import_details: false,
-            show: agent_show::AgentShow::new(main_hwnd, cache.clone()),
+            show: agent_show::AgentShow::new_with_pse(main_hwnd, cache.clone(), pse.clone()),
+            pse,
             show_done: None,
             show_return: None,
             return_requested: None,
@@ -248,16 +273,6 @@ impl AgentApp {
                         );
                     }
                 }
-            }
-            if let Some((operation_id, scene)) = self.show.take_scene_ack() {
-                agent.publish_scene_status(
-                    agent.current_session(),
-                    operation_id,
-                    true,
-                    true,
-                    scene,
-                    None,
-                );
             }
             if let Some((_revision, scene)) = self.show.take_scene_closed_notice() {
                 // Совместимое уведомление: accepted=false, applied=false без
@@ -416,6 +431,18 @@ impl AgentApp {
             }
         }
         self.show.poll();
+        if let Some(agent) = self.fleet.agent.handle.as_ref() {
+            if let Some((operation_id, scene)) = self.show.take_scene_ack() {
+                agent.publish_scene_status(
+                    agent.current_session(),
+                    operation_id,
+                    true,
+                    true,
+                    scene,
+                    None,
+                );
+            }
+        }
         if let Some(control) = self.show.take_chairman_video_action() {
             let _ = self.send_chairman_video(control);
         }
@@ -426,8 +453,15 @@ impl AgentApp {
         }
         if let Some((ack, input_mode)) = self.show.take_chairman_ack_with_mode() {
             if let Some(agent) = self.fleet.agent.handle.as_ref() {
-                if let Err(error) = agent.send_chairman_authority_ack_with_mode(ack, input_mode) {
-                    jlog!("[FleetAgent] CHAIRMAN_ACK_FAILED reason={error}");
+                let enabled = agent.chairman_ack_enabled();
+                let result = agent.send_chairman_authority_ack_with_mode(ack, input_mode);
+                jlog!("[FleetAgent] CHAIRMAN_ACK_SEND enabled={enabled} input={input_mode:?} result={result:?}");
+            }
+        }
+        if let Some(command) = self.show.take_pse_media_command() {
+            if let Some(agent) = self.fleet.agent.handle.as_ref() {
+                if let Err(error) = agent.send_chairman_media_command(command) {
+                    jlog!("[FleetAgent] PSE_MEDIA_DEFERRED reason={error}");
                 }
             }
         }

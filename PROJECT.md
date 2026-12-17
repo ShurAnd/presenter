@@ -1,5 +1,28 @@
 # Presentator — актуальное описание проекта
 
+## Пакет №14.4.5 · 17 декабря 2026
+
+[PSE Agent & Engine Selection](docs/architecture-v2/53_PSE_AGENT_ENGINE_SELECTION.md)
+подключает общий с Operator PSE к Agent как третий PPTX-режим рядом с Native/Raster. Agent
+исполняет исходный SHA-checked PPTX из локального кэша в fullscreen Tauri/WebView2 без
+PowerPoint/COM, Operator controls и с hidden cursor. Общие viewer/navigation/interactions/media
+компоненты сохранены; lifecycle bridge проверяет material/show/session/generation и не освобождает
+resource до Closed.
+
+Agent preference и Operator forced Native/PSE/Raster применяются к следующему показу. Фактический
+режим виден per Agent; forced ошибки явные, локальный профиль не перезаписывается. PSE получает
+semantic Next/Previous/absolute target, automatic groups, hyperlink/trigger/media typed operations,
+media readback и recovery через прежний Runtime/Coordinator/Fleet Protocol 4. PSE Chairman
+сохраняет движок и проходит authority ACK; keyboard input на физическом Agent остаётся PENDING.
+
+Часы Agent используют `HH:mm`; offscreen compatible bitmap + BitBlt и overlay-only frame reuse
+устраняют мерцание без пересоздания окна/исходного кадра. Timer сохраняет секунды, Scene ACK ждёт
+фактически нарисованный кадр. Адресные Rust/frontend checks, API 40 scenarios и реальные Debug
+PSE/mixed/lifecycle/interactive/scene сценарии PASS. Физические устройства, звук, soak и
+multi-monitor/DPI — OWNER PENDING. Protocol 4 и Application API 1 сохранены.
+Штатная Release и PSE smoke без Vite PASS; EXE 107551744 bytes, SHA-256
+`154164ac288484d5c5a3bbbcc0a70e1e2ce31615c4f5a62cd23519c90cf7acc0`.
+
 ## HOTFIX №14.4.4 · 17 декабря 2026
 
 [Native Animation Dispatch Regression](docs/architecture-v2/52_NATIVE_ANIMATION_DISPATCH.md)

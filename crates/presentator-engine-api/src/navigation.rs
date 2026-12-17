@@ -89,6 +89,7 @@ pub struct AgentNavigationSnapshot {
     pub agent_id: String,
     pub session_id: u64,
     pub show_id: u64,
+    pub display_mode: presentator_core::material::DisplayMode,
     pub operation_id: Option<u64>,
     pub navigation_intent_id: Option<u64>,
     pub phase: AgentNavigationPhase,

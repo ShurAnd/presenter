@@ -4,6 +4,22 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
+## Пакет №14.4.5 · 17 декабря 2026
+
+PSE Agent & Engine Selection. Agent получил Native/PSE/Raster через общий с Operator OOXML
+Player и pinned viewer, без второго renderer/Runtime/Coordinator. `PseBridge` связывает локальный
+SHA-checked cache, bounded operations, typed navigation/trigger/media и semantic ACK. Agent
+preference сохраняется; Operator forced mode имеет приоритет только для нового показа и не меняет
+профиль Agent. Capability/readiness errors явные, скрытого fallback нет. Protocol 4 и API 1 сохранены.
+
+Адресные regressions, API/probes и реальные Debug PSE/mixed/lifecycle/hyperlink/trigger/media
+scenes PASS; Close/reopen, PPTX→PDF→Video→PPTX и recovery проверены. Часы Agent используют HH:mm,
+offscreen WM_PAINT устраняет мерцание, Timer сохраняет секунды. Физические планшеты/звук и
+PSE Chairman keyboard input — OWNER PENDING; same-host результаты не являются физической приёмкой.
+Причины, ресурсы и evidence: [53_PSE_AGENT_ENGINE_SELECTION.md](docs/architecture-v2/53_PSE_AGENT_ENGINE_SELECTION.md).
+Штатная Release и PSE smoke без Vite PASS; EXE 107551744 bytes, SHA-256
+`154164ac288484d5c5a3bbbcc0a70e1e2ce31615c4f5a62cd23519c90cf7acc0`.
+
 ## HOTFIX №14.4.4 · 17 декабря 2026
 
 Native Animation Dispatch Regression. Unknown semantic mapping больше не отменяет обычный
@@ -554,7 +570,7 @@ Classic — локальная функциональность Controller, а �
 | Controller Fleet UI | `src/ui/controller/fleet.rs` |
 | Группа, навигация, председатель, Restore | `crates/presentator-application/src/show_coordinator.rs` |
 | Native PowerPoint, COM, HWND, экспорт | `src/engines/powerpoint/` |
-| Agent application, Runtime/API и нативная сцена | `src/ui/agent/mod.rs`, `runtime.rs`, `show.rs`, `native_stage.rs` |
+| Agent application, Runtime/API, PSE bridge и нативная сцена | `src/ui/agent/mod.rs`, `runtime.rs`, `show.rs`, `pse.rs`, `native_stage.rs` |
 | PDF renderer | `crates/presentator-engines/src/pdf.rs`, desktop adapter `src/engines/pdf/render.rs` |
 | Neutral engine/image/media contracts | `crates/presentator-engine-api/` |
 | Изображения и Raster runtime | `src/engines/image/`, `src/materials/raster.rs` |

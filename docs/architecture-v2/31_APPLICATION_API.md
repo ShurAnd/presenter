@@ -67,7 +67,7 @@ Serde representation: `{"type":"snake_case_name","params":{...}}`; unit-кома
 |---|---|
 | Материалы | `add_materials`, `remove_material`, `rename_material`, `move_material`, `set_material_repeat`, `prepare_material`, `retry_material_preparation`, `cancel_material_preparation`, `select_preview_material`, `prepare_raster`, `cancel_raster_preparation` |
 | Мероприятие | `new_event`, `open_event`, `save_event`, `save_event_as`, `close_event` |
-| Показ | `start_show`, `close_show`, `force_finish`, `next`, `previous`, `go_to_slide`, `synchronize`, `restore_all`, `restore_device`, `set_chairman`, `cancel_chairman`, `capture_control`, `discard_recovery`, `continue_recovery` |
+| Показ | `start_show`, `close_show`, `force_finish`, `next`, `previous`, `go_to_slide`, `synchronize`, `restore_all`, `restore_device`, `set_chairman`, `cancel_chairman`, `capture_control`, `set_forced_display_mode`, `discard_recovery`, `continue_recovery` |
 | Цели/режимы | `set_target_selected`, `select_all_targets`, `set_display_mode` |
 | Локальный показ | `open_standalone`, `close_standalone`, `reopen_standalone`, `set_local_playback_enabled` |
 | Видео/медиа | `video_control`, `embedded_media_control`; VideoControl: `start`, `pause`, `resume`, `stop`, `restart`, `set_muted`, `seek` |
@@ -653,3 +653,23 @@ Application API остаётся версией **1**, Fleet Protocol — **4**,
   rollback. Fleet Registry/Runtime/transport остаются единственными.
 
 Подробности, проверки и ограничения: `50_FLEET_SETUP_AND_PLAYBACK_POLISH.md`.
+
+
+## 24. Пакет №14.4.5 — PSE Agent и выбор движка
+
+Application API остаётся версией **1**, Fleet Protocol — **4**.
+
+- `DisplayModeDto` добавляет `Pse`; существующие Native/Raster значения и serde representation
+  сохранены. `StartShowSelected.display_mode` продолжает быть optional explicit per-target choice.
+- `UserCommand::set_forced_display_mode { mode }` принимает `Native/Pse/Raster` или `null` для
+  режима «По настройкам агентов». Команда меняет только следующий PPTX Start и не перезапускает
+  активный player. `PlaybackDto.forced_display_mode` публикует этот выбор.
+- `AgentNavigationDto.display_mode` публикует фактически выбранную модель участника. PSE observed
+  position использует semantic step/count/running, а не PowerPoint ClickIndex или COM mapping.
+- Agent API 1 получил сохраняемое `device.pptx_display_mode`, `presentation.engine_generation` и
+  `pse_runtime_instance_id`. Trusted Agent PSE IPC использует те же typed OOXML requests, но
+  отдельный transport и RuntimeInstanceId; frontend не получает локальные paths или cache handles.
+- PSE resource bytes проверяются по полной identity и повторному SHA-256. Close/reopen требует
+  фактический Closed; stale player после Closed отклоняется.
+
+Матрица, guards, проверки и физические ограничения: `53_PSE_AGENT_ENGINE_SELECTION.md`.

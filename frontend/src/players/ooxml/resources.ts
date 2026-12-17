@@ -1,10 +1,10 @@
 import type { ApplicationClient } from '../../api';
-import type { PlaybackDto } from '../../types';
+import type { OoxmlPlayback } from './OoxmlPlayer';
 import type { OoxmlResourceRef } from './types';
 
 export function makeOoxmlResourceRef(
   runtimeInstanceId: string,
-  playback: PlaybackDto,
+  playback: OoxmlPlayback,
 ): OoxmlResourceRef {
   if (!playback.material_id) throw new Error('OOXML playback не содержит MaterialId');
   const sha = playback.material_sha256.toLowerCase();
@@ -19,10 +19,10 @@ export function makeOoxmlResourceRef(
 }
 
 export async function loadOoxmlBytes(
-  client: ApplicationClient,
+  client: Pick<ApplicationClient, 'ooxmlResourceBytes'>,
   runtimeInstanceId: string,
   playerInstance: string,
-  playback: PlaybackDto,
+  playback: OoxmlPlayback,
 ): Promise<Uint8Array> {
   const resource = makeOoxmlResourceRef(runtimeInstanceId, playback);
   const bytes = await client.ooxmlResourceBytes(playerInstance, resource);

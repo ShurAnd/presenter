@@ -183,6 +183,9 @@ use super::*;
             display_mode: material::DisplayMode::Native,
             video: None,
             trigger: None,
+            semantic_step: None,
+            semantic_step_count: None,
+            semantic_animation_running: None,
         };
         app.show.transitional_mut().on_status(agent, &status, now);
     }

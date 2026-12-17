@@ -39,6 +39,8 @@ pub struct AgentRecord {
     pub app_version: String,
     pub protocol_version: u32,
     pub capabilities: AgentCapabilities,
+    /// Сохранённое Agent preference; старые Hello означают Native.
+    pub preferred_display_mode: presentator_core::material::DisplayMode,
     pub state: AgentConnectionState,
     pub connected_at: Option<Instant>,
     pub last_seen: Option<Instant>,
@@ -64,6 +66,7 @@ impl AgentRecord {
             app_version: String::new(),
             protocol_version: 0,
             capabilities: AgentCapabilities::default(),
+            preferred_display_mode: presentator_core::material::DisplayMode::Native,
             state: AgentConnectionState::Offline,
             connected_at: None,
             last_seen: None,

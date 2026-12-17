@@ -4,6 +4,20 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## Пакет №14.4.5 · 17 декабря 2026
+
+- Agent получил PSE рядом с Native/Raster через общий OOXML Player, локальный SHA-checked cache,
+  fullscreen WebView2 и identity-bound lifecycle без PowerPoint/COM. Добавлены сохраняемый Agent
+  preference, Operator forced mode, per-Agent фактический движок и явные capability/readiness errors.
+- PSE использует semantic ACK/absolute targets, typed navigation/trigger/media, media telemetry,
+  reconnect/Restore и существующий Coordinator/Fleet без COM mapping. Смешанная группа, forced→Auto,
+  reopen, material switch и адресные interactive сценарии прошли Debug runtime.
+- Часы Agent переведены на `HH:mm`; offscreen WM_PAINT и reuse исходного кадра устраняют мерцание.
+  Timer сохраняет секунды; Scene ACK подтверждает фактически нарисованный кадр.
+- Адресные regressions/selftests и Application API 40 scenarios PASS. Физические устройства, звук,
+  soak/multi-monitor и PSE Chairman keyboard input остаются PENDING. Подробности и ресурсы:
+  `docs/architecture-v2/53_PSE_AGENT_ENGINE_SELECTION.md`.
+
 ## HOTFIX №14.4.4 · 17 декабря 2026
 
 - Исправлена циклическая зависимость Native dispatch от ещё не изученного semantic mapping:

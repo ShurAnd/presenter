@@ -102,6 +102,7 @@ fn partial_handshake_and_challenge_timeout_are_closed() {
             os_version: "test".into(),
             primary_screen: None,
             capabilities: AgentCapabilities::default(),
+            preferred_display_mode: presentator_core::material::DisplayMode::Native,
             manual: false,
         };
         ws.send(Message::Text(serde_json::to_string(&AgentToController::Hello(hello)).unwrap().into()))

@@ -93,6 +93,7 @@ pub struct ShowSnapshot {
     /// show_enabled автоматически присоединяются через recovery.
     pub auto_plan: bool,
     pub next_display_modes: BTreeMap<String, DisplayMode>,
+    pub forced_display_mode: Option<DisplayMode>,
     pub control_source: ControlSource,
     pub chairman_appointment: Option<String>,
     pub chairman_transfer: Option<crate::show_coordinator::ChairmanTransfer>,
@@ -148,6 +149,7 @@ impl Default for ShowSnapshot {
             selected_targets: HashSet::new(),
             auto_plan: false,
             next_display_modes: BTreeMap::new(),
+            forced_display_mode: None,
             control_source: ControlSource::Operator,
             chairman_appointment: None,
             chairman_transfer: None,
@@ -595,6 +597,7 @@ impl ShowService {
             selected_targets,
             auto_plan: false,
             next_display_modes,
+            forced_display_mode: self.coordinator.forced_display_mode(),
             control_source: self.coordinator.control_source(),
             chairman_appointment: self.coordinator.chairman_appointment().map(str::to_string),
             chairman_transfer: self.coordinator.chairman_transfer().cloned(),
@@ -967,47 +970,7 @@ impl ShowService {
                 outcome.changed = true;
             }
             FleetEvent::AgentUpsert(record) => {
-                self.mutate()
-                    .authorize_session(&record.agent_id, record.session_id);
-                self.mutate().update_remote_capabilities(
-                    &record.agent_id,
-                    record.capabilities.slide_sync,
-                    record.capabilities.supports_chairman_control(),
-                    record.capabilities.supports_raster_show(),
-                    record.capabilities.supports_chairman_ack(),
-                );
-                self.mutate().update_video_chairman_capability(
-                    &record.agent_id,
-                    record.capabilities.supports_video_chairman(),
-                );
-                self.mutate().update_video_seek_capability(
-                    &record.agent_id,
-                    record.capabilities.supports_video_seek(),
-                );
-                self.mutate().update_slide_animation_capability(
-                    &record.agent_id,
-                    record.capabilities.supports_slide_animations(),
-                );
-                self.mutate().update_native_action_capability(
-                    &record.agent_id,
-                    record.capabilities.supports_native_action(),
-                );
-                self.mutate().update_interactive_capabilities(
-                    &record.agent_id,
-                    &record.capabilities,
-                );
-                self.mutate().update_absolute_click_capability(
-                    &record.agent_id,
-                    record.capabilities.absolute_click,
-                );
-                self.mutate().update_embedded_media_capability(
-                    &record.agent_id,
-                    record.capabilities.supports_embedded_media(),
-                );
-                self.mutate().update_embedded_media_mute_capability(
-                    &record.agent_id,
-                    record.capabilities.supports_embedded_media_mute(),
-                );
+                self.mutate().apply_agent_capabilities(record);
                 outcome.changed = true;
             }
             FleetEvent::AgentActivity { agent_id, session_id, .. } => {
@@ -1285,6 +1248,9 @@ impl ShowService {
                         outcome.changed = true;
                     }
                     Err(error) => {
+                        presentator_diagnostics::jlog!(
+                            "[ShowCoordinator] CHAIRMAN_ACK_REJECTED agent={agent_id} session={session_id} reason={error}"
+                        );
                         outcome.error = Some(format!("Подтверждение председателя: {error}"));
                     }
                 }
@@ -1310,6 +1276,10 @@ impl ShowService {
             | FleetEvent::CommandResult { .. } => {}
         }
         outcome
+    }
+
+    pub fn apply_agent_capabilities(&mut self, record: &presentator_fleet::registry::AgentRecord) {
+        self.mutate().apply_agent_capabilities(record);
     }
 
     pub fn update_remote_capabilities(
@@ -1392,6 +1362,14 @@ impl ShowService {
 
     pub fn set_next_display_mode(&mut self, agent_id: &str, mode: DisplayMode) {
         self.mutate().set_next_display_mode(agent_id, mode);
+    }
+
+    pub fn set_forced_display_mode(&mut self, mode: Option<DisplayMode>) {
+        self.mutate().set_forced_display_mode(mode);
+    }
+
+    pub fn next_display_mode_for(&self, agent_id: &str, preference: DisplayMode) -> DisplayMode {
+        self.coordinator.next_display_mode_for(agent_id, preference)
     }
 
     pub fn expire(&mut self, now: Instant) {
@@ -1749,6 +1727,12 @@ impl ShowSnapshot {
             .get(agent_id)
             .copied()
             .unwrap_or(DisplayMode::Native)
+    }
+
+    pub fn next_display_mode_for(&self, agent_id: &str, preference: DisplayMode) -> DisplayMode {
+        self.forced_display_mode
+            .or_else(|| self.next_display_modes.get(agent_id).copied())
+            .unwrap_or(preference)
     }
 
     pub fn sync_summary(&self) -> Option<(usize, usize)> {

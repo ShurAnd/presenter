@@ -101,6 +101,8 @@ pub struct AgentSettings {
     /// выводится при загрузке из наличия секрета и отсутствия токена.
     pub trusted: bool,
     pub auto_reconnect: bool,
+    /// Предпочтение следующего PPTX показа; старые профили остаются Native.
+    pub pptx_display_mode: presentator_core::material::DisplayMode,
     pub heartbeat_secs: u64,
     pub command_timeout_secs: u64,
     /// Путь к fleet_settings.json этого процесса. Не сериализуется; нужен
@@ -129,6 +131,7 @@ impl Default for AgentSettings {
             agent_secret_blob: None,
             trusted: false,
             auto_reconnect: true,
+            pptx_display_mode: presentator_core::material::DisplayMode::Native,
             heartbeat_secs: 5,
             command_timeout_secs: 6,
             source_path: None,

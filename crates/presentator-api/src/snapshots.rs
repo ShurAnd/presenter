@@ -12,7 +12,7 @@ use presentator_application::playback::{
     PlaybackLifecycleSnapshot, PlaybackPhase, PlaybackPosition, PlaybackSnapshot,
 };
 use presentator_application::snapshot::{ApplicationSnapshot, ShutdownReport};
-use presentator_core::material::{MaterialKind, ShowPosition};
+use presentator_core::material::{DisplayMode, MaterialKind, ShowPosition};
 use presentator_core::AppMode;
 use presentator_engine_api::AudioState;
 use presentator_fleet::protocol::PresentationPhase;
@@ -460,6 +460,8 @@ pub struct AgentNavigationDto {
     pub agent_id: String,
     pub session_id: JsId,
     pub show_id: JsId,
+    #[serde(default)]
+    pub display_mode: DisplayModeDto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<JsId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -492,6 +494,9 @@ pub struct PlaybackDto {
     pub authority_epoch: AuthorityEpoch,
     pub phase: PlaybackPhaseDto,
     pub standalone: bool,
+    /// Forced PPTX mode следующего показа; None — использовать Agent preferences.
+    #[serde(default)]
+    pub forced_display_mode: Option<DisplayModeDto>,
     pub pending_open: bool,
     pub closing: bool,
     pub suppressed: bool,
@@ -1327,6 +1332,7 @@ fn application_snapshot_to_dto(snapshot: &ApplicationSnapshot) -> ApplicationSna
     let playback = playback_to_dto(
         &snapshot.show.playback,
         &snapshot.show.playback_lifecycle,
+        snapshot.show.forced_display_mode,
         now,
     );
     let preview = preview_to_dto(snapshot);
@@ -1568,6 +1574,7 @@ fn agent_navigation_dto(
         agent_id: navigation.agent_id.clone(),
         session_id: JsId::from_u64(navigation.session_id),
         show_id: JsId::from_u64(navigation.show_id),
+        display_mode: navigation.display_mode.into(),
         operation_id: navigation.operation_id.map(JsId::from_u64),
         navigation_intent_id: navigation.navigation_intent_id.map(JsId::from_u64),
         phase: match navigation.phase {
@@ -1606,6 +1613,7 @@ fn agent_navigation_dto(
 fn playback_to_dto(
     playback: &PlaybackSnapshot,
     lifecycle: &PlaybackLifecycleSnapshot,
+    forced_display_mode: Option<DisplayMode>,
     now: Instant,
 ) -> PlaybackDto {
     if lifecycle.standalone {
@@ -1628,6 +1636,7 @@ fn playback_to_dto(
             authority_epoch: AuthorityEpoch::from_u64(0),
             phase: lifecycle.phase.into(),
             standalone: true,
+            forced_display_mode: forced_display_mode.map(Into::into),
             pending_open: lifecycle.pending_open,
             closing: lifecycle.closing,
             suppressed: lifecycle.suppressed,
@@ -1661,6 +1670,7 @@ fn playback_to_dto(
         authority_epoch: AuthorityEpoch::from_u64(playback.authority_epoch),
         phase: lifecycle.phase.into(),
         standalone: lifecycle.standalone,
+        forced_display_mode: forced_display_mode.map(Into::into),
         pending_open: lifecycle.pending_open,
         closing: lifecycle.closing,
         suppressed: lifecycle.suppressed,

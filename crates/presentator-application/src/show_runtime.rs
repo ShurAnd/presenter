@@ -944,6 +944,15 @@ impl ShowRuntime {
         self.dirty = true;
     }
 
+    pub fn set_forced_display_mode(&mut self, mode: Option<DisplayMode>) {
+        ShowService::set_forced_display_mode(&mut self.service, mode);
+        self.dirty = true;
+    }
+
+    pub fn next_display_mode_for(&self, agent_id: &str, preference: DisplayMode) -> DisplayMode {
+        self.service.next_display_mode_for(agent_id, preference)
+    }
+
     pub fn recovery_note_error(&mut self, agent_id: &str, error: String) {
         self.service.recovery_note_error(agent_id, error);
         self.dirty = true;
@@ -1040,11 +1049,11 @@ impl ShowRuntime {
                     .is_none_or(|capabilities| capabilities.slide_sync),
                 chairman_control: capabilities
                     .as_ref()
-                    .is_some_and(|capabilities| capabilities.supports_chairman_control()),
+                    .is_some_and(|capabilities| capabilities.supports_chairman_control_for(participant.display_mode)),
                 raster_show: participant.display_mode == DisplayMode::Raster,
                 chairman_ack: capabilities
                     .as_ref()
-                    .is_some_and(|capabilities| capabilities.supports_chairman_ack()),
+                    .is_some_and(|capabilities| capabilities.supports_chairman_ack_for(participant.display_mode)),
             });
             modes.insert(participant.agent_id.clone(), participant.display_mode);
         }
@@ -1138,47 +1147,8 @@ impl ShowRuntime {
     /// Вызывается после создания участников и при восстановлении; session_id
     /// уже должен быть проверен вызывающим кодом.
     fn apply_agent_capabilities(&mut self, record: &presentator_fleet::registry::AgentRecord) {
-        self.service
-            .authorize_session(&record.agent_id, record.session_id);
-        self.service.update_remote_capabilities(
-            &record.agent_id,
-            record.capabilities.slide_sync,
-            record.capabilities.supports_chairman_control(),
-            record.capabilities.supports_raster_show(),
-            record.capabilities.supports_chairman_ack(),
-        );
-        self.service.update_video_chairman_capability(
-            &record.agent_id,
-            record.capabilities.supports_video_chairman(),
-        );
-        self.service.update_video_seek_capability(
-            &record.agent_id,
-            record.capabilities.supports_video_seek(),
-        );
-        self.service.update_slide_animation_capability(
-            &record.agent_id,
-            record.capabilities.supports_slide_animations(),
-        );
-        self.service.update_native_action_capability(
-            &record.agent_id,
-            record.capabilities.supports_native_action(),
-        );
-        self.service.update_interactive_capabilities(
-            &record.agent_id,
-            &record.capabilities,
-        );
-        self.service.update_absolute_click_capability(
-            &record.agent_id,
-            record.capabilities.absolute_click,
-        );
-        self.service.update_embedded_media_capability(
-            &record.agent_id,
-            record.capabilities.supports_embedded_media(),
-        );
-        self.service.update_embedded_media_mute_capability(
-            &record.agent_id,
-            record.capabilities.supports_embedded_media_mute(),
-        );
+        self.service.apply_agent_capabilities(record);
+        self.dirty = true;
     }
 
     pub fn request_display_mode(

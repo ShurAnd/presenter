@@ -1228,3 +1228,19 @@ body:has(main.dark) .role-switch-overlay {
     grid-column: auto;
   }
 }
+main.agent.agent-pse {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: #000;
+  cursor: none;
+}
+.agent-pse .ooxml-player {
+  width: 100%;
+  height: 100%;
+}
+.agent-pse .ooxml-viewer-host {
+  background: #000;
+}

@@ -143,6 +143,7 @@ struct AgentPresentation {
     closing: bool,
     close_posted: bool,
     close_operation: u64,
+    close_requested_at: Option<Instant>,
     pinned: bool,
     pdf_release: Option<Receiver<()>>,
     image_release: Option<Receiver<()>>,
@@ -192,6 +193,7 @@ impl AgentPresentation {
             closing: false,
             close_posted: false,
             close_operation: 0,
+            close_requested_at: None,
             pinned,
             pdf_release: None,
             image_release: None,
@@ -461,6 +463,7 @@ struct PendingVideoCommand {
 
 pub(crate) struct AgentShow {
     host: ppt::Host,
+    pse: std::sync::Arc<super::pse::PseBridge>,
     pdf: Option<agent_pdf::PdfRuntime>,
     image: Option<agent_image::ImageRuntime>,
     raster: Option<agent_raster::RasterRuntime>,
@@ -552,6 +555,7 @@ pub(crate) struct AgentShow {
     interactive_sequence: u64,
     interactive_pending: VecDeque<PendingInteractiveIntent>,
     interactive_last_ack: Option<InteractiveIntentAck>,
+    pse_media_pending: VecDeque<ChairmanMediaCommand>,
     /// Отдельная последовательность команд видео; не смешивается с навигацией.
     chairman_video_sequence: u64,
     /// Команда, введённая в окне показа. Agent передаёт её Controller, который
@@ -657,6 +661,7 @@ impl AgentShow {
             || self.queued_open.is_some()
             || !self.stage_visible
             || !ppt::stage_window_ready()
+            || !self.native_stage.is_painted()
         {
             return None;
         }
@@ -722,7 +727,7 @@ impl AgentShow {
 
 impl AgentShow {
     /// Применить новую доставку права. Подтверждение отправляется только после
-    /// проверки точного Native runtime и установки базовой позиции.
+    /// проверки точного Native/PSE runtime и установки базовой позиции.
     pub(crate) fn set_explicit_input_enabled(&mut self, enabled: bool) {
         self.explicit_input_enabled = enabled;
     }
@@ -819,11 +824,25 @@ impl AgentShow {
                     let is_video = self.current.as_ref().is_some_and(|current| {
                         current.kind == MaterialKind::Video
                     });
+                    let is_pse = self.current.as_ref().is_some_and(|current| {
+                        current.display_mode == DisplayMode::Pse
+                    });
                     let slide = (!is_video).then_some(self.status.current_slide).flatten();
                     self.chairman_baseline = slide;
                     self.chairman_baseline_click = self.status.click_index;
                     self.chairman_authority = Some(state.clone());
-                    if !is_video && self.explicit_input_enabled {
+                    self.pse.set_authority(state.authority_epoch);
+                    if is_pse {
+                        self.chairman_input_mode = ChairmanInputMode::Explicit;
+                        self.chairman_ack_input_mode = ChairmanInputMode::Explicit;
+                        self.chairman_ack = Some(ChairmanAuthorityAck {
+                            state: Some(state),
+                            applied: true,
+                            slide,
+                            sequence: 0,
+                            error: None,
+                        });
+                    } else if !is_video && self.explicit_input_enabled {
                         self.chairman_explicit_since = Some(Instant::now());
                         self.explicit_capture_latched = true;
                         ppt::grab_chairman_navigation(true);
@@ -859,6 +878,7 @@ impl AgentShow {
 
     /// Соединение потеряно: локальное право больше не действует, ack не шлём.
     pub(crate) fn clear_chairman_authority(&mut self) {
+        self.pse.set_authority(0);
         self.chairman_authority = None;
         self.chairman_baseline = None;
         self.chairman_baseline_click = None;
@@ -989,7 +1009,7 @@ impl AgentShow {
         }
     }
 
-    fn queue_chairman_explicit_action(&mut self, action: ppt::NavAction) {
+    pub(crate) fn queue_chairman_action(&mut self, action: InteractiveAction) {
         if self.chairman_input_mode != ChairmanInputMode::Explicit {
             jlog!("[AgentShow] INTERACTIVE_INPUT_UNAVAILABLE reason=authority_or_controller_offline");
             return;
@@ -999,7 +1019,7 @@ impl AgentShow {
             || !self.chairman_runtime_matches(&authority)
             || self.current.as_ref().is_none_or(|current| {
                 current.kind != MaterialKind::PowerPoint
-                    || current.display_mode != DisplayMode::Native
+                    || !matches!(current.display_mode, DisplayMode::Native | DisplayMode::Pse)
             })
         {
             jlog!("[AgentShow] INTERACTIVE_INPUT_REJECTED reason=runtime_identity");
@@ -1013,10 +1033,6 @@ impl AgentShow {
             return;
         }
         self.interactive_sequence = self.interactive_sequence.saturating_add(1).max(1);
-        let action = match action {
-            ppt::NavAction::Next => InteractiveAction::Next,
-            ppt::NavAction::Previous => InteractiveAction::Previous,
-        };
         let intent = InteractiveIntent {
             intent_id: next_interactive_intent_id(),
             source_sequence: self.interactive_sequence,
@@ -1036,6 +1052,13 @@ impl AgentShow {
             intent,
             queued_at: Instant::now(),
             sent_at: None,
+        });
+    }
+
+    fn queue_chairman_explicit_action(&mut self, action: ppt::NavAction) {
+        self.queue_chairman_action(match action {
+            ppt::NavAction::Next => InteractiveAction::Next,
+            ppt::NavAction::Previous => InteractiveAction::Previous,
         });
     }
 
@@ -1156,7 +1179,7 @@ impl AgentShow {
                 )
             })
         } else {
-            current.display_mode == DisplayMode::Native
+            matches!(current.display_mode, DisplayMode::Native | DisplayMode::Pse)
         }
     }
 
@@ -1200,11 +1223,11 @@ impl AgentShow {
     }
 
     /// 6.7.4: председатель может управлять встроенным медиа текущего слайда,
-    /// если Native runtime и список медиа подтверждены.
+    /// если Native/PSE runtime и список медиа подтверждены.
     pub(crate) fn chairman_media_ready(&self) -> bool {
         self.current.as_ref().is_some_and(|current| {
             current.kind == MaterialKind::PowerPoint
-                && current.display_mode == DisplayMode::Native
+                && matches!(current.display_mode, DisplayMode::Native | DisplayMode::Pse)
                 && !current.closing
         }) && self
             .chairman_authority
@@ -1359,6 +1382,18 @@ impl AgentShow {
     }
 
     pub(crate) fn new(main_hwnd: isize, cache: Option<fleet::transfer::SharedCache>) -> Self {
+        Self::new_with_pse(
+            main_hwnd,
+            cache,
+            super::pse::PseBridge::new(next_interactive_intent_id()),
+        )
+    }
+
+    pub(crate) fn new_with_pse(
+        main_hwnd: isize,
+        cache: Option<fleet::transfer::SharedCache>,
+        pse: std::sync::Arc<super::pse::PseBridge>,
+    ) -> Self {
         let (tx, rx) = channel();
         let event_tx = tx.clone();
         let host = ppt::Host::new(move |gen, event| {
@@ -1376,6 +1411,7 @@ impl AgentShow {
         video::set_cursor(false);
         Self {
             host,
+            pse,
             pdf: None,
             image: None,
             raster: None,
@@ -1439,6 +1475,7 @@ impl AgentShow {
             interactive_sequence: 0,
             interactive_pending: VecDeque::new(),
             interactive_last_ack: None,
+            pse_media_pending: VecDeque::new(),
             chairman_video_sequence: 0,
             chairman_media_sequence: 0,
             chairman_video_action: None,
@@ -1488,6 +1525,13 @@ impl AgentShow {
 
     pub(crate) fn status(&self) -> &PresentationStatus {
         &self.status
+    }
+
+    pub(crate) fn pse_generation(&self) -> Option<u64> {
+        self.current
+            .as_ref()
+            .filter(|current| current.display_mode == DisplayMode::Pse && current.open_started)
+            .map(|current| current.com_gen)
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -1549,8 +1593,8 @@ impl AgentShow {
         }
         self.observe_command_session(session_id);
         match command {
-            PresentationCommand::Open { operation_id, show_id, file } => {
-                self.open(operation_id, show_id, file, agent);
+            PresentationCommand::Open { operation_id, show_id, file, display_mode } => {
+                self.open_mode(operation_id, show_id, file, display_mode, agent);
             }
             PresentationCommand::OpenRaster {
                 operation_id,
@@ -1575,6 +1619,9 @@ impl AgentShow {
             PresentationCommand::Close { operation_id, show_id } => self.close(operation_id, show_id),
             PresentationCommand::GoToSlide { operation_id, show_id, slide_number } => {
                 self.go_to_slide(session_id, operation_id, show_id, slide_number, agent)
+            }
+            PresentationCommand::PseGoTo { operation_id, show_id, slide_number, semantic_step } => {
+                self.pse_go_to(session_id, operation_id, show_id, slide_number, semantic_step, agent)
             }
             PresentationCommand::GoToClick {
                 operation_id,
@@ -1643,6 +1690,30 @@ impl AgentShow {
             );
             return;
         };
+        if current.display_mode == DisplayMode::Pse {
+            let valid = current.kind == MaterialKind::PowerPoint
+                && current.show_id == show_id
+                && !current.closing
+                && current.file.sha256.eq_ignore_ascii_case(presentation_sha256)
+                && self.status.current_slide == Some(slide_number);
+            let Some(identity) = media_identity.filter(|identity| {
+                identity.is_valid()
+                    && identity.slide_number == slide_number
+                    && u32::try_from(shape_id).ok() == Some(identity.shape_id)
+                    && identity.presentation_sha256.eq_ignore_ascii_case(&current.file.sha256)
+            }) else {
+                agent.reject_presentation(session_id, operation_id, show_id, "PSE media identity отсутствует или не совпадает".into());
+                return;
+            };
+            if !valid {
+                agent.reject_presentation(session_id, operation_id, show_id, "PSE media command имеет устаревшую identity".into());
+                return;
+            }
+            if let Err(error) = self.pse.media(operation_id, show_id, identity, control) {
+                agent.reject_presentation(session_id, operation_id, show_id, error);
+            }
+            return;
+        }
         if current.kind != MaterialKind::PowerPoint
             || current.display_mode != DisplayMode::Native
             || current.show_id != show_id
@@ -2014,6 +2085,216 @@ impl AgentShow {
         );
     }
 
+    fn pse_go_to(
+        &mut self,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        slide_number: u32,
+        semantic_step: Option<i32>,
+        agent: &AgentHandle,
+    ) {
+        let Some(current) = self.current.as_ref().filter(|current| {
+            current.show_id == show_id
+                && current.display_mode == DisplayMode::Pse
+                && !current.closing
+        }) else {
+            agent.reject_presentation(session_id, operation_id, show_id, "PseGoTo не относится к текущему PSE показу".into());
+            return;
+        };
+        if slide_number == 0 {
+            agent.reject_presentation(session_id, operation_id, show_id, "PSE slide_number должен быть положительным".into());
+            return;
+        }
+        if let Err(error) = self.pse.navigate(
+            operation_id,
+            current.show_id,
+            presentator_api::OoxmlPlayerAction::GoToSlide,
+            Some(slide_number),
+            semantic_step,
+            true,
+        ) {
+            agent.reject_presentation(session_id, operation_id, show_id, error);
+        } else {
+            jlog!("[AgentShow] PSE_GOTO_QUEUED operation={operation_id} show={show_id} slide={slide_number} step={semantic_step:?}");
+        }
+    }
+
+    fn pse_native_action(
+        &mut self,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        action: crate::fleet::protocol::NativeAction,
+        agent: &AgentHandle,
+    ) {
+        let Some(_current) = self.current.as_ref().filter(|current| {
+            current.show_id == show_id
+                && current.display_mode == DisplayMode::Pse
+                && !current.closing
+        }) else {
+            agent.reject_presentation(session_id, operation_id, show_id, "действие не относится к текущему PSE показу".into());
+            return;
+        };
+        let result = match action {
+            crate::fleet::protocol::NativeAction::Next => self.pse.navigate(
+                operation_id,
+                show_id,
+                presentator_api::OoxmlPlayerAction::Next,
+                None,
+                None,
+                false,
+            ),
+            crate::fleet::protocol::NativeAction::Previous => self.pse.navigate(
+                operation_id,
+                show_id,
+                presentator_api::OoxmlPlayerAction::Previous,
+                None,
+                None,
+                false,
+            ),
+            crate::fleet::protocol::NativeAction::ActivateTrigger { trigger } => {
+                self.pse.trigger(operation_id, show_id, trigger)
+            }
+        };
+        if let Err(error) = result {
+            agent.reject_presentation(session_id, operation_id, show_id, error);
+        } else {
+            jlog!("[AgentShow] PSE_ACTION_QUEUED operation={operation_id} show={show_id}");
+        }
+    }
+
+    fn poll_pse(&mut self) {
+        let close_timed_out = self.current.as_ref().is_some_and(|current| {
+            current.display_mode == DisplayMode::Pse
+                && current.close_requested_at.is_some_and(|since| since.elapsed() >= Duration::from_secs(10))
+        }) || self.finishing.as_ref().is_some_and(|current| {
+            current.display_mode == DisplayMode::Pse
+                && current.close_requested_at.is_some_and(|since| since.elapsed() >= Duration::from_secs(10))
+        });
+        if close_timed_out {
+            self.status.phase = PresentationPhase::Failed;
+            self.status.error = Some("PSE Closed не подтверждён за 10 с; ресурс не освобождён".into());
+            self.dirty = true;
+        }
+        for event in self.pse.drain_events() {
+            match event {
+                super::pse::PseEvent::Observation(observation) => {
+                    let current_match = self.current.as_ref().is_some_and(|current| {
+                        current.display_mode == DisplayMode::Pse
+                            && current.show_id == observation.group_id.to_u64()
+                            && current.com_gen == observation.engine_generation.to_u64()
+                    });
+                    let finishing_match = self.finishing.as_ref().is_some_and(|current| {
+                        current.display_mode == DisplayMode::Pse
+                            && current.show_id == observation.group_id.to_u64()
+                            && current.com_gen == observation.engine_generation.to_u64()
+                    });
+                    if !current_match && !finishing_match {
+                        continue;
+                    }
+                    if observation.phase == presentator_api::OoxmlPlayerPhase::Closed {
+                        if current_match {
+                            self.finish_current();
+                        } else {
+                            self.release_finishing();
+                        }
+                        self.promote_queued();
+                        continue;
+                    }
+                    if !current_match {
+                        continue;
+                    }
+                    self.dirty = true;
+                    self.status.display_mode = DisplayMode::Pse;
+                    self.status.click_index = None;
+                    self.status.click_count = None;
+                    self.status.current_slide = observation.observed_slide.or(self.status.current_slide);
+                    self.status.total_slides = observation.total_slides.or(self.status.total_slides);
+                    self.status.semantic_step = observation.observed_step.or(self.status.semantic_step);
+                    self.status.semantic_step_count = observation.step_count.or(self.status.semantic_step_count);
+                    self.status.semantic_animation_running = observation.animation_running.or(self.status.semantic_animation_running);
+                    self.status.media = Some(self.pse.current_media(observation.group_id.to_u64(), self.status.current_slide));
+                    if let Some(media) = observation.media.as_ref() {
+                        jlog!(
+                            "[AgentShow] PSE_MEDIA_OBSERVED shape={} control={:?} playing={} position_ms={:?} duration_ms={:?} muted={:?}",
+                            media.media.shape_id,
+                            media.control,
+                            media.playing,
+                            media.position_ms,
+                            media.duration_ms,
+                            media.muted
+                        );
+                    }
+                    if let Some(effect) = observation.effect_id {
+                        self.status.operation_id = effect.to_u64();
+                    }
+                    match observation.phase {
+                        presentator_api::OoxmlPlayerPhase::Ready | presentator_api::OoxmlPlayerPhase::Playing => {
+                            if let Some(current) = self.current.as_mut() {
+                                current.open_started = true;
+                                current.phase = PptPhase::Shown;
+                            }
+                            self.status.phase = PresentationPhase::Shown;
+                            self.status.focus = PresentationFocus::NotApplicable;
+                            self.status.error = observation.error.clone();
+                        }
+                        presentator_api::OoxmlPlayerPhase::Failed => {
+                            self.status.phase = PresentationPhase::Failed;
+                            self.status.error = observation.error.or_else(|| Some("PSE viewer сообщил ошибку".into()));
+                        }
+                        presentator_api::OoxmlPlayerPhase::Closing => {
+                            self.status.phase = PresentationPhase::Closing;
+                        }
+                        _ => {}
+                    }
+                }
+                super::pse::PseEvent::Interaction(super::pse::PseInteraction::Intent {
+                    action,
+                    show_id,
+                    session_id,
+                    authority_epoch,
+                    ..
+                }) => {
+                    let allowed = session_id == self.last_command_session
+                        && self.chairman_authority.as_ref().is_some_and(|authority| {
+                            authority.show_id == show_id && authority.authority_epoch == authority_epoch
+                        })
+                        && self.current.as_ref().is_some_and(|current| {
+                            current.display_mode == DisplayMode::Pse
+                                && current.show_id == show_id
+                                && self.status.phase == PresentationPhase::Shown
+                        });
+                    if allowed {
+                        self.queue_chairman_action(action);
+                    }
+                }
+                super::pse::PseEvent::Interaction(super::pse::PseInteraction::Media {
+                    media,
+                    control,
+                    show_id,
+                    session_id,
+                    authority_epoch,
+                    ..
+                }) => {
+                    let allowed = session_id == self.last_command_session
+                        && self.chairman_authority.as_ref().is_some_and(|authority| {
+                            authority.show_id == show_id && authority.authority_epoch == authority_epoch
+                        });
+                    if allowed {
+                        if let Ok(command) = self.chairman_media_command(media.shape_id as i32, control) {
+                            self.pse_media_pending.push_back(command);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn take_pse_media_command(&mut self) -> Option<ChairmanMediaCommand> {
+        self.pse_media_pending.pop_front()
+    }
+
     /// 6.6.4: прямое последовательное действие Native PowerPoint. Не строится
     /// цель по ClickIndex и не выполняется абсолютный переход.
     fn native_action(
@@ -2024,6 +2305,12 @@ impl AgentShow {
         action: crate::fleet::protocol::NativeAction,
         agent: &AgentHandle
     ) {
+        if self.current.as_ref().is_some_and(|current| {
+            current.show_id == show_id && current.display_mode == DisplayMode::Pse
+        }) {
+            self.pse_native_action(session_id, operation_id, show_id, action, agent);
+            return;
+        }
         let Some(current) = self
             .current
             .as_ref()
@@ -2211,6 +2498,10 @@ impl AgentShow {
     }
 
     fn open(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
+        self.open_mode(operation_id, show_id, file, DisplayMode::Native, agent);
+    }
+
+    fn open_mode(&mut self, operation_id: u64, show_id: u64, file: FileMeta, display_mode: DisplayMode, agent: &AgentHandle) {
         // Новый материал не наследует незавершённую последовательность
         // предыдущего показа и ранние команды прежнего видео.
         self.reset_sequence();
@@ -2232,7 +2523,7 @@ impl AgentShow {
             MaterialKind::from_name(&file.name)
         );
         match MaterialKind::from_name(&file.name) {
-            Some(MaterialKind::PowerPoint) => self.open_powerpoint(operation_id, show_id, file, agent),
+            Some(MaterialKind::PowerPoint) => self.open_powerpoint(operation_id, show_id, file, display_mode, agent),
             Some(MaterialKind::Pdf) => self.open_pdf(operation_id, show_id, file, agent),
             Some(MaterialKind::Image) => self.open_image(operation_id, show_id, file, agent),
             Some(MaterialKind::Video) => self.open_video(operation_id, show_id, file, agent),
@@ -2246,8 +2537,8 @@ impl AgentShow {
         }
     }
 
-    fn open_powerpoint(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
-        self.open_material(MaterialKind::PowerPoint, operation_id, show_id, file, agent);
+    fn open_powerpoint(&mut self, operation_id: u64, show_id: u64, file: FileMeta, display_mode: DisplayMode, agent: &AgentHandle) {
+        self.open_material_mode(MaterialKind::PowerPoint, operation_id, show_id, file, display_mode, agent);
     }
 
     fn open_pdf(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
@@ -2384,18 +2675,22 @@ impl AgentShow {
     }
 
     fn open_material(&mut self, kind: MaterialKind, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
+        self.open_material_mode(kind, operation_id, show_id, file, DisplayMode::Native, agent);
+    }
+
+    fn open_material_mode(&mut self, kind: MaterialKind, operation_id: u64, show_id: u64, file: FileMeta, display_mode: DisplayMode, agent: &AgentHandle) {
         let decision = open_decision_mode(
             self.current.as_ref(),
             self.finishing.as_ref(),
             self.queued_open.as_ref(),
             operation_id,
-            DisplayMode::Native,
+            display_mode,
             &file,
             self.stopping,
         );
         match decision {
             OpenDecision::Existing => {
-                self.ack_existing(operation_id, show_id, file, DisplayMode::Native);
+                self.ack_existing(operation_id, show_id, file, display_mode);
                 return;
             }
             OpenDecision::Conflict => {
@@ -2428,8 +2723,8 @@ impl AgentShow {
         let pinned = self.pin_file(&file);
         let resolve = agent.resolve_material(file.clone());
         match decision {
-            OpenDecision::Start => self.begin_open(operation_id, show_id, kind, file, resolve, pinned),
-            OpenDecision::Queue => self.queue_open(operation_id, show_id, kind, file, resolve, pinned),
+            OpenDecision::Start => self.begin_open_mode(operation_id, show_id, kind, display_mode, file, resolve, pinned),
+            OpenDecision::Queue => self.queue_open_mode(operation_id, show_id, kind, display_mode, file, resolve, pinned, None),
             _ => unreachable!(),
         }
     }
@@ -2555,6 +2850,19 @@ impl AgentShow {
         resolve: Receiver<Result<PathBuf, String>>,
         pinned: bool,
     ) {
+        self.begin_open_mode(operation_id, show_id, kind, DisplayMode::Native, file, resolve, pinned);
+    }
+
+    fn begin_open_mode(
+        &mut self,
+        operation_id: u64,
+        show_id: u64,
+        kind: MaterialKind,
+        display_mode: DisplayMode,
+        file: FileMeta,
+        resolve: Receiver<Result<PathBuf, String>>,
+        pinned: bool,
+    ) {
         self.reset_goto();
         if self.current.is_none() && self.finishing.is_none() {
             self.last_close_operation = 0;
@@ -2563,7 +2871,8 @@ impl AgentShow {
             self.retire_current();
         }
         let com_gen = self.next_com_gen();
-        let current = AgentPresentation::new(operation_id, show_id, com_gen, kind, file.clone(), pinned);
+        let mut current = AgentPresentation::new(operation_id, show_id, com_gen, kind, file.clone(), pinned);
+        current.display_mode = display_mode;
         self.current = Some(current);
         self.resolving = Some((com_gen, resolve));
         self.reset_status_preserving_seq();
@@ -2571,6 +2880,7 @@ impl AgentShow {
         self.status.show_id = show_id;
         self.status.file = Some(file);
         self.status.phase = PresentationPhase::Preparing;
+        self.status.display_mode = display_mode;
         self.status.focus = PresentationFocus::NotApplicable;
         self.status.error = None;
         self.stage_visible = true;
@@ -2740,7 +3050,7 @@ impl AgentShow {
                     self.reject_new_mode(operation_id, show_id, file, display_mode, "Raster-контекст потерян".into());
                 }
             } else {
-                self.begin_open(operation_id, show_id, kind, file, resolve, pinned);
+                self.begin_open_mode(operation_id, show_id, kind, display_mode, file, resolve, pinned);
             }
             return;
         }
@@ -2809,6 +3119,7 @@ impl AgentShow {
             queued.file.clone(),
             queued.pinned,
         );
+        current.display_mode = queued.display_mode;
         current.opened = Instant::now();
         self.current = Some(current);
         self.resolving = Some((com_gen, queued.resolve));
@@ -2817,6 +3128,7 @@ impl AgentShow {
         self.status.show_id = queued.show_id;
         self.status.file = Some(queued.file);
         self.status.phase = PresentationPhase::Preparing;
+        self.status.display_mode = queued.display_mode;
         self.status.focus = PresentationFocus::NotApplicable;
         self.status.error = None;
         self.stage_visible = true;
@@ -2935,6 +3247,7 @@ impl AgentShow {
         self.last_close_operation = operation_id;
         current.closing = true;
         current.close_operation = operation_id;
+        current.close_requested_at = Some(Instant::now());
         let net_show = current.show_id;
         let open_started = current.open_started;
         let kind = current.kind;
@@ -2972,7 +3285,12 @@ impl AgentShow {
         }
         self.dirty = true;
         if need_post {
-            if display_mode == DisplayMode::Raster {
+            if display_mode == DisplayMode::Pse {
+                if let Err(error) = self.pse.close(operation_id, net_show) {
+                    self.status.phase = PresentationPhase::Failed;
+                    self.status.error = Some(format!("PSE Close не поставлен в очередь: {error}"));
+                }
+            } else if display_mode == DisplayMode::Raster {
                 self.stop_current_raster();
             } else {
                 match kind {
@@ -2992,6 +3310,7 @@ impl AgentShow {
     fn close_finishing(&mut self) {
         let Some(finishing) = self.finishing.as_mut() else { return };
         let need_post = finishing.open_started && !finishing.close_posted;
+        finishing.close_requested_at.get_or_insert_with(Instant::now);
         let kind = finishing.kind;
         let display_mode = finishing.display_mode;
         if need_post {
@@ -3000,7 +3319,12 @@ impl AgentShow {
         let release_now = !finishing.open_started;
         self.dirty = true;
         if need_post {
-            if display_mode == DisplayMode::Raster {
+            if display_mode == DisplayMode::Pse {
+                if let Err(error) = self.pse.close(finishing.close_operation, finishing.show_id) {
+                    self.status.phase = PresentationPhase::Failed;
+                    self.status.error = Some(format!("PSE Close прежнего показа не поставлен в очередь: {error}"));
+                }
+            } else if display_mode == DisplayMode::Raster {
                 self.stop_finishing_raster();
             } else {
                 match kind {
@@ -3531,6 +3855,7 @@ impl AgentShow {
                 }
             }
         }
+        self.poll_pse();
         self.poll_resolve();
         self.poll_animation_analysis();
         self.poll_media_status();
@@ -3574,6 +3899,7 @@ impl AgentShow {
 
     fn poll_resolve(&mut self) {
         let Some((com_gen, rx)) = &self.resolving else { return };
+        let com_gen = *com_gen;
         let result = match rx.try_recv() {
             Ok(result) => result,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
@@ -3582,7 +3908,7 @@ impl AgentShow {
         if self
             .current
             .as_ref()
-            .is_none_or(|current| current.com_gen != *com_gen || current.closing)
+            .is_none_or(|current| current.com_gen != com_gen || current.closing)
         {
             self.resolving = None;
             return;
@@ -3591,12 +3917,36 @@ impl AgentShow {
         match result {
             Ok(path) => {
                 if let Some(current) = self.current.as_mut() {
-                    current.path = Some(path);
+                    current.path = Some(path.clone());
                     current.opened = Instant::now();
                     current.phase = PptPhase::PreparingBackground;
                 }
                 self.status.phase = PresentationPhase::Starting;
                 self.dirty = true;
+                let pse_open = self.current.as_ref().filter(|current| {
+                    current.display_mode == DisplayMode::Pse
+                }).map(|current| super::pse::PseOpen {
+                    operation_id: current.operation_id,
+                    show_id: current.show_id,
+                    session_id: self.last_command_session,
+                    generation: current.com_gen,
+                    file: current.file.clone(),
+                    path: path.clone(),
+                    target_slide: self.desired_goto.as_ref().map(|target| target.slide).or(Some(1)),
+                    target_step: None,
+                    suppress_auto_media: self.desired_goto.is_some(),
+                });
+                if let Some(open) = pse_open {
+                    match self.pse.open(open) {
+                        Ok(()) => {
+                            if let Some(current) = self.current.as_mut() {
+                                current.open_started = true;
+                            }
+                            jlog!("[AgentShow] PSE_OPEN_QUEUED show={} generation={com_gen}", self.status.show_id);
+                        }
+                        Err(error) => self.fail_current(error),
+                    }
+                }
             }
             Err(error) => self.fail_current(error),
         }
@@ -4294,6 +4644,9 @@ impl AgentShow {
     fn tick(&mut self) {
         self.expire_native_action_flights();
         let Some(current) = self.current.as_ref() else { return };
+        if current.display_mode == DisplayMode::Pse {
+            return;
+        }
         if current.kind == MaterialKind::Video {
             // Новый VideoRuntime не стартует, пока не подтверждено освобождение
             // предыдущего показа: иначе два движка/окна пересекаются.
@@ -5573,7 +5926,7 @@ impl AgentShow {
             }
             return;
         };
-        if current.closing {
+        if current.closing || current.display_mode == DisplayMode::Pse {
             return;
         }
         // Основное окно Agent не должно перекрывать показ. Минимизация уже
@@ -5606,6 +5959,10 @@ impl AgentShow {
     }
 
     fn stage_window(&mut self) {
+        if self.current.as_ref().is_some_and(|current| current.display_mode == DisplayMode::Pse) {
+            self.native_stage.hide();
+            return;
+        }
         if !self.stage_visible {
             self.native_stage.hide();
             return;
@@ -5706,7 +6063,7 @@ impl AgentShow {
         } else if scene.as_ref().is_some_and(|scene| scene.kind == SceneKind::Clock) {
             let time = screen::local_time();
             Some(native_stage::SceneOverlay::Clock {
-                time: format!("{:02}:{:02}:{:02}", time.h, time.m, time.s),
+                time: format!("{:02}:{:02}", time.h, time.m),
                 date: screen::date_text(&time),
             })
         } else {

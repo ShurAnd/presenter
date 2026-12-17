@@ -1771,6 +1771,7 @@ fn plan_selected_start(
     let mut raster_unsupported = 0usize;
     let mut video_unsupported = 0usize;
     let mut native_unsupported = 0usize;
+    let mut pse_unsupported = 0usize;
     for agent_id in targets {
         if agent_id == crate::show_coordinator::LOCAL_TARGET {
             return Err("локальный участник выбирается отдельной политикой Controller".into());
@@ -1784,7 +1785,7 @@ fn plan_selected_start(
             modes
                 .get(&agent_id)
                 .copied()
-                .unwrap_or_else(|| show.next_display_mode(&agent_id))
+                .unwrap_or_else(|| show.next_display_mode_for(&agent_id, agent.preferred_display_mode))
         } else {
             presentator_core::material::DisplayMode::Native
         };
@@ -1792,14 +1793,21 @@ fn plan_selected_start(
         let existing_offline = !online && show.active().is_some_and(|active| {
             active.participants.contains_key(&agent_id)
         });
-        let supported = if mode == presentator_core::material::DisplayMode::Raster {
-            agent.capabilities.supports_raster_show()
-        } else {
-            agent.capabilities.supports_remote_show(kind)
+        let supported = match mode {
+            presentator_core::material::DisplayMode::Raster => agent.capabilities.supports_raster_show(),
+            presentator_core::material::DisplayMode::Pse => agent.capabilities.supports_pse(),
+            presentator_core::material::DisplayMode::Native => agent.capabilities.supports_remote_show(kind),
         };
         if !supported {
+            if let Some(forced) = show.forced_display_mode.filter(|_| kind == presentator_core::material::MaterialKind::PowerPoint) {
+                let error = format!("Agent {agent_id} не поддерживает принудительный режим {forced:?}; показ не запущен");
+                runtime.participation.note_error(&agent_id, error.clone());
+                return Err(error);
+            }
             if mode == presentator_core::material::DisplayMode::Raster {
                 raster_unsupported += 1;
+            } else if mode == presentator_core::material::DisplayMode::Pse {
+                pse_unsupported += 1;
             } else if kind == presentator_core::material::MaterialKind::Video {
                 video_unsupported += 1;
             } else if kind == presentator_core::material::MaterialKind::PowerPoint
@@ -1816,9 +1824,20 @@ fn plan_selected_start(
         let native_ready = material_view.agent_ready(&agent_id);
         if (!online && !existing_offline)
             || (online
-                && mode == presentator_core::material::DisplayMode::Native
+                && matches!(
+                    mode,
+                    presentator_core::material::DisplayMode::Native
+                        | presentator_core::material::DisplayMode::Pse
+                )
                 && !native_ready)
         {
+            if let Some(forced) = show.forced_display_mode.filter(|_| {
+                kind == presentator_core::material::MaterialKind::PowerPoint && online
+            }) {
+                let error = format!("Agent {agent_id} не имеет готового PPTX для принудительного режима {forced:?}");
+                runtime.participation.note_error(&agent_id, error.clone());
+                return Err(error);
+            }
             continue;
         }
         seeds.push(crate::show_coordinator::ParticipantSeed {
@@ -1826,9 +1845,9 @@ fn plan_selected_start(
             session_id: agent.session_id,
             show_id: super::show::next_presentation_id(),
             slide_sync: agent.capabilities.slide_sync,
-            chairman_control: agent.capabilities.supports_chairman_control(),
+            chairman_control: agent.capabilities.supports_chairman_control_for(mode),
             raster_show: agent.capabilities.supports_raster_show(),
-            chairman_ack: agent.capabilities.supports_chairman_ack(),
+            chairman_ack: agent.capabilities.supports_chairman_ack_for(mode),
         });
         selected_modes.insert(agent_id, mode);
     }
@@ -1837,6 +1856,8 @@ fn plan_selected_start(
             "ни одно выбранное устройство не поддерживает удалённое видео".into()
         } else if raster_unsupported > 0 {
             "ни одно выбранное устройство не поддерживает выбранный режим Raster".into()
+        } else if pse_unsupported > 0 {
+            "PSE недоступен на выбранных устройствах; скрытый fallback не выполняется".into()
         } else if native_unsupported > 0 {
             "Native PowerPoint недоступен; выберите режим Raster".into()
         } else {
@@ -1933,14 +1954,14 @@ fn set_agent_show_enabled(
             .kind
             .ok_or_else(|| "активный материал не определён".to_string())?;
         let mode = if kind == presentator_core::material::MaterialKind::PowerPoint {
-            active.next_display_mode(agent_id)
+            active.next_display_mode_for(agent_id, agent.preferred_display_mode)
         } else {
             presentator_core::material::DisplayMode::Native
         };
-        let supported = if mode == presentator_core::material::DisplayMode::Raster {
-            agent.capabilities.supports_raster_show()
-        } else {
-            agent.capabilities.supports_remote_show(kind)
+        let supported = match mode {
+            presentator_core::material::DisplayMode::Raster => agent.capabilities.supports_raster_show(),
+            presentator_core::material::DisplayMode::Pse => agent.capabilities.supports_pse(),
+            presentator_core::material::DisplayMode::Native => agent.capabilities.supports_remote_show(kind),
         };
         if !supported {
             let error = format!(
@@ -1959,13 +1980,13 @@ fn set_agent_show_enabled(
             session_id: agent.session_id,
             show_id: super::show::next_presentation_id(),
             slide_sync: agent.capabilities.slide_sync,
-            chairman_control: agent.capabilities.supports_chairman_control(),
+            chairman_control: agent.capabilities.supports_chairman_control_for(mode),
             raster_show: agent.capabilities.supports_raster_show(),
-            chairman_ack: agent.capabilities.supports_chairman_ack(),
+            chairman_ack: agent.capabilities.supports_chairman_ack_for(mode),
         };
         presentator_diagnostics::jlog!(
             "[Application] PARTICIPANT_INCLUDE_REQUEST agent={agent_id} mode={mode:?} configured_next={:?}",
-            active.next_display_mode(agent_id)
+            active.next_display_mode_for(agent_id, agent.preferred_display_mode)
         );
         match runtime
             .show
@@ -2074,14 +2095,14 @@ fn reconcile_auto_participants(
             continue;
         }
         let mode = if kind == presentator_core::material::MaterialKind::PowerPoint {
-            snapshot.next_display_mode(&agent.agent_id)
+            snapshot.next_display_mode_for(&agent.agent_id, agent.preferred_display_mode)
         } else {
             presentator_core::material::DisplayMode::Native
         };
-        let supported = if mode == presentator_core::material::DisplayMode::Raster {
-            agent.capabilities.supports_raster_show()
-        } else {
-            agent.capabilities.supports_remote_show(kind)
+        let supported = match mode {
+            presentator_core::material::DisplayMode::Raster => agent.capabilities.supports_raster_show(),
+            presentator_core::material::DisplayMode::Pse => agent.capabilities.supports_pse(),
+            presentator_core::material::DisplayMode::Native => agent.capabilities.supports_remote_show(kind),
         };
         if !supported {
             runtime.participation.note_error(
@@ -2095,9 +2116,9 @@ fn reconcile_auto_participants(
             session_id: agent.session_id,
             show_id: super::show::next_presentation_id(),
             slide_sync: agent.capabilities.slide_sync,
-            chairman_control: agent.capabilities.supports_chairman_control(),
+            chairman_control: agent.capabilities.supports_chairman_control_for(mode),
             raster_show: agent.capabilities.supports_raster_show(),
-            chairman_ack: agent.capabilities.supports_chairman_ack(),
+            chairman_ack: agent.capabilities.supports_chairman_ack_for(mode),
         };
         match runtime
             .show
@@ -2252,11 +2273,17 @@ fn handle_explicit_interactive_intent(
 ) {
     use presentator_fleet::protocol::InteractiveIntentOutcome;
     let started = Instant::now();
-    let compatible = registry.get(agent_id).is_some_and(|record| {
-        record.session_id == session_id
-            && record.state == presentator_fleet::registry::AgentConnectionState::Online
-            && record.capabilities.supports_interactive_intent()
-            && record.capabilities.supports_interactive_action(&intent.action)
+    let show_snapshot = show.snapshot();
+    let mode = show_snapshot.active().and_then(|active| {
+        active.participants.get(agent_id).map(|participant| participant.display_mode)
+    });
+    let compatible = mode.is_some_and(|mode| {
+        registry.get(agent_id).is_some_and(|record| {
+            record.session_id == session_id
+                && record.state == presentator_fleet::registry::AgentConnectionState::Online
+                && record.capabilities.supports_interactive_intent()
+                && record.capabilities.supports_interactive_action_for(mode, &intent.action)
+        })
     });
     if !compatible {
         let ack = super::show_coordinator::interactive_intent_ack(
@@ -3068,6 +3095,10 @@ fn handle_show_command(
                 Err(error) => reject(error),
             }
         },
+        ShowCommand::SetForcedDisplayMode { mode } => {
+            runtime.show.set_forced_display_mode(mode);
+            CommandReply::Accepted { operation: None }
+        }
         ShowCommand::SetDisplayMode {
             agent_id,
             mode,

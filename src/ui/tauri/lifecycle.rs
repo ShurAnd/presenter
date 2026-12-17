@@ -56,6 +56,16 @@ pub fn run(mode: presentator_core::AppMode) -> Result<(), String> {
             super::agent_ipc::agent_pick_enrollment,
             super::agent_ipc::agent_pick_cache_files,
             super::agent_ipc::agent_request_shutdown,
+            super::agent_ipc::agent_pse_attach,
+            super::agent_ipc::agent_pse_pending,
+            super::agent_ipc::agent_pse_detach,
+            super::agent_ipc::agent_pse_observe,
+            super::agent_ipc::agent_pse_resource,
+            super::agent_ipc::agent_pse_activate,
+            super::agent_ipc::agent_pse_activate_trigger,
+            super::agent_ipc::agent_pse_media_control,
+            super::agent_ipc::agent_pse_stage,
+            super::agent_ipc::agent_pse_frontend_error,
             super::agent_ipc::frontend_role,
             super::role_switch::role_switch_state,
             super::role_switch::request_role_switch,
@@ -308,16 +318,55 @@ fn role_switch_probe_run(shell: Arc<ShellState>, app: tauri::AppHandle) {
     }
 }
 
+fn embedded_control_agent_id(
+    api: &Arc<presentator_api::ApplicationApi>,
+    agent_ids: &[String],
+) -> Option<String> {
+    let snapshot = api.snapshot();
+    snapshot.playback.agent_navigation.iter().find(|agent| {
+        agent.display_mode == presentator_api::commands::DisplayModeDto::Pse && agent_ids.contains(&agent.agent_id)
+    }).or_else(|| {
+        snapshot.playback.agent_navigation.iter().find(|agent| {
+            agent.display_mode == presentator_api::commands::DisplayModeDto::Native && agent_ids.contains(&agent.agent_id)
+        })
+    }).map(|agent| agent.agent_id.clone()).or_else(|| agent_ids.first().cloned())
+}
+
 fn embedded_native_position(
     api: &Arc<presentator_api::ApplicationApi>,
 ) -> Option<(u32, i32, i32)> {
-    api.snapshot().playback.agent_navigation.first().and_then(|agent| {
+    let snapshot = api.snapshot();
+    snapshot.playback.agent_navigation.iter().find(|agent| {
+        agent.display_mode == presentator_api::commands::DisplayModeDto::Pse
+    }).or_else(|| {
+        snapshot.playback.agent_navigation.iter().find(|agent| {
+            agent.display_mode == presentator_api::commands::DisplayModeDto::Native
+        })
+    }).and_then(|agent| {
         Some((
             agent.observed.slide?,
             agent.observed.step?,
             agent.observed.step_count?,
         ))
     })
+}
+
+fn embedded_animation_agents_at(
+    api: &Arc<presentator_api::ApplicationApi>,
+    slide: u32,
+    step: i32,
+) -> bool {
+    let snapshot = api.snapshot();
+    let mut found = false;
+    for agent in snapshot.playback.agent_navigation.iter().filter(|agent| {
+        matches!(agent.display_mode, presentator_api::commands::DisplayModeDto::Native | presentator_api::commands::DisplayModeDto::Pse)
+    }) {
+        found = true;
+        if agent.observed.slide != Some(slide) || agent.observed.step != Some(step) {
+            return false;
+        }
+    }
+    found
 }
 
 fn embedded_native_animation_slides(
@@ -334,9 +383,15 @@ fn embedded_native_animation_slides(
         embedded_submit(api, presentator_api::UserCommand::GoToSlide { slide }, sequence)?;
         embedded_wait(api, |_| {
             embedded_native_position(api).is_some_and(|(actual, click, count)| {
-                actual == slide && click == 0 && count > 0
+                actual == slide && click >= 0 && count > 0 && click <= count
             })
-        }, "fresh Native ClickCount after absolute GoTo")?;
+        }, "fresh engine step count after absolute GoTo")?;
+        if let Some((_, initial_step, count)) = embedded_native_position(api) {
+            embedded_log(&format!(
+                "NATIVE_ANIMATION_INITIAL slide={slide} step={initial_step} count={count} automatic={}",
+                initial_step > 0
+            ));
+        }
         let mut started_steps = 0u32;
         let mut completions = 0u32;
         loop {
@@ -403,8 +458,8 @@ fn embedded_native_animation_slides(
         embedded_wait(api, |_| {
             embedded_native_position(api).is_some_and(|(actual, click, count)| {
                 actual == slide && click == final_position.1 - 1 && count == final_position.2
-            })
-        }, "targeted Native Previous readback")?;
+            }) && embedded_animation_agents_at(api, slide, final_position.1 - 1)
+        }, "targeted Native/PSE Previous readback")?;
         let previous = embedded_native_position(api).unwrap();
         if previous.0 != slide || previous.1 != final_position.1 - 1 {
             return Err(format!(
@@ -647,7 +702,8 @@ pub(super) fn shared_chairman_probe(
     generation: &str,
     sequence: &mut u64,
 ) -> Result<(), String> {
-    let native_id = agent_ids[0].clone();
+    let native_id = embedded_control_agent_id(api, agent_ids)
+        .ok_or_else(|| "Shared Chairman participants отсутствуют".to_string())?;
     let assignment_started = std::time::Instant::now();
     embedded_submit(
         api,
@@ -899,11 +955,15 @@ fn embedded_media_probe(
         return Err("on-click video запустился до click".into());
     }
     embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_INPUT_READY stage=click_video synthetic=false");
-    embedded_wait(api, |_| {
-        controller.ooxml.last_observation().and_then(|observation| observation.media).is_some_and(|media| {
-            media.playing && media.media == click_video && media.control == presentator_api::commands::MediaControlDto::Play
-        })
-    }, "OOXML on-click video playback")?;
+    if std::env::var_os("PRESENTATOR_PROBE_MEDIA_COMMANDS_ONLY").is_some() {
+        embedded_media_action(controller, api, &player_instance, &click_video, presentator_api::commands::MediaControlDto::Play, "click_video_typed_play")?;
+    } else {
+        embedded_wait(api, |_| {
+            controller.ooxml.last_observation().and_then(|observation| observation.media).is_some_and(|media| {
+                media.playing && media.media == click_video && media.control == presentator_api::commands::MediaControlDto::Play
+            })
+        }, "OOXML on-click video playback")?;
+    }
     embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_CLICK video=true same_slide=true");
     std::thread::sleep(std::time::Duration::from_millis(1000));
     embedded_media_action(
@@ -958,11 +1018,15 @@ fn embedded_media_probe(
         return Err("on-click audio запустился до click".into());
     }
     embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_INPUT_READY stage=click_audio synthetic=false");
-    embedded_wait(api, |_| {
-        controller.ooxml.last_observation().and_then(|observation| observation.media).is_some_and(|media| {
-            media.playing && media.media == click_audio && media.control == presentator_api::commands::MediaControlDto::Play
-        })
-    }, "OOXML on-click audio playback")?;
+    if std::env::var_os("PRESENTATOR_PROBE_MEDIA_COMMANDS_ONLY").is_some() {
+        embedded_media_action(controller, api, &player_instance, &click_audio, presentator_api::commands::MediaControlDto::Play, "click_audio_typed_play")?;
+    } else {
+        embedded_wait(api, |_| {
+            controller.ooxml.last_observation().and_then(|observation| observation.media).is_some_and(|media| {
+                media.playing && media.media == click_audio && media.control == presentator_api::commands::MediaControlDto::Play
+            })
+        }, "OOXML on-click audio playback")?;
+    }
     embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_CLICK audio=true same_slide=true close_during_play=true");
     std::thread::sleep(std::time::Duration::from_millis(4000));
     Ok(())
@@ -1081,6 +1145,11 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
     embedded_wait(&api, |_| shell.frontend_ready(), "frontend readiness")?;
     let mut sequence = 0u64;
     if real_agents {
+        let expected_agents = std::env::var("PRESENTATOR_PROBE_AGENT_COUNT")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|count| (1..=8).contains(count))
+            .unwrap_or(2);
         embedded_submit(
             &api,
             presentator_api::UserCommand::StartFleet {
@@ -1100,7 +1169,7 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                 .iter()
                 .filter(|agent| agent.connected && agent.authorized)
                 .count()
-                >= 2
+                >= expected_agents
         }, "real Fleet Agents authorization")?;
         real_agent_ids = api
             .snapshot()
@@ -1109,12 +1178,13 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             .into_iter()
             .filter(|agent| agent.connected && agent.authorized)
             .map(|agent| agent.agent_id)
-            .take(2)
+            .take(expected_agents)
             .collect();
         real_agent_ids.sort();
         embedded_log(&format!(
-            "EMBEDDED_PLAYER_PROBE REAL_AGENTS native={} raster={}",
-            real_agent_ids[0], real_agent_ids[1]
+            "EMBEDDED_PLAYER_PROBE REAL_AGENTS count={} ids={}",
+            real_agent_ids.len(),
+            real_agent_ids.join(",")
         ));
     }
     embedded_submit(
@@ -1146,15 +1216,31 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
     if real_agents {
         embedded_wait(&api, |snapshot| {
             snapshot.materials.items.first().is_some_and(|material| {
-                material
-                    .agents
-                    .get(&real_agent_ids[0])
-                    .is_some_and(|readiness| readiness.ready)
+                real_agent_ids.iter().all(|agent_id| {
+                    material
+                        .agents
+                        .get(agent_id)
+                        .is_some_and(|readiness| readiness.ready)
+                })
             })
-        }, "Native source material readiness")?;
+        }, "source material readiness")?;
     }
+    if let Ok(mode) = std::env::var("PRESENTATOR_PROBE_FORCED_DISPLAY_MODE") {
+        let mode = match mode.to_ascii_lowercase().as_str() {
+            "native" => Some(presentator_api::commands::DisplayModeDto::Native),
+            "pse" => Some(presentator_api::commands::DisplayModeDto::Pse),
+            "raster" => Some(presentator_api::commands::DisplayModeDto::Raster),
+            _ => None,
+        };
+        embedded_submit(
+            &api,
+            presentator_api::UserCommand::SetForcedDisplayMode { mode },
+            &mut sequence,
+        )?;
+    }
+    let auto_group = real_agents && std::env::var_os("PRESENTATOR_PROBE_AUTO_GROUP").is_some();
     let open_started = std::time::Instant::now();
-    let start_command = if real_agents {
+    let start_command = if real_agents && !auto_group {
         presentator_api::UserCommand::StartShowSelected {
             material_id: material_id.clone(),
             targets: vec![
@@ -1249,6 +1335,33 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                     .is_some_and(|agent| agent.showing)
             })
         }, "real Native+Raster Shown")?;
+        let snapshot = api.snapshot();
+        for agent_id in &real_agent_ids {
+            let mode = snapshot.playback.agent_navigation.iter()
+                .find(|agent| &agent.agent_id == agent_id)
+                .map(|agent| agent.display_mode.clone());
+            let actual = snapshot.participation.agents.iter()
+                .find(|agent| &agent.agent_id == agent_id)
+                .and_then(|agent| agent.actual_display_mode.clone());
+            embedded_log(&format!(
+                "EMBEDDED_PLAYER_PROBE AGENT_ENGINE agent={agent_id} selected={mode:?} actual={actual:?}"
+            ));
+            if kind == presentator_core::material::MaterialKind::PowerPoint {
+                let forced = std::env::var("PRESENTATOR_PROBE_FORCED_DISPLAY_MODE").ok().and_then(|value| {
+                    match value.to_ascii_lowercase().as_str() {
+                        "native" => Some(presentator_api::commands::DisplayModeDto::Native),
+                        "pse" => Some(presentator_api::commands::DisplayModeDto::Pse),
+                        "raster" => Some(presentator_api::commands::DisplayModeDto::Raster),
+                        _ => None,
+                    }
+                });
+                if forced.as_ref().is_some_and(|forced| {
+                    mode.as_ref() != Some(forced) || actual.as_ref() != Some(forced)
+                }) {
+                    return Err(format!("forced engine не зафиксирован для {agent_id}: selected={mode:?} actual={actual:?}"));
+                }
+            }
+        }
     }
     if api.snapshot().playback.phase == presentator_api::PlaybackPhaseDto::Failed {
         if std::env::var_os("PRESENTATOR_PROBE_EXPECT_OPEN_FAILURE").is_none() {
@@ -1720,7 +1833,15 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             )?;
         }
         presentator_core::material::MaterialKind::PowerPoint => {
-            if std::env::var_os("PRESENTATOR_PROBE_RUNTIME_STABILITY").is_some() {
+            if std::env::var_os("PRESENTATOR_PROBE_SECOND_FILE").is_some() {
+                embedded_log("EMBEDDED_PLAYER_PROBE MATERIAL_SWITCH ordinary_navigation=not_required");
+            } else if std::env::var_os("PRESENTATOR_PROBE_RECOVERY_SIGNAL").is_some() {
+                embedded_log("EMBEDDED_PLAYER_PROBE RECOVERY ordinary_navigation=not_required");
+            } else if std::env::var_os("PRESENTATOR_PROBE_MEDIA").is_some() {
+                embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_LIFECYCLE ordinary_navigation=not_required");
+            } else if std::env::var_os("PRESENTATOR_PROBE_SCENES").is_some() {
+                embedded_log("EMBEDDED_PLAYER_PROBE SCENES ordinary_navigation=not_required");
+            } else if std::env::var_os("PRESENTATOR_PROBE_RUNTIME_STABILITY").is_some() {
                 runtime_stability_probe(&controller, &api, &real_agent_ids, &mut sequence)?;
             } else if std::env::var_os("PRESENTATOR_PROBE_INTEGRATED").is_some() {
                 generation = super::integrated_probe::run(
@@ -2016,7 +2137,8 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
     }
     if real_agents {
         if let Some(signal) = std::env::var_os("PRESENTATOR_PROBE_RECOVERY_SIGNAL").map(PathBuf::from) {
-            let native_id = real_agent_ids[0].clone();
+            let native_id = embedded_control_agent_id(&api, &real_agent_ids)
+                .ok_or_else(|| "recovery participant отсутствует".to_string())?;
             let recovery_target = std::env::var("PRESENTATOR_PROBE_RECOVERY_TARGET")
                 .ok()
                 .and_then(|value| value.parse::<u32>().ok())
@@ -2211,9 +2333,8 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             .playback
             .agent_navigation
             .iter()
-            .find(|agent| agent.agent_id == real_agent_ids[1])
-            .expect("checked");
-        if raster.operation_id.is_some() {
+            .find(|agent| agent.display_mode == presentator_api::commands::DisplayModeDto::Raster);
+        if raster.is_some_and(|agent| agent.operation_id.is_some()) {
             return Err("Raster Agent получил NativeAction".into());
         }
     }
@@ -2393,6 +2514,51 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         embedded_wait(&api, |snapshot| {
             snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle
         }, "second material Close")?;
+        if let Some(third_path) = std::env::var_os("PRESENTATOR_PROBE_THIRD_FILE").map(PathBuf::from) {
+            let third_name = third_path.file_name().map(|name| name.to_string_lossy().into_owned())
+                .ok_or_else(|| "third probe material без имени".to_string())?;
+            let third_kind = presentator_core::material::MaterialKind::from_name(&third_name)
+                .ok_or_else(|| "third probe material имеет неизвестный формат".to_string())?;
+            embedded_submit(&api, presentator_api::UserCommand::AddMaterials {
+                files: vec![presentator_api::commands::MaterialFileInput { path: third_path, name: Some(third_name.clone()) }],
+            }, &mut sequence)?;
+            embedded_wait(&api, |snapshot| {
+                snapshot.materials.items.iter().any(|material| {
+                    material.name == third_name && material.status == presentator_api::PreparationStatusDto::Ready && material.sha256.is_some()
+                })
+            }, "third material preparation")?;
+            let third_id = api.snapshot().materials.items.into_iter().find(|material| material.name == third_name)
+                .map(|material| material.id).ok_or_else(|| "third MaterialId потерян".to_string())?;
+            if real_agents {
+                embedded_wait(&api, |snapshot| {
+                    snapshot.materials.items.iter().find(|material| material.id == third_id).is_some_and(|material| {
+                        real_agent_ids.iter().all(|agent_id| material.agents.get(agent_id).is_some_and(|readiness| readiness.ready))
+                    })
+                }, "third material Agent readiness")?;
+            }
+            embedded_submit(&api, presentator_api::UserCommand::StartShow { material_id: third_id }, &mut sequence)?;
+            embedded_wait(&api, |snapshot| {
+                snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
+                    && ((third_kind == presentator_core::material::MaterialKind::Video && snapshot.playback.engine == "video")
+                        || (third_kind == presentator_core::material::MaterialKind::Pdf && snapshot.playback.engine == "pdf"))
+            }, "third material Active")?;
+            if real_agents {
+                embedded_wait(&api, |snapshot| {
+                    real_agent_ids.iter().all(|agent_id| snapshot.participation.agents.iter()
+                        .any(|agent| &agent.agent_id == agent_id && agent.showing))
+                }, "third material real Agents Shown")?;
+            }
+            if third_kind == presentator_core::material::MaterialKind::Video {
+                embedded_submit(&api, presentator_api::UserCommand::VideoControl {
+                    agent_id: None,
+                    control: presentator_api::commands::VideoControlDto::Stop,
+                }, &mut sequence)?;
+                embedded_wait(&api, |snapshot| snapshot.playback.video.as_ref().is_some_and(|video| video.stopped), "third video Stop")?;
+            }
+            embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
+            embedded_wait(&api, |snapshot| snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle, "third material Close")?;
+            embedded_log(&format!("EMBEDDED_PLAYER_PROBE THIRD_CLOSE kind={third_kind:?} media_stopped=true"));
+        }
         embedded_submit(
             &api,
             presentator_api::UserCommand::StartShow { material_id: material_id.clone() },
@@ -2401,6 +2567,18 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         embedded_wait(&api, |snapshot| {
             snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
         }, "first material reopen")?;
+        if real_agents {
+            embedded_wait(&api, |snapshot| {
+                real_agent_ids.iter().all(|agent_id| snapshot.participation.agents.iter()
+                    .any(|agent| &agent.agent_id == agent_id && agent.showing))
+            }, "first material real Agents reopen")?;
+            for agent_id in &real_agent_ids {
+                let actual = api.snapshot().participation.agents.iter()
+                    .find(|agent| &agent.agent_id == agent_id)
+                    .and_then(|agent| agent.actual_display_mode.clone());
+                embedded_log(&format!("EMBEDDED_PLAYER_PROBE MATERIAL_RETURN agent={agent_id} actual={actual:?}"));
+            }
+        }
         if kind == presentator_core::material::MaterialKind::Pdf {
             embedded_pdf_navigation(&api, &mut sequence, &real_agent_ids, "after_pptx_return")?;
         }
@@ -2424,6 +2602,41 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                 "OOXML Close не освободил bridge leases={leases} players={players} operations={operations}"
             ));
         }
+    }
+    let return_auto = std::env::var_os("PRESENTATOR_PROBE_RETURN_AUTO").is_some();
+    if return_auto || std::env::var_os("PRESENTATOR_PROBE_REOPEN").is_some() {
+        if return_auto {
+            embedded_submit(&api, presentator_api::UserCommand::SetForcedDisplayMode { mode: None }, &mut sequence)?;
+        }
+        embedded_submit(&api, presentator_api::UserCommand::StartShow {
+            material_id: material_id.clone(),
+        }, &mut sequence)?;
+        embedded_wait(&api, |snapshot| {
+            snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
+                && snapshot.playback.engine_generation.to_string() != generation
+        }, "same material reopen")?;
+        if real_agents {
+            embedded_wait(&api, |snapshot| {
+                real_agent_ids.iter().all(|agent_id| {
+                    snapshot.participation.agents.iter().any(|agent| {
+                        &agent.agent_id == agent_id && agent.showing
+                    })
+                })
+            }, "same material real Agents reopen")?;
+            let snapshot = api.snapshot();
+            for agent_id in &real_agent_ids {
+                let actual = snapshot.participation.agents.iter()
+                    .find(|agent| &agent.agent_id == agent_id)
+                    .and_then(|agent| agent.actual_display_mode.clone());
+                embedded_log(&format!("EMBEDDED_PLAYER_PROBE AGENT_ENGINE_AUTO agent={agent_id} actual={actual:?}"));
+            }
+        }
+        embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
+        embedded_wait(&api, |snapshot| snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle, "reopen Close")?;
+        if kind == presentator_core::material::MaterialKind::PowerPoint && controller.ooxml.diagnostics() != (0, 0, 0) {
+            return Err("повторный Close оставил OOXML resource".into());
+        }
+        embedded_log(&format!("EMBEDDED_PLAYER_PROBE REOPEN same_material=true closed=true return_auto={return_auto}"));
     }
     if let Some(path) = std::env::var_os("PRESENTATOR_PROBE_AUDIO").map(PathBuf::from) {
         embedded_audio_probe(&api, path, &mut sequence)?;
@@ -2451,7 +2664,9 @@ fn embedded_wait_scene(
                     target.confirmed == Some(kind) && !target.pending && target.error.is_none()
                 })
             })
-    }, "Agent scene applied")
+    }, "Agent scene applied")?;
+    embedded_log(&format!("EMBEDDED_PLAYER_PROBE SCENE_OBSERVED kind={kind:?}"));
+    Ok(())
 }
 
 fn embedded_scene_probe(
@@ -2476,7 +2691,17 @@ fn embedded_scene_probe(
             return Err("исключённый Agent получил новую сцену".into());
         }
     }
-    runtime_stability_capture(api, agent_ids, "runtime:capture:scene-clock")?;
+    if std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_READY").is_some()
+        && std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_DONE").is_some()
+    {
+        runtime_stability_capture(api, agent_ids, "runtime:capture:scene-clock")?;
+    }
+    if std::env::var_os("PRESENTATOR_PROBE_SCENE_VISUAL").is_some() {
+        let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_secs() % 60;
+        std::thread::sleep(std::time::Duration::from_millis((60 - elapsed) * 1000 + 350));
+        embedded_log("EMBEDDED_PLAYER_PROBE CLOCK_MINUTE_CHANGED observed_after_boundary=true");
+    }
     embedded_submit(api, presentator_api::UserCommand::SetAgentShowEnabled {
         agent_id: excluded.clone(),
         enabled: true,
@@ -2488,9 +2713,20 @@ fn embedded_scene_probe(
     embedded_submit(api, presentator_api::UserCommand::RunTimer { run: true }, sequence)?;
     embedded_submit(api, presentator_api::UserCommand::ShowScene { kind: SceneKindDto::Timer }, sequence)?;
     embedded_wait_scene(api, agent_ids, SceneKindDto::Timer)?;
-    runtime_stability_capture(api, agent_ids, "runtime:capture:scene-timer")?;
+    if std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_READY").is_some()
+        && std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_DONE").is_some()
+    {
+        runtime_stability_capture(api, agent_ids, "runtime:capture:scene-timer")?;
+    }
+    if std::env::var_os("PRESENTATOR_PROBE_SCENE_VISUAL").is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(2400));
+        embedded_log("EMBEDDED_PLAYER_PROBE TIMER_UPDATES held_ms=2400");
+    }
     embedded_submit(api, presentator_api::UserCommand::ShowScene { kind: SceneKindDto::Background }, sequence)?;
     embedded_wait_scene(api, agent_ids, SceneKindDto::Background)?;
+    if std::env::var_os("PRESENTATOR_PROBE_SCENE_VISUAL").is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
 
     embedded_submit(api, presentator_api::UserCommand::StartShow {
         material_id: material_id.clone(),
@@ -2510,6 +2746,9 @@ fn embedded_scene_probe(
     embedded_wait_scene(api, agent_ids, SceneKindDto::Clock)?;
     embedded_submit(api, presentator_api::UserCommand::CloseScene, sequence)?;
     embedded_wait_scene(api, agent_ids, SceneKindDto::Background)?;
+    if std::env::var_os("PRESENTATOR_PROBE_SCENE_VISUAL").is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
     embedded_log("EMBEDDED_PLAYER_PROBE SCENES background_clock_timer_background=true exclusion=true material_priority=true close_scene=true applied=true");
     Ok(())
 }

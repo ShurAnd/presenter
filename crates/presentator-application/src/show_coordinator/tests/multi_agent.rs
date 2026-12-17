@@ -1504,3 +1504,162 @@ fn close_cancels_intent_waiting_for_native_click_count() {
     }));
     assert!(c.pump_native_actions(None, now).native_actions.is_empty());
 }
+
+#[test]
+fn pse_animation_ack_uses_semantic_position_without_com_mapping() {
+    let (mut c, now) = multi_group();
+    {
+        let participant = c.active.as_mut().unwrap().participants.get_mut("a").unwrap();
+        participant.display_mode = DisplayMode::Pse;
+        participant.actual_display_mode = Some(DisplayMode::Pse);
+        participant.current_click = None;
+        participant.current_click_count = None;
+        participant.current_semantic_step = Some(0);
+        participant.current_semantic_step_count = Some(2);
+        participant.current_semantic_animation_running = Some(false);
+    }
+    let mut id = 76_000;
+    let mut next = || { id += 1; id };
+    let first = semantic(
+        &mut c,
+        7601,
+        NavigationOutcome::AnimationStarted,
+        (1, 0, false),
+        (1, 1, true),
+        now,
+        &mut next,
+    );
+    assert_eq!(first.native_actions.len(), 2);
+    sent(&mut c, &first, now);
+    let command = first.native_actions.iter().find(|command| command.agent_id == "a").unwrap();
+    let mut status = status_click(10, 1, 0, 2, command.operation_id, 2);
+    status.display_mode = DisplayMode::Pse;
+    status.click_index = None;
+    status.click_count = None;
+    status.semantic_step = Some(1);
+    status.semantic_step_count = Some(2);
+    status.semantic_animation_running = Some(true);
+    c.on_status_reconciled("a", &status, now, &mut next);
+    let participant = &c.active().unwrap().participants["a"];
+    assert!(participant.semantic_clicks.is_empty());
+    assert_eq!(participant.current_click, None);
+    assert_eq!(participant.current_semantic_step, Some(1));
+    assert!(!participant.native_navigation.requires_reconciliation);
+    assert_eq!(
+        c.active().unwrap().native_action_history.iter().find(|terminal| {
+            terminal.tracking.operation_id == command.operation_id
+        }).map(|terminal| terminal.result),
+        Some(NativeActionResult::AnimationStepObserved)
+    );
+}
+
+#[test]
+fn pse_previous_zero_is_held_and_stale_before_gets_absolute_semantic_target() {
+    let (mut c, now) = multi_group();
+    {
+        let participant = c.active.as_mut().unwrap().participants.get_mut("a").unwrap();
+        participant.display_mode = DisplayMode::Pse;
+        participant.actual_display_mode = Some(DisplayMode::Pse);
+        participant.current_click = None;
+        participant.current_click_count = None;
+        participant.current_semantic_step = Some(0);
+        participant.current_semantic_step_count = Some(4);
+        participant.current_semantic_animation_running = Some(false);
+    }
+    let mut id = 77_000;
+    let mut next = || { id += 1; id };
+    let boundary = previous_semantic(&mut c, 7701, (1, 0, false), (1, 0, false), now, &mut next);
+    assert!(boundary.native_actions.is_empty() && boundary.commands.is_empty());
+    assert!(c.active().unwrap().native_actions.is_empty());
+
+    let recovery = semantic(
+        &mut c,
+        7702,
+        NavigationOutcome::AnimationStarted,
+        (1, 1, false),
+        (1, 2, true),
+        now,
+        &mut next,
+    );
+    assert!(recovery.native_actions.iter().all(|command| command.agent_id != "a"));
+    let command = recovery.commands.iter().find(|command| command.agent_id == "a").unwrap();
+    assert_eq!(command.position, ShowPosition::Indexed(1));
+    assert_eq!(command.click_index, Some(2));
+    assert!(!command.absolute_click, "PSE semantic step не является GoToClick Native");
+}
+
+#[test]
+fn pse_trigger_with_unchanged_semantic_step_is_executed() {
+    let (mut c, now) = multi_group();
+    let participant = c.active.as_mut().unwrap().participants.get_mut("a").unwrap();
+    participant.display_mode = DisplayMode::Pse;
+    participant.actual_display_mode = Some(DisplayMode::Pse);
+    participant.current_semantic_step = Some(0);
+    participant.current_semantic_step_count = Some(1);
+    participant.current_semantic_animation_running = Some(false);
+    let trigger = presentator_core::interactive::TriggerIdentity {
+        presentation_sha256: c.active().unwrap().material.sha256.clone(),
+        slide_id: 256,
+        slide_number: 1,
+        shape_id: 3,
+        sequence_id: 7,
+        group_index: 0,
+    };
+    let mut id = 78_000;
+    let plan = c.native_action(
+        presentator_fleet::protocol::NativeAction::ActivateTrigger { trigger },
+        now,
+        &mut || { id += 1; id },
+    ).unwrap();
+    assert_eq!(plan.native_actions.iter().filter(|command| command.agent_id == "a").count(), 1);
+}
+
+#[test]
+fn pse_chairman_assignment_does_not_request_native_transition() {
+    let (mut c, now) = multi_group();
+    let participant = c.active.as_mut().unwrap().participants.get_mut("a").unwrap();
+    participant.display_mode = DisplayMode::Pse;
+    participant.actual_display_mode = Some(DisplayMode::Pse);
+    participant.chairman_control = true;
+    participant.chairman_ack = true;
+    participant.chairman_explicit_input = true;
+    participant.interactive_next = true;
+    participant.interactive_previous = true;
+    c.begin_chairman_transfer("a", now).unwrap();
+    let participant = &c.active().unwrap().participants["a"];
+    assert_eq!(participant.display_mode, DisplayMode::Pse);
+    assert!(participant.display_transition.is_none());
+    let state = c.chairman_prepare_tick(now).unwrap().unwrap();
+    c.on_chairman_authority_delivered("a", 1, &Some(state.clone()), &Ok(()), now);
+    let confirmed = c.on_chairman_ack_reconciled_with_mode(
+        "a",
+        1,
+        &presentator_fleet::protocol::ChairmanAuthorityAck {
+            state: Some(state),
+            applied: true,
+            slide: Some(1),
+            sequence: 0,
+            error: None,
+        },
+        presentator_fleet::protocol::ChairmanInputMode::Explicit,
+        now,
+        &mut || 1,
+    ).unwrap().0;
+    assert!(confirmed);
+    assert_eq!(c.validate_chairman(), None);
+}
+
+#[test]
+fn forced_display_mode_precedes_preference_without_rewriting_scoped_choice() {
+    let (mut c, _) = multi_group();
+    c.set_next_display_mode("a", DisplayMode::Raster);
+    assert_eq!(c.next_display_mode_for("a", DisplayMode::Native), DisplayMode::Raster);
+    assert_eq!(c.next_display_mode_for("other", DisplayMode::Pse), DisplayMode::Pse);
+    c.set_forced_display_mode(Some(DisplayMode::Pse));
+    assert_eq!(c.next_display_mode_for("a", DisplayMode::Native), DisplayMode::Pse);
+    c.set_forced_display_mode(Some(DisplayMode::Native));
+    assert_eq!(c.next_display_mode_for("a", DisplayMode::Pse), DisplayMode::Native);
+    c.set_forced_display_mode(None);
+    assert_eq!(c.next_display_mode_for("a", DisplayMode::Native), DisplayMode::Raster);
+    assert_eq!(c.next_display_mode_for("other", DisplayMode::Pse), DisplayMode::Pse);
+}

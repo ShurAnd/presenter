@@ -46,6 +46,8 @@ export interface AgentSnapshot {
     enrollment_saved: boolean;
     certificate_sha256: string;
     certificate_not_after: string;
+    pptx_display_mode: string;
+    pse_runtime_instance_id: string;
   };
   connection: {
     state: string;
@@ -96,6 +98,10 @@ export interface AgentSnapshot {
     total_slides: number | null;
     click_index: number | null;
     click_count: number | null;
+    semantic_step: number | null;
+    semantic_step_count: number | null;
+    semantic_animation_running: boolean | null;
+    engine_generation: string;
     media: AgentMedia[] | null;
     state_seq: string;
     display_mode: string;

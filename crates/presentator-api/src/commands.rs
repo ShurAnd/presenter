@@ -24,10 +24,12 @@ use serde::{Deserialize, Serialize};
 use crate::error::{ApiError, ApiResult};
 use crate::identity::{GenerationId, MaterialId};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DisplayModeDto {
+    #[default]
     Native,
+    Pse,
     Raster,
 }
 
@@ -35,6 +37,7 @@ impl From<DisplayModeDto> for DisplayMode {
     fn from(value: DisplayModeDto) -> Self {
         match value {
             DisplayModeDto::Native => Self::Native,
+            DisplayModeDto::Pse => Self::Pse,
             DisplayModeDto::Raster => Self::Raster,
         }
     }
@@ -44,6 +47,7 @@ impl From<DisplayMode> for DisplayModeDto {
     fn from(value: DisplayMode) -> Self {
         match value {
             DisplayMode::Native => Self::Native,
+            DisplayMode::Pse => Self::Pse,
             DisplayMode::Raster => Self::Raster,
         }
     }
@@ -106,6 +110,20 @@ pub enum MediaControlDto {
     Restart,
     Mute,
     Unmute,
+}
+
+impl From<MediaControl> for MediaControlDto {
+    fn from(value: MediaControl) -> Self {
+        match value {
+            MediaControl::Play => Self::Play,
+            MediaControl::Pause => Self::Pause,
+            MediaControl::Resume => Self::Resume,
+            MediaControl::Stop => Self::Stop,
+            MediaControl::Restart => Self::Restart,
+            MediaControl::Mute => Self::Mute,
+            MediaControl::Unmute => Self::Unmute,
+        }
+    }
 }
 
 impl From<MediaControlDto> for MediaControl {
@@ -332,6 +350,8 @@ pub enum UserCommand {
     SetTargetSelected { agent_id: String, selected: bool },
     SelectAllTargets { agent_ids: Vec<String>, selected: bool },
     SetDisplayMode { agent_id: String, mode: DisplayModeDto, active: bool },
+    /// Принудительный PPTX режим для следующего показа; None — Agent preferences.
+    SetForcedDisplayMode { mode: Option<DisplayModeDto> },
     OpenStandalone { material_id: MaterialId },
     CloseStandalone,
     ReopenStandalone,
@@ -621,6 +641,11 @@ pub fn map_user_command(
                 active,
             })
         }
+        U::SetForcedDisplayMode { mode } => AppCommand::Show(
+            ShowCommand::SetForcedDisplayMode {
+                mode: mode.map(Into::into),
+            },
+        ),
         U::OpenStandalone { material_id } => AppCommand::Playback(
             PlaybackCommand::OpenStandalone { item_id: material_id.to_u64() },
         ),

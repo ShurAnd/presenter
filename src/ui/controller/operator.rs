@@ -488,6 +488,7 @@ fn participant_lamps(p: &ParticipantView, group: Option<&GroupView>) -> Vec<(das
 fn display_mode_label(mode: crate::core::material::DisplayMode) -> &'static str {
     match mode {
         crate::core::material::DisplayMode::Native => "PPTX",
+        crate::core::material::DisplayMode::Pse => "PSE",
         crate::core::material::DisplayMode::Raster => "Картинки",
     }
 }

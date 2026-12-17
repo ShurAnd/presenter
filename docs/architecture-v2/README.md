@@ -7,6 +7,14 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
 Обязательные правила разработки — [`../../AGENTS.md`](../../AGENTS.md).
 Компактная история — [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
+## Пакет №14.4.5 · 17 декабря 2026
+
+[PSE Agent & Engine Selection](53_PSE_AGENT_ENGINE_SELECTION.md) подключает общий PSE к Agent,
+добавляет Agent preference и Operator forced Native/PSE/Raster, semantic Fleet synchronization и
+фактический режим участников. Отчёт содержит lifecycle/mixed/interactive evidence, ресурсы,
+исправление мерцания часов `HH:mm` и честные физические PENDING. Protocol 4 и API 1 сохранены;
+№14.5 не начинать до внешнего ревью и приёмки.
+
 ## HOTFIX №14.4.4 · 17 декабря 2026
 
 [Native Animation Dispatch Regression](52_NATIVE_ANIMATION_DISPATCH.md) устраняет циклическую

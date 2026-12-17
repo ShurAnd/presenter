@@ -59,6 +59,18 @@ pub trait FleetCommandSink {
         position: u32,
     ) -> Result<(), String>;
 
+    fn pse_go_to(
+        &self,
+        _agent_id: &str,
+        _session_id: u64,
+        _operation_id: u64,
+        _show_id: u64,
+        _position: u32,
+        _semantic_step: Option<i32>,
+    ) -> Result<(), String> {
+        Err("PSE transport не поддерживается этим adapter".into())
+    }
+
     fn go_to_click(
         &self,
         agent_id: &str,
@@ -178,6 +190,24 @@ impl FleetCommandSink for ControllerHandle {
         )
     }
 
+    fn pse_go_to(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        position: u32,
+        semantic_step: Option<i32>,
+    ) -> Result<(), String> {
+        self.pse_go_to(
+            vec![(agent_id.to_string(), session_id)],
+            operation_id,
+            show_id,
+            position,
+            semantic_step,
+        )
+    }
+
     fn go_to_click(
         &self,
         agent_id: &str,
@@ -222,7 +252,7 @@ impl FleetCommandSink for ControllerHandle {
                 presentator_fleet::raster::RASTER_EXPORT_VERSION,
             )
         } else {
-            self.open_presentation(targets, operation_id, show_id, file.clone())
+            self.open_presentation_with_mode(targets, operation_id, show_id, file.clone(), display_mode)
         }
     }
 
@@ -615,23 +645,36 @@ pub fn execute_actions(
                     participant.animation_sync && participant.display_mode == DisplayMode::Native
                 })
         });
-        let sent = match animation_click {
-            Some(click) => sink.go_to_click(
+        let sent = if view.participant(&command.agent_id).is_some_and(|participant| {
+            participant.display_mode == DisplayMode::Pse
+        }) {
+            sink.pse_go_to(
                 &command.agent_id,
                 command.session_id,
                 command.operation_id,
                 command.show_id,
                 position,
-                click,
-                command.absolute_click,
-            ),
-            None => sink.go_to_slide(
-                &command.agent_id,
-                command.session_id,
-                command.operation_id,
-                command.show_id,
-                position,
-            ),
+                command.click_index,
+            )
+        } else {
+            match animation_click {
+                Some(click) => sink.go_to_click(
+                    &command.agent_id,
+                    command.session_id,
+                    command.operation_id,
+                    command.show_id,
+                    position,
+                    click,
+                    command.absolute_click,
+                ),
+                None => sink.go_to_slide(
+                    &command.agent_id,
+                    command.session_id,
+                    command.operation_id,
+                    command.show_id,
+                    position,
+                ),
+            }
         };
         match sent {
             Ok(()) => result.sent += 1,

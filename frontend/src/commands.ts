@@ -38,7 +38,8 @@ export interface Commands {
   continue_recovery: { finish: boolean };
   set_target_selected: { agent_id: string; selected: boolean };
   select_all_targets: { agent_ids: string[]; selected: boolean };
-  set_display_mode: { agent_id: string; mode: 'native' | 'raster'; active: boolean };
+  set_display_mode: { agent_id: string; mode: 'native' | 'pse' | 'raster'; active: boolean };
+  set_forced_display_mode: { mode: 'native' | 'pse' | 'raster' | null };
   video_control: {
     agent_id: string | null;
     control:

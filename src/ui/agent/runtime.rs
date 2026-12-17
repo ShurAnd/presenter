@@ -2,7 +2,7 @@ use super::{lab_cache_limit, AgentApp};
 use presentator_api::{ApiError, ApiErrorCode, ApiResult};
 use presentator_core::material::DisplayMode;
 use presentator_fleet::protocol::{
-    ChairmanVideoControl, FileMeta, MediaControl, MediaObjectStatus, PresentationFocus,
+    ChairmanVideoControl, FileMeta, InteractiveAction, MediaControl, MediaObjectStatus, PresentationFocus,
     PresentationPhase, PresentationStatus, ShowReturnPhase, ShowReturnState, VideoPhase,
 };
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,8 @@ pub struct AgentDeviceDto {
     pub enrollment_saved: bool,
     pub certificate_sha256: String,
     pub certificate_not_after: String,
+    pub pptx_display_mode: DisplayMode,
+    pub pse_runtime_instance_id: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -148,6 +150,10 @@ pub struct AgentPresentationDto {
     pub total_slides: Option<u32>,
     pub click_index: Option<i32>,
     pub click_count: Option<i32>,
+    pub semantic_step: Option<i32>,
+    pub semantic_step_count: Option<i32>,
+    pub semantic_animation_running: Option<bool>,
+    pub engine_generation: String,
     pub media: Option<Vec<MediaObjectStatus>>,
     pub state_seq: String,
     pub display_mode: DisplayMode,
@@ -156,7 +162,7 @@ pub struct AgentPresentationDto {
 }
 
 impl AgentPresentationDto {
-    fn from_status(status: &PresentationStatus, active: bool) -> Self {
+    fn from_status(status: &PresentationStatus, active: bool, engine_generation: u64) -> Self {
         Self {
             session_id: status.session_id.to_string(),
             operation_id: status.operation_id.to_string(),
@@ -170,6 +176,10 @@ impl AgentPresentationDto {
             total_slides: status.total_slides,
             click_index: status.click_index,
             click_count: status.click_count,
+            semantic_step: status.semantic_step,
+            semantic_step_count: status.semantic_step_count,
+            semantic_animation_running: status.semantic_animation_running,
+            engine_generation: engine_generation.to_string(),
             media: status.media.clone(),
             state_seq: status.state_seq.to_string(),
             display_mode: status.display_mode,
@@ -305,6 +315,8 @@ pub enum AgentCommand {
         server: String,
         port: u16,
         auto_reconnect: bool,
+        #[serde(default)]
+        pptx_display_mode: DisplayMode,
     },
     ImportEnrollmentPath {
         path: PathBuf,
@@ -329,6 +341,9 @@ pub enum AgentCommand {
     ChairmanMedia {
         shape_id: i32,
         control: MediaControl,
+    },
+    ChairmanAction {
+        action: InteractiveAction,
     },
     SetDark {
         dark: bool,
@@ -393,6 +408,7 @@ pub struct AgentEventBatch {
 
 struct Shared {
     instance_id: String,
+    pse: Arc<super::pse::PseBridge>,
     snapshot: Mutex<AgentSnapshotDto>,
     encoded: Mutex<Vec<u8>>,
     revision: AtomicU64,
@@ -421,6 +437,7 @@ pub struct AgentRuntimeHandle {
 impl AgentRuntimeHandle {
     pub fn start(main_hwnd: isize, auto_connect: bool) -> Result<Arc<Self>, String> {
         let instance_id = format!("agent-{}-{}", std::process::id(), unique_id());
+        let pse = super::pse::PseBridge::new(unique_id());
         let (tx, rx) = sync_channel(COMMAND_QUEUE);
         let wake_tx = tx.clone();
         let wake_pending = Arc::new(AtomicBool::new(false));
@@ -437,11 +454,12 @@ impl AgentRuntimeHandle {
         let join = std::thread::Builder::new()
             .name("presentator-agent-runtime".into())
             .spawn(move || {
-                let app = AgentApp::new_runtime(auto_connect, main_hwnd, wake);
+                let app = AgentApp::new_runtime_with_pse(auto_connect, main_hwnd, wake, pse.clone());
                 let initial = snapshot_for(&app, &thread_instance, 1, running_lifecycle());
                 let encoded = serde_json::to_vec(&initial).unwrap_or_default();
                 let shared = Arc::new(Shared {
                     instance_id: thread_instance,
+                    pse: pse.clone(),
                     snapshot: Mutex::new(initial),
                     encoded: Mutex::new(encoded),
                     revision: AtomicU64::new(1),
@@ -461,6 +479,10 @@ impl AgentRuntimeHandle {
         let shared = init_rx
             .recv_timeout(Duration::from_secs(10))
             .map_err(|error| format!("Agent Runtime initialization: {error}"))?;
+        let pse_wake = tx.clone();
+        shared.pse.set_wake(Arc::new(move || {
+            let _ = pse_wake.try_send(RuntimeRequest::Wake);
+        }));
         Ok(Arc::new(Self {
             shared,
             tx,
@@ -478,6 +500,10 @@ impl AgentRuntimeHandle {
 
     pub fn runtime_instance_id(&self) -> &str {
         &self.shared.instance_id
+    }
+
+    pub fn pse(&self) -> Arc<super::pse::PseBridge> {
+        self.shared.pse.clone()
     }
 
     pub fn submit(&self, request: AgentCommandRequest) -> ApiResult<AgentCommandReceipt> {
@@ -922,9 +948,14 @@ fn execute(app: &mut AgentApp, command: AgentCommand) -> Result<(), String> {
             server,
             port,
             auto_reconnect,
+            pptx_display_mode,
         } => {
-            if app.fleet.agent.handle.is_some() {
-                return Err("Отключитесь перед изменением настроек".into());
+            let network_changed = app.fleet.agent.cfg.name != name.trim()
+                || app.fleet.agent.cfg.server != server.trim()
+                || app.fleet.agent.cfg.port != port
+                || app.fleet.agent.cfg.auto_reconnect != auto_reconnect;
+            if app.fleet.agent.handle.is_some() && network_changed {
+                return Err("Отключитесь перед изменением параметров подключения".into());
             }
             if name.trim().is_empty() {
                 return Err("Имя устройства не должно быть пустым".into());
@@ -936,6 +967,7 @@ fn execute(app: &mut AgentApp, command: AgentCommand) -> Result<(), String> {
             app.fleet.agent.cfg.server = server.trim().to_string();
             app.fleet.agent.cfg.port = port;
             app.fleet.agent.cfg.auto_reconnect = auto_reconnect;
+            app.fleet.agent.cfg.pptx_display_mode = pptx_display_mode;
             app.fleet
                 .save_section(presentator_fleet::config::FleetSection::Agent)?;
             app.fleet.agent.status = "настройки сохранены".into();
@@ -1032,6 +1064,10 @@ fn execute(app: &mut AgentApp, command: AgentCommand) -> Result<(), String> {
         AgentCommand::ChairmanMedia { shape_id, control } => {
             app.send_chairman_media(shape_id, control)
         }
+        AgentCommand::ChairmanAction { action } => {
+            app.show.queue_chairman_action(action);
+            Ok(())
+        }
         AgentCommand::SetDark { dark } => {
             app.dark = dark;
             let mut config = crate::load_main_config();
@@ -1118,6 +1154,10 @@ fn snapshot_for(
     if !app.cache_import_error.is_empty() {
         diagnostics.push(app.cache_import_error.clone());
     }
+    let pse = app.pse.diagnostics();
+    if pse != (0, 0, 0) {
+        diagnostics.push(format!("PSE: resources={} players={} pending={}", pse.0, pse.1, pse.2));
+    }
     AgentSnapshotDto {
         api_version: AGENT_API_VERSION,
         role: "agent".into(),
@@ -1136,6 +1176,8 @@ fn snapshot_for(
             enrollment_saved: agent.cfg.enrollment_token_blob.is_some(),
             certificate_sha256: agent.cfg.certificate_sha256.clone(),
             certificate_not_after: agent.cfg.certificate_not_after.clone(),
+            pptx_display_mode: agent.cfg.pptx_display_mode,
+            pse_runtime_instance_id: app.pse.instance_id().to_string(),
         },
         connection: AgentConnectionDto {
             state: format!("{:?}", agent.state).to_lowercase(),
@@ -1193,7 +1235,11 @@ fn snapshot_for(
                 (!app.cache_import_error.is_empty()).then(|| app.cache_import_error.clone())
             }),
         },
-        presentation: AgentPresentationDto::from_status(app.show.status(), app.show.is_active()),
+        presentation: AgentPresentationDto::from_status(
+            app.show.status(),
+            app.show.is_active(),
+            app.show.pse_generation().unwrap_or(0),
+        ),
         scene: AgentSceneDto {
             state: app.show.scene_state().map(|scene| AgentSceneStateDto {
                 kind: scene.kind,
@@ -1509,7 +1555,7 @@ mod tests {
         status.operation_id = u64::MAX - 1;
         status.show_id = u64::MAX - 2;
         status.state_seq = u64::MAX - 3;
-        let dto = AgentPresentationDto::from_status(&status, false);
+        let dto = AgentPresentationDto::from_status(&status, false, 0);
         let json = serde_json::to_value(dto).unwrap();
         assert_eq!(json["session_id"], u64::MAX.to_string());
         assert_eq!(json["operation_id"], (u64::MAX - 1).to_string());

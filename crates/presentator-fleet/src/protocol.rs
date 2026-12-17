@@ -112,8 +112,8 @@ pub struct AgentCapabilities {
     /// 7.6.4.4: Agent понимает абсолютный GoToClick без серии Next.
     #[serde(default)]
     pub absolute_click: bool,
-    /// 6.6.4: Agent принимает прямое последовательное действие Native
-    /// PowerPoint без предварительного ClickIndex.
+    /// 6.6.4: Agent принимает typed Next/Previous без предварительного
+    /// ClickIndex; Native использует COM, PSE — semantic viewer operation.
     #[serde(default)]
     pub native_action: bool,
     /// 8.11: удалённое управление демонстрационной сценой Agent без
@@ -143,7 +143,10 @@ pub struct AgentCapabilities {
     pub interactive_trigger: bool,
     /// 14.2: bounded executor конкретного Shape/trigger на Native Agent.
     #[serde(default)]
-    pub native_trigger: bool
+    pub native_trigger: bool,
+    /// 14.4.5: общий Presentator Slide Engine в Agent WebView2 без COM.
+    #[serde(default)]
+    pub pse: bool
 }
 
 impl AgentCapabilities {
@@ -171,6 +174,10 @@ impl AgentCapabilities {
             }
     }
 
+    pub fn supports_pse(&self) -> bool {
+        self.pse && self.remote_show && self.file_transfer && self.slide_sync
+    }
+
     pub fn supports_video_show(&self) -> bool {
         self.supports_remote_show(MaterialKind::Video)
     }
@@ -184,29 +191,55 @@ impl AgentCapabilities {
     /// Пошаговые анимации Native PowerPoint требуют прежней синхронизации
     /// слайдов и собственной capability 6.7.2.
     pub fn supports_slide_animations(&self) -> bool {
+        self.supports_slide_animations_for(DisplayMode::Native)
+    }
+
+    pub fn supports_slide_animations_for(&self, mode: DisplayMode) -> bool {
         self.slide_animations
             && self.slide_sync
-            && self.supports_remote_show(MaterialKind::PowerPoint)
+            && match mode {
+                DisplayMode::Native => self.supports_remote_show(MaterialKind::PowerPoint),
+                DisplayMode::Pse => self.supports_pse(),
+                DisplayMode::Raster => false,
+            }
     }
 
-    /// 6.6.4: прямое действие Native PowerPoint не зависит от предварительного
-    /// ClickIndex, но требует Native PowerPoint и базовой синхронизации.
+    /// 6.6.4: прямое действие не зависит от предварительного ClickIndex.
+    /// PSE использует тот же typed command с semantic executor вместо COM.
     pub fn supports_native_action(&self) -> bool {
+        self.supports_native_action_for(DisplayMode::Native)
+    }
+
+    pub fn supports_native_action_for(&self, mode: DisplayMode) -> bool {
         self.native_action
             && self.slide_sync
-            && self.supports_remote_show(MaterialKind::PowerPoint)
+            && match mode {
+                DisplayMode::Native => self.supports_remote_show(MaterialKind::PowerPoint),
+                DisplayMode::Pse => self.supports_pse(),
+                DisplayMode::Raster => false,
+            }
     }
 
-    /// 6.7.3: управление встроенным медиа доступно только Native PowerPoint
-    /// с подтверждённой синхронизацией слайдов.
     pub fn supports_embedded_media(&self) -> bool {
+        self.supports_embedded_media_for(DisplayMode::Native)
+    }
+
+    pub fn supports_embedded_media_for(&self, mode: DisplayMode) -> bool {
         self.embedded_media
             && self.slide_sync
-            && self.supports_remote_show(MaterialKind::PowerPoint)
+            && match mode {
+                DisplayMode::Native => self.supports_remote_show(MaterialKind::PowerPoint),
+                DisplayMode::Pse => self.supports_pse(),
+                DisplayMode::Raster => false,
+            }
     }
 
     pub fn supports_embedded_media_mute(&self) -> bool {
-        self.embedded_media_mute && self.supports_embedded_media()
+        self.supports_embedded_media_mute_for(DisplayMode::Native)
+    }
+
+    pub fn supports_embedded_media_mute_for(&self, mode: DisplayMode) -> bool {
+        self.embedded_media_mute && self.supports_embedded_media_for(mode)
     }
 
     /// Raster не требует PowerPoint на Agent: нужны приём PNG и реализованный
@@ -215,17 +248,28 @@ impl AgentCapabilities {
         self.remote_show && self.raster_slides && self.raster_show && self.slide_sync
     }
 
-    /// Председатель первого подэтапа — только Native PowerPoint на Agent.
     pub fn supports_chairman_control(&self) -> bool {
+        self.supports_chairman_control_for(DisplayMode::Native)
+    }
+
+    pub fn supports_chairman_control_for(&self, mode: DisplayMode) -> bool {
         self.chairman_control
-            && self.supports_remote_show(MaterialKind::PowerPoint)
             && self.slide_sync
+            && match mode {
+                DisplayMode::Native => self.supports_remote_show(MaterialKind::PowerPoint),
+                DisplayMode::Pse => self.supports_pse(),
+                DisplayMode::Raster => false,
+            }
     }
 
     /// Новый механизм подтверждения полномочий. Старый Agent 7.CHAIR.1
     /// продолжает работать как председатель без типизированного ack.
     pub fn supports_chairman_ack(&self) -> bool {
-        self.supports_chairman_control() && self.chairman_ack
+        self.supports_chairman_ack_for(DisplayMode::Native)
+    }
+
+    pub fn supports_chairman_ack_for(&self, mode: DisplayMode) -> bool {
+        self.supports_chairman_control_for(mode) && self.chairman_ack
     }
 
     /// Председатель видео требует подтверждённого video_show и отдельного
@@ -244,27 +288,41 @@ impl AgentCapabilities {
     }
 
     pub fn supports_interactive_action(&self, action: &InteractiveAction) -> bool {
+        self.supports_interactive_action_for(DisplayMode::Native, action)
+    }
+
+    pub fn supports_interactive_action_for(&self, mode: DisplayMode, action: &InteractiveAction) -> bool {
         self.supports_interactive_intent()
             && match action {
                 InteractiveAction::Next => {
-                    self.interactive_next && self.supports_native_action()
+                    self.interactive_next && self.supports_native_action_for(mode)
                 }
                 InteractiveAction::Previous => {
-                    self.interactive_previous && self.supports_native_action()
+                    self.interactive_previous && self.supports_native_action_for(mode)
                 }
                 InteractiveAction::GoToSlide { .. } => {
-                    self.interactive_go_to_slide && self.slide_sync
+                    self.interactive_go_to_slide
+                        && self.slide_sync
+                        && (mode == DisplayMode::Native || self.supports_pse())
                 }
-                InteractiveAction::ActivateHyperlink { .. } => self.interactive_hyperlink,
-                InteractiveAction::ActivateTrigger { .. } => self.interactive_trigger,
+                InteractiveAction::ActivateHyperlink { .. } => {
+                    self.interactive_hyperlink && mode == DisplayMode::Native
+                }
+                InteractiveAction::ActivateTrigger { .. } => {
+                    self.interactive_trigger && mode == DisplayMode::Native
+                }
             }
     }
 
     pub fn supports_chairman_explicit_input(&self) -> bool {
-        self.supports_chairman_ack()
+        self.supports_chairman_explicit_input_for(DisplayMode::Native)
+    }
+
+    pub fn supports_chairman_explicit_input_for(&self, mode: DisplayMode) -> bool {
+        self.supports_chairman_ack_for(mode)
             && self.chairman_explicit_input
-            && self.supports_interactive_action(&InteractiveAction::Next)
-            && self.supports_interactive_action(&InteractiveAction::Previous)
+            && self.supports_interactive_action_for(mode, &InteractiveAction::Next)
+            && self.supports_interactive_action_for(mode, &InteractiveAction::Previous)
     }
 }
 
@@ -464,6 +522,9 @@ pub struct AgentHello {
     /// Разрешение основного экрана, если удалось получить.
     pub primary_screen: Option<String>,
     pub capabilities: AgentCapabilities,
+    /// Локальное предпочтение PPTX для автоматического выбора Operator.
+    #[serde(default)]
+    pub preferred_display_mode: DisplayMode,
     /// Явное действие пользователя «Подключиться». Одноразовый флаг: он
     /// позволяет снять состояние «отключено оператором» или начать повторную
     /// регистрацию после удаления. Автоматический backoff всегда отправляет
@@ -734,8 +795,8 @@ pub enum MediaPlaybackState {
     NotStarted
 }
 
-/// Встроенный видео/аудиообъект текущего слайда Native PowerPoint.
-/// `None` в полях означает, что COM не дал достоверного значения.
+/// Встроенный видео/аудиообъект текущего слайда Native/PSE.
+/// `None` в полях означает, что движок не дал достоверного значения.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct MediaObjectStatus {
     pub shape_id: i32,
@@ -779,6 +840,13 @@ pub struct PresentationStatus {
     /// 6.7.2: количество шагов анимации на текущем слайде, если известно.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub click_count: Option<i32>,
+    /// 14.4.5: фактическая semantic phase PSE; не является COM ClickIndex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_step: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_step_count: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_animation_running: Option<bool>,
     /// 6.7.3: `None` — перечисление недоступно или ошибка COM; `Some(empty)` —
     /// достоверно подтверждённое отсутствие медиа на текущем слайде.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -875,6 +943,10 @@ fn default_true() -> bool {
     true
 }
 
+fn is_native_display_mode(mode: &DisplayMode) -> bool {
+    *mode == DisplayMode::Native
+}
+
 impl Default for PresentationStatus {
     fn default() -> Self {
         Self::idle()
@@ -896,6 +968,9 @@ impl PresentationStatus {
             total_slides: None,
             click_index: None,
             click_count: None,
+            semantic_step: None,
+            semantic_step_count: None,
+            semantic_animation_running: None,
             media: None,
             state_seq: 0,
             display_mode: DisplayMode::Native,
@@ -967,7 +1042,10 @@ pub enum PresentationCommand {
     Open {
         operation_id: u64,
         show_id: u64,
-        file: FileMeta
+        file: FileMeta,
+        /// Старые записи и Agent означают Native. PSE отправляется только после capability check.
+        #[serde(default, skip_serializing_if = "is_native_display_mode")]
+        display_mode: DisplayMode
     },
     Close {
         operation_id: u64,
@@ -979,6 +1057,14 @@ pub enum PresentationCommand {
         operation_id: u64,
         show_id: u64,
         slide_number: u32
+    },
+    /// Абсолютная PSE semantic position. Это не PowerPoint ClickIndex.
+    PseGoTo {
+        operation_id: u64,
+        show_id: u64,
+        slide_number: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        semantic_step: Option<i32>
     },
     /// 6.7.2: абсолютный переход к шагу обычных анимаций Native PowerPoint.
     /// `click_index` неотрицателен; слайд и шаг проверяет Agent.
@@ -1001,7 +1087,7 @@ pub enum PresentationCommand {
         action: NativeAction
     },
     /// 6.7.3: абсолютное управление встроенным медиа по Shape.Id текущего
-    /// слайда Native PowerPoint. SHA-256 и слайд проверяются Agent.
+    /// слайда Native/PSE. SHA-256, Material/Slide identity проверяются Agent.
     MediaControl {
         operation_id: u64,
         show_id: u64,
@@ -1038,6 +1124,7 @@ impl PresentationCommand {
             PresentationCommand::Open { operation_id, .. }
             | PresentationCommand::Close { operation_id, .. }
             | PresentationCommand::GoToSlide { operation_id, .. }
+            | PresentationCommand::PseGoTo { operation_id, .. }
             | PresentationCommand::GoToClick { operation_id, .. }
             | PresentationCommand::NativeAction { operation_id, .. }
             | PresentationCommand::MediaControl { operation_id, .. }
@@ -1051,6 +1138,7 @@ impl PresentationCommand {
             PresentationCommand::Open { show_id, .. }
             | PresentationCommand::Close { show_id, .. }
             | PresentationCommand::GoToSlide { show_id, .. }
+            | PresentationCommand::PseGoTo { show_id, .. }
             | PresentationCommand::GoToClick { show_id, .. }
             | PresentationCommand::NativeAction { show_id, .. }
             | PresentationCommand::MediaControl { show_id, .. }
@@ -1061,7 +1149,9 @@ impl PresentationCommand {
 
     pub fn display_mode(&self) -> DisplayMode {
         match self {
+            PresentationCommand::Open { display_mode, .. } => *display_mode,
             PresentationCommand::OpenRaster { .. } => DisplayMode::Raster,
+            PresentationCommand::PseGoTo { .. } => DisplayMode::Pse,
             _ => DisplayMode::Native
         }
     }
@@ -1329,6 +1419,7 @@ mod tests {
             os_version: "Windows 10".into(),
             primary_screen: Some("1920x1080".into()),
             capabilities: AgentCapabilities::default(),
+            preferred_display_mode: DisplayMode::Native,
             manual: false
         });
         let text = encode(&hello).unwrap();
@@ -1556,7 +1647,7 @@ mod tests {
         let file = FileMeta { sha256: "a".repeat(64), size: 123, name: "Доклад.ppsx".into() };
         let open = ControllerToAgent::PresentationCommand {
             session_id: 4,
-            command: PresentationCommand::Open { operation_id: 71, show_id: 9, file: file.clone() }
+            command: PresentationCommand::Open { operation_id: 71, show_id: 9, file: file.clone(), display_mode: DisplayMode::Native }
         };
         assert_eq!(decode_controller::<ControllerToAgent>(&encode(&open).unwrap()).unwrap(), open);
         let mut status = PresentationStatus::idle();
@@ -1714,7 +1805,8 @@ mod tests {
                     sha256: "a".repeat(64),
                     size: 123,
                     name: "deck.pptx".into()
-                }
+                },
+                display_mode: DisplayMode::Native
             }
         };
         let text = encode(&command).unwrap();
@@ -1941,6 +2033,40 @@ mod tests {
         assert!(!partial.supports_chairman_explicit_input());
         assert!(!partial.supports_interactive_action(&InteractiveAction::Previous));
         assert!(partial.supports_interactive_action(&InteractiveAction::Next));
+    }
+
+    #[test]
+    fn pse_capabilities_do_not_require_powerpoint_or_extend_native_chairman() {
+        let caps = AgentCapabilities {
+            powerpoint: Capability::Unavailable,
+            remote_show: true,
+            file_transfer: true,
+            slide_sync: true,
+            slide_animations: true,
+            embedded_media: true,
+            embedded_media_mute: true,
+            native_action: true,
+            chairman_control: true,
+            chairman_ack: true,
+            interactive_intent: true,
+            chairman_explicit_input: true,
+            interactive_next: true,
+            interactive_previous: true,
+            interactive_go_to_slide: true,
+            pse: true,
+            ..AgentCapabilities::default()
+        };
+        assert!(!caps.supports_native_action());
+        assert!(!caps.supports_chairman_explicit_input());
+        assert!(caps.supports_native_action_for(DisplayMode::Pse));
+        assert!(caps.supports_slide_animations_for(DisplayMode::Pse));
+        assert!(caps.supports_embedded_media_for(DisplayMode::Pse));
+        assert!(caps.supports_embedded_media_mute_for(DisplayMode::Pse));
+        assert!(caps.supports_chairman_explicit_input_for(DisplayMode::Pse));
+        assert!(caps.supports_interactive_action_for(DisplayMode::Pse, &InteractiveAction::Next));
+        assert!(caps.supports_interactive_action_for(DisplayMode::Pse, &InteractiveAction::Previous));
+        assert!(!caps.supports_native_action_for(DisplayMode::Raster));
+        assert!(!caps.supports_chairman_control_for(DisplayMode::Raster));
     }
 }
 

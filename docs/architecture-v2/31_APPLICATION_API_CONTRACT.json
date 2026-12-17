@@ -69,6 +69,7 @@
     "set_target_selected",
     "select_all_targets",
     "set_display_mode",
+    "set_forced_display_mode",
     "open_standalone",
     "close_standalone",
     "reopen_standalone",

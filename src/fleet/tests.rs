@@ -193,6 +193,7 @@ fn agent_settings(port: u16, id: &str, name: &str, auto: bool) -> AgentSettings 
         agent_secret_blob: None,
         trusted: false,
         auto_reconnect: auto,
+        pptx_display_mode: presentator_core::material::DisplayMode::Native,
         heartbeat_secs: 5,
         command_timeout_secs: 6,
         source_path: None,
@@ -370,6 +371,7 @@ async fn raw_auth_inner(addr: &str, id: &str, secret: &str, wait_registered: boo
         os_version: "test".into(),
         primary_screen: Some("1920x1080".into()),
         capabilities: AgentCapabilities::default(),
+        preferred_display_mode: presentator_core::material::DisplayMode::Native,
         manual: false,
     };
     ws.send(Message::Text(serde_json::to_string(&AgentToController::Hello(hello)).unwrap().into()))
@@ -420,6 +422,7 @@ async fn raw_enroll(addr: &str, id: &str, token: &str, secret: &str) -> Result<(
         os_version: "test".into(),
         primary_screen: None,
         capabilities: AgentCapabilities::default(),
+        preferred_display_mode: presentator_core::material::DisplayMode::Native,
         manual: false,
     };
     ws.send(Message::Text(serde_json::to_string(&AgentToController::Hello(hello)).unwrap().into()))

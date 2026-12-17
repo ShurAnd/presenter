@@ -3,6 +3,19 @@
 Обновлено для пакета №3 (7.6.4.4, 7.6.5, 7.6.4.5): этапы 6.2, 6.3, сокращённый 6.6, видео 6.4.1–6.4.4, анализ PPTX 6.7.1, шаги Native-анимаций 6.7.2, встроенное медиа 6.7.3, финальная интеграция 6.7.4, интерактивная групповая навигация локального PowerPoint Controller 6.7.5, визуальный HOTFIX анимаций 6.7.6, управление групповым показом, надёжная передача файлов и восстановление после reconnect завершены. Аудио 6.5 отложено. Сохранены технический долг Fleet, результаты ручной приёмки, задачи Vinteo и прежние сетевые задачи. Квадратики вместо символов (пункт 3.0.1) закрыты в 3.0.2:
 `scripts/scan_ui_symbols.py` чист, прогонять его перед каждым релизом.
 
+## Architecture v2, пакет №14.4.5 — PSE Agent & Engine Selection
+
+Архитектура, выбор движка, semantic sync, ресурсы и проверки:
+`architecture-v2/53_PSE_AGENT_ENGINE_SELECTION.md`.
+
+| ID | Тема | Статус/ограничение |
+|---|---|---|
+| AV2-1445-01 | PSE Agent на физических планшетах | **OWNER PENDING:** fullscreen, выбранный монитор/DPI, последовательные и быстрые Next/Previous, auto/OnClick, hyperlink/trigger/media, Close/reopen и фон проверить на отдельных устройствах. Same-host Debug PASS не заменяет приёмку |
+| AV2-1445-02 | PSE Chairman keyboard input | **PENDING:** authority delivery/explicit ACK и сохранение движка доказаны; same-host foreground guards не позволили подтвердить серию реальных клавиш. Не выдавать за полный Chairman PASS |
+| AV2-1445-03 | PSE Chairman hyperlink/trigger input | **Unsupported:** explicit Chairman contract для этих действий остаётся Native-only; Operator PSE → PSE Agent hyperlink/trigger проверен отдельно |
+| AV2-1445-04 | Звук и ресурсы | **OWNER PENDING:** слышимый звук, отсутствие остаточного звука, слабый Windows 10 планшет, большие image-heavy PPTX и длительный soak. Debug CPU/RAM измерены, но не являются isolated benchmark |
+| AV2-1445-05 | Произвольные PSE visual phases | **LIMITED:** покадровая синхронизация произвольных анимаций, SmartArt/Morph и расширение эффектов не входят в пакет; прежние LIMITED/UNKNOWN guards сохранены |
+
 ## Architecture v2, HOTFIX №14.4.4 — Native Animation Dispatch
 
 Причина регрессии, первоначальное изучение semantic→Native mapping, ожидание временного
@@ -25,7 +38,7 @@ ClickCount=0 и адресные проверки: `architecture-v2/52_NATIVE_AN
 | AV2-1443-02 | Физическая приёмка playback | **OWNER PENDING:** rapid PPTX, Previous с четырьмя OnClick, большой PDF с клавиатурой/миниатюрами, Video Stop без слышимого остаточного звука, Close Preparing/Error и сцены на физических Agent |
 | AV2-1443-03 | Same-host Native identity | **PENDING/FAIL стенда:** при PDF→PPTX один PID имел два `screenClass` HWND и получил `ambiguous_or_unconfirmed`. Не присваивать HWND только по PID; проверить на отдельных физических Agent |
 | AV2-1443-04 | Физический Drag & Drop | **OWNER PENDING:** routing MP3/WAV/multiple/mixed и duplicate paths проверен frontend selftests; реальные Explorer Drop в список/центр/Player, одиночное добавление и отсутствие autoplay проверяются владельцем |
-| AV2-1443-05 | `chairman_media_targets_selected_shape_without_loop` | **Отдельный FAIL:** assertion `оператор не конкурирует с председателем` в `chairman.rs:640` пропущен в адресном наборе; media route не затрагивался, baseline отдельно не запускался |
+| AV2-1443-05 | `chairman_media_targets_selected_shape_without_loop` | **Закрыто в №14.4.5:** устаревшее assertion заменено на действующий `operator_rights_preserved`; полный Chairman/recovery набор 45 PASS. Production media route не изменялся для устранения старого FAIL |
 | AV2-1443-06 | Повторный autosave без пути мероприятия | **P2 без изменений:** `material_save_failed` остаётся отдельной задачей AV2-1442-05 и не относится к подтверждению освобождения player/audio |
 
 ## Architecture v2, FIX №14.4.2 — Fleet Setup GUI & Playback Polish
