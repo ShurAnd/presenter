@@ -108,13 +108,31 @@ impl App {
             if !self.cfg.reserve.is_empty() {
                 let mut m = self.cfg.mirror;
                 if ui
-                    .checkbox(&mut m, "Дублировать загружаемые файлы на резервный сервер")
-                    .on_hover_text("Файлы, которые вы добавляете, сразу уходят и на резерв — при переключении там откроется та же презентация на том же слайде")
+                    .checkbox(&mut m, "Включить горячее резервирование")
+                    .on_hover_text("Подключаться к резерву, синхронизировать материалы и независимо дублировать все команды показа")
                     .changed()
                 {
                     self.cfg.mirror = m;
                     self.save_cfg();
                 }
+            }
+            if self.cfg.mirror && !self.cfg.reserve.is_empty() {
+                let phase = self.net.reserve.phase;
+                let color = match phase {
+                    ReservePhase::Ready => GREEN,
+                    ReservePhase::Connecting | ReservePhase::Syncing => BLUE,
+                    ReservePhase::Desync | ReservePhase::Offline | ReservePhase::Error => RED,
+                    ReservePhase::Disabled => OFF,
+                };
+                ui.horizontal_wrapped(|ui| {
+                    indicator(ui, color, phase.label());
+                    if !self.net.reserve.detail.is_empty() {
+                        ui.label(RichText::new(&self.net.reserve.detail).size(11.0).color(ui_muted()));
+                    }
+                    if phase != ReservePhase::Ready && !self.net.reserve.recovery_note.is_empty() {
+                        ui.label(RichText::new(&self.net.reserve.recovery_note).size(11.0).color(INSERT));
+                    }
+                });
             }
             ui.add_space(8.0);
             ui.label(

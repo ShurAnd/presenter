@@ -15,6 +15,7 @@ pub struct Track {
     pub id: u64,
     pub name: String,
     pub src: PathBuf,
+    pub sha256: String,
 }
 
 /// Состояние одного проигрывателя (музыка или вставка).
@@ -70,15 +71,22 @@ impl Player {
         self.engine.get_or_insert_with(|| Audio::start(volume, move |e| on_event(e)))
     }
 
-    pub fn add(&mut self, src: PathBuf, name: String) {
+    pub fn add(&mut self, src: PathBuf, name: String) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        self.tracks.push(Track { id, name, src });
+        self.tracks.push(Track { id, name, src, sha256: String::new() });
+        id
+    }
+
+    pub fn set_hash(&mut self, id: u64, sha256: String) {
+        if let Some(track) = self.tracks.iter_mut().find(|t| t.id == id) {
+            track.sha256 = sha256;
+        }
     }
 
     pub fn info(&self) -> AudioInfo {
         AudioInfo {
-            tracks: self.tracks.iter().map(|t| TrackInfo { id: t.id, name: t.name.clone() }).collect(),
+            tracks: self.tracks.iter().map(|t| TrackInfo { id: t.id, name: t.name.clone(), sha256: t.sha256.clone() }).collect(),
             current: self.main.track,
             state: self.main.state,
             pos: self.main.pos as u32,

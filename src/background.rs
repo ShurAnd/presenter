@@ -36,7 +36,7 @@ fn dir() -> PathBuf {
 }
 
 /// Выбранный в программе фон, если есть.
-fn chosen() -> Option<PathBuf> {
+pub(crate) fn chosen() -> Option<PathBuf> {
     let dir = dir();
     EXTS.iter().map(|e| dir.join(format!("{CHOSEN}.{e}"))).find(|p| p.is_file())
 }

@@ -521,6 +521,7 @@ impl App {
                 ui.add_space(4.0);
                 match &reserve {
                     Some(r) => {
+                        ui.label(RichText::new(format!("Резерв: {}", self.net.reserve.phase.label())).color(if self.net.reserve.phase == ReservePhase::Ready { GREEN } else { GRAY }));
                         if btn(ui, &format!("Переключиться на резерв «{}»", r.label()), GREEN).clicked() {
                             switch = true;
                         }

@@ -19,6 +19,7 @@ mod pdfium_bundle;
 mod render;
 mod screen;
 mod stage;
+mod standby;
 mod theme;
 mod ui;
 mod ui_net;
@@ -234,6 +235,8 @@ struct Item {
     slides: Option<PathBuf>,
     /// Видео: по окончании начинать заново (значок повтора в строке списка).
     repeat: bool,
+    /// SHA-256 исходного файла; пусто, пока отдельный поток его вычисляет.
+    sha256: String,
     /// PPTX: видео и звук, вставленные ссылкой на файлы, которых нет на этом компьютере
     /// («файл (слайд N)») — на экране их не будет.
     linked: Vec<String>,
@@ -364,6 +367,9 @@ struct StageState {
     /// Фон загружен (или грузится) для этого появления сцены; номер загрузки.
     bg_checked: bool,
     bg_gen: u64,
+    /// Содержимое выбранного фона и поколение его асинхронного хеширования.
+    background_sha256: String,
+    bg_hash_gen: u64,
     /// На прошлом кадре фон был виден — анимацию двигаем только тогда.
     bg_shown: bool,
     esc_at: Option<Instant>,
@@ -402,6 +408,90 @@ struct PptState {
     focus_restore_deadline: Option<Instant>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum ReservePhase {
+    #[default]
+    Disabled,
+    Connecting,
+    Syncing,
+    Ready,
+    Desync,
+    Offline,
+    Error,
+}
+
+struct LocalUpload {
+    name: String,
+    path: PathBuf,
+    sha256: String,
+}
+
+struct ReserveNet {
+    endpoint: Option<SavedServer>,
+    client: Option<ClientHandle>,
+    events: Option<Receiver<CliEvent>>,
+    connected: bool,
+    got_state: bool,
+    remote: StateMsg,
+    phase: ReservePhase,
+    detail: String,
+    attempts: u32,
+    retry_at: Option<Instant>,
+    mirror: Option<net::MirrorHandle>,
+    mirror_events: Option<Receiver<net::MirrorEvent>>,
+    active_transfer: Option<net::MirrorRequest>,
+    completed: HashSet<String>,
+    failures: HashMap<String, (u32, Instant)>,
+    next_request: u64,
+    accept_commands: bool,
+    recovery_done: bool,
+    recovery_open: Option<(u64, u64)>,
+    recovery_note: String,
+    sync_wait: Option<Instant>,
+    mismatch_since: Option<Instant>,
+    hash_pending_since: Option<Instant>,
+    last_command: Option<Instant>,
+    route_error: Option<String>,
+}
+
+impl Default for ReserveNet {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            client: None,
+            events: None,
+            connected: false,
+            got_state: false,
+            remote: StateMsg::default(),
+            phase: ReservePhase::Disabled,
+            detail: String::new(),
+            attempts: 0,
+            retry_at: None,
+            mirror: None,
+            mirror_events: None,
+            active_transfer: None,
+            completed: HashSet::new(),
+            failures: HashMap::new(),
+            next_request: 1,
+            accept_commands: false,
+            recovery_done: false,
+            recovery_open: None,
+            recovery_note: String::new(),
+            sync_wait: None,
+            mismatch_since: None,
+            hash_pending_since: None,
+            last_command: None,
+            route_error: None,
+        }
+    }
+}
+
+struct ReserveSwitch {
+    old_primary: SavedServer,
+    hot: bool,
+    synced: bool,
+}
+
 /// Сеть: сервер, клиент, состояние показа и показатели машины показа.
 struct Net {
     server: Option<ServerHandle>,
@@ -429,11 +519,15 @@ struct Net {
     lost: Option<String>,
     /// Автопереподключение после обрыва: номер попытки и когда делать следующую.
     reconnect: Option<(u32, Instant)>,
-    /// Дублирование загружаемых файлов на резервный сервер: загрузчик (и для какого сервера) и его события.
-    mirror: Option<(String, net::Uploader)>,
-    mirror_tx: Sender<CliEvent>,
-    mirror_rx: Receiver<CliEvent>,
-    /// После переключения на резерв — открыть там ту же презентацию на том же слайде.
+    /// Независимое управляющее соединение, состояние и синхронизация резерва.
+    reserve: ReserveNet,
+    /// Оригиналы последних отправок, чтобы не скачивать их обратно с основного сервера.
+    uploads: Vec<LocalUpload>,
+    /// Последнее состояние основного сохраняется и при обрыве связи.
+    last_remote: StateMsg,
+    /// Переключение на уже подключённый резерв без команд восстановления показа.
+    switching: Option<ReserveSwitch>,
+    /// После переключения на старый резерв — открыть там ту же презентацию на том же слайде.
     resume: Option<Resume>,
     /// Автозапуск сервера со сторожем при входе в Windows (состояние читается из реестра при запуске).
     autostart: bool,
@@ -530,7 +624,6 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         let renderer = Renderer::new(out_tx.clone(), move || ctx.request_repaint(), &cfg.pdf_engine);
         let (srv_tx, srv_rx) = channel();
-        let (mirror_tx, mirror_rx) = channel();
         let (cli_tx, cli_rx) = channel();
 
         // Мост к PowerPoint: события приходят с номером показа (он же поколение `gen`).
@@ -570,6 +663,8 @@ impl App {
                 bg: None,
                 bg_checked: false,
                 bg_gen: 0,
+                background_sha256: String::new(),
+                bg_hash_gen: 0,
                 bg_shown: false,
                 esc_at: None,
                 main_hwnd: main_hwnd(cc),
@@ -612,9 +707,10 @@ impl App {
                 health_at: None,
                 lost: None,
                 reconnect: None,
-                mirror: None,
-                mirror_tx,
-                mirror_rx,
+                reserve: ReserveNet::default(),
+                uploads: Vec::new(),
+                last_remote: StateMsg::default(),
+                switching: None,
                 resume: None,
                 autostart: watchdog::autostart_enabled(),
                 ui_frames: Arc::new(AtomicU64::new(0)),
@@ -710,6 +806,9 @@ impl eframe::App for App {
             self.ui.titlebar = true;
         }
         self.poll(ctx);
+        self.poll_reserve(ctx);
+        self.ensure_reserve(ctx);
+        self.sync_reserve(ctx);
         // ВКС: события исполнителя разбираем всегда (не только на вкладке), старт и
         // остановка — по роли окна и настройкам.
         self.poll_vinteo(ctx);

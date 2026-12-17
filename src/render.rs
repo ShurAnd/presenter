@@ -78,6 +78,9 @@ pub const THUMB_H: u32 = 270;
 pub enum Out {
     /// `linked` — у PPTX: видео и звук по ссылке на файлы, которых нет на этом компьютере.
     Prepared { id: u64, result: Result<(Option<PathBuf>, usize), String>, linked: Vec<String> },
+    /// SHA-256 материала для сопоставления основного и резервного серверов.
+    FileHash { id: u64, audio: bool, result: Result<String, String> },
+    BackgroundHash { gen: u64, result: Result<String, String> },
     Ppt { gen: u64, ev: crate::ppt::PptEvent },
     /// Esc, нажатый в слайд-шоу PowerPoint (перехвачен до PowerPoint).
     ShowEsc,

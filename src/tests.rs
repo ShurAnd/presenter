@@ -482,7 +482,7 @@ fn e2e_upload_cmd() {
         while let Ok(ev) = rx.recv_timeout(timeout.saturating_sub(t.elapsed())) {
             match ev {
                 CliEvent::State(s) => return Some(s),
-                CliEvent::UploadOk(n) => println!("UPLOADED {n} at {} ms", t.elapsed().as_millis()),
+                CliEvent::UploadOk { name, .. } => println!("UPLOADED {name} at {} ms", t.elapsed().as_millis()),
                 _ => {}
             }
         }
@@ -522,8 +522,8 @@ fn e2e_upload_cmd() {
     // дождаться конца загрузки (большой файл)
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(120) {
-        if let Ok(CliEvent::UploadOk(n)) = rx.recv_timeout(Duration::from_secs(120)) {
-            println!("UPLOADED {n} through {} ms after start", started.elapsed().as_millis());
+        if let Ok(CliEvent::UploadOk { name, .. }) = rx.recv_timeout(Duration::from_secs(120)) {
+            println!("UPLOADED {name} through {} ms after start", started.elapsed().as_millis());
             break;
         }
     }
@@ -703,4 +703,221 @@ fn ppt_focus_roundtrip_and_command() {
     assert_eq!(decoded.ppt_focus, state);
     let cmd: Cmd = serde_json::from_str(&serde_json::to_string(&Cmd::RestorePptFocus).unwrap()).unwrap();
     assert!(matches!(cmd, Cmd::RestorePptFocus));
+}
+
+
+fn hot_standby_wait(app: &mut App, what: &str, predicate: impl Fn(&App) -> bool) {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(30) {
+        let ctx = app.ctx.clone();
+        app.poll(&ctx);
+        app.poll_reserve(&ctx);
+        app.ensure_reserve(&ctx);
+        app.sync_reserve(&ctx);
+        if predicate(app) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("таймаут: {what}; основной={:?}; резерв={:?}; статус={:?} {}", app.net.remote, app.net.reserve.remote, app.net.reserve.phase, app.net.reserve.detail);
+}
+
+/// Два уже запущенных сервера на TEST_PRIMARY_PORT / TEST_RESERVE_PORT.
+/// Показ выполняется настоящими процессами; операторская маршрутизация — настоящим App::act.
+#[test]
+#[ignore = "нужны два изолированных сервера; см. docs/testing/HOT_STANDBY.md"]
+fn e2e_hot_standby() {
+    let primary_port: u16 = std::env::var("TEST_PRIMARY_PORT").unwrap().parse().unwrap();
+    let reserve_port: u16 = std::env::var("TEST_RESERVE_PORT").unwrap().parse().unwrap();
+    let source = std::env::var("TEST_HOT_FILE").unwrap_or_else(|_| "tests/fixtures/3.0/pdf_10_slides.pdf".into());
+    let temporary = std::env::temp_dir().join(format!("presentator_hot_e2e_{}.pdf", net::unique_prefix()));
+    std::fs::copy(source, &temporary).unwrap();
+    let mut app = crate::commands::flow_tests::test_app();
+    app.cfg.ip = "127.0.0.1".into();
+    app.cfg.port = primary_port.to_string();
+    app.cfg.password = "default_password".into();
+    app.cfg.mirror = false;
+    app.cfg.servers = vec![SavedServer { name: "Резерв e2e".into(), ip: "127.0.0.1".into(), port: reserve_port.to_string(), password: "default_password".into() }];
+    app.cfg.reserve = format!("127.0.0.1:{reserve_port}");
+    let ctx = app.ctx.clone();
+    app.toggle_client(&ctx);
+    hot_standby_wait(&mut app, "подключение основного", |a| a.net.connected && a.ui.got_state);
+    app.act(Cmd::Clear);
+    hot_standby_wait(&mut app, "чистый исходный список основного", |a| a.net.remote.items.is_empty());
+    app.add_files(vec![temporary.clone()], &ctx);
+    hot_standby_wait(&mut app, "готовность файла на основном", |a| a.net.remote.items.len() == 1 && a.net.remote.items[0].ready && !a.net.remote.items[0].sha256.is_empty());
+    let mut primary_id = app.net.remote.items[0].id;
+    app.act(Cmd::Open { id: primary_id });
+    hot_standby_wait(&mut app, "открытие на основном", |a| a.net.remote.active == Some(primary_id));
+    app.act(Cmd::GoTo { page: 2 });
+    hot_standby_wait(&mut app, "слайд 3 на основном", |a| a.net.remote.page == 2);
+
+    // Оригинала у оператора больше нет, резерв подключается в середине показа.
+    std::fs::remove_file(&temporary).unwrap();
+    app.cfg.mirror = true;
+    hot_standby_wait(&mut app, "файл с основного и восстановление слайда на резерве", |a| {
+        a.net.reserve.phase == ReservePhase::Ready
+            && standby::map_item_id(&a.net.remote, &a.net.reserve.remote, primary_id).is_some_and(|id| a.net.reserve.remote.active == Some(id))
+            && a.net.reserve.remote.page == 2
+    });
+    let mut reserve_id = standby::map_item_id(&app.net.remote, &app.net.reserve.remote, primary_id).unwrap();
+    app.act(Cmd::Next);
+    hot_standby_wait(&mut app, "Next на обоих", |a| a.net.remote.page == 3 && a.net.reserve.remote.page == 3);
+    app.act(Cmd::Prev);
+    hot_standby_wait(&mut app, "Previous на обоих", |a| a.net.remote.page == 2 && a.net.reserve.remote.page == 2);
+    app.act(Cmd::GoTo { page: 4 });
+    hot_standby_wait(&mut app, "GoTo на обоих", |a| a.net.remote.page == 4 && a.net.reserve.remote.page == 4);
+    assert_eq!(app.net.remote.active, Some(primary_id));
+    assert_eq!(app.net.reserve.remote.active, Some(reserve_id));
+
+    let mut restarted_reserve = None;
+    if let Ok(pid) = std::env::var("TEST_RESERVE_PID") {
+        let exe = std::env::var("TEST_RESERVE_EXE").expect("TEST_RESERVE_EXE для повторного запуска");
+        let appdata = std::env::var("TEST_RESERVE_APPDATA").expect("TEST_RESERVE_APPDATA для повторного запуска");
+        let status = std::process::Command::new("taskkill").args(["/PID", &pid, "/F"]).status().unwrap();
+        assert!(status.success(), "принудительное завершение тестового резерва");
+        hot_standby_wait(&mut app, "обнаружение отказа резерва", |a| a.net.reserve.phase == ReservePhase::Offline);
+        app.act(Cmd::Next);
+        hot_standby_wait(&mut app, "основной продолжает показ без резерва", |a| a.net.connected && a.net.remote.page == 5);
+
+        // Пока резерва нет, на основной добавляется ещё один файл и открывается он.
+        app.add_files(vec![std::env::current_dir().unwrap().join("tests/fixtures/3.0/pdf_10_slides.pdf")], &ctx);
+        hot_standby_wait(&mut app, "новый файл на основном без резерва", |a| a.net.remote.items.len() == 2 && a.net.remote.items.iter().all(|i| i.ready));
+        let second = app.net.remote.items.iter().find(|i| i.id != primary_id).unwrap().id;
+        app.act(Cmd::Open { id: second });
+        hot_standby_wait(&mut app, "новый показ только на основном", |a| a.net.remote.active == Some(second));
+        app.act(Cmd::GoTo { page: 1 });
+        hot_standby_wait(&mut app, "позиция нового показа на основном", |a| a.net.remote.page == 1);
+
+        let mut child = std::process::Command::new(&exe);
+        child.arg("--server").env("APPDATA", appdata).current_dir(std::path::Path::new(&exe).parent().unwrap());
+        let child = child.spawn().expect("повторный запуск изолированного резерва");
+        println!("RESERVE_RESTARTED_PID={}", child.id());
+        restarted_reserve = Some(child);
+        hot_standby_wait(&mut app, "переподключение, недостающий файл и текущий показ", |a| {
+            a.net.reserve.phase == ReservePhase::Ready
+                && a.net.reserve.remote.items.len() == 2
+                && standby::map_item_id(&a.net.remote, &a.net.reserve.remote, second).is_some_and(|id| a.net.reserve.remote.active == Some(id))
+                && a.net.reserve.remote.page == 1
+        });
+        // После перезапуска сервер мог назначить другие ID: используем новое соответствие.
+        reserve_id = standby::map_item_id(&app.net.remote, &app.net.reserve.remote, primary_id).unwrap();
+    }
+
+    let mut restarted_primary = None;
+    if let Ok(pid) = std::env::var("TEST_PRIMARY_PID") {
+        let primary_appdata = std::env::var("TEST_PRIMARY_APPDATA").expect("TEST_PRIMARY_APPDATA");
+        let reserve_appdata = std::env::var("TEST_RESERVE_APPDATA").expect("TEST_RESERVE_APPDATA для журнала");
+        let reserve_log = std::path::Path::new(&reserve_appdata).join("presenter/presentator.log");
+        let open_count = |path: &Path| std::fs::read_to_string(path).unwrap_or_default().matches("Команда: Open").count();
+        let opens_before = open_count(&reserve_log);
+        let status = std::process::Command::new("taskkill").args(["/PID", &pid, "/F"]).status().unwrap();
+        assert!(status.success(), "принудительное завершение тестового основного");
+        hot_standby_wait(&mut app, "обнаружение отказа основного", |a| !a.net.connected && a.net.lost.is_some());
+        app.switch_to_reserve();
+        hot_standby_wait(&mut app, "горячее переключение на резерв", |a| {
+            a.net.connected && a.ui.got_state && a.net.remote.active == Some(reserve_id) && a.net.remote.page == 4
+        });
+        assert_eq!(open_count(&reserve_log), opens_before, "при переключении запрещён повторный Open");
+        assert!(app.net.resume.is_none(), "горячий резерв не использует старое восстановление");
+        assert_eq!(app.cfg.port, reserve_port.to_string());
+
+        let old_primary = std::env::var("TEST_PRIMARY_EXE").unwrap();
+        let mut child = std::process::Command::new(&old_primary);
+        child.arg("--server").env("APPDATA", &primary_appdata).current_dir(std::path::Path::new(&old_primary).parent().unwrap());
+        let child = child.spawn().expect("старый основной возвращается как резерв");
+        println!("PRIMARY_RESTARTED_AS_RESERVE_PID={}", child.id());
+        restarted_primary = Some(child);
+        primary_id = reserve_id;
+        hot_standby_wait(&mut app, "старый основной синхронизирован как новый резерв", |a| {
+            a.net.reserve.phase == ReservePhase::Ready
+                && standby::map_item_id(&a.net.remote, &a.net.reserve.remote, primary_id).is_some_and(|id| a.net.reserve.remote.active == Some(id))
+                && a.net.reserve.remote.page == 4
+        });
+        reserve_id = standby::map_item_id(&app.net.remote, &app.net.reserve.remote, primary_id).unwrap();
+        assert_eq!(app.cfg.port, reserve_port.to_string(), "автоматического обратного переключения нет");
+    }
+
+    app.act(Cmd::Clock);
+    hot_standby_wait(&mut app, "часы на обоих", |a| a.net.remote.active.is_none() && a.net.reserve.remote.active.is_none() && a.net.remote.screen == Screen::Clock && a.net.reserve.remote.screen == Screen::Clock);
+    app.act(Cmd::Timer);
+    app.act(Cmd::TimerSet { countdown: true, secs: 65 });
+    app.act(Cmd::TimerRun { run: true });
+    hot_standby_wait(&mut app, "таймер на обоих", |a| a.net.remote.screen == Screen::Timer && a.net.reserve.remote.screen == Screen::Timer && a.net.remote.timer.running && a.net.reserve.remote.timer.running && a.net.remote.timer.total == 65 && a.net.reserve.remote.timer.total == 65);
+    app.act(Cmd::TimerRun { run: false });
+    app.act(Cmd::TimerReset);
+    app.act(Cmd::Background);
+    hot_standby_wait(&mut app, "фон на обоих", |a| a.net.remote.screen == Screen::Background && a.net.reserve.remote.screen == Screen::Background && !a.net.remote.timer.running && !a.net.reserve.remote.timer.running);
+    app.act(Cmd::Open { id: primary_id });
+    hot_standby_wait(&mut app, "повторное открытие на обоих", |a| a.net.remote.active == Some(primary_id) && a.net.reserve.remote.active == Some(reserve_id));
+    app.act(Cmd::Close);
+    hot_standby_wait(&mut app, "закрытие на обоих", |a| a.net.remote.active.is_none() && a.net.reserve.remote.active.is_none());
+
+    if std::env::var("TEST_HOT_MEDIA").as_deref() == Ok("1") {
+        let fixtures = std::env::current_dir().unwrap().join("tests/fixtures");
+        app.add_files(vec![
+            fixtures.join("hot_standby/pptx_6_slides_animations.pptx"),
+            fixtures.join("3.0/video_10s.mp4"),
+            fixtures.join("3.0/music_5s.wav"),
+        ], &ctx);
+        let expected = app.net.remote.items.len() + 2;
+        hot_standby_wait(&mut app, "PPTX, видео и аудио синхронизированы", |a| {
+            a.net.remote.items.len() == expected && a.net.reserve.remote.items.len() == expected
+                && a.net.remote.audio.tracks.len() == 1 && a.net.reserve.remote.audio.tracks.len() == 1
+                && a.net.remote.items.iter().all(|i| i.ready) && a.net.reserve.remote.items.iter().all(|i| i.ready)
+                && a.net.reserve.phase == ReservePhase::Ready
+        });
+        let ppt = app.net.remote.items.iter().find(|i| i.kind == "PPTX").unwrap().id;
+        let ppt_reserve = standby::map_item_id(&app.net.remote, &app.net.reserve.remote, ppt).unwrap();
+        app.act(Cmd::Open { id: ppt });
+        hot_standby_wait(&mut app, "PPTX открыт на обоих", |a| a.net.remote.active == Some(ppt) && a.net.reserve.remote.active == Some(ppt_reserve));
+        std::thread::sleep(Duration::from_millis(800));
+        app.act(Cmd::Next);
+        hot_standby_wait(&mut app, "PPTX Next на обоих", |a| a.net.remote.page == 1 && a.net.reserve.remote.page == 1);
+        // Три последовательных эффекта отправляются на оба сервера. Их визуальная фаза
+        // проверяется владельцем: протокол сообщает номер слайда, но не номер анимации.
+        for _ in 0..3 {
+            app.act(Cmd::Next);
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        app.act(Cmd::GoTo { page: 5 });
+        hot_standby_wait(&mut app, "PPTX GoTo на обоих", |a| a.net.remote.page == 5 && a.net.reserve.remote.page == 5);
+        app.act(Cmd::Close);
+        hot_standby_wait(&mut app, "PPTX закрыт на обоих", |a| a.net.remote.active.is_none() && a.net.reserve.remote.active.is_none());
+
+        let video = app.net.remote.items.iter().find(|i| i.kind == "ВИДЕО").unwrap().id;
+        let video_reserve = standby::map_item_id(&app.net.remote, &app.net.reserve.remote, video).unwrap();
+        app.act(Cmd::Open { id: video });
+        hot_standby_wait(&mut app, "видео готово на обоих", |a| a.net.remote.video.as_ref().is_some_and(|v| v.state == VideoState::Armed) && a.net.reserve.remote.video.as_ref().is_some_and(|v| v.state == VideoState::Armed));
+        app.act(Cmd::Play);
+        hot_standby_wait(&mut app, "видео играет на обоих", |a| a.net.remote.video.as_ref().is_some_and(|v| v.state == VideoState::Playing) && a.net.reserve.remote.video.as_ref().is_some_and(|v| v.state == VideoState::Playing));
+        app.act(Cmd::Play);
+        hot_standby_wait(&mut app, "видео на паузе на обоих", |a| a.net.remote.video.as_ref().is_some_and(|v| v.state == VideoState::Paused) && a.net.reserve.remote.video.as_ref().is_some_and(|v| v.state == VideoState::Paused));
+        app.act(Cmd::VideoRepeat { id: video, on: true });
+        hot_standby_wait(&mut app, "повтор видео на обоих", |a| {
+            a.net.remote.items.iter().find(|i| i.id == video).is_some_and(|i| i.repeat)
+                && a.net.reserve.remote.items.iter().find(|i| i.id == video_reserve).is_some_and(|i| i.repeat)
+        });
+        app.act(Cmd::Close);
+        hot_standby_wait(&mut app, "видео закрыто на обоих", |a| a.net.remote.active.is_none() && a.net.reserve.remote.active.is_none());
+
+        let audio = app.net.remote.audio.tracks[0].id;
+        let audio_reserve = standby::map_audio_id(&app.net.remote, &app.net.reserve.remote, audio).unwrap();
+        app.act(Cmd::AudioPlay { id: audio });
+        hot_standby_wait(&mut app, "аудио играет на обоих", |a| a.net.remote.audio.current == Some(audio) && a.net.reserve.remote.audio.current == Some(audio_reserve) && a.net.remote.audio.state == AudioState::Playing && a.net.reserve.remote.audio.state == AudioState::Playing);
+        app.act(Cmd::AudioVolume { volume: 35 });
+        app.act(Cmd::AudioSeek { secs: 1 });
+        hot_standby_wait(&mut app, "громкость на обоих", |a| a.net.remote.audio.volume == 35 && a.net.reserve.remote.audio.volume == 35);
+        app.act(Cmd::AudioStop);
+        hot_standby_wait(&mut app, "аудио остановлено на обоих", |a| a.net.remote.audio.state == AudioState::Stopped && a.net.reserve.remote.audio.state == AudioState::Stopped);
+        app.act(Cmd::AudioClear);
+        hot_standby_wait(&mut app, "очистка плееров", |a| a.net.remote.audio.tracks.is_empty() && a.net.reserve.remote.audio.tracks.is_empty());
+    }
+    app.act(Cmd::Clear);
+    hot_standby_wait(&mut app, "очистка списков", |a| a.net.remote.items.is_empty() && a.net.reserve.remote.items.is_empty());
+    app.disconnect();
+    for mut child in [restarted_reserve, restarted_primary].into_iter().flatten() {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
 }

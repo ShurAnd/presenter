@@ -11,7 +11,6 @@ pub(crate) fn test_app() -> App {
     let (out_tx, out_rx) = channel();
     let renderer = Renderer::new(out_tx.clone(), || {}, &cfg.pdf_engine);
     let (srv_tx, srv_rx) = channel();
-    let (mirror_tx, mirror_rx) = channel();
     let (cli_tx, cli_rx) = channel();
     let ppt_host = ppt::Host::new(|_, _| {});
     let player = player::Player::new(cfg.audio_list, cfg.audio_repeat, cfg.audio_volume, |_| {});
@@ -37,6 +36,8 @@ pub(crate) fn test_app() -> App {
             bg: None,
             bg_checked: false,
             bg_gen: 0,
+            background_sha256: String::new(),
+            bg_hash_gen: 0,
             bg_shown: false,
             esc_at: None,
             main_hwnd: 0,
@@ -79,9 +80,10 @@ pub(crate) fn test_app() -> App {
             health_at: None,
             lost: None,
             reconnect: None,
-            mirror: None,
-            mirror_tx,
-            mirror_rx,
+            reserve: ReserveNet::default(),
+            uploads: Vec::new(),
+            last_remote: StateMsg::default(),
+            switching: None,
             resume: None,
             autostart: false,
             ui_frames: Arc::new(AtomicU64::new(0)),
@@ -134,7 +136,7 @@ fn pdf_item(id: u64, pages: usize) -> Item {
         id, name: format!("deck_{id}.pdf"), kind: "PDF".into(),
         src: PathBuf::from(format!("not_created_{id}.pdf")),
         pdf: Some(PathBuf::from(format!("not_created_{id}.pdf"))),
-        pages, status: Status::Ready, slides: None, repeat: false, linked: vec![],
+        pages, status: Status::Ready, slides: None, repeat: false, sha256: format!("hash-{id}"), linked: vec![],
     }
 }
 
@@ -884,7 +886,7 @@ fn ui_time_renders_unknown_duration_and_hours_without_truncating() {
 fn ui_now_playing_silent_and_paused_have_distinct_labels() {
     let mut a = AudioInfo::default();
     assert!(now_playing(&a).is_none());
-    a.tracks.push(net::TrackInfo { id: 7, name: "Марш".into() });
+    a.tracks.push(net::TrackInfo { id: 7, name: "Марш".into(), sha256: String::new() });
     a.current = Some(7);
     a.state = AudioState::Paused;
     let (label, color) = now_playing(&a).unwrap();
@@ -896,7 +898,7 @@ fn ui_now_playing_silent_and_paused_have_distinct_labels() {
 fn ui_now_playing_music_and_fade_have_expected_presentation() {
     let mut a = AudioInfo::default();
     a.current = Some(9);
-    a.tracks.push(net::TrackInfo { id: 9, name: "Вальс".into() });
+    a.tracks.push(net::TrackInfo { id: 9, name: "Вальс".into(), sha256: String::new() });
     a.pos = 81;
     a.dur = 245;
     a.state = AudioState::Playing;
@@ -913,8 +915,8 @@ fn ui_now_playing_music_and_fade_have_expected_presentation() {
 fn ui_now_playing_insertion_overrides_music_only_while_active() {
     let mut a = AudioInfo::default();
     a.tracks = vec![
-        net::TrackInfo { id: 1, name: "Фон".into() },
-        net::TrackInfo { id: 2, name: "Фанфары".into() },
+        net::TrackInfo { id: 1, name: "Фон".into(), sha256: String::new() },
+        net::TrackInfo { id: 2, name: "Фанфары".into(), sha256: String::new() },
     ];
     a.current = Some(1);
     a.state = AudioState::Playing;
@@ -1124,8 +1126,8 @@ fn ui_draw_player_empty_and_nonempty_playlists() {
     let mut a = test_app();
     a.net.connected = true;
     a.net.remote.audio.tracks = vec![
-        net::TrackInfo { id: 1, name: "Песня".into() },
-        net::TrackInfo { id: 2, name: "Фанфары".into() },
+        net::TrackInfo { id: 1, name: "Песня".into(), sha256: String::new() },
+        net::TrackInfo { id: 2, name: "Фанфары".into(), sha256: String::new() },
     ];
     a.player.selected = Some(2);
     a.net.remote.audio.current = Some(1);
@@ -1142,8 +1144,8 @@ fn ui_draw_player_with_insertion_paused_and_fading_states() {
         let mut a = test_app();
         a.net.connected = true;
         a.net.remote.audio.tracks = vec![
-            net::TrackInfo { id: 1, name: "Музыка".into() },
-            net::TrackInfo { id: 2, name: "Вставка".into() },
+            net::TrackInfo { id: 1, name: "Музыка".into(), sha256: String::new() },
+            net::TrackInfo { id: 2, name: "Вставка".into(), sha256: String::new() },
         ];
         a.net.remote.audio.current = Some(1);
         a.net.remote.audio.state = state;
@@ -1252,7 +1254,7 @@ fn ui_draw_top_bar_on_client_and_local_server() {
     stage7_frame(&mut a, |a, ui, state| a.top_bar(ui, state));
     let (mut a, _rx) = mock_connected_client();
     a.net.remote = stage7_remote_pdf(1, 4);
-    a.net.remote.audio.tracks = vec![net::TrackInfo { id: 11, name: "Трек".into() }];
+    a.net.remote.audio.tracks = vec![net::TrackInfo { id: 11, name: "Трек".into(), sha256: String::new() }];
     a.net.remote.audio.current = Some(11);
     a.net.remote.audio.state = AudioState::Playing;
     stage7_frame(&mut a, |a, ui, state| {
@@ -2092,7 +2094,7 @@ fn stage8_client_rtt_and_health_restore_live_telemetry() {
 #[test]
 fn stage8_client_replies_update_status_for_upload_success_and_error() {
     let mut a = test_app();
-    stage8_client(&mut a, CliEvent::UploadOk("slides.pdf".into()));
+    stage8_client(&mut a, CliEvent::UploadOk { name: "slides.pdf".into(), sha256: "abc".into() });
     assert!(a.ui.status.contains("slides.pdf"));
     stage8_client(&mut a, CliEvent::UploadErr { name: "slides.pdf".into(), msg: "denied".into() });
     assert!(a.ui.status.contains("denied"));
@@ -2202,14 +2204,20 @@ fn stage8_server_does_not_execute_commands_without_server() {
 }
 
 #[test]
-fn stage8_mirror_upload_success_and_error_have_distinct_messages() {
+fn stage8_reserve_state_does_not_replace_primary_state_or_operator_message() {
     let mut a = test_app();
-    a.net.mirror_tx.send(CliEvent::UploadOk("x.pdf".into())).unwrap();
-    let ctx = a.ctx.clone(); a.poll(&ctx);
-    assert!(a.ui.status.contains("резервный сервер"));
-    a.net.mirror_tx.send(CliEvent::UploadErr { name: "x.pdf".into(), msg: "disk full".into() }).unwrap();
-    a.poll(&ctx);
-    assert!(a.ui.status.contains("disk full"));
+    a.net.connected = true;
+    a.net.remote.active = Some(1);
+    a.net.remote.page = 2;
+    a.ui.status = "primary".into();
+    let (tx, rx) = channel();
+    a.net.reserve.events = Some(rx);
+    tx.send(CliEvent::State(StateMsg { active: Some(99), page: 4, ..Default::default() })).unwrap();
+    let ctx = a.ctx.clone();
+    a.poll_reserve(&ctx);
+    assert_eq!((a.net.remote.active, a.net.remote.page), (Some(1), 2));
+    assert_eq!((a.net.reserve.remote.active, a.net.reserve.remote.page), (Some(99), 4));
+    assert_eq!(a.ui.status, "primary");
 }
 
 #[test]
@@ -2816,4 +2824,284 @@ fn redesign_list_distinguishes_selection_from_current_show() {
     assert!(!live.intersects(*next));
     assert_eq!(app.ui.selected, Some(11));
     assert_eq!(view.active, Some(10));
+}
+
+
+fn hot_item(id: u64, hash: &str) -> ItemInfo {
+    ItemInfo { id, name: format!("{hash}.pdf"), kind: "PDF".into(), pages: 6, ready: true, sha256: hash.into(), ..Default::default() }
+}
+
+fn attach_hot_reserve(app: &mut App, remote: StateMsg) -> tokio::sync::mpsc::UnboundedReceiver<CliReq> {
+    let (client, rx) = net::mock_client_for_tests();
+    app.net.reserve.client = Some(client);
+    app.net.reserve.connected = true;
+    app.net.reserve.got_state = true;
+    app.net.reserve.accept_commands = true;
+    app.net.reserve.recovery_done = true;
+    app.net.reserve.remote = remote;
+    app.net.reserve.endpoint = Some(saved_server("Backup", "127.0.0.2", "15000", "reserve"));
+    rx
+}
+
+#[test]
+fn hot_reserve_act_maps_ids_and_preserves_both_command_sequences() {
+    let (mut a, mut main_rx) = mock_connected_client();
+    a.ui.got_state = true;
+    a.net.remote = StateMsg { items: vec![hot_item(15, "same")], active: Some(15), ..Default::default() };
+    let mut reserve_rx = attach_hot_reserve(&mut a, StateMsg { items: vec![hot_item(201, "same")], active: Some(201), ..Default::default() });
+    for cmd in [Cmd::Open { id: 15 }, Cmd::Next, Cmd::Prev, Cmd::Play] {
+        a.act(cmd);
+    }
+    for expected in [Cmd::Open { id: 15 }, Cmd::Next, Cmd::Prev, Cmd::Play] {
+        assert!(matches!(main_rx.try_recv(), Ok(CliReq::Cmd(actual)) if actual == expected));
+    }
+    for expected in [Cmd::Open { id: 201 }, Cmd::Next, Cmd::Prev, Cmd::Play] {
+        assert!(matches!(reserve_rx.try_recv(), Ok(CliReq::Cmd(actual)) if actual == expected));
+    }
+    assert!(main_rx.try_recv().is_err() && reserve_rx.try_recv().is_err(), "каждая команда отправляется каждому серверу ровно один раз");
+}
+
+#[test]
+fn hot_reserve_missing_material_never_diverts_or_blocks_primary_command() {
+    let (mut a, mut main_rx) = mock_connected_client();
+    a.net.remote = StateMsg { items: vec![hot_item(15, "same")], active: Some(15), ..Default::default() };
+    let mut reserve_rx = attach_hot_reserve(&mut a, StateMsg::default());
+    a.act(Cmd::Open { id: 15 });
+    assert!(matches!(main_rx.try_recv(), Ok(CliReq::Cmd(Cmd::Open { id: 15 }))));
+    assert!(reserve_rx.try_recv().is_err(), "случайный материал на резерве запрещён");
+    assert!(!a.net.reserve.accept_commands);
+    a.act(Cmd::Next);
+    assert!(matches!(main_rx.try_recv(), Ok(CliReq::Cmd(Cmd::Next))), "основной не ждёт восстановление резерва");
+    assert!(reserve_rx.try_recv().is_err(), "относительная команда после неудачного Open не уходит в другое состояние");
+}
+
+#[test]
+fn hot_reserve_bounded_queue_does_not_apply_backpressure_to_primary() {
+    let (mut a, mut main_rx) = mock_connected_client();
+    let (reserve, mut reserve_rx) = net::mock_bounded_client_for_tests(1);
+    a.net.reserve.client = Some(reserve);
+    a.net.reserve.connected = true;
+    a.net.reserve.got_state = true;
+    a.net.reserve.accept_commands = true;
+    a.net.reserve.remote = StateMsg::default();
+    a.net.remote = StateMsg::default();
+    a.act(Cmd::Next);
+    a.act(Cmd::Prev);
+    a.act(Cmd::Play);
+    for expected in [Cmd::Next, Cmd::Prev, Cmd::Play] {
+        assert!(matches!(main_rx.try_recv(), Ok(CliReq::Cmd(actual)) if actual == expected));
+    }
+    assert!(matches!(reserve_rx.try_recv(), Ok(CliReq::Cmd(Cmd::Next))));
+    assert!(reserve_rx.try_recv().is_err());
+    assert_eq!(a.net.reserve.phase, ReservePhase::Desync);
+}
+
+#[test]
+fn hot_switch_to_ready_reserve_has_no_resume_open_or_goto() {
+    let (mut a, mut primary_rx) = mock_connected_client();
+    a.cfg.ip = "127.0.0.1".into();
+    a.cfg.port = "14999".into();
+    a.cfg.servers.push(saved_server("Backup", "127.0.0.2", "0", "p"));
+    a.cfg.reserve = "127.0.0.2:0".into();
+    a.net.reserve.connected = true;
+    a.net.reserve.got_state = true;
+    a.net.reserve.phase = ReservePhase::Ready;
+    a.session.last_show = Some(("deck.pdf".into(), 4));
+    a.switch_to_reserve();
+    assert!(a.net.switching.as_ref().is_some_and(|s| s.hot && s.synced));
+    assert!(a.net.resume.is_none());
+    a.net.remote = StateMsg { items: vec![hot_item(7, "same")], active: Some(7), page: 4, ..Default::default() };
+    a.continue_resume();
+    assert!(primary_rx.try_recv().is_err(), "старый основной отключён, новых команд восстановления нет");
+    assert!(a.net.client.is_none(), "нулевой тестовый порт не создаёт реальное подключение");
+}
+
+#[test]
+fn legacy_switch_without_hot_connection_keeps_resume_fallback() {
+    let (mut a, _primary_rx) = mock_connected_client();
+    a.cfg.servers.push(saved_server("Backup", "127.0.0.2", "0", "p"));
+    a.cfg.reserve = "127.0.0.2:0".into();
+    a.session.last_show = Some(("deck.pdf".into(), 3));
+    a.switch_to_reserve();
+    assert!(a.net.switching.as_ref().is_some_and(|s| !s.hot));
+    assert_eq!(a.net.resume.as_ref().map(|r| (r.name.as_str(), r.page)), Some(("deck.pdf", 3)));
+}
+
+#[test]
+fn registered_download_checks_registration_id_hash_and_actual_file() {
+    let dir = std::env::temp_dir().join(format!("presentator_download_test_{}", net::unique_prefix()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("registered.pdf");
+    std::fs::write(&path, b"registered-content").unwrap();
+    let hash = net::sha256_file_blocking(&path).unwrap();
+    let mut a = test_app();
+    a.net.server = Some(net::mock_server_for_tests());
+    let mut item = pdf_item(15, 6);
+    item.src = path.clone();
+    item.sha256 = hash.clone();
+    a.session.items.push(item);
+    let target = net::DownloadTarget::Item { id: 15, sha256: hash.clone() };
+    assert_eq!(a.registered_download(&target).unwrap().path, path);
+    assert!(a.registered_download(&net::DownloadTarget::Item { id: 15, sha256: "wrong".into() }).is_err());
+    assert!(a.registered_download(&net::DownloadTarget::Item { id: 999, sha256: hash }).is_err());
+    std::fs::remove_file(path).unwrap();
+    let target = net::DownloadTarget::Item { id: 15, sha256: a.session.items[0].sha256.clone() };
+    assert!(a.registered_download(&target).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn initial_sync_with_identical_content_does_not_retransfer_or_reopen() {
+    let (mut a, _main_rx) = mock_connected_client();
+    a.ui.got_state = true;
+    a.net.remote = StateMsg { items: vec![hot_item(15, "same")], active: Some(15), page: 2, version: env!("CARGO_PKG_VERSION").into(), ..Default::default() };
+    let mut reserve_rx = attach_hot_reserve(&mut a, StateMsg { items: vec![hot_item(201, "same")], active: Some(201), page: 2, version: env!("CARGO_PKG_VERSION").into(), ..Default::default() });
+    a.net.reserve.accept_commands = false;
+    a.net.reserve.recovery_done = false;
+    let ctx = a.ctx.clone();
+    a.sync_reserve(&ctx);
+    assert_eq!(a.net.reserve.phase, ReservePhase::Ready);
+    assert!(a.net.reserve.active_transfer.is_none(), "одинаковый SHA-256 не передаётся повторно");
+    assert!(reserve_rx.try_recv().is_err(), "уже открытый материал на том же слайде не перезапускается");
+    assert!(a.net.reserve.accept_commands);
+}
+
+#[test]
+fn initial_sync_recovers_position_once_without_repeated_open() {
+    let (mut a, _main_rx) = mock_connected_client();
+    a.ui.got_state = true;
+    a.net.remote = StateMsg { items: vec![hot_item(15, "a"), hot_item(16, "b")], active: Some(15), page: 3, version: env!("CARGO_PKG_VERSION").into(), ..Default::default() };
+    let reserve = StateMsg { items: vec![hot_item(201, "a"), hot_item(202, "b")], version: env!("CARGO_PKG_VERSION").into(), ..Default::default() };
+    let mut reserve_rx = attach_hot_reserve(&mut a, reserve);
+    a.net.reserve.accept_commands = false;
+    a.net.reserve.recovery_done = false;
+    let ctx = a.ctx.clone();
+    a.sync_reserve(&ctx);
+    assert!(matches!(reserve_rx.try_recv(), Ok(CliReq::Cmd(Cmd::Open { id: 201 }))));
+    assert!(reserve_rx.try_recv().is_err());
+    a.sync_reserve(&ctx);
+    assert!(reserve_rx.try_recv().is_err(), "ожидание состояния не порождает повторный Open");
+    a.net.reserve.remote.active = Some(201);
+    a.net.reserve.sync_wait = None;
+    a.sync_reserve(&ctx);
+    assert!(matches!(reserve_rx.try_recv(), Ok(CliReq::Cmd(Cmd::GoTo { page: 3 }))));
+    a.net.reserve.remote.page = 3;
+    a.net.reserve.sync_wait = None;
+    a.sync_reserve(&ctx);
+    assert!(reserve_rx.try_recv().is_err());
+    assert_eq!(a.net.reserve.phase, ReservePhase::Ready);
+}
+
+#[test]
+fn hash_events_feed_primary_protocol_state_for_items_and_audio() {
+    let mut a = test_app();
+    a.session.items.push(Item { sha256: String::new(), ..pdf_item(15, 6) });
+    let track_id = a.player.engine.add(PathBuf::from("music.mp3"), "music.mp3".into());
+    stage8_out(&mut a, Out::FileHash { id: 15, audio: false, result: Ok("item-hash".into()) });
+    stage8_out(&mut a, Out::FileHash { id: track_id, audio: true, result: Ok("audio-hash".into()) });
+    let state = a.local_state();
+    assert_eq!(state.items[0].sha256, "item-hash");
+    assert_eq!(state.audio.tracks[0].sha256, "audio-hash");
+}
+
+
+#[test]
+fn initial_sync_removes_only_unmatched_entries_then_reorders_existing_ids() {
+    let (mut a, _main_rx) = mock_connected_client();
+    a.ui.got_state = true;
+    a.net.remote = StateMsg {
+        items: vec![hot_item(15, "a"), hot_item(16, "b")],
+        version: env!("CARGO_PKG_VERSION").into(),
+        ..Default::default()
+    };
+    let reserve = StateMsg {
+        items: vec![hot_item(202, "b"), hot_item(303, "extra"), hot_item(201, "a")],
+        version: env!("CARGO_PKG_VERSION").into(),
+        ..Default::default()
+    };
+    let mut reserve_rx = attach_hot_reserve(&mut a, reserve);
+    a.net.reserve.accept_commands = false;
+    a.net.reserve.recovery_done = false;
+    let ctx = a.ctx.clone();
+    a.sync_reserve(&ctx);
+    assert!(matches!(reserve_rx.try_recv(), Ok(CliReq::Cmd(Cmd::Remove { id: 303 }))));
+    assert!(reserve_rx.try_recv().is_err());
+    a.net.reserve.remote.items.retain(|i| i.id != 303);
+    a.net.reserve.sync_wait = None;
+    a.sync_reserve(&ctx);
+    assert!(matches!(reserve_rx.try_recv(), Ok(CliReq::Cmd(Cmd::Move { id: 201, up: true }))));
+    a.net.reserve.remote.items.swap(0, 1);
+    a.net.reserve.sync_wait = None;
+    a.sync_reserve(&ctx);
+    assert!(reserve_rx.try_recv().is_err());
+    assert_eq!(a.net.reserve.phase, ReservePhase::Ready);
+}
+
+#[test]
+fn reserve_disconnect_has_independent_backoff_and_clears_only_reserve_state() {
+    let mut a = test_app();
+    a.net.connected = true;
+    a.net.remote.active = Some(15);
+    let (client, _rx) = net::mock_client_for_tests();
+    a.net.reserve.client = Some(client);
+    a.net.reserve.connected = true;
+    a.net.reserve.got_state = true;
+    a.net.reserve.remote.active = Some(201);
+    let (tx, rx) = channel();
+    a.net.reserve.events = Some(rx);
+    tx.send(CliEvent::Closed("reserve lost".into())).unwrap();
+    let ctx = a.ctx.clone();
+    a.poll_reserve(&ctx);
+    assert!(a.net.connected);
+    assert_eq!(a.net.remote.active, Some(15));
+    assert!(!a.net.reserve.connected);
+    assert!(a.net.reserve.client.is_none());
+    assert!(a.net.reserve.remote.active.is_none());
+    assert!(a.net.reserve.retry_at.is_some_and(|at| at > Instant::now()));
+    assert_eq!(a.net.reserve.phase, ReservePhase::Offline);
+}
+
+#[test]
+fn stopped_audio_selection_does_not_create_false_desync() {
+    let mut primary = StateMsg::default();
+    let mut reserve = StateMsg::default();
+    primary.audio.tracks = vec![net::TrackInfo { id: 1, name: "a.mp3".into(), sha256: "a".into() }];
+    reserve.audio.tracks = vec![net::TrackInfo { id: 9, name: "a.mp3".into(), sha256: "a".into() }];
+    primary.audio.current = Some(1);
+    primary.audio.state = AudioState::Stopped;
+    reserve.audio.state = AudioState::Stopped;
+    assert!(standby::state_divergence(&primary, &reserve).is_none());
+}
+
+
+#[test]
+fn initial_sync_custom_background_uses_background_download_target() {
+    let (mut a, _main_rx) = mock_connected_client();
+    a.ui.got_state = true;
+    a.net.remote = StateMsg { background: "custom.png".into(), background_sha256: "background-hash".into(), version: env!("CARGO_PKG_VERSION").into(), ..Default::default() };
+    let mut reserve_rx = attach_hot_reserve(&mut a, StateMsg { version: env!("CARGO_PKG_VERSION").into(), ..Default::default() });
+    let (mirror, _requests) = net::mock_mirror_for_tests();
+    a.net.reserve.mirror = Some(mirror);
+    let ctx = a.ctx.clone();
+    a.sync_reserve(&ctx);
+    let request = a.net.reserve.active_transfer.as_ref().expect("фон должен быть поставлен в передачу");
+    assert_eq!(request.name, "custom.png");
+    assert!(matches!(request.target, net::DownloadTarget::Background { .. }));
+    assert!(reserve_rx.try_recv().is_err());
+}
+
+#[test]
+fn initial_sync_default_background_sends_existing_reset_command() {
+    let (mut a, _main_rx) = mock_connected_client();
+    a.ui.got_state = true;
+    a.net.remote = StateMsg { version: env!("CARGO_PKG_VERSION").into(), ..Default::default() };
+    let mut reserve_rx = attach_hot_reserve(&mut a, StateMsg {
+        background: "old.png".into(), background_sha256: "old-hash".into(), version: env!("CARGO_PKG_VERSION").into(), ..Default::default()
+    });
+    let (mirror, _requests) = net::mock_mirror_for_tests();
+    a.net.reserve.mirror = Some(mirror);
+    let ctx = a.ctx.clone();
+    a.sync_reserve(&ctx);
+    assert!(matches!(reserve_rx.try_recv(), Ok(CliReq::Cmd(Cmd::BackgroundReset))));
+    assert!(reserve_rx.try_recv().is_err());
 }

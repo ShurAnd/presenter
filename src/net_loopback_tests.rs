@@ -203,11 +203,11 @@ async fn loopback_upload_only_sanitizes_name_and_preserves_bytes() {
     ws.send(Message::binary(body.to_vec())).await.unwrap();
     ws.send(js(&C2S::UploadEnd)).await.unwrap();
     match next_reply(&mut ws).await {
-        S2C::UploadOk { name } => assert_eq!(name, "deck_2026_.pdf"),
+        S2C::UploadOk { name, .. } => assert_eq!(name, "deck_2026_.pdf"),
         _ => panic!("сервер не подтвердил целую загрузку"),
     }
     match server.event().await {
-        SrvEvent::File { name, path } => {
+        SrvEvent::File { name, path, .. } => {
             assert_eq!(name, "deck_2026_.pdf");
             assert!(path.starts_with(&server.dir));
             assert_eq!(std::fs::read(path).unwrap(), body.to_vec());
@@ -250,7 +250,7 @@ async fn loopback_background_upload_uses_background_event() {
     ws.send(js(&C2S::UploadEnd)).await.unwrap();
     assert!(matches!(next_reply(&mut ws).await, S2C::UploadOk { .. }));
     match server.event().await {
-        SrvEvent::Background { name, path } => {
+        SrvEvent::Background { name, path, .. } => {
             assert_eq!(name, "wallpaper.png");
             assert_eq!(std::fs::read(path).unwrap(), b"abc".to_vec());
         }
@@ -445,9 +445,9 @@ async fn loopback_multichunk_upload_preserves_full_content() {
         ws.send(Message::binary(chunk.to_vec())).await.unwrap();
     }
     ws.send(js(&C2S::UploadEnd)).await.unwrap();
-    assert!(matches!(next_reply(&mut ws).await, S2C::UploadOk { name } if name == "chunks.pdf"));
+    assert!(matches!(next_reply(&mut ws).await, S2C::UploadOk { name, .. } if name == "chunks.pdf"));
     match server.event().await {
-        SrvEvent::File { path, name } => {
+        SrvEvent::File { path, name, .. } => {
             assert_eq!(name, "chunks.pdf");
             assert_eq!(std::fs::read(path).unwrap(), bytes);
         }
@@ -464,7 +464,7 @@ async fn loopback_empty_upload_is_accepted_without_fake_bytes() {
         name: "empty.pdf".into(), size: 0, background: false,
     })).await.unwrap();
     ws.send(js(&C2S::UploadEnd)).await.unwrap();
-    assert!(matches!(next_reply(&mut ws).await, S2C::UploadOk { name } if name == "empty.pdf"));
+    assert!(matches!(next_reply(&mut ws).await, S2C::UploadOk { name, .. } if name == "empty.pdf"));
     match server.event().await {
         SrvEvent::File { path, .. } => assert_eq!(std::fs::metadata(path).unwrap().len(), 0),
         _ => panic!("empty upload must generate a file event"),
@@ -505,7 +505,7 @@ async fn loopback_concurrent_uploads_use_unique_paths() {
     let mut contents = Vec::new();
     for _ in 0..2 {
         match server.event().await {
-            SrvEvent::File { path, name } => {
+            SrvEvent::File { path, name, .. } => {
                 assert_eq!(name, "same-name.pdf");
                 contents.push(std::fs::read(&path).unwrap());
                 paths.push(path);
@@ -762,7 +762,7 @@ async fn loopback_real_uploader_sends_file_and_progress() {
                 assert_eq!((sent, total), (payload.len() as u64, payload.len() as u64));
                 progress = true;
             }
-            Ok(CliEvent::UploadOk(name)) => {
+            Ok(CliEvent::UploadOk { name, .. }) => {
                 assert_eq!(name, "source_fixture.bin");
                 uploaded = true;
                 break;
@@ -774,7 +774,7 @@ async fn loopback_real_uploader_sends_file_and_progress() {
     }
     assert!(progress && uploaded, "uploader must emit progress and final confirmation");
     match server.event().await {
-        SrvEvent::File { path, name } => {
+        SrvEvent::File { path, name, .. } => {
             assert_eq!(name, "source_fixture.bin");
             assert_eq!(std::fs::read(path).unwrap(), payload);
         }
@@ -853,11 +853,11 @@ async fn stage10_failed_upload_does_not_poison_next_upload_on_same_connection() 
     ws.send(Message::binary(valid_bytes.to_vec())).await.unwrap();
     ws.send(js(&C2S::UploadEnd)).await.unwrap();
     match next_reply(&mut ws).await {
-        S2C::UploadOk { name } => assert_eq!(name, "recovered.pdf"),
+        S2C::UploadOk { name, .. } => assert_eq!(name, "recovered.pdf"),
         other => panic!("expected recovery to succeed, got {other:?}"),
     }
     match server.event().await {
-        SrvEvent::File { name, path } => {
+        SrvEvent::File { name, path, .. } => {
             assert_eq!(name, "recovered.pdf");
             assert!(path.starts_with(&server.dir));
             assert_eq!(std::fs::read(path).unwrap(), valid_bytes);
@@ -882,7 +882,7 @@ async fn stage10_path_traversal_upload_is_sanitized_and_confined_to_test_directo
     ws.send(Message::binary(payload.to_vec())).await.unwrap();
     ws.send(js(&C2S::UploadEnd)).await.unwrap();
     let sanitized = match next_reply(&mut ws).await {
-        S2C::UploadOk { name } => name,
+        S2C::UploadOk { name, .. } => name,
         other => panic!("expected sanitized upload, got {other:?}"),
     };
     assert!(!sanitized.contains('/') && !sanitized.contains('\\') && !sanitized.contains(':'),
@@ -890,7 +890,7 @@ async fn stage10_path_traversal_upload_is_sanitized_and_confined_to_test_directo
     assert!(std::path::Path::new(&sanitized).components().count() == 1,
         "sanitized name must be one file component");
     match server.event().await {
-        SrvEvent::File { name, path } => {
+        SrvEvent::File { name, path, .. } => {
             assert_eq!(name, sanitized);
             assert_eq!(path.parent(), Some(server.dir.as_path()),
                 "upload must remain immediately under the isolated server directory");
@@ -949,9 +949,9 @@ async fn stage11_overrun_on_second_chunk_aborts_and_recovers_on_same_socket() {
     ws.send(Message::binary(payload.to_vec())).await.unwrap();
     ws.send(js(&C2S::UploadEnd)).await.unwrap();
     assert!(matches!(next_reply(&mut ws).await,
-        S2C::UploadOk { name } if name == "valid.pdf"));
+        S2C::UploadOk { name, .. } if name == "valid.pdf"));
     match server.event().await {
-        SrvEvent::File { name, path } => {
+        SrvEvent::File { name, path, .. } => {
             assert_eq!(name, "valid.pdf");
             assert_eq!(std::fs::read(path).unwrap(), payload);
         }
@@ -983,9 +983,9 @@ async fn stage11_repeated_upload_begin_deletes_old_partial_file() {
     ws.send(Message::binary(b"done".to_vec())).await.unwrap();
     ws.send(js(&C2S::UploadEnd)).await.unwrap();
     assert!(matches!(next_reply(&mut ws).await,
-        S2C::UploadOk { name } if name == "replacement.pdf"));
+        S2C::UploadOk { name, .. } if name == "replacement.pdf"));
     match server.event().await {
-        SrvEvent::File { name, path } => {
+        SrvEvent::File { name, path, .. } => {
             assert_eq!(name, "replacement.pdf");
             assert_eq!(path.parent(), Some(server.dir.as_path()));
             assert_eq!(std::fs::read(path).unwrap(), b"done");
@@ -1016,9 +1016,9 @@ async fn stage11_zero_length_upload_rejects_bytes_but_accepts_real_empty_file() 
     })).await.unwrap();
     ws.send(js(&C2S::UploadEnd)).await.unwrap();
     assert!(matches!(next_reply(&mut ws).await,
-        S2C::UploadOk { name } if name == "empty.bin"));
+        S2C::UploadOk { name, .. } if name == "empty.bin"));
     match server.event().await {
-        SrvEvent::File { name, path } => {
+        SrvEvent::File { name, path, .. } => {
             assert_eq!(name, "empty.bin");
             assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
         }
@@ -1085,4 +1085,151 @@ fn stage19_older_server_state_has_no_remote_pdf_capability() {
     assert_eq!(state.pdf_engine, None);
     assert_eq!(state.pdf_engine_error, None);
     assert_eq!(state.ppt_focus, PptFocus::Unknown);
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_standby_download_streams_registered_content_and_sha256() {
+    let server = Sandbox::new().await;
+    let source = server.dir.join("registered.bin");
+    let payload: Vec<u8> = (0..(CHUNK * 2 + 19)).map(|i| (i % 241) as u8).collect();
+    std::fs::write(&source, &payload).unwrap();
+    let sha256 = hex_digest(Sha256::digest(&payload));
+    let mut ws = server.connect(true).await;
+    let target = DownloadTarget::Item { id: 15, sha256: sha256.clone() };
+    ws.send(js(&C2S::Download { target: target.clone() })).await.unwrap();
+    match server.event().await {
+        SrvEvent::Download { target: actual, reply } => {
+            assert_eq!(actual, target);
+            reply.send(Ok(DownloadFile { name: "registered.bin".into(), path: source, sha256: sha256.clone() })).unwrap();
+        }
+        _ => panic!("ожидался авторизованный запрос файла"),
+    }
+    match next_reply(&mut ws).await {
+        S2C::DownloadBegin { name, size, sha256: actual } => {
+            assert_eq!(name, "registered.bin");
+            assert_eq!(size, payload.len() as u64);
+            assert_eq!(actual, sha256);
+        }
+        _ => panic!("ожидался DownloadBegin"),
+    }
+    let mut received = Vec::new();
+    loop {
+        match next_message(&mut ws).await {
+            Message::Binary(bytes) => received.extend_from_slice(&bytes),
+            Message::Text(text) => match serde_json::from_str::<S2C>(text.as_str()).unwrap() {
+                S2C::DownloadEnd { sha256: actual } => {
+                    assert_eq!(actual, sha256);
+                    break;
+                }
+                S2C::DownloadErr { msg } => panic!("скачивание не удалось: {msg}"),
+                _ => panic!("неожиданный текстовый кадр"),
+            },
+            _ => {}
+        }
+    }
+    assert_eq!(received, payload);
+    ws.close(None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_standby_mirror_fetches_primary_when_original_is_missing_or_changed() {
+    let primary = Sandbox::new().await;
+    let reserve = Sandbox::new().await;
+    let source = primary.dir.join("source-on-primary.pdf");
+    let wrong = primary.dir.join("wrong-local.pdf");
+    let payload: Vec<u8> = (0..(CHUNK + 37)).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&source, &payload).unwrap();
+    std::fs::write(&wrong, b"same name but different bytes").unwrap();
+    let sha256 = hex_digest(Sha256::digest(&payload));
+    let (mirror_tx, mirror_rx) = mpsc::channel();
+    let primary_endpoint = MirrorEndpoint { host: "127.0.0.1".into(), port: primary.addr.port(), password: TEST_PASSWORD.into() };
+    let reserve_endpoint = MirrorEndpoint { host: "127.0.0.1".into(), port: reserve.addr.port(), password: TEST_PASSWORD.into() };
+    let mirror = start_mirror(primary_endpoint, reserve_endpoint, mirror_tx, || {});
+    let target = DownloadTarget::Item { id: 15, sha256: sha256.clone() };
+
+    for (id, local) in [(1, None), (2, Some(wrong.clone()))] {
+        let expect_fallback_detail = local.is_some();
+        assert!(mirror.send(MirrorRequest { id, target: target.clone(), name: "shared.pdf".into(), sha256: sha256.clone(), local }));
+        let mut done = false;
+        let mut uploaded = false;
+        let mut fallback_detail = false;
+        let started = std::time::Instant::now();
+        while !(done && uploaded) && started.elapsed() < Duration::from_secs(15) {
+            while let Ok(event) = primary.events.try_recv() {
+                match event {
+                    SrvEvent::Download { target, reply } => {
+                        assert_eq!(target.sha256(), sha256);
+                        reply.send(Ok(DownloadFile { name: "shared.pdf".into(), path: source.clone(), sha256: sha256.clone() })).unwrap();
+                    }
+                    _ => panic!("неожиданное событие основного сервера"),
+                }
+            }
+            while let Ok(event) = reserve.events.try_recv() {
+                match event {
+                    SrvEvent::File { path, sha256: actual, .. } => {
+                        assert_eq!(std::fs::read(path).unwrap(), payload);
+                        assert_eq!(actual, sha256);
+                        uploaded = true;
+                    }
+                    _ => panic!("неожиданное событие резервного сервера"),
+                }
+            }
+            while let Ok(event) = mirror_rx.try_recv() {
+                match event {
+                    MirrorEvent::Done { id: actual } if actual == id => done = true,
+                    MirrorEvent::Detail { id: actual, .. } if actual == id => fallback_detail = true,
+                    MirrorEvent::Failed { message, .. } => panic!("передача не удалась: {message}"),
+                    _ => {}
+                }
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(done && uploaded, "передача {id} не завершилась за отведённое время");
+        assert_eq!(fallback_detail, expect_fallback_detail, "диагностика другого локального содержимого");
+    }
+    drop(mirror);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_standby_mirror_stops_after_bounded_retries() {
+    let sandbox = Sandbox::new().await;
+    let source = sandbox.dir.join("local.pdf");
+    let payload = b"local content";
+    std::fs::write(&source, payload).unwrap();
+    let sha256 = hex_digest(Sha256::digest(payload));
+    let closed = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let (tx, rx) = mpsc::channel();
+    let primary = MirrorEndpoint { host: "127.0.0.1".into(), port: 1, password: "unused".into() };
+    let reserve = MirrorEndpoint { host: "127.0.0.1".into(), port: closed_port, password: TEST_PASSWORD.into() };
+    let mirror = start_mirror(primary, reserve, tx, || {});
+    assert!(mirror.send(MirrorRequest {
+        id: 9,
+        target: DownloadTarget::Item { id: 15, sha256: sha256.clone() },
+        name: "local.pdf".into(),
+        sha256,
+        local: Some(source),
+    }));
+    let mut retries = 0;
+    let mut failed = false;
+    let started = std::time::Instant::now();
+    while !failed && started.elapsed() < Duration::from_secs(12) {
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                MirrorEvent::Retry { id: 9, .. } => retries += 1,
+                MirrorEvent::Failed { id: 9, message } => {
+                    assert!(!message.is_empty());
+                    failed = true;
+                }
+                MirrorEvent::Done { .. } => panic!("закрытый порт не может подтвердить передачу"),
+                _ => {}
+            }
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(failed);
+    assert_eq!(retries, 2, "три попытки означают два промежуточных повтора");
+    drop(mirror);
 }

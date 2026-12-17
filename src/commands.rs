@@ -23,6 +23,7 @@ impl App {
                     },
                     repeat: i.repeat,
                     linked: i.linked.clone(),
+                    sha256: i.sha256.clone(),
                 })
                 .collect(),
             active: self.session.show.as_ref().map(|s| s.id),
@@ -34,6 +35,7 @@ impl App {
             timer: self.stage.timer.info(),
             audio: self.player.engine.info(),
             background: self.cfg.background.clone(),
+            background_sha256: self.stage.background_sha256.clone(),
             zoom: self.session.show.as_ref().map_or(1.0, |s| s.zoom),
             view: self.slide_view(),
             media: self.slide_media(),
@@ -115,8 +117,10 @@ impl App {
     pub(crate) fn act(&mut self, cmd: Cmd) {
         if self.net.connected {
             if let Some(c) = &self.net.client {
-                c.send(CliReq::Cmd(cmd));
+                // Основной маршрут остаётся первым и прежним; резерв его не подтверждает.
+                c.send(CliReq::Cmd(cmd.clone()));
             }
+            self.mirror_command(&cmd);
         } else {
             self.apply(cmd);
         }
@@ -294,6 +298,8 @@ impl App {
             Cmd::BackgroundReset => {
                 background::reset();
                 self.cfg.background.clear();
+                self.stage.background_sha256.clear();
+                self.stage.bg_hash_gen += 1;
                 self.save_cfg();
                 self.stage.bg_checked = false; // сцена перечитает фон
                 self.ui.status = "Фон: стандартный".into();
@@ -639,11 +645,27 @@ impl App {
 
     /// Сделать картинку фоном сцены (на сервере и в автономном режиме).
     pub(crate) fn set_background(&mut self, path: &Path, name: &str) {
+        self.set_background_hashed(path, name, None);
+    }
+
+    pub(crate) fn set_background_hashed(&mut self, path: &Path, name: &str, sha256: Option<String>) {
         match background::set(path) {
             Ok(()) => {
                 self.cfg.background = name.to_string();
                 self.save_cfg();
                 self.stage.bg_checked = false; // сцена перечитает фон
+                self.stage.background_sha256 = sha256.unwrap_or_default();
+                self.stage.bg_hash_gen += 1;
+                if self.stage.background_sha256.is_empty() {
+                    if let Some(chosen) = background::chosen() {
+                        let (out, ctx, gen) = (self.bus.tx.clone(), self.ctx.clone(), self.stage.bg_hash_gen);
+                        std::thread::spawn(move || {
+                            let result = net::sha256_file_blocking(&chosen);
+                            let _ = out.send(Out::BackgroundHash { gen, result });
+                            ctx.request_repaint();
+                        });
+                    }
+                }
                 self.ui.status = format!("Фон: «{name}»");
             }
             Err(e) => self.ui.status = format!("Не удалось сменить фон: {e}"),
@@ -661,11 +683,9 @@ impl App {
                 self.ui.status = format!("Формат .{ext} не подходит для фона (нужен PNG, JPG, BMP, GIF или WebP)");
                 return;
             }
+            self.note_local_upload(&path);
             if let Some(c) = &self.net.client {
                 c.send(CliReq::UploadBackground(path.clone()));
-            }
-            if let Some(m) = self.mirror_uploader() {
-                m.send_background(path);
             }
             self.ui.status = format!("Фон «{name}» отправляется на сервер…");
         } else {
@@ -895,11 +915,20 @@ impl App {
     }
 
     pub(crate) fn add_local(&mut self, path: PathBuf, name: Option<String>, ctx: &egui::Context) {
+        self.add_local_hashed(path, name, None, ctx);
+    }
+
+    pub(crate) fn add_local_hashed(&mut self, path: PathBuf, name: Option<String>, sha256: Option<String>, ctx: &egui::Context) {
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         // Звук — в плеер, а не в список презентаций.
         if AUDIO_EXTS.contains(&ext.as_str()) {
             let name = name.unwrap_or_else(|| path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-            self.player.engine.add(path, name);
+            let id = self.player.engine.add(path.clone(), name);
+            if let Some(hash) = sha256 {
+                self.player.engine.set_hash(id, hash);
+            } else {
+                self.hash_file(id, true, path, ctx);
+            }
             self.session.dirty = true;
             return;
         }
@@ -917,7 +946,12 @@ impl App {
         self.session.next_id += 1;
         let name = name.unwrap_or_else(|| path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
         let slides = (kind == "PPTX").then(|| self.slides_dir(&path));
-        self.session.items.push(Item { id, name, kind: kind.into(), src: path.clone(), pdf: None, pages: 0, status: Status::Preparing, slides, repeat: false, linked: Vec::new() });
+        let hash = sha256.unwrap_or_default();
+        let need_hash = hash.is_empty();
+        self.session.items.push(Item { id, name, kind: kind.into(), src: path.clone(), pdf: None, pages: 0, status: Status::Preparing, slides, repeat: false, sha256: hash, linked: Vec::new() });
+        if need_hash {
+            self.hash_file(id, false, path.clone(), ctx);
+        }
         if kind == "PPTX" {
             // PowerPoint запускаем заранее (скрыто) — к показу он уже будет готов.
             self.ppt.host.prewarm();
@@ -927,16 +961,24 @@ impl App {
         self.session.dirty = true;
     }
 
+    fn hash_file(&self, id: u64, audio: bool, path: PathBuf, ctx: &egui::Context) {
+        let (out, ctx) = (self.bus.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = net::sha256_file_blocking(&path);
+            let _ = out.send(Out::FileHash { id, audio, result });
+            ctx.request_repaint();
+        });
+    }
+
     /// Добавление файлов: клиент отправляет их на сервер, иначе добавляем к себе.
     pub(crate) fn add_files(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) {
         for p in paths {
             if self.net.connected {
+                // Основной отправляется сразу; резервный планировщик получит хеш и
+                // использует этот оригинал либо потоково скачает файл с основного.
+                self.note_local_upload(&p);
                 if let Some(c) = &self.net.client {
                     c.send(CliReq::Upload(p.clone()));
-                }
-                // Тот же файл — и на резервный сервер, чтобы на нём было всё для переключения.
-                if let Some(m) = self.mirror_uploader() {
-                    m.send(p);
                 }
             } else {
                 self.add_local(p, None, ctx);
@@ -971,6 +1013,25 @@ impl App {
                         self.session.dirty = true;
                     }
                 }
+                Out::FileHash { id, audio, result } => match result {
+                    Ok(hash) => {
+                        if audio {
+                            self.player.engine.set_hash(id, hash);
+                        } else if let Some(item) = self.session.items.iter_mut().find(|i| i.id == id) {
+                            item.sha256 = hash;
+                        }
+                        self.session.dirty = true;
+                    }
+                    Err(e) => jlog!("Не удалось вычислить SHA-256 материала ID {id}: {e}"),
+                },
+                Out::BackgroundHash { gen, result } if gen == self.stage.bg_hash_gen => match result {
+                    Ok(hash) => {
+                        self.stage.background_sha256 = hash;
+                        self.session.dirty = true;
+                    }
+                    Err(e) => jlog!("Не удалось вычислить SHA-256 фона: {e}"),
+                },
+                Out::BackgroundHash { .. } => {}
                 Out::Ppt { gen, ev } => {
                     if self.session.show.as_ref().is_some_and(|s| s.gen == gen) {
                         // Позиция без изменений и сохранённые слайды рассылки не требуют.
@@ -1138,14 +1199,6 @@ impl App {
             }
         }
 
-        while let Ok(ev) = self.net.mirror_rx.try_recv() {
-            match ev {
-                CliEvent::UploadOk(name) => self.ui.status = format!("Файл «{name}» передан и на резервный сервер"),
-                CliEvent::UploadErr { name, msg } => self.ui.status = format!("Резервный сервер: не удалось передать «{name}»: {msg}"),
-                _ => {}
-            }
-        }
-
         while let Ok(ev) = self.net.srv_rx.try_recv() {
             match ev {
                 SrvEvent::Started => {
@@ -1156,6 +1209,17 @@ impl App {
                     // Сервер восстанавливает свой список (если в окне ещё ничего нет).
                     if self.session.items.is_empty() && self.player.engine.tracks.is_empty() {
                         self.load_list(ctx);
+                    }
+                    if !self.cfg.background.is_empty() && self.stage.background_sha256.is_empty() {
+                        if let Some(path) = background::chosen() {
+                            self.stage.bg_hash_gen += 1;
+                            let (out, ctx_hash, gen) = (self.bus.tx.clone(), ctx.clone(), self.stage.bg_hash_gen);
+                            std::thread::spawn(move || {
+                                let result = net::sha256_file_blocking(&path);
+                                let _ = out.send(Out::BackgroundHash { gen, result });
+                                ctx_hash.request_repaint();
+                            });
+                        }
                     }
                     // Файлы из `--add` — после восстановления списка (иначе он не восстановился бы).
                     let add = std::mem::take(&mut self.session.pending_add);
@@ -1188,17 +1252,20 @@ impl App {
                         self.apply(cmd);
                     }
                 }
-                SrvEvent::Background { name, path } => {
+                SrvEvent::Background { name, path, sha256 } => {
                     if self.net.server.is_some() {
-                        self.set_background(&path, &name);
+                        self.set_background_hashed(&path, &name, Some(sha256));
                     }
                     let _ = std::fs::remove_file(&path); // копия уже в папке настроек
                 }
-                SrvEvent::File { name, path } => {
+                SrvEvent::File { name, path, sha256 } => {
                     if self.net.server.is_some() {
                         self.ui.status = format!("Получен файл: {name}");
-                        self.add_local(path, Some(name), ctx);
+                        self.add_local_hashed(path, Some(name), Some(sha256), ctx);
                     }
+                }
+                SrvEvent::Download { target, reply } => {
+                    let _ = reply.send(self.registered_download(&target));
                 }
             }
         }
@@ -1232,6 +1299,25 @@ impl App {
                     self.ui.net_status = format!("Подключено к {}:{}", self.cfg.ip, self.cfg.port);
                     self.ui.status.clear();
                     self.remember_server();
+                    if let Some(switch) = self.net.switching.take() {
+                        self.stop_reserve();
+                        upsert_server(&mut self.cfg.servers, switch.old_primary.clone());
+                        self.cfg.reserve = switch.old_primary.key();
+                        self.save_cfg();
+                        if switch.hot {
+                            self.net.resume = None;
+                            self.ui.status = if switch.synced {
+                                "Переключение завершено: текущий показ на резерве не открывался заново".into()
+                            } else {
+                                "Управление переключено на резерв. Он был рассинхронизирован — проверьте показ вручную".into()
+                            };
+                        }
+                    } else {
+                        self.net.reserve.recovery_done = false;
+                        self.net.reserve.recovery_open = None;
+                        self.net.reserve.accept_commands = false;
+                        self.net.reserve.route_error = None;
+                    }
                 }
                 CliEvent::Closed(reason) => {
                     // Обрыв не по нашей команде (пустая причина — мы отключились сами) — тревога
@@ -1268,6 +1354,7 @@ impl App {
                     if self.net.remote.pdf_engine != s.pdf_engine {
                         self.render.previews.clear();
                     }
+                    self.net.last_remote = s.clone();
                     self.net.remote = s;
                     self.session.last_show = self.net.remote.active.and_then(|id| self.net.remote.items.iter().find(|i| i.id == id)).map(|it| (it.name.clone(), self.net.remote.page));
                     self.continue_resume();
@@ -1278,7 +1365,10 @@ impl App {
                     let pct = if total > 0 { sent * 100 / total } else { 100 };
                     self.ui.status = format!("Отправка «{name}»: {pct}%");
                 }
-                CliEvent::UploadOk(name) => self.ui.status = format!("Файл «{name}» передан на сервер"),
+                CliEvent::UploadOk { name, sha256 } => {
+                    self.note_uploaded(&name, &sha256);
+                    self.ui.status = format!("Файл «{name}» передан на сервер");
+                }
                 CliEvent::UploadErr { name, msg } => self.ui.status = format!("Не удалось передать «{name}»: {msg}"),
                 CliEvent::Thumb { id, page, image } => {
                     if self.net.connected && self.net.remote.active == Some(id) {

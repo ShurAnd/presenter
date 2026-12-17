@@ -1,7 +1,7 @@
 //! Сетевой слой: типизированный протокол поверх WebSocket, сервер и клиент.
 //! С интерфейсом общается только через каналы — никаких вызовов GUI из сетевых потоков.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc as tmpsc, oneshot, watch};
@@ -19,7 +20,7 @@ use crate::health::HealthInfo;
 pub const CHUNK: usize = 256 * 1024;
 
 /// Команды управления. Одинаковы для локального управления и для сети.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "c")]
 pub enum Cmd {
     Open { id: u64 },
@@ -141,6 +142,9 @@ pub enum AudioState {
 pub struct TrackInfo {
     pub id: u64,
     pub name: String,
+    /// SHA-256 содержимого; пусто у старого сервера или пока хеш вычисляется.
+    #[serde(default)]
+    pub sha256: String,
 }
 
 /// Состояние плеера на сервере.
@@ -235,6 +239,9 @@ pub struct ItemInfo {
     /// PPTX: видео и звук по ссылке на файлы, которых нет на сервере («файл (слайд N)»).
     #[serde(default)]
     pub linked: Vec<String>,
+    /// SHA-256 исходного файла для сопоставления разных локальных ID.
+    #[serde(default)]
+    pub sha256: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -259,6 +266,9 @@ pub struct StateMsg {
     /// Выбранный фон сцены (имя исходного файла); пусто — стандартный.
     #[serde(default)]
     pub background: String,
+    /// SHA-256 выбранного файла фона; пусто для стандартного или пока хеш вычисляется.
+    #[serde(default)]
+    pub background_sha256: String,
     /// Увеличение слайда (1 — весь; 0 — сервер старой версии) и видимая часть страницы
     /// (лево, верх, право, низ в долях) — для рамки на миниатюре у оператора.
     #[serde(default)]
@@ -308,6 +318,39 @@ pub fn decode_image(data: &[u8]) -> Option<eframe::egui::ColorImage> {
     Some(eframe::egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()))
 }
 
+/// Запрос на файл, уже зарегистрированный на основном сервере.
+/// ID и SHA-256 проверяются в GUI-потоке сервера перед передачей пути сетевому потоку.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind")]
+pub enum DownloadTarget {
+    Item { id: u64, sha256: String },
+    Audio { id: u64, sha256: String },
+    Background { sha256: String },
+}
+
+impl DownloadTarget {
+    pub fn sha256(&self) -> &str {
+        match self {
+            Self::Item { sha256, .. } | Self::Audio { sha256, .. } | Self::Background { sha256 } => sha256,
+        }
+    }
+
+    pub fn key(&self) -> String {
+        match self {
+            Self::Item { id, sha256 } => format!("item:{id}:{sha256}"),
+            Self::Audio { id, sha256 } => format!("audio:{id}:{sha256}"),
+            Self::Background { sha256 } => format!("background:{sha256}"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct DownloadFile {
+    pub name: String,
+    pub path: PathBuf,
+    pub sha256: String,
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "t")]
 enum C2S {
@@ -329,6 +372,8 @@ enum C2S {
         background: bool,
     },
     UploadEnd,
+    /// Потоково получить зарегистрированный материал по отдельному соединению.
+    Download { target: DownloadTarget },
     /// Замер задержки: сервер сразу отвечает `Pong` с тем же `ts`.
     Ping { ts: u64 },
 }
@@ -339,8 +384,11 @@ enum S2C {
     Welcome,
     Denied { reason: String },
     State { state: StateMsg },
-    UploadOk { name: String },
+    UploadOk { name: String, #[serde(default)] sha256: String },
     UploadErr { name: String, msg: String },
+    DownloadBegin { name: String, size: u64, sha256: String },
+    DownloadEnd { sha256: String },
+    DownloadErr { msg: String },
     Pong { ts: u64 },
     /// Показатели компьютера-сервера (раз в 2 с).
     Health { health: HealthInfo },
@@ -357,11 +405,23 @@ pub enum SrvEvent {
     Failed(String),
     Clients(usize),
     Cmd(Cmd),
-    File { name: String, path: PathBuf },
+    File { name: String, path: PathBuf, sha256: String },
     /// Подключился клиент (версия его программы; пусто — старый клиент).
     Hello { version: String },
     /// Принята картинка фона сцены (лежит в рабочей папке, её надо забрать).
-    Background { name: String, path: PathBuf },
+    Background { name: String, path: PathBuf, sha256: String },
+    /// Клиент просит зарегистрированный файл; GUI проверяет ID и SHA-256.
+    Download { target: DownloadTarget, reply: oneshot::Sender<Result<DownloadFile, String>> },
+}
+
+struct IncomingUpload {
+    name: String,
+    path: PathBuf,
+    file: tokio::fs::File,
+    size: u64,
+    got: u64,
+    background: bool,
+    hash: Sha256,
 }
 
 pub struct ServerHandle {
@@ -530,8 +590,8 @@ async fn serve_client(
         thumbs_rx.mark_changed(); // новому клиенту — миниатюры, которые уже есть
     }
 
-    // Текущая загрузка: (имя, путь, файл, ожидаемый размер, принято)
-    let mut upload: Option<(String, PathBuf, tokio::fs::File, u64, u64, bool)> = None;
+    // SHA-256 считается по мере приёма, файл целиком в память не помещается.
+    let mut upload: Option<IncomingUpload> = None;
     // Миниатюры из прошлой рассылки — их клиенту уже отправили.
     let mut sent_thumbs: Vec<(u64, usize)> = Vec::new();
 
@@ -584,8 +644,10 @@ async fn serve_client(
                         Ok(C2S::UploadBegin { name, size, background }) => {
                             // Второй UploadBegin отменяет прежнюю передачу. Файл закрываем
                             // до удаления — на Windows открытый файл удалить нельзя.
-                            if let Some((old_name, old_path, old_file, _, _, _)) = upload.take() {
-                                drop(old_file);
+                            if let Some(old) = upload.take() {
+                                let old_name = old.name;
+                                let old_path = old.path;
+                                drop(old.file);
                                 let _ = tokio::fs::remove_file(&old_path).await;
                                 if ws.send(js(&S2C::UploadErr {
                                     name: old_name,
@@ -596,54 +658,87 @@ async fn serve_client(
                             let path = dir.join(format!("{}_{}", unique_prefix(), name));
                             let _ = tokio::fs::create_dir_all(&dir).await;
                             match tokio::fs::File::create(&path).await {
-                                Ok(f) => upload = Some((name, path, f, size, 0, background)),
+                                Ok(file) => upload = Some(IncomingUpload { name, path, file, size, got: 0, background, hash: Sha256::new() }),
                                 Err(e) => {
                                     if ws.send(js(&S2C::UploadErr { name, msg: e.to_string() })).await.is_err() { break; }
                                 }
                             }
                         }
                         Ok(C2S::UploadEnd) => {
-                            if let Some((name, path, mut f, size, got, background)) = upload.take() {
-                                let flush_result = f.flush().await;
-                                drop(f);
+                            if let Some(mut u) = upload.take() {
+                                let flush_result = u.file.flush().await;
+                                drop(u.file);
                                 if let Err(e) = flush_result {
-                                    let _ = tokio::fs::remove_file(&path).await;
+                                    let _ = tokio::fs::remove_file(&u.path).await;
                                     if ws.send(js(&S2C::UploadErr {
-                                        name, msg: format!("ошибка сохранения файла: {e}"),
+                                        name: u.name, msg: format!("ошибка сохранения файла: {e}"),
                                     })).await.is_err() { break; }
-                                } else if got == size {
-                                    let _ = ev.send(if background { SrvEvent::Background { name: name.clone(), path } } else { SrvEvent::File { name: name.clone(), path } });
+                                } else if u.got == u.size {
+                                    let sha256 = hex_digest(u.hash.finalize());
+                                    let name = u.name.clone();
+                                    let path = u.path.clone();
+                                    let _ = ev.send(if u.background {
+                                        SrvEvent::Background { name: name.clone(), path, sha256: sha256.clone() }
+                                    } else {
+                                        SrvEvent::File { name: name.clone(), path, sha256: sha256.clone() }
+                                    });
                                     wake();
-                                    if ws.send(js(&S2C::UploadOk { name })).await.is_err() { break; }
+                                    if ws.send(js(&S2C::UploadOk { name, sha256 })).await.is_err() { break; }
                                 } else {
-                                    let _ = tokio::fs::remove_file(&path).await;
-                                    let msg = format!("получено {got} из {size} байт");
-                                    if ws.send(js(&S2C::UploadErr { name, msg })).await.is_err() { break; }
+                                    let _ = tokio::fs::remove_file(&u.path).await;
+                                    let msg = format!("получено {} из {} байт", u.got, u.size);
+                                    if ws.send(js(&S2C::UploadErr { name: u.name, msg })).await.is_err() { break; }
+                                }
+                            }
+                        }
+                        Ok(C2S::Download { target }) => {
+                            let (reply, answer) = oneshot::channel();
+                            let _ = ev.send(SrvEvent::Download { target: target.clone(), reply });
+                            wake();
+                            let file = match tokio::time::timeout(Duration::from_secs(5), answer).await {
+                                Ok(Ok(Ok(file))) => Ok(file),
+                                Ok(Ok(Err(msg))) => Err(msg),
+                                _ => Err("материал не зарегистрирован, изменился или недоступен".into()),
+                            };
+                            match file {
+                                Ok(file) => {
+                                    if let Err(msg) = send_download(&mut ws, &file).await {
+                                        let _ = ws.send(js(&S2C::DownloadErr { msg })).await;
+                                        break;
+                                    }
+                                }
+                                Err(msg) => {
+                                    if ws.send(js(&S2C::DownloadErr { msg })).await.is_err() { break; }
                                 }
                             }
                         }
                         _ => {}
                     },
                     Message::Binary(b) => {
-                        if let Some((name, path, mut f, size, mut got, background)) = upload.take() {
+                        if let Some(mut u) = upload.take() {
                             let len = b.len() as u64;
                             // Проверяем до записи: лишние байты не попадают на диск даже
                             // временно. Вычитание заодно защищает от переполнения u64.
-                            if len > size.saturating_sub(got) {
-                                drop(f);
+                            if len > u.size.saturating_sub(u.got) {
+                                let name = u.name;
+                                let path = u.path;
+                                drop(u.file);
                                 let _ = tokio::fs::remove_file(&path).await;
                                 let msg = format!(
-                                    "превышен размер загрузки: получено {got}, блок {len}, ожидается {size} байт"
+                                    "превышен размер загрузки: получено {}, блок {len}, ожидается {} байт", u.got, u.size
                                 );
                                 if ws.send(js(&S2C::UploadErr { name, msg })).await.is_err() { break; }
                             } else {
-                                match f.write_all(&b).await {
+                                match u.file.write_all(&b).await {
                                     Ok(()) => {
-                                        got += len;
-                                        upload = Some((name, path, f, size, got, background));
+                                        u.got += len;
+                                        u.hash.update(&b);
+                                        upload = Some(u);
                                     }
                                     Err(e) => {
-                                        drop(f);
+                                        let name = u.name;
+                                        let path = u.path;
+                                        drop(u.file);
                                         let _ = tokio::fs::remove_file(&path).await;
                                         if ws.send(js(&S2C::UploadErr {
                                             name, msg: format!("ошибка записи файла: {e}"),
@@ -660,8 +755,9 @@ async fn serve_client(
         }
     }
     // Недокачанный файл не оставляем.
-    if let Some((_, path, f, _, _, _)) = upload.take() {
-        drop(f);
+    if let Some(u) = upload.take() {
+        let path = u.path;
+        drop(u.file);
         let _ = tokio::fs::remove_file(&path).await;
     }
     if silent_drop {
@@ -681,7 +777,7 @@ pub enum CliEvent {
     Closed(String),
     State(StateMsg),
     Progress { name: String, sent: u64, total: u64 },
-    UploadOk(String),
+    UploadOk { name: String, sha256: String },
     UploadErr { name: String, msg: String },
     /// Задержка связи (пинг туда и обратно), мс.
     Rtt(u32),
@@ -697,14 +793,50 @@ pub enum CliReq {
     UploadBackground(PathBuf),
 }
 
+enum ClientTx {
+    Unbounded(tmpsc::UnboundedSender<CliReq>),
+    Bounded(tmpsc::Sender<CliReq>),
+}
+
+enum ClientRx {
+    Unbounded(tmpsc::UnboundedReceiver<CliReq>),
+    Bounded(tmpsc::Receiver<CliReq>),
+}
+
+impl ClientRx {
+    async fn recv(&mut self) -> Option<CliReq> {
+        match self {
+            Self::Unbounded(rx) => rx.recv().await,
+            Self::Bounded(rx) => rx.recv().await,
+        }
+    }
+}
+
 /// Пока жив этот объект — живо соединение.
 pub struct ClientHandle {
-    tx: tmpsc::UnboundedSender<CliReq>,
+    tx: ClientTx,
 }
 
 impl ClientHandle {
-    pub fn send(&self, req: CliReq) {
-        let _ = self.tx.send(req);
+    /// У резерва `false` означает переполнение ограниченной очереди или обрыв.
+    /// Для основного клиента маршрут и неограниченная очередь остаются прежними.
+    pub fn send(&self, req: CliReq) -> bool {
+        match &self.tx {
+            ClientTx::Unbounded(tx) => tx.send(req).is_ok(),
+            ClientTx::Bounded(tx) => tx.try_send(req).is_ok(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ClientOptions {
+    pub decode_thumbnails: bool,
+    pub queue_capacity: Option<usize>,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        Self { decode_thumbnails: true, queue_capacity: None }
     }
 }
 
@@ -715,7 +847,27 @@ pub fn start_client(
     ev: Sender<CliEvent>,
     wake: impl Fn() + Send + Sync + 'static,
 ) -> ClientHandle {
-    let (tx, rx) = tmpsc::unbounded_channel();
+    start_client_with_options(host, port, password, ev, wake, ClientOptions::default())
+}
+
+pub fn start_client_with_options(
+    host: String,
+    port: u16,
+    password: String,
+    ev: Sender<CliEvent>,
+    wake: impl Fn() + Send + Sync + 'static,
+    options: ClientOptions,
+) -> ClientHandle {
+    let (tx, rx) = match options.queue_capacity {
+        Some(capacity) => {
+            let (tx, rx) = tmpsc::channel(capacity);
+            (ClientTx::Bounded(tx), ClientRx::Bounded(rx))
+        }
+        None => {
+            let (tx, rx) = tmpsc::unbounded_channel();
+            (ClientTx::Unbounded(tx), ClientRx::Unbounded(rx))
+        }
+    };
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(rt) => rt,
@@ -726,7 +878,7 @@ pub fn start_client(
             }
         };
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
-        let reason = rt.block_on(client_task(host, port, password, rx, &ev, &wake, SILENCE));
+        let reason = rt.block_on(client_task_rx(host, port, password, rx, &ev, &wake, SILENCE, options.decode_thumbnails));
         let _ = ev.send(CliEvent::Closed(reason));
         wake();
     });
@@ -745,15 +897,29 @@ async fn send_json(ws: &mut ClientWs, msg: &C2S) -> bool {
 /// Сколько сервер может молчать при живых понгах, прежде чем соединение считать мёртвым.
 const SILENCE: Duration = Duration::from_secs(10);
 
+#[cfg(test)]
 pub(crate) async fn client_task(
     host: String,
     port: u16,
     password: String,
-    mut rx: tmpsc::UnboundedReceiver<CliReq>,
+    rx: tmpsc::UnboundedReceiver<CliReq>,
     ev: &Sender<CliEvent>,
     wake: &Arc<dyn Fn() + Send + Sync>,
     // Тихая смерть канала: молчание сервера дольше этого срока — обрыв.
     silence: Duration,
+) -> String {
+    client_task_rx(host, port, password, ClientRx::Unbounded(rx), ev, wake, silence, true).await
+}
+
+async fn client_task_rx(
+    host: String,
+    port: u16,
+    password: String,
+    mut rx: ClientRx,
+    ev: &Sender<CliEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    silence: Duration,
+    decode_thumbnails: bool,
 ) -> String {
     let url = format!("ws://{host}:{port}");
     // Загрузки — отдельной задачей по своему соединению: команды не ждут, пока едет большой файл.
@@ -826,7 +992,7 @@ pub(crate) async fn client_task(
                 match msg {
                     Message::Text(t) => match serde_json::from_str::<S2C>(t.as_str()) {
                         Ok(S2C::State { state }) => { let _ = ev.send(CliEvent::State(state)); wake(); }
-                        Ok(S2C::UploadOk { name }) => { let _ = ev.send(CliEvent::UploadOk(name)); wake(); }
+                        Ok(S2C::UploadOk { name, sha256 }) => { let _ = ev.send(CliEvent::UploadOk { name, sha256 }); wake(); }
                         Ok(S2C::UploadErr { name, msg }) => { let _ = ev.send(CliEvent::UploadErr { name, msg }); wake(); }
                         Ok(S2C::Pong { ts }) => {
                             got_pong = true;
@@ -838,9 +1004,11 @@ pub(crate) async fn client_task(
                         _ => {}
                     },
                     Message::Binary(b) => {
-                        if let Some((id, page, image)) = parse_thumb(&b).and_then(|(id, page, jpg)| Some((id, page, decode_image(jpg)?))) {
-                            let _ = ev.send(CliEvent::Thumb { id, page, image });
-                            wake();
+                        if decode_thumbnails {
+                            if let Some((id, page, image)) = parse_thumb(&b).and_then(|(id, page, jpg)| Some((id, page, decode_image(jpg)?))) {
+                                let _ = ev.send(CliEvent::Thumb { id, page, image });
+                                wake();
+                            }
                         }
                     }
                     Message::Close(_) => break,
@@ -852,23 +1020,20 @@ pub(crate) async fn client_task(
     if reason.is_empty() { "Соединение с сервером потеряно".into() } else { reason }
 }
 
-/// Загрузчик файлов на сервер без управляющего соединения — для дублирования на резервный сервер.
-/// Пока жив — живёт; события — те же `CliEvent::Progress / UploadOk / UploadErr`.
+/// Автономный загрузчик сохраняется для целевых loopback-тестов существующего протокола.
+#[cfg(test)]
 pub struct Uploader {
     tx: tmpsc::UnboundedSender<(PathBuf, bool)>,
 }
 
+#[cfg(test)]
 impl Uploader {
     pub fn send(&self, path: PathBuf) {
         let _ = self.tx.send((path, false));
     }
-
-    /// Картинка фона сцены.
-    pub fn send_background(&self, path: PathBuf) {
-        let _ = self.tx.send((path, true));
-    }
 }
 
+#[cfg(test)]
 pub fn start_uploader(host: String, port: u16, password: String, ev: Sender<CliEvent>, wake: impl Fn() + Send + Sync + 'static) -> Uploader {
     let (tx, rx) = tmpsc::unbounded_channel();
     std::thread::spawn(move || {
@@ -904,22 +1069,28 @@ async fn upload_worker(
             conn = open_upload_conn(&url, &password).await.ok();
         }
         let result = match conn.as_mut() {
-            Some(ws) => upload(ws, &path, &name, background, &ev, &*wake).await,
+            Some(ws) => {
+                upload(ws, &path, &name, background, |sent, total| {
+                    let _ = ev.send(CliEvent::Progress { name: name.clone(), sent, total });
+                    wake();
+                }).await
+            }
             None => Err("не удалось открыть соединение для передачи файла".into()),
         };
         let result = match (result, conn.as_mut()) {
             // Ответ сервера о приёме файла (по этому соединению ничего другого не приходит).
             (Ok(()), Some(ws)) => match tokio::time::timeout(Duration::from_secs(120), wait_upload_reply(ws)).await {
-                Ok(Ok(Ok(()))) => Ok(()),
+                Ok(Ok(Ok(sha256))) => Ok(sha256),
                 Ok(Ok(Err(msg))) => Err(msg),
                 Ok(Err(e)) => Err(e),
                 Err(_) => Err("сервер не подтвердил приём файла".into()),
             },
-            (r, _) => r,
+            (Ok(()), None) => Ok(String::new()),
+            (Err(e), _) => Err(e),
         };
         match result {
-            Ok(()) => {
-                let _ = ev.send(CliEvent::UploadOk(name));
+            Ok(sha256) => {
+                let _ = ev.send(CliEvent::UploadOk { name, sha256 });
             }
             Err(msg) => {
                 conn = None; // при следующей загрузке — новое соединение
@@ -950,14 +1121,14 @@ async fn open_upload_conn(
 }
 
 /// Ждём UploadOk / UploadErr; состояние и показатели (если сервер старой версии их шлёт) пропускаем.
-async fn wait_upload_reply<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>) -> Result<Result<(), String>, String>
+async fn wait_upload_reply<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>) -> Result<Result<String, String>, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     while let Some(msg) = ws.next().await {
         if let Ok(Message::Text(t)) = msg {
             match serde_json::from_str::<S2C>(t.as_str()) {
-                Ok(S2C::UploadOk { .. }) => return Ok(Ok(())),
+                Ok(S2C::UploadOk { sha256, .. }) => return Ok(Ok(sha256)),
                 Ok(S2C::UploadErr { msg, .. }) => return Ok(Err(msg)),
                 _ => {}
             }
@@ -968,21 +1139,30 @@ where
     Err("соединение для передачи файла оборвалось".into())
 }
 
+async fn send_frame<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>, msg: Message) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(Duration::from_secs(10), ws.send(msg)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("таймаут передачи файла".into()),
+    }
+}
+
 async fn upload<S>(
     ws: &mut tokio_tungstenite::WebSocketStream<S>,
     path: &PathBuf,
     name: &str,
     background: bool,
-    ev: &Sender<CliEvent>,
-    wake: &(dyn Fn() + Send + Sync),
+    mut progress: impl FnMut(u64, u64),
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let mut f = tokio::fs::File::open(path).await.map_err(|e| e.to_string())?;
     let total = f.metadata().await.map_err(|e| e.to_string())?.len();
-    let e2s = |e: tokio_tungstenite::tungstenite::Error| e.to_string();
-    ws.send(js(&C2S::UploadBegin { name: name.to_string(), size: total, background })).await.map_err(e2s)?;
+    send_frame(ws, js(&C2S::UploadBegin { name: name.to_string(), size: total, background })).await?;
     let mut buf = vec![0u8; CHUNK];
     let mut sent = 0u64;
     loop {
@@ -990,13 +1170,310 @@ where
         if n == 0 {
             break;
         }
-        ws.send(Message::binary(buf[..n].to_vec())).await.map_err(e2s)?;
+        send_frame(ws, Message::binary(buf[..n].to_vec())).await?;
         sent += n as u64;
-        let _ = ev.send(CliEvent::Progress { name: name.to_string(), sent, total });
+        progress(sent, total);
+    }
+    send_frame(ws, js(&C2S::UploadEnd)).await?;
+    Ok(())
+}
+
+fn hex_digest(digest: impl AsRef<[u8]>) -> String {
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) fn sha256_file_blocking(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(hex_digest(hash.finalize()))
+}
+
+async fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = tokio::fs::File::open(path).await.map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let n = file.read(&mut buf).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(hex_digest(hash.finalize()))
+}
+
+async fn send_download<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>, file: &DownloadFile) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut input = tokio::fs::File::open(&file.path).await.map_err(|e| e.to_string())?;
+    let size = input.metadata().await.map_err(|e| e.to_string())?.len();
+    send_frame(ws, js(&S2C::DownloadBegin { name: file.name.clone(), size, sha256: file.sha256.clone() })).await?;
+    let mut hash = Sha256::new();
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let n = input.read(&mut buf).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        send_frame(ws, Message::binary(buf[..n].to_vec())).await?;
+    }
+    let actual = hex_digest(hash.finalize());
+    if actual != file.sha256 {
+        return Err("содержимое файла изменилось во время чтения".into());
+    }
+    send_frame(ws, js(&S2C::DownloadEnd { sha256: actual })).await
+}
+
+#[derive(Clone, Debug)]
+pub struct MirrorRequest {
+    pub id: u64,
+    pub target: DownloadTarget,
+    pub name: String,
+    pub sha256: String,
+    /// Операторский оригинал используется только после проверки содержимого.
+    pub local: Option<PathBuf>,
+}
+
+pub enum MirrorEvent {
+    Started { id: u64 },
+    Progress { id: u64, sent: u64, total: u64 },
+    Detail { id: u64, message: String },
+    Done { id: u64 },
+    Retry { id: u64, attempt: u32, message: String },
+    Failed { id: u64, message: String },
+}
+
+pub struct MirrorHandle {
+    tx: tmpsc::Sender<MirrorRequest>,
+}
+
+impl MirrorHandle {
+    pub fn send(&self, request: MirrorRequest) -> bool {
+        self.tx.try_send(request).is_ok()
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct MirrorEndpoint {
+    pub host: String,
+    pub port: u16,
+    pub password: String,
+}
+
+impl MirrorEndpoint {
+    fn url(&self) -> String {
+        format!("ws://{}:{}", self.host, self.port)
+    }
+}
+
+/// Независимый работник файлов резерва. Очередь ограничена; каждая передача
+/// имеет три попытки, а управляющие соединения обоих серверов здесь не используются.
+pub fn start_mirror(
+    primary: MirrorEndpoint,
+    reserve: MirrorEndpoint,
+    ev: Sender<MirrorEvent>,
+    wake: impl Fn() + Send + Sync + 'static,
+) -> MirrorHandle {
+    let (tx, rx) = tmpsc::channel(4);
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        rt.block_on(mirror_worker(primary, reserve, rx, ev, wake));
+    });
+    MirrorHandle { tx }
+}
+
+async fn mirror_worker(
+    primary: MirrorEndpoint,
+    reserve: MirrorEndpoint,
+    mut rx: tmpsc::Receiver<MirrorRequest>,
+    ev: Sender<MirrorEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) {
+    while let Some(request) = rx.recv().await {
+        let id = request.id;
+        let _ = ev.send(MirrorEvent::Started { id });
+        wake();
+        let mut final_error = String::new();
+        for attempt in 1..=3 {
+            match mirror_request(&request, &primary, &reserve, &ev, &wake).await {
+                Ok(()) => {
+                    final_error.clear();
+                    break;
+                }
+                Err(message) => {
+                    final_error = message;
+                    if final_error == "Неверный пароль" {
+                        break;
+                    }
+                    if attempt < 3 {
+                        let _ = ev.send(MirrorEvent::Retry { id, attempt, message: final_error.clone() });
+                        wake();
+                        tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
+                    }
+                }
+            }
+        }
+        let _ = ev.send(if final_error.is_empty() {
+            MirrorEvent::Done { id }
+        } else {
+            MirrorEvent::Failed { id, message: final_error }
+        });
         wake();
     }
-    ws.send(js(&C2S::UploadEnd)).await.map_err(e2s)?;
-    Ok(())
+}
+
+async fn mirror_request(
+    request: &MirrorRequest,
+    primary: &MirrorEndpoint,
+    reserve: &MirrorEndpoint,
+    ev: &Sender<MirrorEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<(), String> {
+    let mut path = None;
+    if let Some(local) = &request.local {
+        match sha256_file(local).await {
+            Ok(hash) if hash == request.sha256 => path = Some(local.clone()),
+            Ok(_) => {
+                let _ = ev.send(MirrorEvent::Detail { id: request.id, message: "локальный файл с тем же именем имеет другое содержимое; читаю основной сервер".into() });
+                wake();
+            }
+            Err(_) => {}
+        }
+    }
+    let mut temporary = None;
+    if path.is_none() {
+        let mut ws = open_upload_conn(&primary.url(), &primary.password).await?;
+        let file = download_to_file(&mut ws, &request.target, request.id, ev, wake).await?;
+        temporary = Some(file.clone());
+        path = Some(file);
+    }
+    let path = path.ok_or_else(|| "нет источника файла".to_string())?;
+    let result = async {
+        let mut ws = open_upload_conn(&reserve.url(), &reserve.password).await?;
+        let background = matches!(request.target, DownloadTarget::Background { .. });
+        upload(&mut ws, &path, &request.name, background, |sent, total| {
+            let _ = ev.send(MirrorEvent::Progress { id: request.id, sent, total });
+            wake();
+        })
+        .await?;
+        match tokio::time::timeout(Duration::from_secs(120), wait_upload_reply(&mut ws)).await {
+            Ok(Ok(Ok(hash))) if hash == request.sha256 => Ok(()),
+            Ok(Ok(Ok(hash))) if hash.is_empty() => Err("резервный сервер не поддерживает SHA-256; обновите Presentator".into()),
+            Ok(Ok(Ok(_))) => Err("резервный сервер подтвердил другое содержимое".into()),
+            Ok(Ok(Err(msg))) => Err(msg),
+            Ok(Err(msg)) => Err(msg),
+            Err(_) => Err("резервный сервер не подтвердил приём файла".into()),
+        }
+    }
+    .await;
+    if let Some(path) = temporary {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    result
+}
+
+async fn download_to_file(
+    ws: &mut ClientWs,
+    target: &DownloadTarget,
+    id: u64,
+    ev: &Sender<MirrorEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<PathBuf, String> {
+    send_frame(ws, js(&C2S::Download { target: target.clone() })).await?;
+    let (_name, size, sha256) = match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
+        Ok(Some(Ok(Message::Text(text)))) => match serde_json::from_str::<S2C>(text.as_str()) {
+            Ok(S2C::DownloadBegin { name, size, sha256 }) => (name, size, sha256),
+            Ok(S2C::DownloadErr { msg }) => return Err(msg),
+            _ => return Err("неожиданный ответ основного сервера".into()),
+        },
+        Ok(Some(Err(e))) => return Err(e.to_string()),
+        Ok(None) => return Err("основной сервер закрыл передачу".into()),
+        Err(_) => return Err("основной сервер не поддерживает передачу зарегистрированных файлов или не отвечает".into()),
+        _ => return Err("неожиданный ответ основного сервера".into()),
+    };
+    if sha256 != target.sha256() || sha256.is_empty() {
+        return Err("основной сервер вернул неожиданный SHA-256".into());
+    }
+    let base = std::env::temp_dir().join(format!("presentator_mirror_{}_{}", std::process::id(), unique_prefix()));
+    let part = base.with_extension("part");
+    let result = download_contents(ws, &part, size, &sha256, id, ev, wake).await;
+    match result {
+        Ok(()) => {
+            match tokio::fs::rename(&part, &base).await {
+                Ok(()) => Ok(base),
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    Err(e.to_string())
+                }
+            }
+        }
+        Err(msg) => {
+            let _ = tokio::fs::remove_file(&part).await;
+            Err(msg)
+        }
+    }
+}
+
+async fn download_contents(
+    ws: &mut ClientWs,
+    part: &Path,
+    size: u64,
+    expected: &str,
+    id: u64,
+    ev: &Sender<MirrorEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<(), String> {
+    let mut file = tokio::fs::File::create(part).await.map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    let mut got = 0u64;
+    loop {
+        let msg = match tokio::time::timeout(Duration::from_secs(30), ws.next()).await {
+            Ok(Some(Ok(msg))) => msg,
+            Ok(Some(Err(e))) => return Err(e.to_string()),
+            Ok(None) => return Err("передача с основного сервера оборвалась".into()),
+            Err(_) => return Err("таймаут приёма файла с основного сервера".into()),
+        };
+        match msg {
+            Message::Binary(bytes) => {
+                if bytes.len() as u64 > size.saturating_sub(got) {
+                    return Err("основной сервер передал больше объявленного размера".into());
+                }
+                file.write_all(&bytes).await.map_err(|e| e.to_string())?;
+                hash.update(&bytes);
+                got += bytes.len() as u64;
+                let _ = ev.send(MirrorEvent::Progress { id, sent: got, total: size });
+                wake();
+            }
+            Message::Text(text) => match serde_json::from_str::<S2C>(text.as_str()) {
+                Ok(S2C::DownloadEnd { sha256 }) => {
+                    if got != size || sha256 != expected {
+                        return Err("размер или SHA-256 принятого файла не совпал".into());
+                    }
+                    if hex_digest(hash.finalize()) != expected {
+                        return Err("SHA-256 содержимого не совпал".into());
+                    }
+                    file.flush().await.map_err(|e| e.to_string())?;
+                    return Ok(());
+                }
+                Ok(S2C::DownloadErr { msg }) => return Err(msg),
+                _ => return Err("неожиданное сообщение во время приёма файла".into()),
+            },
+            Message::Close(_) => return Err("основной сервер закрыл передачу".into()),
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1049,5 +1526,26 @@ mod loopback_tests;
 #[cfg(test)]
 pub(crate) fn mock_client_for_tests() -> (ClientHandle, tmpsc::UnboundedReceiver<CliReq>) {
     let (tx, rx) = tmpsc::unbounded_channel();
-    (ClientHandle { tx }, rx)
+    (ClientHandle { tx: ClientTx::Unbounded(tx) }, rx)
+}
+
+#[cfg(test)]
+pub(crate) fn mock_bounded_client_for_tests(capacity: usize) -> (ClientHandle, tmpsc::Receiver<CliReq>) {
+    let (tx, rx) = tmpsc::channel(capacity);
+    (ClientHandle { tx: ClientTx::Bounded(tx) }, rx)
+}
+
+#[cfg(test)]
+pub(crate) fn mock_mirror_for_tests() -> (MirrorHandle, tmpsc::Receiver<MirrorRequest>) {
+    let (tx, rx) = tmpsc::channel(4);
+    (MirrorHandle { tx }, rx)
+}
+
+#[cfg(test)]
+pub(crate) fn mock_server_for_tests() -> ServerHandle {
+    let (state_tx, _) = watch::channel(String::new());
+    let (health_tx, _) = watch::channel(String::new());
+    let (thumbs_tx, _) = watch::channel(Thumbs::default());
+    let (stop_tx, _) = oneshot::channel();
+    ServerHandle { state_tx, health_tx: Arc::new(health_tx), thumbs_tx, _stop: stop_tx }
 }
