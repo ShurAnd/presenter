@@ -1863,7 +1863,12 @@ fn validate_operation_completion(
 }
 
 fn validate_position(observation: &OoxmlPlayerObservation) -> ApiResult<()> {
-    if observation.observed_slide == Some(0)
+    let closing = matches!(
+        observation.phase,
+        OoxmlPlayerPhase::Closing | OoxmlPlayerPhase::Closed
+    );
+    if !closing
+        && (observation.observed_slide == Some(0)
         || observation.total_slides == Some(0)
         || observation.observed_step.is_some_and(|step| step < 0)
         || observation.step_count.is_some_and(|count| count < 0)
@@ -1874,7 +1879,7 @@ fn validate_position(observation: &OoxmlPlayerObservation) -> ApiResult<()> {
         || match (observation.observed_step, observation.step_count) {
             (Some(step), Some(count)) => step > count,
             _ => false,
-        }
+        })
     {
         return Err(ApiError::invalid("некорректная OOXML позиция"));
     }
@@ -2474,6 +2479,23 @@ mod tests {
         invalid.navigation.as_mut().unwrap().after.slide = Some(2);
         assert!(accept_observation(&mut state, invalid, 3).is_err());
         assert_eq!(state.operations.len(), 1);
+    }
+
+    #[test]
+    fn closed_zero_position_is_lifecycle_reset_not_invalid_show_position() {
+        let mut state = state_with_player();
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+        claim_close(&mut state);
+        let mut observation = observation(
+            Some(CLOSE_ID),
+            OoxmlPlayerPhase::Closed,
+            Some(OoxmlOperationOutcome::Completed),
+        );
+        observation.observed_slide = Some(0);
+        observation.total_slides = Some(0);
+        accept_observation(&mut state, observation, 3).unwrap();
+        assert_eq!(state.leases.len(), 0);
+        assert_eq!(state.players.len(), 0);
     }
 
     #[test]

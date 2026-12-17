@@ -140,6 +140,7 @@ struct AgentPresentation {
     hwnd: isize,
     opened: Instant,
     open_started: bool,
+    pse_recovery_attempted: bool,
     closing: bool,
     close_posted: bool,
     close_operation: u64,
@@ -190,6 +191,7 @@ impl AgentPresentation {
             hwnd: 0,
             opened: Instant::now(),
             open_started: false,
+            pse_recovery_attempted: false,
             closing: false,
             close_posted: false,
             close_operation: 0,
@@ -464,6 +466,7 @@ struct PendingVideoCommand {
 pub(crate) struct AgentShow {
     host: ppt::Host,
     pse: std::sync::Arc<super::pse::PseBridge>,
+    pse_preparing: Option<(FileMeta, bool, Receiver<Result<PathBuf, String>>)>,
     pdf: Option<agent_pdf::PdfRuntime>,
     image: Option<agent_image::ImageRuntime>,
     raster: Option<agent_raster::RasterRuntime>,
@@ -495,6 +498,7 @@ pub(crate) struct AgentShow {
     /// Авторизованная сессия последней принятой команды. Смена сессии
     /// отбрасывает старые последовательные намерения до reconnect.
     last_command_session: u64,
+    session_changed_at: Option<Instant>,
     /// Raster не использует COM-переход: ожидание проверяется по фактически
     /// показанному кадру и ограниченному таймеру повторных resolve.
     raster_wait_slide: Option<u32>,
@@ -1412,6 +1416,7 @@ impl AgentShow {
         Self {
             host,
             pse,
+            pse_preparing: None,
             pdf: None,
             image: None,
             raster: None,
@@ -1430,6 +1435,7 @@ impl AgentShow {
             goto_in_flight: None,
             goto_sequence: GotoSequence::default(),
             last_command_session: 0,
+            session_changed_at: None,
             raster_wait_slide: None,
             raster_retry_at: Instant::now(),
             raster_wait_deadline: Instant::now(),
@@ -1594,7 +1600,16 @@ impl AgentShow {
         self.observe_command_session(session_id);
         match command {
             PresentationCommand::Open { operation_id, show_id, file, display_mode } => {
+                self.session_changed_at = None;
                 self.open_mode(operation_id, show_id, file, display_mode, agent);
+            }
+            PresentationCommand::PsePrepare { file, .. } => {
+                if let Some((previous, pinned, _)) = self.pse_preparing.take() {
+                    self.unpin_file(&previous, pinned);
+                }
+                let pinned = self.pin_file(&file);
+                let resolve = agent.resolve_material(file.clone());
+                self.pse_preparing = Some((file, pinned, resolve));
             }
             PresentationCommand::OpenRaster {
                 operation_id,
@@ -1605,6 +1620,7 @@ impl AgentShow {
                 profile,
                 export_version,
             } => {
+                self.session_changed_at = None;
                 self.open_raster(
                     operation_id,
                     show_id,
@@ -2085,6 +2101,38 @@ impl AgentShow {
         );
     }
 
+    fn recover_pse_identity(
+        &mut self,
+        operation_id: u64,
+        show_id: u64,
+        slide: u32,
+    ) -> Result<bool, String> {
+        if self.current.as_ref().is_some_and(|current| current.pse_recovery_attempted) {
+            return Ok(false);
+        }
+        if !self.pse.close_stale(operation_id, show_id)? {
+            return Ok(false);
+        }
+        if let Some(current) = self.current.as_mut().filter(|current| current.show_id == show_id) {
+            current.pse_recovery_attempted = true;
+            current.open_started = false;
+            current.operation_id = operation_id;
+        }
+        self.desired_goto = Some(GotoRequest {
+            operation_id,
+            show_id,
+            slide,
+            click: None,
+            absolute: true,
+        });
+        self.status.phase = PresentationPhase::Starting;
+        self.status.operation_id = operation_id;
+        self.status.error = None;
+        self.dirty = true;
+        jlog!("[AgentShow] PSE_IDENTITY_RECOVERY operation={operation_id} show={show_id} slide={slide}");
+        Ok(true)
+    }
+
     fn pse_go_to(
         &mut self,
         session_id: u64,
@@ -2114,7 +2162,11 @@ impl AgentShow {
             semantic_step,
             true,
         ) {
-            agent.reject_presentation(session_id, operation_id, show_id, error);
+            let recovered = error == "PSE show identity не совпадает"
+                && self.recover_pse_identity(operation_id, show_id, slide_number).unwrap_or(false);
+            if !recovered {
+                agent.reject_presentation(session_id, operation_id, show_id, error);
+            }
         } else {
             jlog!("[AgentShow] PSE_GOTO_QUEUED operation={operation_id} show={show_id} slide={slide_number} step={semantic_step:?}");
         }
@@ -2164,6 +2216,29 @@ impl AgentShow {
         }
     }
 
+    fn poll_pse_prepare(&mut self) {
+        let result = match self.pse_preparing.as_ref() {
+            Some((_, _, rx)) => rx.try_recv(),
+            None => return,
+        };
+        match result {
+            Ok(result) => {
+                let Some((file, pinned, _)) = self.pse_preparing.take() else { return };
+                match result {
+                    Ok(path) => self.pse.prepare(path, file.sha256.clone()),
+                    Err(error) => jlog!("[AgentShow] PSE_PREPARE_FAILED sha={} reason={error}", &file.sha256[..file.sha256.len().min(12)]),
+                }
+                self.unpin_file(&file, pinned);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if let Some((file, pinned, _)) = self.pse_preparing.take() {
+                    self.unpin_file(&file, pinned);
+                }
+            }
+        }
+    }
+
     fn poll_pse(&mut self) {
         let close_timed_out = self.current.as_ref().is_some_and(|current| {
             current.display_mode == DisplayMode::Pse
@@ -2173,9 +2248,14 @@ impl AgentShow {
                 && current.close_requested_at.is_some_and(|since| since.elapsed() >= Duration::from_secs(10))
         });
         if close_timed_out {
-            self.status.phase = PresentationPhase::Failed;
-            self.status.error = Some("PSE Closed не подтверждён за 10 с; ресурс не освобождён".into());
-            self.dirty = true;
+            let error = "PSE Closed не подтверждён за 10 с; ресурс не освобождён";
+            if self.status.phase != PresentationPhase::Failed
+                || self.status.error.as_deref() != Some(error)
+            {
+                self.status.phase = PresentationPhase::Failed;
+                self.status.error = Some(error.into());
+                self.dirty = true;
+            }
         }
         for event in self.pse.drain_events() {
             match event {
@@ -3611,7 +3691,7 @@ impl AgentShow {
         }
         self.resolving = None;
         self.unpin_file(&old.file, old.pinned);
-        if self.keep_stage_after_close || self.scene.is_some() {
+        if self.keep_stage_after_close || self.scene.is_some() || old.display_mode == DisplayMode::Pse {
             self.clear_material_keep_stage();
         } else {
             self.clear_stage();
@@ -3673,7 +3753,7 @@ impl AgentShow {
                 && self.stage_visible
                 && ppt::stage_window_ready();
             if keep_background_after_failure(
-                self.keep_stage_after_close,
+                self.keep_stage_after_close || old.display_mode == DisplayMode::Pse,
                 self.scene.is_some(),
                 failed_background,
             ) {
@@ -3714,11 +3794,12 @@ impl AgentShow {
         self.goto_sequence.clear();
     }
 
-    fn observe_command_session(&mut self, session_id: u64) {
+    pub(crate) fn observe_command_session(&mut self, session_id: u64) {
         if self.last_command_session != 0 && self.last_command_session != session_id {
             // Reconnect не должен доигрывать очередь прежней сессии. Новая
             // команда Controller снова задаст актуальную цель.
             self.reset_goto();
+            self.session_changed_at = Some(Instant::now());
             jlog!(
                 "[AgentShow] GROUP_SEQUENCE_CANCELLED session={session_id} previous={} reason=session_changed",
                 self.last_command_session
@@ -3816,7 +3897,11 @@ impl AgentShow {
         jlog!("[AgentShow] FAILED show={} reason={error}", current.show_id);
         self.resolving = None;
         let stage_ready = self.stage_sent && ppt::stage_window_ready();
-        if keep_background_after_failure(self.keep_stage_after_close, self.scene.is_some(), stage_ready) {
+        if keep_background_after_failure(
+            self.keep_stage_after_close || current.display_mode == DisplayMode::Pse,
+            self.scene.is_some(),
+            stage_ready,
+        ) {
             // Ошибка открытия не выбрасывает Agent на рабочий стол:
             // если сцена уже была показана, остаётся настроенный фон.
             self.clear_material_keep_stage();
@@ -3846,6 +3931,15 @@ impl AgentShow {
     }
 
     pub(crate) fn poll(&mut self) {
+        if self.session_changed_at.is_some_and(|since| since.elapsed() >= Duration::from_secs(5)) {
+            self.session_changed_at = None;
+            if let Some((operation_id, show_id)) = self.current.as_ref().map(|current| {
+                (current.operation_id, current.show_id)
+            }) {
+                jlog!("[AgentShow] STALE_SESSION_CLOSE show={show_id}");
+                self.begin_close(operation_id, show_id);
+            }
+        }
         while let Ok(result) = self.bg_rx.try_recv() {
             self.bg_loading = false;
             match result {
@@ -3855,6 +3949,7 @@ impl AgentShow {
                 }
             }
         }
+        self.poll_pse_prepare();
         self.poll_pse();
         self.poll_resolve();
         self.poll_animation_analysis();
@@ -3923,30 +4018,43 @@ impl AgentShow {
                 }
                 self.status.phase = PresentationPhase::Starting;
                 self.dirty = true;
-                let pse_open = self.current.as_ref().filter(|current| {
-                    current.display_mode == DisplayMode::Pse
-                }).map(|current| super::pse::PseOpen {
-                    operation_id: current.operation_id,
-                    show_id: current.show_id,
-                    session_id: self.last_command_session,
-                    generation: current.com_gen,
-                    file: current.file.clone(),
-                    path: path.clone(),
-                    target_slide: self.desired_goto.as_ref().map(|target| target.slide).or(Some(1)),
-                    target_step: None,
-                    suppress_auto_media: self.desired_goto.is_some(),
-                });
-                if let Some(open) = pse_open {
-                    match self.pse.open(open) {
-                        Ok(()) => {
-                            if let Some(current) = self.current.as_mut() {
-                                current.open_started = true;
-                            }
-                            jlog!("[AgentShow] PSE_OPEN_QUEUED show={} generation={com_gen}", self.status.show_id);
-                        }
-                        Err(error) => self.fail_current(error),
-                    }
+                if self.current.as_ref().is_some_and(|current| current.display_mode == DisplayMode::Pse)
+                    && self.finishing.is_none()
+                {
+                    self.start_pse(com_gen);
                 }
+            }
+            Err(error) => self.fail_current(error),
+        }
+    }
+
+    fn start_pse(&mut self, com_gen: u64) {
+        let Some(open) = self.current.as_ref().filter(|current| {
+            current.display_mode == DisplayMode::Pse
+                && current.com_gen == com_gen
+                && !current.closing
+                && !current.open_started
+        }).and_then(|current| {
+            current.path.clone().map(|path| super::pse::PseOpen {
+                operation_id: current.operation_id,
+                show_id: current.show_id,
+                session_id: self.last_command_session,
+                generation: current.com_gen,
+                file: current.file.clone(),
+                path,
+                target_slide: self.desired_goto.as_ref().map(|target| target.slide).or(Some(1)),
+                target_step: None,
+                suppress_auto_media: self.desired_goto.is_some(),
+            })
+        }) else {
+            return;
+        };
+        match self.pse.open(open) {
+            Ok(()) => {
+                if let Some(current) = self.current.as_mut() {
+                    current.open_started = true;
+                }
+                jlog!("[AgentShow] PSE_OPEN_QUEUED show={} generation={com_gen}", self.status.show_id);
             }
             Err(error) => self.fail_current(error),
         }
@@ -4644,7 +4752,11 @@ impl AgentShow {
     fn tick(&mut self) {
         self.expire_native_action_flights();
         let Some(current) = self.current.as_ref() else { return };
+        let gen = current.com_gen;
         if current.display_mode == DisplayMode::Pse {
+            if !current.closing && !current.open_started && current.path.is_some() && self.finishing.is_none() {
+                self.start_pse(gen);
+            }
             return;
         }
         if current.kind == MaterialKind::Video {
@@ -5959,7 +6071,11 @@ impl AgentShow {
     }
 
     fn stage_window(&mut self) {
-        if self.current.as_ref().is_some_and(|current| current.display_mode == DisplayMode::Pse) {
+        if self.current.as_ref().is_some_and(|current| {
+            current.display_mode == DisplayMode::Pse
+                && current.phase == PptPhase::Shown
+                && self.status.phase == PresentationPhase::Shown
+        }) {
             self.native_stage.hide();
             return;
         }
@@ -6157,6 +6273,9 @@ impl AgentShow {
         self.resolving = None;
         if let Some(queued) = self.queued_open.take() {
             self.unpin_file(&queued.file, queued.pinned);
+        }
+        if let Some((file, pinned, _)) = self.pse_preparing.take() {
+            self.unpin_file(&file, pinned);
         }
         if self.current.is_some() {
             let (operation_id, show_id) = self

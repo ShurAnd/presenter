@@ -9,15 +9,26 @@ use presentator_core::interactive::{EmbeddedMedia, InteractiveRegion, Interactiv
 use presentator_fleet::protocol::{
     FileMeta, InteractiveAction, MediaControl, MediaObjectStatus, MediaPlaybackState,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 const MAX_OPERATIONS: usize = 32;
 const MAX_EVENTS: usize = 64;
 const MAX_ACTIVATIONS: usize = 128;
 const MAX_RESOURCE_BYTES: u64 = 256 * 1024 * 1024;
+const PSE_ANALYZER_VERSION: u32 = 1;
+const PSE_ANALYSIS_SCHEMA_VERSION: u32 = 1;
+const MAX_ANALYSIS_CACHE: usize = 8;
+
+type InteractiveAnalysis = (
+    Vec<presentator_core::interactive::SlideIdentity>,
+    Vec<InteractiveRegion>,
+    Vec<InteractiveTrigger>,
+    Vec<EmbeddedMedia>,
+);
 
 #[derive(Clone, Debug)]
 pub struct PseOpen {
@@ -82,6 +93,7 @@ struct State {
     operations: VecDeque<OoxmlPlayerOperation>,
     events: VecDeque<PseEvent>,
     activations: VecDeque<(String, String)>,
+    analysis_cache: BTreeMap<String, InteractiveAnalysis>,
     next_player: u64,
     stopped: bool,
 }
@@ -136,17 +148,67 @@ impl PseBridge {
         }
     }
 
-    pub fn open(&self, open: PseOpen) -> Result<(), String> {
+    fn analysis(&self, path: &std::path::Path, sha256: &str) -> InteractiveAnalysis {
+        let key = format!(
+            "analyzer={PSE_ANALYZER_VERSION}:schema={PSE_ANALYSIS_SCHEMA_VERSION}:{}",
+            sha256.to_ascii_lowercase()
+        );
+        if let Some(analysis) = self
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .analysis_cache
+            .get(&key)
+            .cloned()
+        {
+            return analysis;
+        }
+        let started = std::time::Instant::now();
+        let analysis = crate::ui::tauri::ooxml::analyze_interactive_metadata(path, sha256);
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.stopped {
-            return Err("PSE host остановлен".into());
+        if state.analysis_cache.len() >= MAX_ANALYSIS_CACHE && !state.analysis_cache.contains_key(&key) {
+            if let Some(oldest) = state.analysis_cache.keys().next().cloned() {
+                state.analysis_cache.remove(&oldest);
+            }
         }
-        if state.lease.is_some() {
-            return Err("прежний PSE resource ещё не освобождён".into());
+        state.analysis_cache.insert(key, analysis.clone());
+        presentator_diagnostics::jlog!(
+            "[AgentPse] ANALYSIS_CACHED elapsed_ms={} cache_entries={}",
+            started.elapsed().as_millis(),
+            state.analysis_cache.len()
+        );
+        analysis
+    }
+
+    pub fn prepare(&self, path: PathBuf, sha256: String) {
+        let analysis = self.analysis(&path, &sha256);
+        presentator_diagnostics::jlog!(
+            "[AgentPse] PREPARED_METADATA slides={} regions={} triggers={} media={}",
+            analysis.0.len(),
+            analysis.1.len(),
+            analysis.2.len(),
+            analysis.3.len()
+        );
+    }
+
+    pub fn open(&self, open: PseOpen) -> Result<(), String> {
+        {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if state.stopped {
+                return Err("PSE host остановлен".into());
+            }
+            if state.lease.is_some() {
+                return Err("прежний PSE resource ещё не освобождён".into());
+            }
         }
+        let started = std::time::Instant::now();
         let (_slides, interactive_regions, interactive_triggers, embedded_media) =
-            crate::ui::tauri::ooxml::analyze_interactive_metadata(&open.path, &open.file.sha256);
+            self.analysis(&open.path, &open.file.sha256);
         let open_operation = operation(open.operation_id, OoxmlPlayerAction::Open, &open);
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.stopped || state.lease.is_some() {
+            return Err("PSE Open устарел или прежний resource ещё не освобождён".into());
+        }
         state.lease = Some(Lease {
             show_id: open.show_id,
             session_id: open.session_id,
@@ -166,6 +228,13 @@ impl PseBridge {
         state.player = None;
         state.activations.clear();
         state.operations.push_back(open_operation);
+        presentator_diagnostics::jlog!(
+            "[AgentPse] OPEN_PREPARED show={} generation={} elapsed_ms={}",
+            open.show_id,
+            open.generation,
+            started.elapsed().as_millis()
+        );
+        drop(state);
         self.wake();
         Ok(())
     }
@@ -294,6 +363,52 @@ impl PseBridge {
             media_control: None,
             standalone: Some(false),
         })
+    }
+
+    pub fn close_stale(&self, operation_id: u64, current_show_id: u64) -> Result<bool, String> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.stopped {
+            return Err("PSE host остановлен".into());
+        }
+        let Some(lease) = state.lease.as_ref() else {
+            return Ok(true);
+        };
+        if lease.show_id == current_show_id {
+            return Ok(false);
+        }
+        if state.operations.len() >= MAX_OPERATIONS {
+            return Err("PSE operation queue заполнена".into());
+        }
+        let show_id = lease.show_id;
+        let generation = lease.generation;
+        let material_sha256 = lease.file.sha256.clone();
+        presentator_diagnostics::jlog!(
+            "[AgentPse] STALE_CLOSE_QUEUED operation={} stale_show={} current_show={}",
+            operation_id,
+            show_id,
+            current_show_id
+        );
+        state.operations.push_back(OoxmlPlayerOperation {
+            effect_id: operation_id.into(),
+            authority_epoch: 0.into(),
+            action: OoxmlPlayerAction::Close,
+            engine_generation: generation.into(),
+            group_id: show_id.into(),
+            show_id: show_id.into(),
+            from_group_id: None,
+            material_id: Some(show_id.into()),
+            material_sha256,
+            target_slide: None,
+            target_click: None,
+            suppress_auto_media: true,
+            trigger: None,
+            media: None,
+            media_control: None,
+            standalone: Some(false),
+        });
+        drop(state);
+        self.wake();
+        Ok(true)
     }
 
     fn generation(&self, show_id: u64) -> Result<u64, String> {
@@ -447,22 +562,44 @@ impl PseBridge {
             }
             lease.path.clone()
         };
+        let started = std::time::Instant::now();
         let size = std::fs::metadata(&path)
             .map_err(|error| ApiError::new(ApiErrorCode::InternalError, format!("PSE resource metadata: {error}")))?
             .len();
         if size == 0 || size > MAX_RESOURCE_BYTES {
-            return Err(ApiError::invalid("PSE resource имеет недопустимый размер"));
+            return Err(ApiError::invalid(
+                "PSE поддерживает PPTX размером 1 байт–256 МиБ; используйте Native или Raster для большего файла",
+            ));
         }
-        let actual = presentator_fleet::transfer::sha256_file_cancellable(&path, &AtomicBool::new(false))
-            .map_err(|error| ApiError::new(ApiErrorCode::InternalError, error))?;
+        let mut file = std::fs::File::open(&path)
+            .map_err(|error| ApiError::new(ApiErrorCode::InternalError, format!("PSE resource open: {error}")))?;
+        let mut bytes = Vec::with_capacity(size as usize);
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 256 * 1024];
+        loop {
+            let read = std::io::Read::read(&mut file, &mut buffer)
+                .map_err(|error| ApiError::new(ApiErrorCode::InternalError, format!("PSE resource read: {error}")))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            bytes.extend_from_slice(&buffer[..read]);
+            if bytes.len() as u64 > MAX_RESOURCE_BYTES {
+                return Err(ApiError::invalid("PSE resource превысил 256 МиБ во время чтения"));
+            }
+        }
+        let actual = format!("{:x}", hasher.finalize());
         if !actual.eq_ignore_ascii_case(&request.resource.material_sha256) {
             return Err(ApiError::new(ApiErrorCode::InternalError, "PSE resource SHA-256 не совпадает"));
         }
-        let bytes = std::fs::read(&path)
-            .map_err(|error| ApiError::new(ApiErrorCode::InternalError, format!("PSE resource read: {error}")))?;
         if !bytes.starts_with(b"PK\x03\x04") {
             return Err(ApiError::invalid("PSE resource не является OOXML ZIP"));
         }
+        presentator_diagnostics::jlog!(
+            "[AgentPse] RESOURCE_VERIFIED bytes={} elapsed_ms={}",
+            bytes.len(),
+            started.elapsed().as_millis()
+        );
         Ok(bytes)
     }
 
@@ -826,6 +963,29 @@ mod tests {
             .unwrap();
         assert_eq!(bridge.drain_events().len(), 1);
         assert_eq!(bridge.diagnostics(), (1, 1, 0));
+    }
+
+    #[test]
+    fn stale_identity_closes_actual_old_lease_once() {
+        let bridge = bridge();
+        open(&bridge);
+        let session = attach(&bridge, 4);
+        assert_eq!(bridge.close_stale(9, 7), Ok(true));
+        assert_eq!(bridge.close_stale(10, 2), Ok(false));
+        let pending = bridge
+            .pending(OoxmlPlayerRequest {
+                api_version: 1,
+                runtime_instance_id: 42.into(),
+                player_instance: session.player_instance.clone(),
+            })
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].action, OoxmlPlayerAction::Close);
+        assert_eq!(pending[0].show_id.to_u64(), 2);
+        bridge
+            .observe(observation(session.player_instance, 4, OoxmlPlayerPhase::Closed))
+            .unwrap();
+        assert_eq!(bridge.diagnostics().0, 0);
     }
 
     #[test]

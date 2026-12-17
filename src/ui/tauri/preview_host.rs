@@ -4,6 +4,7 @@
 //! and the single shared PowerPoint Host. Application PreviewService/RasterService
 //! remain the authoritative owners of target/priority/intent.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
@@ -97,6 +98,7 @@ fn run_preview_host(
     });
     let mut pdf = PdfPreview::new("pdfium");
     let mut video_thumb = crate::materials::video_thumb::VideoThumbnailer::default();
+    let mut failed_video_thumbnails = BTreeMap::new();
     let ctx = eframe::egui::Context::default();
     let mut last_sha = String::new();
     let mut last_target = 0u32;
@@ -286,8 +288,14 @@ fn run_preview_host(
         }
 
         if last_thumb_attempt.elapsed() >= Duration::from_secs(5) {
-            if let Some(need) = choose_thumbnail_task(&snapshot, &store, &mut engine) {
+            if let Some(need) = choose_thumbnail_task(
+                &snapshot,
+                &store,
+                &mut engine,
+                &failed_video_thumbnails,
+            ) {
                 last_thumb_attempt = Instant::now();
+                let rebind_active_document = need.kind == MaterialKind::PowerPoint;
                 prepare_thumbnails(
                     &handle,
                     &ppt,
@@ -297,9 +305,12 @@ fn run_preview_host(
                     &ppt_events,
                     &mut thumb_counter,
                     &mut video_thumb,
+                    &mut failed_video_thumbnails,
                     &stop,
                 );
-                engine.rebind_document_for_active_show();
+                if rebind_active_document {
+                    engine.rebind_document_for_active_show();
+                }
             }
         }
         std::thread::sleep(Duration::from_millis(30));
@@ -564,6 +575,7 @@ fn choose_thumbnail_task(
     snapshot: &presentator_application::snapshot::ApplicationSnapshot,
     store: &ThumbnailStore,
     engine: &mut PreviewEngine,
+    failed_video: &BTreeMap<String, crate::materials::video_thumb::VideoThumbIdentity>,
 ) -> Option<ThumbnailNeed> {
     for need in &snapshot.preview.thumbnails {
         if need.expected == 0
@@ -575,6 +587,12 @@ fn choose_thumbnail_task(
             continue;
         }
         let Some(sha) = need.sha256.clone() else { continue };
+        if need.kind == MaterialKind::Video
+            && crate::materials::video_thumb::VideoThumbIdentity::from_path(&need.path)
+                .is_some_and(|identity| failed_video.get(&sha) == Some(&identity))
+        {
+            continue;
+        }
         let manifest = store.load(&sha);
         let complete = manifest.as_ref().is_some_and(|manifest| {
             manifest.complete
@@ -588,6 +606,19 @@ fn choose_thumbnail_task(
     None
 }
 
+fn remember_failed_video_thumbnail(
+    failed: &mut BTreeMap<String, crate::materials::video_thumb::VideoThumbIdentity>,
+    sha256: String,
+    identity: crate::materials::video_thumb::VideoThumbIdentity,
+) {
+    if failed.len() >= 128 && !failed.contains_key(&sha256) {
+        if let Some(oldest) = failed.keys().next().cloned() {
+            failed.remove(&oldest);
+        }
+    }
+    failed.insert(sha256, identity);
+}
+
 fn prepare_thumbnails(
     handle: &ApplicationHandle,
     ppt: &PptHost,
@@ -597,6 +628,7 @@ fn prepare_thumbnails(
     ppt_events: &Receiver<(u64, PptEvent)>,
     counter: &mut u64,
     video_thumb: &mut crate::materials::video_thumb::VideoThumbnailer,
+    failed_video: &mut BTreeMap<String, crate::materials::video_thumb::VideoThumbIdentity>,
     stop: &AtomicBool,
 ) {
     let Some(sha) = need.sha256.clone() else { return };
@@ -720,6 +752,7 @@ fn prepare_thumbnails(
                             Ok(frame) => thumb = Some(frame),
                             Err(error) => {
                                 presentator_diagnostics::jlog!("[TauriPreview] video frame: {error}");
+                                remember_failed_video_thumbnail(failed_video, sha.clone(), identity.clone());
                                 return;
                             }
                         }
@@ -731,8 +764,10 @@ fn prepare_thumbnails(
                 std::thread::sleep(Duration::from_millis(50));
             }
             let Some(thumb) = thumb else {
+                remember_failed_video_thumbnail(failed_video, sha.clone(), identity.clone());
                 return;
             };
+            failed_video.remove(&sha);
             let Some(rgba) = image::RgbaImage::from_raw(thumb.width, thumb.height, thumb.rgba)
             else {
                 return;

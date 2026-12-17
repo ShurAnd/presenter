@@ -209,7 +209,6 @@ export function Presentations({ active }: { active: boolean }) {
             o.error ||
             o.progress?.message ||
             s.fleet.server_error ||
-            s.recovery.load_error ||
             (!s.fleet.server_running ? 'Fleet остановлен' : s.fleet.server_address)}
         </small>
         <button onClick={() => L(left ? 0 : 248)}>{left ? '‹' : '›'} Материалы</button>
@@ -383,20 +382,6 @@ export function Presentations({ active }: { active: boolean }) {
                     {tr(op.state)} · {op.label}
                   </small>
                 ))}
-                {(s.recovery.prompt_available || s.recovery.load_error) && (
-                  <>
-                    <button onClick={() => send('continue_recovery', { finish: false })}>
-                      Продолжить восстановление
-                    </button>
-                    <button
-                      onClick={() =>
-                        confirm('Отказаться от восстановления?', () => send('discard_recovery'))
-                      }
-                    >
-                      Отказаться
-                    </button>
-                  </>
-                )}
               </div>
             </aside>
           </>

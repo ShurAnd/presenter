@@ -3,6 +3,18 @@
 Обновлено для пакета №3 (7.6.4.4, 7.6.5, 7.6.4.5): этапы 6.2, 6.3, сокращённый 6.6, видео 6.4.1–6.4.4, анализ PPTX 6.7.1, шаги Native-анимаций 6.7.2, встроенное медиа 6.7.3, финальная интеграция 6.7.4, интерактивная групповая навигация локального PowerPoint Controller 6.7.5, визуальный HOTFIX анимаций 6.7.6, управление групповым показом, надёжная передача файлов и восстановление после reconnect завершены. Аудио 6.5 отложено. Сохранены технический долг Fleet, результаты ручной приёмки, задачи Vinteo и прежние сетевые задачи. Квадратики вместо символов (пункт 3.0.1) закрыты в 3.0.2:
 `scripts/scan_ui_symbols.py` чист, прогонять его перед каждым релизом.
 
+## Architecture v2, пакет №14.4.6 — Fleet Stability & PSE Optimization
+
+Причины и проверки: `architecture-v2/54_FLEET_STABILITY_PSE_OPTIMIZATION_MEDIA_FIXES.md`.
+
+| ID | Тема | Статус/ограничение |
+|---|---|---|
+| AV2-1446-01 | Физический Fleet/PSE lifecycle | **OWNER PENDING:** Start→Stop→Start, restart Operator с прежним `fleet_active_show`, возврат Agent к фону, цифры+Enter, PSE identity и Restore на физических устройствах |
+| AV2-1446-02 | MPEG preview | **BLOCKED:** оригинальный MPEG отсутствует; headless libmpv screenshot не подтверждён и не включён. MF path сохранён, циклы/negative cache исправлены. Нужны исходный файл и отдельная media-host задача |
+| AV2-1446-03 | Физические Agent/звук/DPI | **OWNER PENDING:** фон до первого PSE кадра, Close Preparing/Failed, MPEG playback и слышимый звук проверить на Windows 10 планшетах |
+| AV2-1446-04 | Большие файлы | **NOT TESTED:** лимит 10 ГиБ и арифметика проверены без файлов; реальная передача не выполнялась по решению владельца. PSE остаётся 256 МиБ |
+| AV2-1446-05 | Полный prewarm/lazy-load PSE | **PENDING:** реализованы metadata-only preparation и cache 8; полный скрытый player и переработка vendored lazy resources не выполняются без отдельного профилирования |
+
 ## Architecture v2, пакет №14.4.5 — PSE Agent & Engine Selection
 
 Архитектура, выбор движка, semantic sync, ресурсы и проверки:
@@ -39,7 +51,7 @@ ClickCount=0 и адресные проверки: `architecture-v2/52_NATIVE_AN
 | AV2-1443-03 | Same-host Native identity | **PENDING/FAIL стенда:** при PDF→PPTX один PID имел два `screenClass` HWND и получил `ambiguous_or_unconfirmed`. Не присваивать HWND только по PID; проверить на отдельных физических Agent |
 | AV2-1443-04 | Физический Drag & Drop | **OWNER PENDING:** routing MP3/WAV/multiple/mixed и duplicate paths проверен frontend selftests; реальные Explorer Drop в список/центр/Player, одиночное добавление и отсутствие autoplay проверяются владельцем |
 | AV2-1443-05 | `chairman_media_targets_selected_shape_without_loop` | **Закрыто в №14.4.5:** устаревшее assertion заменено на действующий `operator_rights_preserved`; полный Chairman/recovery набор 45 PASS. Production media route не изменялся для устранения старого FAIL |
-| AV2-1443-06 | Повторный autosave без пути мероприятия | **P2 без изменений:** `material_save_failed` остаётся отдельной задачей AV2-1442-05 и не относится к подтверждению освобождения player/audio |
+| AV2-1443-06 | Повторный autosave без пути мероприятия | **Закрыто в №14.4.6:** без пути autosave/shutdown не выполняет циклических попыток; dirty сохраняется до выбора пути, ошибки реальной записи остаются видимыми |
 
 ## Architecture v2, FIX №14.4.2 — Fleet Setup GUI & Playback Polish
 
@@ -52,7 +64,7 @@ ClickCount=0 и адресные проверки: `architecture-v2/52_NATIVE_AN
 | AV2-1442-02 | Физический импорт и подключение новых Agent | **OWNER PENDING:** владелец проверит .fleet/clipboard, ручное подтверждение, trust после restart и остановку сервера. Backend export/формат и GUI проверены, лабораторное подключение не выдаётся за физическую приёмку |
 | AV2-1442-03 | Cursor и Native PPTX на физических устройствах | **PENDING:** `WM_SETCURSOR` probe PASS; фон→PDF/Video/Image/Raster→фон, настройки, роли и managed trigger clicks проверяются владельцем |
 | AV2-1442-04 | Видео 17937200309030462768.mp4 и rotation metadata | **PENDING:** исходный файл недоступен в предоставленных материалах. Static MF orientation исправлен и проверен asymmetric fixture; нужны повторная проверка Stop/Restart/Close, 4:3 и metadata поворота на физическом устройстве |
-| AV2-1442-05 | Повторяющийся autosave_failed | **P2 без изменений:** отсутствие пути мероприятия обрабатывается отдельной задачей; пакет её не расширяет |
+| AV2-1442-05 | Повторяющийся autosave_failed | **Закрыто в №14.4.6:** без пути повторные попытки отключены; после Save As автосохранение возобновляется, реальная ошибка записи сохраняет dirty |
 
 ## Architecture v2, FIX №14.4.1 — Runtime stability
 
@@ -62,7 +74,7 @@ ClickCount=0 и адресные проверки: `architecture-v2/52_NATIVE_AN
 | ID | Тема | Статус/ограничение |
 |---|---|---|
 | AV2-1441-01 | Произвольные AfterPrevious/WithPrevious цепочки | **LIMITED:** один guarded Native Next и один absolute recovery при расхождении; ClickIndex не доказывает всю auto-phase. `VisualPhaseUnknown` сохраняется, бесконечные относительные коррекции запрещены. Повторная физическая приёмка владельца — PENDING |
-| AV2-1441-02 | Повторные `Materials autosave_failed` | **P2:** при отсутствии пути мероприятия autosave повторяет ошибку каждые несколько секунд и завершает shutdown с `material_save_failed`. Нужны dedup/подавление повторов и понятное состояние без активного пути; отдельный пакет, не №14.4.1 |
+| AV2-1441-02 | Повторные `Materials autosave_failed` | **Закрыто в №14.4.6:** путь проверяется до autosave/shutdown; повторяющейся ошибки нет, dirty/рабочие материалы сохраняются до явного сохранения |
 | AV2-1441-03 | Физическая приёмка runtime fixes | **PENDING:** владельцу повторить PPTX → MP4 → Start → Close → PPTX, Close Preparing/Error и Next/Previous на исходном PPTX на двух физических Native Agent |
 
 ## Architecture v2, пакет №14.3 — Embedded PPTX media

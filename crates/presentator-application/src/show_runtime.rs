@@ -70,6 +70,7 @@ pub struct ShowRuntime {
     /// новые подключённые Agent автоматически присоединяются к показу.
     auto_plan: bool,
     view_revision: Cell<u64>,
+    service_revision: u64,
     dirty: bool,
 }
 
@@ -94,6 +95,7 @@ impl ShowRuntime {
             recovery_hint: None,
             auto_plan: false,
             view_revision: Cell::new(0),
+            service_revision: 0,
             dirty: true,
         }
     }
@@ -227,7 +229,10 @@ impl ShowRuntime {
     }
 
     pub fn take_dirty(&mut self) -> bool {
-        std::mem::take(&mut self.dirty)
+        let revision = self.service.snapshot().revision;
+        let changed = self.service_revision != revision;
+        self.service_revision = revision;
+        std::mem::take(&mut self.dirty) || changed
     }
 
     pub fn set_handle(
@@ -799,11 +804,11 @@ impl ShowRuntime {
                 Ok(plan) => self.dispatch_plan(plan, registry, now, &mut next),
                 Err(error) => {
                     self.last_effect_error = Some(error);
+                    self.dirty = true;
                     break;
                 }
             }
         }
-        self.dirty = true;
     }
 
     pub fn native_action(
@@ -1328,6 +1333,11 @@ impl ShowRuntime {
     ) -> Option<ChairmanNavigationOutcome> {
         self.service.expire(now);
         self.drain_local_navigation(now, registry);
+        if self.service.active().is_none() && self.service.retired().next().is_none() {
+            self.expire_pending(registry, now);
+            self.expire_effects(now);
+            return None;
+        }
         let mut next = || next_presentation_id();
         let native_plan = self.service.pump_native_actions(now);
         if !native_plan.native_actions.is_empty() || !native_plan.commands.is_empty() {
@@ -1439,7 +1449,6 @@ impl ShowRuntime {
         self.send_return_states(registry, now);
         self.expire_pending(registry, now);
         self.expire_effects(now);
-        self.dirty = true;
         chairman_navigation
     }
 

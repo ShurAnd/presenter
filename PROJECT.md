@@ -1,5 +1,28 @@
 # Presentator — актуальное описание проекта
 
+## Пакет №14.4.6 · 17 декабря 2026
+
+[Fleet Stability, PSE Optimization, Navigation & Media Fixes](docs/architecture-v2/54_FLEET_STABILITY_PSE_OPTIMIZATION_MEDIA_FIXES.md)
+удаляет восстановление активного показа предыдущего экземпляра Operator. `fleet_active_show`
+не загружается и не записывается; профили, материалы мероприятия, TLS/trust/enrollment и текущий
+reconnect/Restore сохранены. Start/Stop Fleet использует фактическое завершение transport,
+повторный Start не создаёт второй сервер. Fleet reconcile и ShowRuntime/ShowService публикуют
+revision только при реальных изменениях; ошибки команд получили тип, CommandId, Runtime identity
+и исходную причину.
+
+PPTX/PDF получили прямой ввод цифры + Enter через существующий absolute GoTo. PSE Open ждёт Closed
+прежнего lease, получил bounded stale-identity recovery и фон до фактически готового кадра.
+PPTX читается/хешируется одним проходом; metadata cache и выбранная metadata-only preparation
+ограничены, полный скрытый player не создаётся. Autosave без пути и повторный PPTX rebind после
+video thumbnail ошибки устранены; negative result кешируется. Fleet разрешает файл до 10 ГиБ
+включительно, PSE сохраняет отдельный лимит 256 МиБ.
+
+Оригинальный MPEG отсутствует на стенде; libmpv preview fallback **BLOCKED** и не включён.
+Физические Agent, звук, multi-monitor/DPI и реальные большие передачи — **PENDING/NOT TESTED**.
+Protocol 4 и Application API 1 сохранены. Штатная Release и OOXML/API/Agent probes PASS;
+EXE 109245440 bytes, SHA-256
+`75850ecb41118c01431576ba7bfdb514f8b200b940631283cef485acf6c1450a`.
+
 ## Пакет №14.4.5 · 17 декабря 2026
 
 [PSE Agent & Engine Selection](docs/architecture-v2/53_PSE_AGENT_ENGINE_SELECTION.md)

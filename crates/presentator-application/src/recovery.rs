@@ -42,29 +42,8 @@ pub struct RecoveryService {
 }
 
 impl RecoveryService {
-    pub fn open(path: PathBuf, locks: Arc<dyn FileLockProvider>) -> Self {
-        let mut service = Self {
-            store: ActiveShowStore::open(path, locks.clone()),
-            #[cfg(any(test, debug_assertions))]
-            locks,
-            prompt: None,
-            enabled: false,
-            load_error: None,
-            finish_pending: false,
-            source_error: None,
-            chairman_hint: None,
-            material_source: None,
-            material_item_id: None,
-            last_observation: None,
-            last_request_at: None,
-            last_observation_sent_at: None,
-            last_finish_poll: None,
-            last_saved_revision: None,
-            last_store_error: None,
-            dirty: true,
-        };
-        service.reload();
-        service
+    pub fn open(_path: PathBuf, locks: Arc<dyn FileLockProvider>) -> Self {
+        Self::disabled("восстановление показа после перезапуска Operator удалено", locks)
     }
 
     /// Runtime без доступа к файлу (например, Agent). Сохранение отключено,

@@ -303,7 +303,7 @@ function Video() {
   );
 }
 export function Preview({ active, m, live }: { active: boolean; m?: Material; live: boolean }) {
-  const { s, send } = useUI(),
+  const { s, send, report } = useUI(),
     p = s.preview,
     nav = s.navigation,
     g = s.active_show;
@@ -314,6 +314,12 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
     ),
     [retry, reload] = useState(0);
   const drag = useRef<number[]>([]);
+  const numericBuffer = useRef('');
+  const [numericInput, setNumericInput] = useState('');
+  const clearNumericInput = () => {
+    numericBuffer.current = '';
+    setNumericInput('');
+  };
   const video = m?.kind === 'video',
     slides = m?.kind === 'powerpoint' || m?.kind === 'pdf',
     ooxml = live && m?.kind === 'powerpoint' && /\.(pptx|ppsx)$/i.test(m.name);
@@ -359,7 +365,14 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
           ? 'Фаза не подтверждена'
           : '';
   function go(n: number) {
-    if (!canGo || !Number.isInteger(n) || n < 1 || n > total) return;
+    if (!Number.isInteger(n) || n < 1 || n > total) {
+      report(`Недопустимый номер ${Number.isFinite(n) ? n : ''}: доступно 1–${total}`);
+      return;
+    }
+    if (!canGo) {
+      report(tr(nav.go_to.reason || 'operation_pending'));
+      return;
+    }
     if (live) void send('go_to_slide', { slide: n });
     else set(n);
   }
@@ -378,6 +391,12 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
     }
   }, [live, m?.id, m?.sha256, m?.kind, slides, page, p.selected_material_id, p.target_material_id, p.page, send]);
   useEffect(() => {
+    clearNumericInput();
+    if (!active) return;
+    window.addEventListener('blur', clearNumericInput);
+    return () => window.removeEventListener('blur', clearNumericInput);
+  }, [active, live, m?.id]);
+  useEffect(() => {
     if (!active || (!slides && !video)) return;
     function key(e: KeyboardEvent) {
       if (
@@ -389,6 +408,32 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
         (e.target as HTMLElement)?.closest('input,textarea,select,[contenteditable],dialog')
       )
         return;
+      if (slides && /^[0-9]$/.test(e.key)) {
+        e.preventDefault();
+        if (numericBuffer.current.length < 9) {
+          numericBuffer.current += e.key;
+          setNumericInput(numericBuffer.current);
+        }
+        return;
+      }
+      if (slides && e.key === 'Backspace' && numericBuffer.current) {
+        e.preventDefault();
+        numericBuffer.current = numericBuffer.current.slice(0, -1);
+        setNumericInput(numericBuffer.current);
+        return;
+      }
+      if (slides && e.key === 'Escape' && numericBuffer.current) {
+        e.preventDefault();
+        clearNumericInput();
+        return;
+      }
+      if (slides && (e.key === 'Enter' || e.code === 'NumpadEnter') && numericBuffer.current) {
+        e.preventDefault();
+        const target = Number(numericBuffer.current);
+        clearNumericInput();
+        if (!e.repeat) go(target);
+        return;
+      }
       if (slides && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
         e.preventDefault();
         step(e.key === 'ArrowRight');
@@ -576,6 +621,7 @@ export function Preview({ active, m, live }: { active: boolean; m?: Material; li
               onBlur={(e) => (e.currentTarget.value = String(page))}
             />{' '}
             / {total}
+            {numericInput && <small role="status" aria-label="Набираемый номер">→ {numericInput}</small>}
             <Button title="Далее" ready={live ? nav.next : page < total} action={() => step(true)}>
               →
             </Button>

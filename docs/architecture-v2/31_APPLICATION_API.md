@@ -673,3 +673,34 @@ Application API остаётся версией **1**, Fleet Protocol — **4**.
   фактический Closed; stale player после Closed отклоняется.
 
 Матрица, guards, проверки и физические ограничения: `53_PSE_AGENT_ENGINE_SELECTION.md`.
+
+
+## 25. Пакет №14.4.6 — Fleet/Runtime stability и PSE preparation
+
+Application API остаётся версией **1**, Fleet Protocol — **4**.
+
+- `start_fleet` не принимает `expected_revision` и не требует его. Успешное сохранение server
+  settings не является подтверждением running server; receipt описывает принятие workflow,
+  фактические running/address/error читаются из FleetSetup/Application snapshots. Повторный Start
+  не создаёт второй ControllerHandle, Stop ждёт фактический `finished` перед Detach.
+- Recovery DTO и legacy commands сохранены для совместимости, но прежний показ после перезапуска
+  Operator не загружается и не записывается. `recovery.prompt/load_error` не создаются и не
+  блокируют Fleet/StartShow. Reconnect и Restore внутри текущего Runtime не затронуты.
+- Snapshot revision растёт только после начальной публикации и реальных изменений. Fleet reconcile,
+  ShowService/ShowRuntime ticks и metrics не создают периодические identical snapshots. Probe
+  `02_idle_revision_stable` проверяет отсутствие изменения после начальной публикации; Debug API
+  probe теперь содержит **41 сценарий**.
+- Application API и Runtime журналируют command type, CommandId, RuntimeInstanceId, rejection/
+  transport/mapping/submission reason без чувствительных payload. Frontend отображает исходный
+  текст ошибки вместо общего timeout.
+- `go_to_slide` используется и для нового цифрового ввода `digits + Enter` в React. Второго канала
+  Preview/Native navigation не создаётся. PSE Open ждёт Closed прежнего lease, bounded stale
+  recovery не подменяет identity.
+- `PsePrepare` — capability-gated совместимое расширение Protocol 4 для metadata-only preparation
+  выбранного PPTX. Оно не содержит ShowId, не создаёт player lease и не меняет видимое состояние
+  Agent. Отправка ограничена PSE-capable, online, show_enabled Agent с подтверждённым cache.
+  Application API frontend contract не меняется.
+- `MAX_FILE_BYTES = 10_737_418_240` применяется к одному файлу включительно. Ограничение PSE
+  `MAX_RESOURCE_BYTES = 256 MiB` самостоятельное и не увеличено.
+
+Подробности и честные NOT TESTED/BLOCKED: `54_FLEET_STABILITY_PSE_OPTIMIZATION_MEDIA_FIXES.md`.

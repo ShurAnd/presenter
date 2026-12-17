@@ -77,6 +77,7 @@ export function OoxmlPlayer({
     let isPresented = false;
     let session: OoxmlPlayerSession | null = null;
     let openPromise: Promise<void>;
+    const mountStartedAt = performance.now();
     void transport.ooxmlLifecycle('mount', playback.engine_generation).catch(() => {});
     const engine = new OoxmlAdapter();
     adapter.current = engine;
@@ -276,7 +277,7 @@ export function OoxmlPlayer({
     const run = async () => {
       try {
         session = await attachOoxmlPlayer(transport, identity, () => alive && !closed);
-        void transport.ooxmlLifecycle('attached', identity.generation).catch(() => {});
+        void transport.ooxmlLifecycle(`attached:${Math.round(performance.now() - mountStartedAt)}ms`, identity.generation).catch(() => {});
         if (!alive) {
           await transport.ooxmlDetach(session.player_instance).catch(() => {});
           return;
@@ -290,6 +291,7 @@ export function OoxmlPlayer({
             session!.player_instance,
             playback,
           );
+          void transport.ooxmlLifecycle(`resource:${Math.round(performance.now() - mountStartedAt)}ms`, identity.generation).catch(() => {});
           await engine.open(
             bytes,
             target?.target_slide ?? session!.restore_slide,
@@ -301,6 +303,7 @@ export function OoxmlPlayer({
           if (!alive || closed) throw new DOMException('PPTX closed', 'AbortError');
           isPresented = true;
           setPresented(true);
+          void transport.ooxmlLifecycle(`first_frame:${Math.round(performance.now() - mountStartedAt)}ms`, identity.generation).catch(() => {});
           await report(engine.getState().animationRunning ? 'playing' : 'ready');
         })();
         void openPromise.catch(async (cause) => {
@@ -410,7 +413,7 @@ export function OoxmlPlayer({
           ))}
         </div>
       )}
-      {!presented && !error && <span className="ooxml-status">Загрузка PPTX…</span>}
+      {controls && !presented && !error && <span className="ooxml-status">Загрузка PPTX…</span>}
       {error && (
         <span className="ooxml-status bad" role="alert">
           {error}

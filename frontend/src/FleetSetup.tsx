@@ -124,7 +124,12 @@ export function FleetSetup() {
     try {
       const accepted = await send('start_fleet', { input: { sync: { max_parallel: 2, rate_mbit: 0 } } });
       if (accepted) {
-        window.setTimeout(() => void refresh(), 300);
+        setNotice('Команда запуска принята; проверяется состояние сервера');
+        for (const delay of [150, 500, 1200]) {
+          window.setTimeout(() => void refresh(), delay);
+        }
+      } else {
+        await refresh();
       }
     } finally {
       setBusy(false);

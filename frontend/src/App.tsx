@@ -124,7 +124,7 @@ export default function App() {
     }
   }, [notice, receipt]);
   if (!s) return <main className="boot">{error || 'Подключение к Presentator…'}</main>;
-  async function run(action: () => Promise<CommandReceipt>, secret = false) {
+  async function run(action: () => Promise<CommandReceipt>, secret = false, command = 'command') {
     if (secret) report('Передача параметров Vinteo…');
     const id = ++sequence.current;
     try {
@@ -142,15 +142,17 @@ export default function App() {
       }
       void store.refresh().catch(() => fail('Не удалось обновить состояние'));
       return ok;
-    } catch {
-      report(
-        secret ? 'Результат Vinteo неизвестен' : 'Нет подтверждения команды. Проверьте состояние',
-      );
+    } catch (reason) {
+      const detail = reason && typeof reason === 'object' && 'message' in reason
+        ? String((reason as { message: unknown }).message)
+        : String(reason);
+      console.error(`[ApplicationApi] command=${command} runtime=${s?.runtime_instance_id ?? 'unknown'} transport_error=${detail}`);
+      report(secret ? `Запрос Vinteo: ${detail}` : `Команда ${command}: ${detail}`);
       return false;
     }
   }
   const send: Send = (type, ...args) =>
-    run(() => client.submit(args.length ? { type, params: args[0] } : { type }));
+    run(() => client.submit(args.length ? { type, params: args[0] } : { type }), false, type);
   dropSend.current = send;
   const confirm = (text: string, action: () => void) => {
     request.current = { text, action };

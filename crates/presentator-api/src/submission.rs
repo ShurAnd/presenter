@@ -265,6 +265,10 @@ impl ApplicationApi {
         )?;
         let fingerprint = serde_json::to_string(&request.command)
             .map_err(|error| ApiError::new(ApiErrorCode::InternalError, error.to_string()))?;
+        let command_type = serde_json::from_str::<serde_json::Value>(&fingerprint)
+            .ok()
+            .and_then(|value| value.get("type")?.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "unknown".into());
         let request_id = request.request_id;
         if let Some(receipt) =
             self.reserve_request(&request_id, &fingerprint, sequence.as_ref())?
@@ -274,7 +278,7 @@ impl ApplicationApi {
         // Mapping может выполнять trusted adapter (file/transport/recovery).
         // Request history mutex здесь не удерживается.
         let mapped = map_user_command(request.command, self.adapter.as_ref());
-        self.complete_submission(request_id, fingerprint, sequence, mapped)
+        self.complete_submission(request_id, fingerprint, sequence, mapped, &command_type)
     }
 
     pub fn submit_secret(&self, request: SecretCommandRequest) -> ApiResult<CommandReceipt> {
@@ -292,7 +296,7 @@ impl ApplicationApi {
             return Ok(receipt);
         }
         let command = request.command.into_internal();
-        self.complete_submission(request_id, fingerprint, sequence, Ok(command))
+        self.complete_submission(request_id, fingerprint, sequence, Ok(command), "secret_command")
     }
 
     /// Короткая критическая секция: duplicate/sequence/capacity проверяются и
@@ -363,10 +367,19 @@ impl ApplicationApi {
         fingerprint: String,
         sequence: Option<(String, u64)>,
         mapped: ApiResult<AppCommand>,
+        command_type: &str,
     ) -> ApiResult<CommandReceipt> {
         let command = match mapped {
             Ok(command) => command,
             Err(error) => {
+                presentator_diagnostics::jlog!(
+                    "[ApplicationApi] COMMAND_REJECTED runtime={} request={} type={} code={:?} message={}",
+                    self.handle.instance_id(),
+                    request_id,
+                    command_type,
+                    error.code,
+                    error.message
+                );
                 self.release_reservation(&request_id);
                 return Err(error);
             }
@@ -376,6 +389,14 @@ impl ApplicationApi {
             Err(error) => {
                 self.release_reservation(&request_id);
                 let error = from_internal(error);
+                presentator_diagnostics::jlog!(
+                    "[ApplicationApi] COMMAND_SUBMIT_FAILED runtime={} request={} type={} code={:?} message={}",
+                    self.handle.instance_id(),
+                    request_id,
+                    command_type,
+                    error.code,
+                    error.message
+                );
                 let status = if error.code == ApiErrorCode::Busy {
                     CommandStatus::Busy
                 } else {

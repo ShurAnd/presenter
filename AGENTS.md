@@ -4,6 +4,27 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
+## Пакет №14.4.6 · 17 декабря 2026
+
+Fleet Stability, PSE Optimization, Navigation & Media Fixes. Старый активный показ после
+перезапуска Operator больше не загружается и не сохраняется; `fleet_active_show` не блокирует
+Fleet и новый Runtime. Start/Stop Fleet проверяет фактический `finished` и не создаёт дубли
+серверов. Dirty-only publication исправлены в Fleet reconcile и ShowRuntime/ShowService;
+idle revision стабилен после начальной публикации. Command diagnostics содержит тип, CommandId,
+Runtime identity и фактическую причину без секретов.
+
+PPTX/PDF поддерживают цифры + Enter через существующий absolute GoTo. PSE Open ждёт Closed
+прежнего lease, bounded stale recovery восстанавливает актуальный ShowId; фон виден до первого
+готового кадра и возвращается при Close/Error. Resource читается и хешируется одним проходом,
+metadata cache ограничен 8, выбранный PPTX получает только metadata prewarm без player.
+Autosave без пути и post-video PPTX rebind циклы устранены, negative thumbnail cache ограничен.
+Fleet MAX_FILE_BYTES = 10 ГиБ включительно; PSE остаётся ограничен 256 МиБ на PPTX.
+Оригинальный MPEG и физические Agent OWNER PENDING; libmpv preview fallback BLOCKED,
+поэтому он не включён. Protocol 4 и API 1 сохранены. Причины, проверки и handoff:
+[54_FLEET_STABILITY_PSE_OPTIMIZATION_MEDIA_FIXES.md](docs/architecture-v2/54_FLEET_STABILITY_PSE_OPTIMIZATION_MEDIA_FIXES.md).
+Штатная Release и OOXML/API/Agent probes PASS; EXE 109245440 bytes, SHA-256
+`75850ecb41118c01431576ba7bfdb514f8b200b940631283cef485acf6c1450a`.
+
 ## Пакет №14.4.5 · 17 декабря 2026
 
 PSE Agent & Engine Selection. Agent получил Native/PSE/Raster через общий с Operator OOXML

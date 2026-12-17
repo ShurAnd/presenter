@@ -701,11 +701,20 @@ impl UserWorkflowAdapter for WorkflowAdapter {
         &self,
         input: presentator_api::commands::FleetStartInput,
     ) -> ApiResult<AppCommand> {
-        let recovery = self.handle.snapshot().recovery.clone();
-        if recovery.prompt.is_some() || recovery.load_error.is_some() {
-            return Err(ApiError::new(
-                presentator_api::ApiErrorCode::NotReady,
-                "сначала завершите выбор восстановления мероприятия",
+        if let Some(handle) = self.fleet_handle() {
+            if !handle.finished() {
+                return Err(ApiError::busy(
+                    "Fleet уже запущен или запускается; повторный сервер не создан",
+                ));
+            }
+            let _ = self.handle.submit(AppCommand::Fleet(FleetCommand::Detach { clear: true }));
+            match self.fleet.lock() {
+                Ok(mut slot) => *slot = None,
+                Err(error) => *error.into_inner() = None,
+            }
+        } else if self.handle.snapshot().fleet.attached {
+            return Err(ApiError::busy(
+                "Fleet уже привязан к Application Runtime; дождитесь остановки",
             ));
         }
         let cfg_path = crate::fleet::settings_path();
@@ -800,10 +809,35 @@ impl UserWorkflowAdapter for WorkflowAdapter {
             Ok(mut slot) => slot.take(),
             Err(error) => error.into_inner().take(),
         };
-        if let Some(handle) = handle {
+        if let Some(handle) = &handle {
             handle.stop();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !handle.finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if !handle.finished() {
+                match self.fleet.lock() {
+                    Ok(mut slot) => *slot = Some(handle.clone()),
+                    Err(error) => *error.into_inner() = Some(handle.clone()),
+                }
+                return Err(ApiError::new(
+                    presentator_api::ApiErrorCode::Unconfirmed,
+                    "Fleet ещё не подтвердил остановку; порт не считается освобождённым",
+                ));
+            }
         }
-        let _ = self.handle.submit(AppCommand::Sync(SyncCommand::Stop));
+        match self.handle.submit(AppCommand::Sync(SyncCommand::Stop)) {
+            CommandReply::Accepted { .. } => {}
+            CommandReply::Rejected(error) => {
+                return Err(ApiError::new(presentator_api::ApiErrorCode::NotReady, error.message));
+            }
+            other => {
+                return Err(ApiError::new(
+                    presentator_api::ApiErrorCode::Unconfirmed,
+                    format!("StopSync: неожиданный ответ {other:?}"),
+                ));
+            }
+        }
         Ok(AppCommand::Fleet(FleetCommand::Detach { clear: true }))
     }
 

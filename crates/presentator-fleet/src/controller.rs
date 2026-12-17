@@ -526,6 +526,10 @@ impl ControllerHandle {
         })
     }
 
+    pub fn prepare_pse(&self, targets: Vec<(String, u64)>, file: FileMeta) -> Result<(), String> {
+        self.send_presentation(targets, PresentationCommand::PsePrepare { operation_id: 0, file })
+    }
+
     pub fn close_presentation(&self, targets: Vec<(String, u64)>, operation_id: u64, show_id: u64) -> Result<(), String> {
         self.send_presentation(targets, PresentationCommand::Close { operation_id, show_id })
     }
@@ -1775,8 +1779,12 @@ async fn run_server(
                             );
                             let raster_open =
                                 command.display_mode() == presentator_core::material::DisplayMode::Raster;
+                            let pse_prepare = matches!(command, PresentationCommand::PsePrepare { .. });
                             let open_kind = match &command {
-                                PresentationCommand::Open { file, .. } => Some(MaterialKind::from_name(&file.name)),
+                                PresentationCommand::Open { file, .. }
+                                | PresentationCommand::PsePrepare { file, .. } => {
+                                    Some(MaterialKind::from_name(&file.name))
+                                }
                                 _ => None,
                             };
                             let supported = snapshot_lock(&snapshot)
@@ -1784,6 +1792,7 @@ async fn run_server(
                                 .get(&id)
                                 .is_some_and(|rec| {
                                     rec.capabilities.remote_show
+                                        && (!pse_prepare || rec.capabilities.pse)
                                         && (!raster_open || rec.capabilities.supports_raster_show())
                                         && open_kind.as_ref().is_none_or(|kind| {
                                             kind.is_some_and(|kind| rec.capabilities.supports_remote_show(kind))

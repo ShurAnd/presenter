@@ -1047,6 +1047,12 @@ pub enum PresentationCommand {
         #[serde(default, skip_serializing_if = "is_native_display_mode")]
         display_mode: DisplayMode
     },
+    /// Подготовить только проверенный metadata cache выбранного PPTX. ShowId и
+    /// player lease не создаются; визуальное состояние Agent не меняется.
+    PsePrepare {
+        operation_id: u64,
+        file: FileMeta
+    },
     Close {
         operation_id: u64,
         /// 0 — закрыть текущий показ; ненулевой ID защищает новый показ от старого Close.
@@ -1122,6 +1128,7 @@ impl PresentationCommand {
     pub fn operation_id(&self) -> u64 {
         match self {
             PresentationCommand::Open { operation_id, .. }
+            | PresentationCommand::PsePrepare { operation_id, .. }
             | PresentationCommand::Close { operation_id, .. }
             | PresentationCommand::GoToSlide { operation_id, .. }
             | PresentationCommand::PseGoTo { operation_id, .. }
@@ -1135,6 +1142,7 @@ impl PresentationCommand {
 
     pub fn show_id(&self) -> u64 {
         match self {
+            PresentationCommand::PsePrepare { .. } => 0,
             PresentationCommand::Open { show_id, .. }
             | PresentationCommand::Close { show_id, .. }
             | PresentationCommand::GoToSlide { show_id, .. }
@@ -1151,7 +1159,7 @@ impl PresentationCommand {
         match self {
             PresentationCommand::Open { display_mode, .. } => *display_mode,
             PresentationCommand::OpenRaster { .. } => DisplayMode::Raster,
-            PresentationCommand::PseGoTo { .. } => DisplayMode::Pse,
+            PresentationCommand::PseGoTo { .. } | PresentationCommand::PsePrepare { .. } => DisplayMode::Pse,
             _ => DisplayMode::Native
         }
     }

@@ -185,6 +185,22 @@ fn run_in(dir: &Path) -> Result<String, String> {
         "начальный Runtime не Running",
     )?;
     check(&mut checks, "02_initial_snapshot")?;
+    let settle_deadline = Instant::now() + Duration::from_secs(2);
+    while api.snapshot().revision.to_u64() == 0 && Instant::now() < settle_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let settled_revision = api.snapshot().revision;
+    require(settled_revision.to_u64() > 0, "начальная публикация Runtime не завершилась")?;
+    std::thread::sleep(Duration::from_millis(1_300));
+    require(
+        api.snapshot().revision == settled_revision,
+        format!(
+            "idle Runtime изменил revision после стабилизации: {} -> {}",
+            settled_revision,
+            api.snapshot().revision
+        ),
+    )?;
+    check(&mut checks, "02_idle_revision_stable")?;
 
     // P0 backpressure: once a terminal result encounters Busy, already drained
     // effects must remain in the runtime queue and execute exactly once later.

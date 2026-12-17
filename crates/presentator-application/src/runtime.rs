@@ -20,7 +20,7 @@ use presentator_storage::ports::{ConfigFileLockProvider, FileLockProvider};
 
 use super::commands::{
     AppCommand, AppError, CommandId, CommandReply, FleetCommand, RecoveryCommand,
-    RecoveryObservation, ShowCommand, COMMAND_REPLY_TIMEOUT,
+    ShowCommand, COMMAND_REPLY_TIMEOUT,
 };
 use super::effects::PlatformEffect;
 use super::event_dispatch::{EventDispatcher, EventStreamError, EventSubscriptionCursor};
@@ -46,11 +46,8 @@ const MAX_DEADLINES_PER_ITERATION: usize = 64;
 /// Верхняя граница ожидания без сроков: поток просыпается только по команде,
 /// наблюдению или остановке.
 const IDLE_WAIT: Duration = Duration::from_secs(1);
-const METRICS_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
-const STORE_TICK: Duration = Duration::from_millis(100);
 const SHOW_TICK: Duration = Duration::from_millis(100);
 const MATERIAL_TICK: Duration = Duration::from_millis(250);
-const FINISH_POLL: Duration = Duration::from_millis(500);
 
 enum RuntimeInput {
     Command { id: CommandId, command: AppCommand, reply: SyncSender<CommandReply> },
@@ -745,6 +742,9 @@ fn sync_tick(runtime: &mut RuntimeState) {
     }
     sync_refresh(runtime);
     refresh_preview(runtime);
+    if let Some(id) = runtime.preview.snapshot().selected_material {
+        prepare_selected_pse(runtime, id);
+    }
 }
 
 fn sync_refresh(runtime: &mut RuntimeState) {
@@ -762,6 +762,62 @@ fn refresh_preview(runtime: &mut RuntimeState) {
     runtime.preview.update(&materials, &show, &playback);
     let preview = runtime.preview.snapshot();
     runtime.raster.update(&materials, &show, &preview);
+}
+
+fn prepare_selected_pse(runtime: &mut RuntimeState, material_id: u64) {
+    use presentator_core::material::{DisplayMode, MaterialKind};
+    let identity = (material_id, runtime.sync.snapshot().revision);
+    if runtime.last_pse_prepare == Some(identity) {
+        return;
+    }
+    let Some(material) = runtime.materials.get(material_id) else { return };
+    if material.kind != MaterialKind::PowerPoint
+        || !matches!(
+            std::path::Path::new(&material.name)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .map(|extension| extension.to_ascii_lowercase()),
+            Some(extension) if extension == "pptx" || extension == "ppsx"
+        )
+        || !material.ready()
+    {
+        return;
+    }
+    let key = format!("i:{material_id}");
+    let sync = runtime.sync.snapshot();
+    let Some(file) = sync.material_file(&key).cloned().or_else(|| material.file_meta()) else {
+        return;
+    };
+    let show = runtime.show.snapshot();
+    let registry = runtime.fleet.snapshot().registry;
+    let targets: Vec<_> = registry
+        .agents()
+        .iter()
+        .filter(|record| {
+            record.state == presentator_fleet::registry::AgentConnectionState::Online
+                && record.capabilities.pse
+                && runtime.participation.show_enabled(&record.agent_id)
+                && sync.agent_ready(&key, &record.agent_id)
+        })
+        .filter_map(|record| {
+            let active_mode = show
+                .active()
+                .and_then(|active| active.participants.get(&record.agent_id))
+                .map(|participant| participant.display_mode);
+            let mode = show.forced_display_mode.or(active_mode).unwrap_or(record.preferred_display_mode);
+            (mode == DisplayMode::Pse).then_some((record.agent_id.clone(), record.session_id))
+        })
+        .collect();
+    if targets.is_empty() {
+        runtime.last_pse_prepare = Some(identity);
+        return;
+    }
+    if let Some(handle) = runtime.fleet.handle() {
+        if let Err(error) = handle.prepare_pse(targets, file) {
+            presentator_diagnostics::jlog!("[Runtime] PSE_PREPARE_REJECTED reason={error}");
+        }
+        runtime.last_pse_prepare = Some(identity);
+    }
 }
 
 fn read_snapshot(cell: &Arc<RwLock<Arc<ApplicationSnapshot>>>) -> Arc<ApplicationSnapshot> {    match cell.read() {
@@ -842,6 +898,7 @@ struct RuntimeState {
     /// Явный StartShow без готовых Agent ждёт только закрытие прежней Fleet
     /// группы; встроенный проигрыватель затем открывается без сетевого флага.
     pending_local_start: Option<u64>,
+    last_pse_prepare: Option<(u64, u64)>,
     audio: super::audio::AudioService,
     preview: super::preview::PreviewService,
     raster: super::raster::RasterService,
@@ -977,6 +1034,7 @@ fn run_runtime(
             cancelled_effects,
         ),
         pending_local_start: None,
+        last_pse_prepare: None,
         audio,
         preview: super::preview::PreviewService::default(),
         raster: super::raster::RasterService::default(),
@@ -1000,7 +1058,6 @@ fn run_runtime(
     };
     runtime.vinteo.set_wake(vinteo_wake);
     let mut scheduler = Scheduler::new();
-    scheduler.schedule_after(STORE_TICK, ScheduledTask::RecoveryTick);
     scheduler.schedule_after(SHOW_TICK, ScheduledTask::ShowTick);
     scheduler.schedule_after(SHOW_TICK, ScheduledTask::PlaybackTick);
     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::AudioTick);
@@ -1008,8 +1065,7 @@ fn run_runtime(
     scheduler.schedule_after(Duration::from_millis(100), ScheduledTask::VinteoTick);
     scheduler.schedule_after(Duration::from_millis(100), ScheduledTask::SceneTick);
     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::MaterialTick);
-    scheduler.schedule_after(FINISH_POLL, ScheduledTask::RecoveryFinishPoll);
-    let mut last_metrics_publish = Instant::now();
+
 
     while !stop.load(Ordering::SeqCst) {
         runtime.metrics.iterations = runtime.metrics.iterations.saturating_add(1);
@@ -1055,89 +1111,6 @@ fn run_runtime(
         let due = scheduler.due(Instant::now(), MAX_DEADLINES_PER_ITERATION);
         for task in due {
             match task {
-                ScheduledTask::RecoveryTick => {
-                    let now = Instant::now();
-                    runtime.recovery.tick(now);
-                    if runtime.recovery.observation_due(now) {
-                        let view = runtime.recovery.view();
-                        let active = runtime.show.snapshot().active().is_some();
-                        let retired = runtime.show.snapshot().retired().next().is_some();
-                        let saved = if view.enabled
-                            && view.prompt.is_none()
-                            && view.load_error.is_none()
-                            && (active || retired)
-                        {
-                            let hint = crate::commands::ShowRecoveryHint {
-                                source: view.material_item_id.and_then(|id| {
-                                    runtime.materials.get(id).map(|record| {
-                                        record.src.to_string_lossy().into_owned()
-                                    })
-                                }).or_else(|| view.material_source.clone()),
-                                item_id: view.material_item_id,
-                                total_slides: view.material_item_id.and_then(|id| {
-                                    runtime
-                                        .materials
-                                        .get(id)
-                                        .and_then(|record| record.slide_total())
-                                }),
-                            };
-                            runtime
-                                .show
-                                .build_recovery_snapshot(
-                                    Some(&hint),
-                                    view.finish_pending,
-                                    view.chairman_hint.clone(),
-                                )
-                                .map(Arc::new)
-                        } else {
-                            None
-                        };
-                        runtime.recovery.observe(RecoveryObservation {
-                            saved,
-                            active,
-                            retired,
-                            controller_active: runtime.fleet.handle().is_some(),
-                        });
-                        runtime.recovery.mark_observation_requested(now);
-                    }
-                    scheduler.schedule_after(STORE_TICK, ScheduledTask::RecoveryTick);
-                }
-                ScheduledTask::RecoveryFinishPoll => {
-                    if runtime.recovery.finish_due(Instant::now()) {
-                        let view = runtime.recovery.view();
-                        let hint = crate::commands::ShowRecoveryHint {
-                            source: view.material_item_id.and_then(|id| {
-                                runtime.materials.get(id).map(|record| {
-                                    record.src.to_string_lossy().into_owned()
-                                })
-                            }).or_else(|| view.material_source.clone()),
-                            item_id: view.material_item_id,
-                            total_slides: view.material_item_id.and_then(|id| {
-                                runtime
-                                    .materials
-                                    .get(id)
-                                    .and_then(|record| record.slide_total())
-                            }),
-                        };
-                        let saved = runtime
-                            .show
-                            .build_recovery_snapshot(
-                                Some(&hint),
-                                true,
-                                view.chairman_hint.clone(),
-                            )
-                            .map(Arc::new);
-                        let registry = runtime.fleet.snapshot().registry;
-                        if runtime
-                            .show
-                            .close(saved, &mut runtime.recovery, &registry, Instant::now())
-                            .is_ok()
-                        {
-                            runtime.recovery.set_finish_pending(false);
-                        }
-                    }
-                    scheduler.schedule_after(FINISH_POLL, ScheduledTask::RecoveryFinishPoll);
-                }
                 ScheduledTask::ShowTick => {
                     let now = Instant::now();
                     let registry = runtime.fleet.snapshot().registry;
@@ -1245,7 +1218,6 @@ fn run_runtime(
             });
         }
 
-        let metrics_due = last_metrics_publish.elapsed() >= METRICS_PUBLISH_INTERVAL;
         sync_refresh(&mut runtime);
         refresh_preview(&mut runtime);
         let recovery_dirty = runtime.recovery.take_dirty();
@@ -1261,6 +1233,28 @@ fn run_runtime(
         let vinteo_dirty = runtime.vinteo.take_dirty();
         let scene_dirty = runtime.scene.take_dirty();
         let material_dirty = runtime.materials.take_dirty();
+        #[cfg(debug_assertions)]
+        if std::env::var_os("PRESENTATOR_DEBUG_REVISION").is_some() {
+            let reasons = [
+                ("recovery", recovery_dirty),
+                ("fleet", fleet_dirty),
+                ("show", show_dirty),
+                ("participation", participation_dirty),
+                ("playback", playback_dirty),
+                ("audio", audio_dirty),
+                ("sync", sync_dirty),
+                ("preview", preview_dirty),
+                ("raster", raster_dirty),
+                ("offline", offline_dirty),
+                ("vinteo", vinteo_dirty),
+                ("scene", scene_dirty),
+                ("materials", material_dirty),
+            ];
+            let reasons: Vec<_> = reasons.into_iter().filter_map(|(name, dirty)| dirty.then_some(name)).collect();
+            if !reasons.is_empty() {
+                eprintln!("RUNTIME_REVISION_SOURCES {}", reasons.join(","));
+            }
+        }
         if recovery_dirty
             || fleet_dirty
             || show_dirty
@@ -1274,11 +1268,9 @@ fn run_runtime(
             || vinteo_dirty
             || scene_dirty
             || material_dirty
-            || metrics_due
         {
             runtime.publish(&snapshot_cell);
             runtime.event(&events, &wake, ApplicationEvent::StateChanged { revision: runtime.revision });
-            last_metrics_publish = Instant::now();
         }
         // Gap доставляется даже если после переполнения больше нет прикладной
         // активности: ожидание нового события не скрывает потерю последовательности.
@@ -1396,7 +1388,22 @@ fn handle_input(
                 return;
             }
             runtime.metrics.commands = runtime.metrics.commands.saturating_add(1);
+            let command_kind = command.kind();
             let mut result = handle_command(command, runtime, events, wake);
+            presentator_diagnostics::jlog!(
+                "[Application] COMMAND_RESULT runtime={} id={} type={} result={}",
+                runtime.instance_id,
+                id.0,
+                command_kind,
+                match &result {
+                    CommandReply::Rejected(error) => format!("rejected:{}:{}", error.code, error.message),
+                    CommandReply::Pending { .. } => "pending".into(),
+                    CommandReply::Cancelled { .. } => "cancelled".into(),
+                    CommandReply::Saved(Err(error)) | CommandReply::Discarded(Err(error)) =>
+                        format!("failed:{error}"),
+                    _ => "accepted".into(),
+                }
+            );
             if let CommandReply::Rejected(error) = &result {
                 runtime.event(
                     events,
@@ -3530,8 +3537,16 @@ fn handle_command(
             }
         }
         AppCommand::Preview(command) => {
+            let selected = match &command {
+                super::preview::PreviewCommand::SelectMaterial(id) => *id,
+                super::preview::PreviewCommand::SelectSlide { item_id, .. } => Some(*item_id),
+                _ => None,
+            };
             runtime.preview.handle(command);
             refresh_preview(runtime);
+            if let Some(id) = selected {
+                prepare_selected_pse(runtime, id);
+            }
             CommandReply::Accepted { operation: None }
         }
         AppCommand::Raster(command) => {

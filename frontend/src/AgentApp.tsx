@@ -165,9 +165,10 @@ export default function AgentApp() {
 
   const pseActive = snapshot?.presentation.active === true
     && snapshot.presentation.display_mode.toLowerCase() === 'pse';
+  const pseReady = pseActive && snapshot.presentation.phase === 'shown';
   useEffect(() => {
-    void client.setPseStage(pseActive).catch((reason) => setError(`PSE stage: ${String(reason)}`));
-  }, [pseActive]);
+    void client.setPseStage(pseReady).catch((reason) => setError(`PSE stage: ${String(reason)}`));
+  }, [pseReady]);
 
   if (!snapshot) {
     return <main className="agent boot">{error || 'Запуск Agent Runtime…'}</main>;

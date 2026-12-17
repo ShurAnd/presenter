@@ -653,7 +653,8 @@ fn presentation_command_failure(session_id: u64, command: &PresentationCommand, 
     status.show_id = command.show_id();
     status.phase = PresentationPhase::Failed;
     if let PresentationCommand::Open { file, .. }
-        | PresentationCommand::OpenRaster { file, .. } = command
+        | PresentationCommand::OpenRaster { file, .. }
+        | PresentationCommand::PsePrepare { file, .. } = command
     {
         status.file = Some(file.clone());
     }

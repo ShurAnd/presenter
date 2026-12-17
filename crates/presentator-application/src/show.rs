@@ -532,6 +532,9 @@ impl ShowService {
     }
 
     pub fn pump_native_actions(&mut self, now: Instant) -> NavigationPlan {
+        if self.coordinator.active().is_none() && self.coordinator.retired().next().is_none() {
+            return NavigationPlan::default();
+        }
         self.mutate().pump_native_actions(None, now)
     }
 
@@ -1373,18 +1376,30 @@ impl ShowService {
     }
 
     pub fn expire(&mut self, now: Instant) {
+        if self.coordinator.active().is_none() && self.coordinator.retired().next().is_none() {
+            return;
+        }
         self.mutate().expire(now);
     }
 
     pub fn expire_transitions(&mut self, now: Instant) {
+        if self.coordinator.active().is_none() {
+            return;
+        }
         self.mutate().expire_transitions(now);
     }
 
     pub fn restore_tick(&mut self, now: Instant) {
+        if self.coordinator.active().is_none() {
+            return;
+        }
         self.mutate().restore_tick(now);
     }
 
     pub fn validate_chairman(&mut self) -> Option<String> {
+        if self.coordinator.active().is_none() {
+            return None;
+        }
         self.mutate().validate_chairman()
     }
 
@@ -1409,6 +1424,9 @@ impl ShowService {
         &mut self,
         now: Instant,
     ) -> Result<Option<ChairmanAuthorityState>, String> {
+        if self.coordinator.active().is_none() {
+            return Ok(None);
+        }
         self.mutate().chairman_prepare_tick(now)
     }
 
@@ -1417,6 +1435,9 @@ impl ShowService {
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64,
     ) -> NavigationPlan {
+        if self.coordinator.active().is_none() {
+            return NavigationPlan::default();
+        }
         self.mutate().sync_transition_targets(now, next_operation)
     }
 
@@ -1805,4 +1826,26 @@ impl ShowSnapshot {
         self.chairman_transfer.as_ref()
     }
 
+}
+
+
+#[cfg(test)]
+mod idle_revision_tests {
+    use super::*;
+
+    #[test]
+    fn empty_show_ticks_do_not_change_revision() {
+        let mut service = ShowService::default();
+        let revision = service.snapshot().revision;
+        let now = Instant::now();
+        let mut next = || 1;
+        service.expire(now);
+        service.pump_native_actions(now);
+        service.expire_transitions(now);
+        service.restore_tick(now);
+        service.validate_chairman();
+        service.chairman_prepare_tick(now).unwrap();
+        service.sync_transition_targets(now, &mut next);
+        assert_eq!(service.snapshot().revision, revision);
+    }
 }

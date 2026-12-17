@@ -9,10 +9,6 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ScheduledTask {
-    /// Проверить состояние store, результаты фоновой записи и сроки 250 мс.
-    RecoveryTick,
-    /// Проверить необходимость отправить Close восстановленного мероприятия.
-    RecoveryFinishPoll,
     /// Прикладные сроки показа: expire, transitions, chairman, retired close.
     ShowTick,
     /// Materials: autosave, повторная публикация preparation/hash/sync effects.

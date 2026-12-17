@@ -55,6 +55,10 @@ impl EventService {
         self.dirty
     }
 
+    pub fn can_autosave(&self) -> bool {
+        self.path.is_some()
+    }
+
     pub fn mark_changed(&mut self) {
         self.revision = self.revision.saturating_add(1);
         self.dirty = true;
@@ -202,3 +206,19 @@ impl EventService {
 }
 
 
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_event_path_keeps_dirty_without_autosave_attempt() {
+        let mut service = EventService::default();
+        service.new_event();
+        assert!(service.dirty());
+        assert!(!service.can_autosave());
+        assert!(service.save(&[], 1, None).is_err());
+        assert!(service.dirty());
+    }
+}

@@ -319,16 +319,25 @@ impl FleetService {
     fn reconcile_from_handle(&mut self) {
         let Some(handle) = self.handle.as_ref() else { return };
         let snapshot = handle.snapshot();
-        self.registry
-            .reconcile(snapshot.agents.into_values().collect());
-        self.server_running = snapshot.running;
-        self.server_address = snapshot.address;
-        self.server_error = snapshot.server_error;
-        if !self.server_running && !self.server_error.is_empty() {
-            self.registry.mark_all_offline("сервер остановлен для reconciliation");
+        let mut registry = self.registry.clone();
+        registry.reconcile(snapshot.agents.into_values().collect());
+        if !snapshot.running && !snapshot.server_error.is_empty() {
+            registry.mark_all_offline("сервер остановлен для reconciliation");
         }
-        self.snapshot_dirty = true;
-        self.dirty = true;
+        let registry_changed = registry != self.registry;
+        let server_changed = self.server_running != snapshot.running
+            || self.server_address != snapshot.address
+            || self.server_error != snapshot.server_error;
+        if registry_changed {
+            self.registry = registry;
+            self.snapshot_dirty = true;
+        }
+        if server_changed {
+            self.server_running = snapshot.running;
+            self.server_address = snapshot.address;
+            self.server_error = snapshot.server_error;
+        }
+        self.dirty |= registry_changed || server_changed;
     }
 
     fn apply(&mut self, event: &FleetEvent) -> Option<FleetForward> {

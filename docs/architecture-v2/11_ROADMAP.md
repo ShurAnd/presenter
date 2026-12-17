@@ -507,6 +507,27 @@ legacy ждёт переноса регрессий в №4 и извлечен�
   физическая приёмка владельца PENDING. Отчёт: [52_NATIVE_ANIMATION_DISPATCH.md](52_NATIVE_ANIMATION_DISPATCH.md).
 - **Следующий пакет:** не начинать до внешнего ревью и ручной приёмки HOTFIX.
 
+### 14.4.5. PSE Agent & Engine Selection
+
+- **Статус:** Agent получил общий с Operator PSE как третий PPTX-движок рядом с Native/Raster,
+  сохраняемый preference и Operator forced/scoped mode. SHA-checked cache, typed semantic lifecycle,
+  navigation/interactions/media, offscreen Scene и Native recovery используют один Coordinator.
+  Адресные Debug/Release и смешанные same-host сценарии PASS; физические Agent/звук и PSE Chairman
+  keyboard input — OWNER PENDING. Отчёт: [53_PSE_AGENT_ENGINE_SELECTION.md](53_PSE_AGENT_ENGINE_SELECTION.md).
+
+### 14.4.6. Fleet Stability, PSE Optimization, Navigation & Media Fixes
+
+- **Объём:** удаление восстановления показа предыдущего Operator, надёжный Fleet Start/Stop,
+  dirty-only revision, API diagnostics, цифры+Enter, PSE lease/recovery/background, metadata cache
+  и ограниченная preparation, cyclic autosave/thumbnail errors, лимит файла 10 ГиБ и MPEG research.
+- **Статус:** реализация завершена в проверенном объёме, кроме безопасного MPEG preview fallback —
+  он **BLOCKED** и не включён. Старый `fleet_active_show` игнорируется, recovery текущего Runtime
+  сохранён. PSE Open ждёт Closed прежнего lease; фон остаётся до первого готового кадра. Metadata-only
+  prewarm не создаёт player. Физические Agent, оригинальный MPEG, большие передачи и полный lazy-load
+  vendored viewer — PENDING/NOT TESTED. Отчёт:
+  [54_FLEET_STABILITY_PSE_OPTIMIZATION_MEDIA_FIXES.md](54_FLEET_STABILITY_PSE_OPTIMIZATION_MEDIA_FIXES.md).
+- **Следующий пакет:** №14.5 не начинать до внешнего ревью и физической приёмки.
+
 ### 15. Интеграция PDF, видео и изображений
 
 - **Объём:** PDFium/Hayro, video libmpv/MFPlay, image/Raster resources в новый GUI;

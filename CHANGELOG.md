@@ -4,6 +4,22 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## Пакет №14.4.6 · 17 декабря 2026
+
+- Восстановление активного показа предыдущего Operator удалено; старый `fleet_active_show` больше
+  не блокирует Fleet. Start/Stop использует фактическое завершение transport, повторный сервер не
+  создаётся. Dirty-only revision устранён в Fleet и ShowRuntime, ошибки команд содержат исходную причину.
+- PPTX/PDF поддерживают цифры + Enter через существующий absolute GoTo. PSE Open ждёт Closed
+  прежнего lease, stale identity получил bounded recovery, фон остаётся до первого готового кадра.
+  Resource читается/хешируется одним проходом, metadata cache и preparation ограничены.
+- Autosave без пути и post-video PPTX rebind циклы устранены; negative thumbnail result кешируется.
+  Fleet допускает файл 10 ГиБ включительно; PSE сохраняет отдельный предел 256 МиБ.
+- Оригинальный MPEG и физические Agent PENDING; безопасный libmpv preview fallback BLOCKED и не
+  включён. Большие передачи NOT TESTED по решению владельца. Подробности:
+  `docs/architecture-v2/54_FLEET_STABILITY_PSE_OPTIMIZATION_MEDIA_FIXES.md`.
+- Штатная Release и OOXML/API/Agent probes PASS; EXE 109245440 bytes, SHA-256
+  `75850ecb41118c01431576ba7bfdb514f8b200b940631283cef485acf6c1450a`.
+
 ## Пакет №14.4.5 · 17 декабря 2026
 
 - Agent получил PSE рядом с Native/Raster через общий OOXML Player, локальный SHA-checked cache,

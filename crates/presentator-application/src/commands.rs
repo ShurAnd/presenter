@@ -337,6 +337,32 @@ pub enum AppCommand {
     TestAgentUpsert(presentator_fleet::registry::AgentRecord),
 }
 
+impl AppCommand {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Recovery(_) => "recovery",
+            Self::Fleet(_) => "fleet",
+            Self::Show(_) => "show",
+            Self::Navigate(_) => "navigate",
+            Self::VideoControl { .. } => "video_control",
+            Self::Playback(_) => "playback",
+            Self::Audio(_) => "audio",
+            Self::Preview(_) => "preview",
+            Self::Raster(_) => "raster",
+            Self::OfflineExport(_) => "offline_export",
+            Self::Vinteo(_) => "vinteo",
+            Self::Scene(_) => "scene",
+            Self::Sync(_) => "sync",
+            Self::Material(_) => "material",
+            Self::Event(_) => "event",
+            #[cfg(debug_assertions)]
+            Self::DiagnosticHold(_) => "diagnostic_hold",
+            #[cfg(debug_assertions)]
+            Self::TestAgentUpsert(_) => "test_agent_upsert",
+        }
+    }
+}
+
 /// Ответ runtime на команду. `Accepted` означает только приём и исполнение
 /// применения команды, но не завершение длительной операции.
 #[derive(Clone, Debug)]

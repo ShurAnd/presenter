@@ -31,7 +31,7 @@ impl AgentConnectionState {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AgentRecord {
     pub agent_id: String,
     pub name: String,
@@ -89,7 +89,7 @@ impl AgentRecord {
 }
 
 /// Неудачная попытка подключения не должна менять данные активной сессии.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 #[allow(dead_code)] // Внутренняя ограниченная история для диагностики, не показывается в UI.
 pub struct Rejection {
     pub agent_id: String,
@@ -99,7 +99,7 @@ pub struct Rejection {
     pub at: Instant,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AgentRegistry {
     agents: Vec<AgentRecord>,
     rejections: Vec<Rejection>,

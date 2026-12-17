@@ -430,6 +430,11 @@ impl AgentApp {
                 self.show.apply_interactive_ack(ack);
             }
         }
+        if let Some(session) = self.fleet.agent.handle.as_ref().map(|handle| handle.current_session()) {
+            if session != 0 {
+                self.show.observe_command_session(session);
+            }
+        }
         self.show.poll();
         if let Some(agent) = self.fleet.agent.handle.as_ref() {
             if let Some((operation_id, scene)) = self.show.take_scene_ack() {

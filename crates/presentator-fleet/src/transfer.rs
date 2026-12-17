@@ -24,7 +24,7 @@ pub const CHUNK_BYTES: usize = 32 * 1024;
 pub const HEADER_BYTES: usize = 20;
 const MAGIC: &[u8; 4] = b"PFT1";
 /// Максимальный размер одного файла.
-pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// Максимальный суммарный объём кэша одного Agent.
 pub const MAX_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// Незавершённые копии хранятся ограниченно; активная передача не удаляется.
@@ -1271,6 +1271,23 @@ fn dir_bytes(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_limit_and_large_offsets_are_u64_safe_without_large_files() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(MAX_FILE_BYTES, 10_737_418_240);
+        assert_eq!(MAX_FILE_BYTES, 10 * GIB);
+        for offset in [2 * GIB, 4 * GIB, 10 * GIB - CHUNK_BYTES as u64] {
+            let encoded = encode_chunk(42, offset, &[1, 2, 3]);
+            let (id, decoded_offset, data) = decode_chunk(&encoded).unwrap();
+            assert_eq!(id, 42);
+            assert_eq!(decoded_offset, offset);
+            assert_eq!(data, &[1, 2, 3]);
+            assert!(offset.checked_add(CHUNK_BYTES as u64).unwrap() <= MAX_FILE_BYTES);
+        }
+        assert!(MAX_FILE_BYTES.checked_add(1).unwrap() > MAX_FILE_BYTES);
+        assert!(u32::try_from(MAX_FILE_BYTES).is_err());
+    }
 
     fn unique_prefix() -> String {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

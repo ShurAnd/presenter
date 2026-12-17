@@ -1,5 +1,19 @@
 # Документация Presentator
 
+## Пакет №14.4.6 · 17 декабря 2026
+
+[Fleet Stability, PSE Optimization, Navigation & Media Fixes](architecture-v2/54_FLEET_STABILITY_PSE_OPTIMIZATION_MEDIA_FIXES.md)
+документирует отказ от восстановления прежнего Operator show, надёжный Fleet Start/Stop,
+dirty-only revision, цифры+Enter, PSE lease/background/metadata-only preparation, лимит 10 ГиБ,
+циклические autosave/preview errors и честный BLOCKED MPEG fallback. Protocol 4 и API 1 сохранены.
+
+## Пакет №14.4.5 · 17 декабря 2026
+
+[PSE Agent & Engine Selection](architecture-v2/53_PSE_AGENT_ENGINE_SELECTION.md)
+документирует общий Operator/Agent PSE, сохраняемый preference и forced/scoped режимы, typed
+semantic lifecycle, offscreen Scene и смешанные Debug/Release сценарии. Физические устройства,
+звук и PSE Chairman keyboard input — OWNER PENDING.
+
 ## HOTFIX №14.4.4 · 17 декабря 2026
 
 [Native Animation Dispatch Regression](architecture-v2/52_NATIVE_ANIMATION_DISPATCH.md)

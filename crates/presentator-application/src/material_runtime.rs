@@ -431,7 +431,10 @@ impl MaterialRuntime {
         self.expire_preparations(now);
         self.emit_preparations();
         self.emit_hashes();
-        if self.event.dirty() && self.save_retry_at.is_none_or(|at| now >= at) {
+        if self.event.dirty()
+            && self.event.can_autosave()
+            && self.save_retry_at.is_none_or(|at| now >= at)
+        {
             let materials = self.service.saved_materials();
             match self
                 .event
@@ -452,7 +455,7 @@ impl MaterialRuntime {
 
     pub fn shutdown(&mut self, now: Instant) -> Result<(), String> {
         self.active_preparations.clear();
-        if self.event.dirty() {
+        if self.event.dirty() && self.event.can_autosave() {
             let materials = self.service.saved_materials();
             if let Err(error) = self.event.save(&materials, self.service.revision(), None) {
                 presentator_diagnostics::jlog!("[Materials] shutdown_save_failed: {error}");
