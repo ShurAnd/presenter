@@ -46,6 +46,7 @@ fn capabilities() -> AgentCapabilities {
         interactive_trigger: false,
         native_trigger: true,
         pse: true,
+        emergency_reset: true,
         remote_show_materials: vec![
             MaterialKind::PowerPoint,
             MaterialKind::Pdf,

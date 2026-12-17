@@ -5,6 +5,7 @@
 //! чтобы проверить команды, snapshot, сроки и подтверждённую остановку без
 //! вызова `eframe::App::update`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -3351,6 +3352,44 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 })
         }) {
             return Err("reconnect registry не восстановил runtime-a".into());
+        }
+        // Повторный Start того же материала — no-op на самом Runtime, даже с
+        // другим заявленным GroupId: текущие ShowId/позиция не меняются.
+        let before_duplicate = handle.snapshot();
+        let duplicate_target = before_duplicate.show.playback.desired.clone();
+        let duplicate_shows: BTreeMap<_, _> = before_duplicate
+            .show
+            .participants
+            .iter()
+            .map(|(id, participant)| (id.clone(), participant.show_id))
+            .collect();
+        for command in [
+            ShowCommand::Start {
+                group_id: 9999,
+                material_id,
+                seeds: seeds.clone(),
+                modes: modes.clone(),
+                recovery_hint: None,
+            },
+            ShowCommand::StartAuto { material_id },
+        ] {
+            match handle.submit(AppCommand::Show(command)) {
+                CommandReply::Accepted { operation: None } => {}
+                other => return Err(format!("duplicate Start должен быть no-op: {other:?}")),
+            }
+        }
+        let after_duplicate = handle.snapshot();
+        if after_duplicate.show.group_id != before_duplicate.show.group_id
+            || after_duplicate.show.playback.desired != duplicate_target
+            || after_duplicate
+                .show
+                .participants
+                .iter()
+                .map(|(id, participant)| (id.clone(), participant.show_id))
+                .collect::<BTreeMap<_, _>>()
+                != duplicate_shows
+        {
+            return Err("duplicate Start изменил GroupId/ShowId/позицию".into());
         }
         // Замена группы: Close предыдущих участников не должен маскировать
         // неуспешные Open новой группы.

@@ -236,6 +236,14 @@ impl AgentApp {
             fleet::agent::current_presentation_commands(h.drain_presentation_commands(), current)
         }).unwrap_or_default();
         if let Some(agent) = self.fleet.agent.handle.as_ref() {
+            let current = agent.current_session();
+            let priority = fleet::agent::current_presentation_commands(
+                agent.drain_force_reset_commands(),
+                current,
+            );
+            for (session_id, command) in priority {
+                self.show.handle(session_id, command, agent);
+            }
             for (session_id, command) in commands {
                 self.show.handle(session_id, command, agent);
             }

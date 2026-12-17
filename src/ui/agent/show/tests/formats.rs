@@ -5,23 +5,23 @@ use super::*;
         let native = current(1, 10, file("a.pptx", 'a'));
         let file = file("a.pptx", 'a');
         assert_eq!(
-            open_decision_mode(Some(&native), None, None, 2, DisplayMode::Raster, &file, false),
+            open_decision_mode(Some(&native), None, None, 2, 10, DisplayMode::Raster, &file, false),
             OpenDecision::Start,
             "смена Native->Raster того же файла требует нового runtime"
         );
         assert_eq!(
-            open_decision_mode(Some(&native), None, None, 1, DisplayMode::Raster, &file, false),
+            open_decision_mode(Some(&native), None, None, 1, 10, DisplayMode::Raster, &file, false),
             OpenDecision::Conflict,
             "тот же operation_id не может сменить способ показа"
         );
         let mut raster = current(2, 20, file.clone());
         raster.display_mode = DisplayMode::Raster;
         assert_eq!(
-            open_decision_mode(Some(&raster), None, None, 3, DisplayMode::Raster, &file, false),
+            open_decision_mode(Some(&raster), None, None, 3, 20, DisplayMode::Raster, &file, false),
             OpenDecision::Existing
         );
         assert_eq!(
-            open_decision_mode(Some(&raster), None, None, 4, DisplayMode::Native, &file, false),
+            open_decision_mode(Some(&raster), None, None, 4, 20, DisplayMode::Native, &file, false),
             OpenDecision::Start
         );
     }

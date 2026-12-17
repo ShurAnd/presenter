@@ -382,6 +382,50 @@ pub struct ActiveShowDto {
     pub chairman_status: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmergencyResetTargetDto {
+    pub agent_id: String,
+    pub session_id: SessionId,
+    pub show_id: ShowId,
+    pub operation_id: JsId,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmergencyResetDto {
+    pub id: JsId,
+    pub group_id: GroupId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub state: String,
+    pub targets: Vec<EmergencyResetTargetDto>,
+}
+
+impl From<presentator_application::show_runtime::EmergencyResetView> for EmergencyResetDto {
+    fn from(value: presentator_application::show_runtime::EmergencyResetView) -> Self {
+        Self {
+            id: JsId::from_u64(value.id),
+            group_id: GroupId::from_u64(value.group_id),
+            agent_id: value.agent_id,
+            state: value.state,
+            targets: value
+                .targets
+                .into_iter()
+                .map(|target| EmergencyResetTargetDto {
+                    agent_id: target.agent_id,
+                    session_id: SessionId::from_u64(target.session_id),
+                    show_id: ShowId::from_u64(target.show_id),
+                    operation_id: JsId::from_u64(target.operation_id),
+                    state: target.state,
+                    error: target.error,
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlaybackPhaseDto {
@@ -1163,6 +1207,8 @@ pub struct ApplicationSnapshotDto {
     pub vinteo: VinteoDto,
     pub offline: OfflineDto,
     pub recovery: RecoveryDto,
+    #[serde(default)]
+    pub emergency: Vec<EmergencyResetDto>,
     pub operations: Vec<OperationDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutdown: Option<ShutdownDto>,
@@ -1397,6 +1443,13 @@ fn application_snapshot_to_dto(snapshot: &ApplicationSnapshot) -> ApplicationSna
             last_saved_at_unix_ms: snapshot.recovery.last_saved_at.map(JsId::from_u64),
             tracking: snapshot.recovery.tracking,
         },
+        emergency: snapshot
+            .show
+            .emergency
+            .iter()
+            .cloned()
+            .map(EmergencyResetDto::from)
+            .collect(),
         operations: snapshot
             .operations
             .iter()

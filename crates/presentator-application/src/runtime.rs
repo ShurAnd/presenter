@@ -1389,12 +1389,14 @@ fn handle_input(
             }
             runtime.metrics.commands = runtime.metrics.commands.saturating_add(1);
             let command_kind = command.kind();
+            let diagnostic_name = command.diagnostic_name();
             let mut result = handle_command(command, runtime, events, wake);
             presentator_diagnostics::jlog!(
-                "[Application] COMMAND_RESULT runtime={} id={} type={} result={}",
+                "[Application] COMMAND_RESULT runtime={} id={} type={} subtype={} result={}",
                 runtime.instance_id,
                 id.0,
                 command_kind,
+                diagnostic_name,
                 match &result {
                     CommandReply::Rejected(error) => format!("rejected:{}:{}", error.code, error.message),
                     CommandReply::Pending { .. } => "pending".into(),
@@ -2387,6 +2389,26 @@ fn begin_ooxml_navigation(
     Ok(true)
 }
 
+fn duplicate_active_start(runtime: &RuntimeState, material_id: u64) -> Option<(u64, String)> {
+    let file = runtime.materials.get(material_id)?.file_meta()?;
+    let snapshot = runtime.show.snapshot();
+    let active = snapshot.active()?;
+    (active.material.size == file.size
+        && active
+            .material
+            .sha256
+            .eq_ignore_ascii_case(&file.sha256))
+    .then(|| (active.group_id, active.material.sha256.clone()))
+}
+
+fn duplicate_start_ignored(material_id: u64, group_id: u64, sha256: &str) -> CommandReply {
+    presentator_diagnostics::jlog!(
+        "[ShowRuntime] DUPLICATE_START_IGNORED material={material_id} group={group_id} sha={}",
+        &sha256[..sha256.len().min(12)]
+    );
+    CommandReply::Accepted { operation: None }
+}
+
 fn handle_show_command(
     command: ShowCommand,
     runtime: &mut RuntimeState,
@@ -2394,6 +2416,23 @@ fn handle_show_command(
     wake: &Arc<dyn Fn() + Send + Sync>,
 ) -> CommandReply {
     let now = Instant::now();
+    if let ShowCommand::StartAuto { material_id }
+    | ShowCommand::StartSelected { material_id, .. } = &command
+    {
+        if let Some((group_id, sha256)) = duplicate_active_start(runtime, *material_id) {
+            return duplicate_start_ignored(*material_id, group_id, &sha256);
+        }
+        let playback = runtime.playback.snapshot();
+        if playback.standalone
+            && playback.phase != presentator_engine_api::PlaybackPhase::Idle
+            && playback.material_id == Some(*material_id)
+        {
+            presentator_diagnostics::jlog!(
+                "[ShowRuntime] DUPLICATE_START_IGNORED material={material_id} group=0 standalone=true"
+            );
+            return CommandReply::Accepted { operation: None };
+        }
+    }
     let registry = runtime.fleet.snapshot().registry;
     let reject = |message: String| {
         CommandReply::Rejected(AppError {
@@ -2467,6 +2506,16 @@ fn handle_show_command(
                 };
                 (material, record.kind, record.slide_total())
             };
+            if runtime.show.snapshot().active().is_some_and(|active| {
+                active.material.size == material.0.size
+                    && active
+                        .material
+                        .sha256
+                        .eq_ignore_ascii_case(&material.0.sha256)
+            }) {
+                let group_id = runtime.show.snapshot().group_id;
+                return duplicate_start_ignored(material_id, group_id, &material.0.sha256);
+            }
             let mut recovery_hint = recovery_hint;
             if let Some(hint) = recovery_hint.as_mut() {
                 if hint.total_slides.is_none() {
@@ -2607,6 +2656,108 @@ fn handle_show_command(
                 }
                 Err(error) => CommandReply::Rejected(AppError {
                     code: "show_close_failed",
+                    message: error,
+                }),
+            }
+        }
+        ShowCommand::ForceResetShow => {
+            runtime.pending_local_start = None;
+            let operation = match runtime.operations.begin(
+                runtime.instance_id,
+                "show_force_reset",
+                "аварийное завершение показа",
+            ) {
+                Ok(operation) => operation,
+                Err(error) => return CommandReply::Rejected(AppError::operation_limit(error)),
+            };
+            let (scene_scope, had_scene_scope) = {
+                let show = runtime.show.snapshot();
+                (
+                    runtime.scene.scope(&show, &registry),
+                    show.active().is_some() || show.retired().next().is_some(),
+                )
+            };
+            if runtime.show.snapshot().active().is_none()
+                && runtime.playback.snapshot().phase
+                    != presentator_engine_api::PlaybackPhase::Idle
+            {
+                let show = runtime.show.snapshot();
+                let (materials, _) = runtime.materials.snapshot();
+                if let Err(error) = runtime.playback.command(
+                    super::playback::PlaybackCommand::CloseCurrent {
+                        reason: "force_reset_show".into(),
+                    },
+                    &show,
+                    &materials,
+                ) {
+                    finish_show_operation(
+                        runtime,
+                        events,
+                        wake,
+                        operation,
+                        "ForceResetShow",
+                        Err(error.clone()),
+                    );
+                    return CommandReply::Rejected(AppError {
+                        code: "show_force_reset_failed",
+                        message: error,
+                    });
+                }
+            }
+            let dispatch = runtime.show.force_reset_show(&registry, now);
+            finish_show_operation(
+                runtime,
+                events,
+                wake,
+                operation,
+                "ForceResetShow",
+                Ok((dispatch.close_sent, dispatch.close_failed)),
+            );
+            let _ = runtime.materials.handle(
+                super::material_runtime::MaterialCommand::SetActiveMaterial { id: None },
+                now,
+            );
+            if had_scene_scope {
+                runtime
+                    .scene
+                    .on_group_closed(&scene_scope, &registry, now);
+            }
+            CommandReply::ShowAccepted {
+                operation: Some(operation),
+                dispatch,
+                revision: 0,
+            }
+        }
+        ShowCommand::ForceResetAgentShow { agent_id } => {
+            if agent_id.is_empty() || agent_id.len() > 256 {
+                return reject("недопустимый идентификатор Agent".into());
+            }
+            let operation = match runtime.operations.begin(
+                runtime.instance_id,
+                "agent_force_reset",
+                "сброс Agent к фону",
+            ) {
+                Ok(operation) => operation,
+                Err(error) => return CommandReply::Rejected(AppError::operation_limit(error)),
+            };
+            let result = runtime
+                .show
+                .force_reset_agent(&agent_id, &registry, now)
+                .map(|dispatch| (dispatch.close_sent, dispatch.close_failed));
+            finish_show_operation(
+                runtime,
+                events,
+                wake,
+                operation,
+                "ForceResetAgentShow",
+                result.clone(),
+            );
+            match result {
+                Ok(_) => CommandReply::Accepted {
+                    operation: Some(operation),
+                },
+                Err(error) => CommandReply::Rejected(AppError {
+                    code: "agent_force_reset_failed",
                     message: error,
                 }),
             }

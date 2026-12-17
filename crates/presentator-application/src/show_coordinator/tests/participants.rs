@@ -398,11 +398,11 @@ use super::*;
         ids.sort_unstable();
         assert_eq!(ids, vec![10, 20]);
         c.on_status("a", &failed, now);
-        assert_eq!(c.retired().count(), 1, "ошибка B не подменяет фактический A");
+        assert_eq!(c.retired().count(), 2, "A и неподтверждённый B изолированы в retired");
     }
 
     #[test]
-    fn close_waits_for_every_participant_and_can_be_retried() {
+    fn close_keeps_unconfirmed_agent_in_retired_without_blocking_group() {
         let mut c = coordinator(true);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
@@ -411,12 +411,39 @@ use super::*;
         assert!(c.active().is_some());
         c.on_offline("b", 1);
         assert!(c.close_active().close.iter().all(|command| command.agent_id == "a"));
+        c.on_close_timeout("b", 1, 20, "Agent недоступен; Close не подтверждён".into());
         let mut idle = status(10, 1, 300, 2);
         idle.phase = PresentationPhase::Idle;
         idle.current_slide = None;
         idle.total_slides = None;
         c.on_status("a", &idle, now);
-        assert!(c.active().is_some(), "отключившийся Agent с возможным показом не забыт");
+        assert!(c.active().is_none(), "недоступный Agent не удерживает активную группу");
+        assert!(c.retired().any(|retired| {
+            retired.participant.agent_id == "b"
+                && retired.participant.show_id == 20
+                && !retired.participant.online
+        }), "неподтверждённый lease сохранён для поздней очистки");
+    }
+
+    #[test]
+    fn close_timeout_moves_only_matching_show_to_unconfirmed_retired() {
+        let mut c = coordinator(true);
+        let now = Instant::now();
+        c.on_status("a", &status(10, 1, 0, 1), now);
+        c.on_status("b", &status(20, 1, 0, 1), now);
+        c.close_active();
+        c.on_close_timeout("a", 1, 10, "close timeout".into());
+        assert!(c.active().is_some(), "второй Agent ещё подтверждает Close");
+        assert!(c.retired().any(|retired| {
+            retired.participant.agent_id == "a"
+                && retired.participant.error.as_deref() == Some("close timeout")
+        }));
+        c.on_status("b", &idle_without_file(20, 0, 4), now);
+        assert!(c.active().is_none());
+        c.start(2, other_file(), vec![seed("a", 30), seed("b", 40)]);
+        c.on_status("a", &idle_without_file(10, 0, 5), now);
+        assert_eq!(c.active().unwrap().group_id, 2);
+        assert_eq!(c.active().unwrap().participants["a"].show_id, 30);
     }
 
     #[test]

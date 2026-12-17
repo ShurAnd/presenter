@@ -385,6 +385,14 @@ export class ApplicationClient {
     return this.submit({ type: 'force_finish', params: {} });
   }
 
+  async forceResetShow(): Promise<CommandReceipt> {
+    return this.submit({ type: 'force_reset_show', params: {} });
+  }
+
+  async forceResetAgentShow(agentId: string): Promise<CommandReceipt> {
+    return this.submit({ type: 'force_reset_agent_show', params: { agent_id: agentId } });
+  }
+
   async next(): Promise<CommandReceipt> {
     return this.submit({ type: 'next', params: {} });
   }

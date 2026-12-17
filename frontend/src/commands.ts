@@ -25,6 +25,8 @@ export interface Commands {
   set_all_agents_show_enabled: { enabled: boolean };
   close_show: void;
   force_finish: void;
+  force_reset_show: void;
+  force_reset_agent_show: { agent_id: string };
   next: void;
   previous: void;
   go_to_slide: { slide: number };

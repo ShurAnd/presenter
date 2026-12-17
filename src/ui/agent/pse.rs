@@ -365,6 +365,27 @@ impl PseBridge {
         })
     }
 
+    pub fn force_reset(&self, show_id: u64) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(lease) = state.lease.as_ref() else {
+            return false;
+        };
+        if lease.show_id != show_id {
+            return false;
+        }
+        let generation = lease.generation;
+        state.lease = None;
+        state.player = None;
+        state.operations.clear();
+        state.activations.clear();
+        drop(state);
+        presentator_diagnostics::jlog!(
+            "[AgentPse] PLAYER_LIFECYCLE_INVALIDATED show={show_id} generation={generation} reason=force_reset"
+        );
+        self.wake();
+        true
+    }
+
     pub fn close_stale(&self, operation_id: u64, current_show_id: u64) -> Result<bool, String> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.stopped {
@@ -1020,6 +1041,23 @@ mod tests {
         let reopened = attach(&bridge, 5);
         assert_eq!(reopened.operations.len(), 1);
         assert_eq!(reopened.operations[0].action, OoxmlPlayerAction::Open);
+        assert_eq!(reopened.operations[0].effect_id.to_u64(), 6);
+    }
+
+    #[test]
+    fn force_reset_invalidates_only_matching_lease_and_stale_player() {
+        let bridge = bridge();
+        open(&bridge);
+        let session = attach(&bridge, 4);
+        assert!(!bridge.force_reset(7));
+        assert!(bridge.force_reset(2));
+        assert_eq!(bridge.diagnostics().0, 0);
+        assert!(bridge
+            .observe(observation(session.player_instance.clone(), 4, OoxmlPlayerPhase::Ready))
+            .is_err());
+        assert!(open_with_identity(&bridge, 6, 5).is_ok());
+        let reopened = attach(&bridge, 5);
+        assert_ne!(reopened.player_instance, session.player_instance);
         assert_eq!(reopened.operations[0].effect_id.to_u64(), 6);
     }
 }

@@ -51,6 +51,55 @@ enum PendingKind {
     Close,
 }
 
+const FORCE_RESET_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_EMERGENCY_RESETS: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmergencyResetTargetView {
+    pub agent_id: String,
+    pub session_id: u64,
+    pub show_id: u64,
+    pub operation_id: u64,
+    pub state: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmergencyResetView {
+    pub id: u64,
+    pub group_id: u64,
+    pub agent_id: Option<String>,
+    pub state: String,
+    pub targets: Vec<EmergencyResetTargetView>,
+}
+
+#[derive(Clone, Debug)]
+struct EmergencyTarget {
+    agent_id: String,
+    session_id: u64,
+    show_id: u64,
+    operation_id: u64,
+    state: String,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct EmergencyReset {
+    id: u64,
+    group_id: u64,
+    agent_id: Option<String>,
+    started: Instant,
+    deadline: Instant,
+    state: String,
+    targets: BTreeMap<(String, u64), EmergencyTarget>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ResetExcluded {
+    session_id: u64,
+    display_mode: DisplayMode,
+}
+
 pub struct ShowRuntime {
     service: ShowService,
     effects: SyncSender<PlatformEffect>,
@@ -69,6 +118,8 @@ pub struct ShowRuntime {
     /// Текущая группа запущена основным StartAuto. Только для такой группы
     /// новые подключённые Agent автоматически присоединяются к показу.
     auto_plan: bool,
+    emergency: BTreeMap<u64, EmergencyReset>,
+    reset_excluded: BTreeMap<String, ResetExcluded>,
     view_revision: Cell<u64>,
     service_revision: u64,
     dirty: bool,
@@ -94,6 +145,8 @@ impl ShowRuntime {
             last_chairman_send: None,
             recovery_hint: None,
             auto_plan: false,
+            emergency: BTreeMap::new(),
+            reset_excluded: BTreeMap::new(),
             view_revision: Cell::new(0),
             service_revision: 0,
             dirty: true,
@@ -209,7 +262,19 @@ impl ShowRuntime {
         snapshot.auto_plan = self.auto_plan;
         snapshot.platform_error = self.last_effect_error.clone();
         snapshot.last_effect_status = self.last_effect_status.clone();
-        snapshot.pending_confirmations = self.pending_presentations.len();
+        snapshot.pending_confirmations = self.pending_presentations.len()
+            + self
+                .emergency
+                .values()
+                .map(|reset| {
+                    reset
+                        .targets
+                        .values()
+                        .filter(|target| target.state == "running")
+                        .count()
+                })
+                .sum::<usize>();
+        snapshot.emergency = self.emergency.values().map(emergency_view).collect();
         snapshot.dispatch_failures = self.last_dispatch_failed;
         snapshot.pending_effects = self
             .pending_effects
@@ -277,6 +342,7 @@ impl ShowRuntime {
         registry: &AgentRegistry,
         now: Instant,
     ) -> Result<(StartPlan, ShowDispatch), String> {
+        self.reset_excluded.clear();
         let transaction = self.service.begin_transaction();
         let previous_hint = self.recovery_hint.clone();
         self.recovery_hint = hint.cloned();
@@ -532,6 +598,295 @@ impl ShowRuntime {
                 close_failed: self.last_dispatch_failed,
             },
         ))
+    }
+
+    pub fn force_reset_show(
+        &mut self,
+        registry: &AgentRegistry,
+        now: Instant,
+    ) -> ShowDispatch {
+        let snapshot = self.service.snapshot();
+        let group_id = snapshot.group_id;
+        let material_sha256 = snapshot.material.sha256.clone();
+        let mut targets = BTreeMap::new();
+        for participant in snapshot.participants.values() {
+            targets.insert(
+                (participant.agent_id.clone(), participant.show_id),
+                (participant.session_id, participant.display_mode),
+            );
+        }
+        for retired in &snapshot.retired {
+            targets.insert(
+                (retired.participant.agent_id.clone(), retired.participant.show_id),
+                (retired.participant.session_id, retired.participant.display_mode),
+            );
+        }
+        presentator_diagnostics::jlog!(
+            "[ShowRuntime] FORCE_SHOW_RESET_REQUESTED group={group_id} targets={}",
+            targets.len()
+        );
+        self.pending_presentations.clear();
+        let cancelled = self.pending_effects.len();
+        self.pending_effects.clear();
+        self.return_sent.clear();
+        self.last_chairman_send = None;
+        self.reset_excluded.clear();
+        let _ = self.service.force_finish_active();
+        self.set_auto_plan(false);
+        presentator_diagnostics::jlog!(
+            "[ShowRuntime] PENDING_OPERATIONS_CANCELLED group={group_id} effects={cancelled}"
+        );
+        if group_id != 0 {
+            let effect_id = self.allocate_effect();
+            self.push_effect(
+                PlatformEffect::CloseLocalGroup {
+                    id: effect_id,
+                    generation: self.generation,
+                    group_id,
+                    material_sha256,
+                    expires_at: now + EFFECT_CONFIRM_DEADLINE,
+                },
+                now,
+            );
+        }
+        self.begin_emergency(group_id, None, targets, registry, now)
+    }
+
+    pub fn force_reset_agent(
+        &mut self,
+        agent_id: &str,
+        registry: &AgentRegistry,
+        now: Instant,
+    ) -> Result<ShowDispatch, String> {
+        let snapshot = self.service.snapshot();
+        let group_id = snapshot.group_id;
+        let mut targets = BTreeMap::new();
+        if let Some(participant) = snapshot.participants.get(agent_id) {
+            targets.insert(
+                (participant.agent_id.clone(), participant.show_id),
+                (participant.session_id, participant.display_mode),
+            );
+        }
+        for retired in snapshot
+            .retired
+            .iter()
+            .filter(|retired| retired.participant.agent_id == agent_id)
+        {
+            targets.insert(
+                (agent_id.to_string(), retired.participant.show_id),
+                (retired.participant.session_id, retired.participant.display_mode),
+            );
+        }
+        if targets.is_empty() {
+            return Err("Agent не участвует в активном или завершаемом показе".into());
+        }
+        presentator_diagnostics::jlog!(
+            "[ShowRuntime] FORCE_AGENT_RESET_REQUESTED group={group_id} agent={agent_id} targets={}",
+            targets.len()
+        );
+        self.pending_presentations
+            .retain(|(id, _), _| id != agent_id);
+        let _ = self.service.exclude_participant(agent_id, now);
+        let _ = self.service.validate_chairman();
+        for ((_, show_id), (session_id, display_mode)) in &targets {
+            self.reset_excluded.insert(
+                agent_id.to_string(),
+                ResetExcluded {
+                    session_id: *session_id,
+                    display_mode: *display_mode,
+                },
+            );
+            presentator_diagnostics::jlog!(
+                "[ShowRuntime] PLAYER_LIFECYCLE_INVALIDATED group={group_id} agent={agent_id} show={show_id}"
+            );
+        }
+        Ok(self.begin_emergency(group_id, Some(agent_id.to_string()), targets, registry, now))
+    }
+
+    fn begin_emergency(
+        &mut self,
+        group_id: u64,
+        agent_id: Option<String>,
+        targets: BTreeMap<(String, u64), (u64, DisplayMode)>,
+        registry: &AgentRegistry,
+        now: Instant,
+    ) -> ShowDispatch {
+        let id = next_presentation_id();
+        let mut emergency = EmergencyReset {
+            id,
+            group_id,
+            agent_id: agent_id.clone(),
+            started: now,
+            deadline: now + FORCE_RESET_CONFIRM_TIMEOUT,
+            state: "running".into(),
+            targets: BTreeMap::new(),
+        };
+        let mut dispatch = ShowDispatch::default();
+        for ((target_agent, show_id), (session_id, _)) in targets {
+            let operation_id = next_presentation_id();
+            let online = registry.get(&target_agent).is_some_and(|record| {
+                record.state == presentator_fleet::registry::AgentConnectionState::Online
+                    && record.session_id == session_id
+            });
+            let result = if online {
+                self.handle.as_ref().map_or_else(
+                    || Err("Fleet-сервер не запущен".to_string()),
+                    |handle| {
+                        handle.force_reset_presentation(
+                            target_agent.clone(),
+                            session_id,
+                            operation_id,
+                            show_id,
+                        )
+                    },
+                )
+            } else {
+                Err("Agent недоступен".into())
+            };
+            let (state, error) = match result {
+                Ok(()) => {
+                    dispatch.sent += 1;
+                    dispatch.close_sent += 1;
+                    ("running".to_string(), None)
+                }
+                Err(error) => {
+                    dispatch.failed += 1;
+                    dispatch.close_failed += 1;
+                    (
+                        if online { "failed" } else { "unavailable" }.to_string(),
+                        Some(error),
+                    )
+                }
+            };
+            emergency.targets.insert(
+                (target_agent.clone(), operation_id),
+                EmergencyTarget {
+                    agent_id: target_agent,
+                    session_id,
+                    show_id,
+                    operation_id,
+                    state,
+                    error,
+                },
+            );
+        }
+        refresh_emergency(&mut emergency);
+        if emergency.targets.is_empty() {
+            presentator_diagnostics::jlog!(
+                "[ShowRuntime] FORCE_SHOW_RESET_COMPLETED reset={id} group={group_id} reason=no_resources"
+            );
+        } else {
+            presentator_diagnostics::jlog!(
+                "[ShowRuntime] FORCE_SHOW_RESET_STARTED reset={id} group={group_id} agent={agent_id:?} sent={} failed={}",
+                dispatch.sent,
+                dispatch.failed
+            );
+        }
+        self.emergency.insert(id, emergency);
+        while self.emergency.len() > MAX_EMERGENCY_RESETS {
+            let Some(oldest) = self.emergency.keys().next().copied() else { break };
+            self.emergency.remove(&oldest);
+        }
+        self.last_dispatch_sent = dispatch.sent;
+        self.last_dispatch_failed = dispatch.failed;
+        self.dirty = true;
+        dispatch
+    }
+
+    fn expire_emergency(&mut self, now: Instant) {
+        for reset in self.emergency.values_mut() {
+            if now >= reset.deadline {
+                for target in reset.targets.values_mut() {
+                    if target.state == "running" {
+                        target.state = "unconfirmed".into();
+                        target.error = Some("Agent не подтвердил возврат к фону за 5 с".into());
+                    }
+                }
+            }
+            refresh_emergency(reset);
+        }
+    }
+
+    fn observe_emergency(
+        &mut self,
+        event: &presentator_fleet::FleetEvent,
+        _now: Instant,
+    ) {
+        match event {
+            presentator_fleet::FleetEvent::PresentationState { agent_id, status } => {
+                if !status.confirmed {
+                    return;
+                }
+                let terminal = match status.phase {
+                    PresentationPhase::Idle => Some("confirmed"),
+                    PresentationPhase::Failed => Some("failed"),
+                    _ => None,
+                };
+                let Some(terminal) = terminal else { return };
+                for reset in self.emergency.values_mut() {
+                    let mut changed = false;
+                    for target in reset.targets.values_mut() {
+                        if target.agent_id == *agent_id
+                            && target.operation_id == status.operation_id
+                            && target.show_id == status.show_id
+                            && target.session_id == status.session_id
+                        {
+                            target.state = terminal.into();
+                            target.error = status.error.clone();
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        refresh_emergency(reset);
+                    }
+                }
+            }
+            presentator_fleet::FleetEvent::PresentationRejected {
+                agent_id,
+                session_id,
+                operation_id,
+                show_id,
+                error,
+            } => {
+                for reset in self.emergency.values_mut() {
+                    let mut changed = false;
+                    for target in reset.targets.values_mut() {
+                        if target.agent_id == *agent_id
+                            && target.session_id == *session_id
+                            && target.operation_id == *operation_id
+                            && target.show_id == *show_id
+                        {
+                            target.state = "failed".into();
+                            target.error = Some(error.clone());
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        refresh_emergency(reset);
+                    }
+                }
+            }
+            presentator_fleet::FleetEvent::AgentOffline { agent_id, session_id, error } => {
+                for reset in self.emergency.values_mut() {
+                    let mut changed = false;
+                    for target in reset.targets.values_mut() {
+                        if target.agent_id == *agent_id
+                            && target.session_id == *session_id
+                            && target.state == "running"
+                        {
+                            target.state = "unavailable".into();
+                            target.error = Some(error.clone());
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        refresh_emergency(reset);
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.dirty = true;
     }
 
     pub fn next(
@@ -854,6 +1209,44 @@ impl ShowRuntime {
         now: Instant,
         registry: &AgentRegistry,
     ) -> Result<NavigationPlan, String> {
+        if let Some(agent_id) = agent_id {
+            let missing = self
+                .service
+                .snapshot()
+                .active()
+                .is_some_and(|active| !active.participants.contains_key(agent_id));
+            if missing {
+                if let Some(excluded) = self.reset_excluded.get(agent_id).copied() {
+                    let record = registry
+                        .get(agent_id)
+                        .filter(|record| {
+                            record.state == presentator_fleet::registry::AgentConnectionState::Online
+                                && record.session_id == excluded.session_id
+                        })
+                        .cloned()
+                        .ok_or("Agent не подключён или изменил Fleet session")?;
+                    let seed = ParticipantSeed {
+                        agent_id: agent_id.to_string(),
+                        session_id: record.session_id,
+                        show_id: next_presentation_id(),
+                        slide_sync: record.capabilities.slide_sync,
+                        chairman_control: record
+                            .capabilities
+                            .supports_chairman_control_for(excluded.display_mode),
+                        raster_show: record.capabilities.supports_raster_show(),
+                        chairman_ack: record
+                            .capabilities
+                            .supports_chairman_ack_for(excluded.display_mode),
+                    };
+                    self.include_participant(seed, excluded.display_mode, now, registry)?;
+                    self.apply_agent_capabilities(&record);
+                    self.reset_excluded.remove(agent_id);
+                    presentator_diagnostics::jlog!(
+                        "[ShowRuntime] EMERGENCY_AGENT_RESTORED agent={agent_id} reason=explicit_restore"
+                    );
+                }
+            }
+        }
         let mut next = || next_presentation_id();
         let plan = self.service.restore(agent_id, now, &mut next)?;
         self.dispatch_plan(plan.clone(), registry, now, &mut next);
@@ -1271,6 +1664,7 @@ impl ShowRuntime {
         registry: &AgentRegistry,
         now: Instant,
     ) -> Option<ChairmanNavigationOutcome> {
+        self.observe_emergency(event, now);
         let mut next = || next_presentation_id();
         let outcome = self.service.handle_fleet_event(event, registry, now, &mut next);
         let changed = outcome.changed;
@@ -1332,6 +1726,7 @@ impl ShowRuntime {
         registry: &AgentRegistry,
     ) -> Option<ChairmanNavigationOutcome> {
         self.service.expire(now);
+        self.expire_emergency(now);
         self.drain_local_navigation(now, registry);
         if self.service.active().is_none() && self.service.retired().next().is_none() {
             self.expire_pending(registry, now);
@@ -1618,6 +2013,12 @@ impl ShowRuntime {
                     }
                 }
                 PendingKind::Close => {
+                    self.service.on_close_timeout(
+                        &agent_id,
+                        session_id,
+                        show_id,
+                        error.clone(),
+                    );
                     let command = SlideCommand {
                         agent_id: agent_id.clone(),
                         session_id,
@@ -1710,6 +2111,12 @@ impl ShowRuntime {
                         && failure.operation_id == command.operation_id
                 }) {
                     self.service.on_retired_close_failed(command, now);
+                    self.service.on_close_timeout(
+                        &command.agent_id,
+                        command.session_id,
+                        command.show_id,
+                        "не удалось отправить Close; результат не подтверждён".into(),
+                    );
                 } else {
                     self.pending_presentations.insert(
                         (command.agent_id.clone(), command.operation_id),
@@ -1977,6 +2384,69 @@ fn recovery_snapshot(
             .clone()
             .or(chairman_hint),
     })
+}
+
+fn emergency_state(reset: &EmergencyReset) -> String {
+    if reset.targets.values().any(|target| target.state == "running") {
+        return "running".into();
+    }
+    if reset.targets.values().all(|target| target.state == "confirmed") {
+        return "confirmed".into();
+    }
+    if reset.targets.values().any(|target| target.state == "confirmed") {
+        return "partial".into();
+    }
+    if reset.targets.values().all(|target| target.state == "unavailable") {
+        return "unavailable".into();
+    }
+    if reset.targets.values().all(|target| target.state == "failed") {
+        return "failed".into();
+    }
+    if reset.targets.values().all(|target| target.state == "unconfirmed") {
+        return "unconfirmed".into();
+    }
+    "partial".into()
+}
+
+fn refresh_emergency(reset: &mut EmergencyReset) {
+    let next = emergency_state(reset);
+    if reset.state == next {
+        return;
+    }
+    reset.state = next.clone();
+    let event = match next.as_str() {
+        "confirmed" => "FORCE_SHOW_RESET_COMPLETED",
+        "unconfirmed" | "unavailable" => "FORCE_SHOW_RESET_UNCONFIRMED",
+        _ => "FORCE_SHOW_RESET_PARTIAL",
+    };
+    presentator_diagnostics::jlog!(
+        "[ShowRuntime] {event} reset={} group={} agent={:?} state={next} elapsed_ms={}",
+        reset.id,
+        reset.group_id,
+        reset.agent_id,
+        reset.started.elapsed().as_millis()
+    );
+}
+
+fn emergency_view(reset: &EmergencyReset) -> EmergencyResetView {
+    EmergencyResetView {
+        id: reset.id,
+        group_id: reset.group_id,
+        agent_id: reset.agent_id.clone(),
+        state: reset.state.clone(),
+        targets: reset
+            .targets
+            .values()
+            .map(|target| EmergencyResetTargetView {
+                agent_id: target.agent_id.clone(),
+                session_id: target.session_id,
+                show_id: target.show_id,
+                operation_id: target.operation_id,
+                state: target.state.clone(),
+                error: target.error.clone(),
+            })
+            .collect(),
+    }
 }
 
 fn presentation_completed(status: &PresentationStatus, kind: PendingKind) -> bool {

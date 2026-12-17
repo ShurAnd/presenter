@@ -203,6 +203,7 @@ pub struct AgentHandle {
     done: Arc<AtomicBool>,
     snapshot: SharedAgentSnapshot,
     presentation_commands: Arc<std::sync::Mutex<tokio::sync::mpsc::Receiver<(u64, PresentationCommand)>>>,
+    force_reset_commands: Arc<std::sync::Mutex<tokio::sync::mpsc::Receiver<(u64, PresentationCommand)>>>,
 
     presentation_status: tokio::sync::watch::Sender<PresentationStatus>,
     /// Отдельная очередь подтверждений освобождения: watch хранит только последнее.
@@ -268,6 +269,15 @@ impl AgentHandle {
 
     pub fn drain_presentation_commands(&self) -> Vec<(u64, PresentationCommand)> {
         let mut rx = self.presentation_commands.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        while let Ok(command) = rx.try_recv() {
+            out.push(command);
+        }
+        out
+    }
+
+    pub fn drain_force_reset_commands(&self) -> Vec<(u64, PresentationCommand)> {
+        let mut rx = self.force_reset_commands.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         while let Ok(command) = rx.try_recv() {
             out.push(command);
@@ -898,6 +908,7 @@ pub fn start_with_cache(
     let chairman_explicit_enabled = Arc::new(AtomicBool::new(false));
     let interactive_acks: SharedInteractiveAcks = Arc::new(std::sync::Mutex::new(VecDeque::new()));
     let (command_tx, command_rx) = tokio::sync::mpsc::channel::<(u64, PresentationCommand)>(16);
+    let (force_reset_tx, force_reset_rx) = tokio::sync::mpsc::channel::<(u64, PresentationCommand)>(16);
     let (presentation_status, presentation_rx) = tokio::sync::watch::channel(PresentationStatus::idle());
     let (presentation_releases, presentation_release_rx) =
         tokio::sync::mpsc::unbounded_channel::<PresentationStatus>();
@@ -954,7 +965,7 @@ pub fn start_with_cache(
         });
         runtime.block_on(run_agent(
             settings, secret, ev, wake, thread_signals, snapshot_thread, cache, worker, command_tx,
-            presentation_rx, session_thread, chairman_thread, chairman_navigation_thread,
+            force_reset_tx, presentation_rx, session_thread, chairman_thread, chairman_navigation_thread,
             chairman_notify_thread, chairman_ack_thread, interactive_thread, chairman_explicit_thread,
             interactive_acks_thread, rejection_rx, presentation_release_rx,
             secrets, file_locks, platform,
@@ -970,6 +981,7 @@ pub fn start_with_cache(
         done,
         snapshot,
         presentation_commands: Arc::new(std::sync::Mutex::new(command_rx)),
+        force_reset_commands: Arc::new(std::sync::Mutex::new(force_reset_rx)),
         presentation_status,
         presentation_releases,
         session_id,
@@ -1108,6 +1120,7 @@ async fn run_agent(
     cache: Option<SharedCache>,
     mut worker: Option<CacheWorker>,
     command_tx: tokio::sync::mpsc::Sender<(u64, PresentationCommand)>,
+    force_reset_tx: tokio::sync::mpsc::Sender<(u64, PresentationCommand)>,
     presentation: tokio::sync::watch::Receiver<PresentationStatus>,
     session_id: Arc<AtomicU64>,
     chairman_authority: SharedChairmanAuthority,
@@ -1163,6 +1176,7 @@ async fn run_agent(
             cache.clone(),
             worker.as_mut(),
             command_tx.clone(),
+            force_reset_tx.clone(),
             presentation.clone(),
             &session_id,
             &chairman_authority,
@@ -1556,6 +1570,7 @@ async fn run_once(
     cache: Option<SharedCache>,
     worker: Option<&mut CacheWorker>,
     command_tx: tokio::sync::mpsc::Sender<(u64, PresentationCommand)>,
+    force_reset_tx: tokio::sync::mpsc::Sender<(u64, PresentationCommand)>,
     mut presentation: tokio::sync::watch::Receiver<PresentationStatus>,
     session_shared: &Arc<AtomicU64>,
     chairman_authority: &SharedChairmanAuthority,
@@ -2069,6 +2084,16 @@ async fn run_once(
                                         "[FleetAgent] STALE_PRESENTATION_COMMAND session={command_session} current={session_id} operation={}",
                                         command.operation_id()
                                     );
+                                    continue;
+                                }
+                                if matches!(command, PresentationCommand::ForceReset { .. }) {
+                                    if force_reset_tx.try_send((session_id, command.clone())).is_err() {
+                                        let status = presentation_command_failure(session_id, &command, "очередь аварийного сброса Agent недоступна");
+                                        if send_split(&mut sink, &AgentToController::PresentationState { status }).await.is_err() {
+                                            return session_outcome(Failure::Network("не удалось ответить на аварийный сброс".into()), true);
+                                        }
+                                    }
+                                    (wake)();
                                     continue;
                                 }
                                 if matches!(command, PresentationCommand::VideoControl { .. }) && !controller_video {

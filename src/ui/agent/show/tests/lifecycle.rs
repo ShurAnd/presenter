@@ -993,3 +993,73 @@ use super::*;
             assert_eq!(rejected.com_seq, 0, "{name}: runtime не создан");
         }
     }
+
+
+    #[test]
+    fn same_material_with_new_show_id_cannot_rebind_live_player() {
+        let mut current = current(1, 10, file("a.pptx", 'a'));
+        current.display_mode = DisplayMode::Pse;
+        let material = file("a.pptx", 'a');
+        assert_eq!(
+            open_decision_mode(
+                Some(&current),
+                None,
+                None,
+                2,
+                20,
+                DisplayMode::Pse,
+                &material,
+                false,
+            ),
+            OpenDecision::Conflict
+        );
+        let mut show = empty_show();
+        show.current = Some(current);
+        let generation = show.current.as_ref().unwrap().com_gen;
+        show.ack_existing(2, 10, material, DisplayMode::Pse);
+        assert_eq!(show.current.as_ref().unwrap().show_id, 10);
+        assert_eq!(show.current.as_ref().unwrap().com_gen, generation);
+        assert_eq!(show.current.as_ref().unwrap().operation_id, 2);
+    }
+
+    #[test]
+    fn finishing_pse_timeout_does_not_fail_current_image() {
+        let mut show = empty_show();
+        let mut old = current(1, 10, file("a.pptx", 'a'));
+        old.display_mode = DisplayMode::Pse;
+        old.close_requested_at = Some(Instant::now() - Duration::from_secs(11));
+        show.finishing = Some(old);
+        show.current = Some(current(2, 20, file("photo.jpg", 'b')));
+        show.status.show_id = 20;
+        show.status.phase = PresentationPhase::Shown;
+        show.status.error = None;
+        show.poll_pse();
+        assert_eq!(show.status.show_id, 20);
+        assert_eq!(show.status.phase, PresentationPhase::Shown);
+        assert!(show.status.error.is_none());
+        assert!(show.finishing.as_ref().unwrap().failure.is_some());
+    }
+
+    #[test]
+    fn force_reset_absent_show_does_not_touch_current_material() {
+        let mut show = empty_show();
+        show.current = Some(current(2, 20, file("photo.jpg", 'b')));
+        show.status.show_id = 20;
+        show.status.phase = PresentationPhase::Shown;
+        show.force_reset(90, 10);
+        let released = show.take_released();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].operation_id, 90);
+        assert_eq!(released[0].show_id, 10);
+        assert_eq!(released[0].phase, PresentationPhase::Idle);
+        assert_eq!(show.current.as_ref().unwrap().show_id, 20);
+        assert_eq!(show.status.phase, PresentationPhase::Shown);
+    }
+
+    #[test]
+    fn pre_reset_open_is_ignored_by_operation_boundary() {
+        assert!(operation_precedes_force_reset(99, 100));
+        assert!(!operation_precedes_force_reset(100, 100));
+        assert!(!operation_precedes_force_reset(101, 100));
+        assert!(!operation_precedes_force_reset(0, 100), "Close operation=0 сохраняет identity через show_id");
+    }

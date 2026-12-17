@@ -146,7 +146,10 @@ pub struct AgentCapabilities {
     pub native_trigger: bool,
     /// 14.4.5: общий Presentator Slide Engine в Agent WebView2 без COM.
     #[serde(default)]
-    pub pse: bool
+    pub pse: bool,
+    /// 14.4.7: приоритетный аварийный возврат конкретного ShowId к фону.
+    #[serde(default)]
+    pub emergency_reset: bool
 }
 
 impl AgentCapabilities {
@@ -1058,6 +1061,12 @@ pub enum PresentationCommand {
         /// 0 — закрыть текущий показ; ненулевой ID защищает новый показ от старого Close.
         show_id: u64
     },
+    /// Приоритетный сброс только указанного lifecycle с подтверждением фона.
+    /// Отправляется отдельной очередью и только при capability emergency_reset.
+    ForceReset {
+        operation_id: u64,
+        show_id: u64
+    },
     /// Абсолютный переход PowerPoint с единицы; относительные нажатия не используются.
     GoToSlide {
         operation_id: u64,
@@ -1130,6 +1139,7 @@ impl PresentationCommand {
             PresentationCommand::Open { operation_id, .. }
             | PresentationCommand::PsePrepare { operation_id, .. }
             | PresentationCommand::Close { operation_id, .. }
+            | PresentationCommand::ForceReset { operation_id, .. }
             | PresentationCommand::GoToSlide { operation_id, .. }
             | PresentationCommand::PseGoTo { operation_id, .. }
             | PresentationCommand::GoToClick { operation_id, .. }
@@ -1145,6 +1155,7 @@ impl PresentationCommand {
             PresentationCommand::PsePrepare { .. } => 0,
             PresentationCommand::Open { show_id, .. }
             | PresentationCommand::Close { show_id, .. }
+            | PresentationCommand::ForceReset { show_id, .. }
             | PresentationCommand::GoToSlide { show_id, .. }
             | PresentationCommand::PseGoTo { show_id, .. }
             | PresentationCommand::GoToClick { show_id, .. }
@@ -1671,6 +1682,11 @@ mod tests {
             command: PresentationCommand::Close { operation_id: 72, show_id: 9 }
         };
         assert_eq!(decode_controller::<ControllerToAgent>(&encode(&close).unwrap()).unwrap(), close);
+        let reset = ControllerToAgent::PresentationCommand {
+            session_id: 4,
+            command: PresentationCommand::ForceReset { operation_id: 73, show_id: 9 }
+        };
+        assert_eq!(decode_controller::<ControllerToAgent>(&encode(&reset).unwrap()).unwrap(), reset);
     }
 
     #[test]

@@ -116,6 +116,7 @@ pub struct ShowSnapshot {
     pub pending_confirmations: usize,
     pub dispatch_failures: usize,
     pub pending_effects: Vec<super::effects::PendingEffectView>,
+    pub emergency: Vec<super::show_runtime::EmergencyResetView>,
     pub timer_offset: Duration,
     pub started_at: Option<Instant>,
     #[cfg(any(test, debug_assertions))]
@@ -170,6 +171,7 @@ impl Default for ShowSnapshot {
             pending_confirmations: 0,
             dispatch_failures: 0,
             pending_effects: Vec::new(),
+            emergency: Vec::new(),
             timer_offset: Duration::ZERO,
             started_at: None,
             #[cfg(any(test, debug_assertions))]
@@ -620,6 +622,7 @@ impl ShowService {
             pending_confirmations: 0,
             dispatch_failures: 0,
             pending_effects: Vec::new(),
+            emergency: Vec::new(),
             timer_offset: self.coordinator.timer_offset(),
             started_at: self.coordinator.started_at(),
             #[cfg(any(test, debug_assertions))]
@@ -824,6 +827,17 @@ impl ShowService {
         now: Instant,
     ) {
         self.mutate().on_retired_close_failed(command, now);
+    }
+
+    pub fn on_close_timeout(
+        &mut self,
+        agent_id: &str,
+        session_id: u64,
+        show_id: u64,
+        error: String,
+    ) {
+        self.mutate()
+            .on_close_timeout(agent_id, session_id, show_id, error);
     }
 
     pub fn transition_open_plan(

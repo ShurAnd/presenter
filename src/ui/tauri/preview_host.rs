@@ -103,6 +103,7 @@ fn run_preview_host(
     let mut last_sha = String::new();
     let mut last_target = 0u32;
     let mut last_raster_generation = u64::MAX;
+    let mut last_raster_readiness: Option<(u64, String, bool, u32)> = None;
     let mut thumb_counter = 0u64;
     let mut last_thumb_attempt = Instant::now() - Duration::from_secs(30);
     let mut last_resource_report: Option<(u64, u64, String, u32)> = None;
@@ -233,14 +234,22 @@ fn run_preview_host(
                     }
                 }
             }
-            let _ = handle.try_submit_material_result(AppCommand::Material(
-                MaterialCommand::UpdateRasterReadiness {
-                    id: item_id,
-                    sha256,
-                    ready,
-                    slides,
-                },
-            ));
+            let observation = (item_id, sha256.clone(), ready, slides);
+            if last_raster_readiness.as_ref() != Some(&observation) {
+                if handle
+                    .try_submit_material_result(AppCommand::Material(
+                        MaterialCommand::UpdateRasterReadiness {
+                            id: item_id,
+                            sha256,
+                            ready,
+                            slides,
+                        },
+                    ))
+                    .is_ok()
+                {
+                    last_raster_readiness = Some(observation);
+                }
+            }
         }
 
         let actions = engine.tick();

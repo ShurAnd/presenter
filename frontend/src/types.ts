@@ -145,6 +145,23 @@ export interface ActiveShow {
   chairman_status?: string;
 }
 
+export interface EmergencyResetTarget {
+  agent_id: string;
+  session_id: JsId;
+  show_id: JsId;
+  operation_id: JsId;
+  state: 'running' | 'confirmed' | 'unconfirmed' | 'unavailable' | 'failed' | string;
+  error?: string;
+}
+
+export interface EmergencyReset {
+  id: JsId;
+  group_id: JsId;
+  agent_id?: string;
+  state: 'running' | 'confirmed' | 'partial' | 'unconfirmed' | 'unavailable' | 'failed' | string;
+  targets: EmergencyResetTarget[];
+}
+
 export interface PlaybackDto {
   group_id: JsId;
   material_id?: JsId;
@@ -529,6 +546,7 @@ export interface Snapshot {
   vinteo: VinteoDto;
   offline: OfflineDto;
   recovery: RecoveryDto;
+  emergency: EmergencyReset[];
   operations: OperationDto[];
   shutdown?: ShutdownDto;
   readiness: InterfaceReadiness;

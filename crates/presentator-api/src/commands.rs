@@ -336,6 +336,8 @@ pub enum UserCommand {
     SetAllAgentsShowEnabled { enabled: bool },
     CloseShow,
     ForceFinish,
+    ForceResetShow,
+    ForceResetAgentShow { agent_id: String },
     Next,
     Previous,
     GoToSlide { slide: u32 },
@@ -609,6 +611,13 @@ pub fn map_user_command(
         }
         U::CloseShow => AppCommand::Show(ShowCommand::Close { saved: None }),
         U::ForceFinish => AppCommand::Show(ShowCommand::ForceFinish { saved: None }),
+        U::ForceResetShow => AppCommand::Show(ShowCommand::ForceResetShow),
+        U::ForceResetAgentShow { agent_id } => {
+            if agent_id.is_empty() || agent_id.len() > 256 {
+                return Err(ApiError::invalid("недопустимый идентификатор Agent"));
+            }
+            AppCommand::Show(ShowCommand::ForceResetAgentShow { agent_id })
+        }
         U::Next => AppCommand::Navigate(NavigationCommand::Next),
         U::Previous => AppCommand::Navigate(NavigationCommand::Previous),
         U::GoToSlide { slide } if slide > 0 => AppCommand::Show(ShowCommand::GoToSlide(slide)),

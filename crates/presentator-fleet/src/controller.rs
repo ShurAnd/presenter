@@ -534,6 +534,13 @@ impl ControllerHandle {
         self.send_presentation(targets, PresentationCommand::Close { operation_id, show_id })
     }
 
+    pub fn force_reset_presentation(&self, agent_id: String, session_id: u64, operation_id: u64, show_id: u64) -> Result<(), String> {
+        self.send_presentation(
+            vec![(agent_id, session_id)],
+            PresentationCommand::ForceReset { operation_id, show_id },
+        )
+    }
+
     /// 8.11: сцена Agent не требует show_id.
     pub fn send_scene(
         &self,
@@ -1780,6 +1787,7 @@ async fn run_server(
                             let raster_open =
                                 command.display_mode() == presentator_core::material::DisplayMode::Raster;
                             let pse_prepare = matches!(command, PresentationCommand::PsePrepare { .. });
+                            let force_reset = matches!(command, PresentationCommand::ForceReset { .. });
                             let open_kind = match &command {
                                 PresentationCommand::Open { file, .. }
                                 | PresentationCommand::PsePrepare { file, .. } => {
@@ -1791,7 +1799,11 @@ async fn run_server(
                                 .agents
                                 .get(&id)
                                 .is_some_and(|rec| {
-                                    rec.capabilities.remote_show
+                                    (if force_reset {
+                                        rec.capabilities.emergency_reset
+                                    } else {
+                                        rec.capabilities.remote_show
+                                    })
                                         && (!pse_prepare || rec.capabilities.pse)
                                         && (!raster_open || rec.capabilities.supports_raster_show())
                                         && open_kind.as_ref().is_none_or(|kind| {
@@ -1839,10 +1851,15 @@ async fn run_server(
                                 None
                             };
                             let sent = rejection.is_none() && session.is_some_and(|s| {
-                                s.tx.try_send(ControllerToAgent::PresentationCommand {
+                                let message = ControllerToAgent::PresentationCommand {
                                     session_id: bound_session,
                                     command: command.clone(),
-                                }).is_ok()
+                                };
+                                if force_reset {
+                                    s.ack_tx.try_send(message).is_ok()
+                                } else {
+                                    s.tx.try_send(message).is_ok()
+                                }
                             });
                             if rejection.is_some() || !sent {
                                 let error = rejection.unwrap_or_else(|| "очередь команд Agent заполнена".into());

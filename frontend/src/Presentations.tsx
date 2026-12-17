@@ -48,6 +48,8 @@ function Device({ a, m }: { a: ParticipationAgent; m?: Material }) {
                                 ? 'Показ подтверждён'
                                 : tr(a.phase);
   const err = a.error || p?.error || f?.last_error;
+  const reset = s.emergency.find((item) => item.agent_id === id && item.state === 'running')
+    ?? [...s.emergency].reverse().find((item) => item.agent_id === id);
   const [name, set] = useState(a.name);
   return (
     <details>
@@ -90,6 +92,12 @@ function Device({ a, m }: { a: ParticipationAgent; m?: Material }) {
           · {f?.ping_ms ?? '—'} мс
         </small>
         <span className="bad">{err}</span>
+        {reset && (
+          <small className={reset.state === 'confirmed' ? 'ok' : reset.state === 'running' ? 'muted' : 'bad'}>
+            Аварийный сброс: {reset.state === 'running' ? 'выполняется' : reset.state === 'confirmed' ? 'фон подтверждён' : reset.state === 'partial' ? 'частично выполнен' : reset.state === 'unavailable' ? 'Agent недоступен' : reset.state === 'unconfirmed' ? 'нет подтверждения' : 'ошибка'}
+            {reset.targets[0]?.error ? ` · ${reset.targets[0].error}` : ''}
+          </small>
+        )}
         <div className="row wrap">
           <Button
             ready={a.restore_available}
@@ -121,6 +129,14 @@ function Device({ a, m }: { a: ParticipationAgent; m?: Material }) {
             Проверить Raster · 1
           </Button>
           <button onClick={() => send('set_chairman', { agent_id: id })}>Председатель</button>
+          <button
+            className="danger"
+            disabled={!s.active_show && !a.close_unconfirmed}
+            title="Немедленно завершить показ только на этом Agent и вернуть штатный фон. Сетевое подключение и разрешение участия сохраняются."
+            onClick={() => send('force_reset_agent_show', { agent_id: id })}
+          >
+            Сбросить показ и вернуться к фону
+          </button>
         </div>
         <input value={name} onChange={(e) => set(e.target.value)} />
         <div className="row">
@@ -158,6 +174,7 @@ export function Presentations({ active }: { active: boolean }) {
     : m;
   const [focus, F] = useState(false);
   const start = (x: Material) => {
+    if (live && current?.id === x.id) return;
     if (r.can_start.available && x.status === 'ready')
       void send('start_show', { material_id: x.id });
     else report(tr(r.can_start.reason || x.status));
@@ -178,7 +195,8 @@ export function Presentations({ active }: { active: boolean }) {
     );
   }
   const sync = s.sync,
-    o = s.offline;
+    o = s.offline,
+    groupReset = [...s.emergency].reverse().find((item) => !item.agent_id);
   return (
     <>
       <div className="toolbar row wrap">
@@ -358,10 +376,10 @@ export function Presentations({ active }: { active: boolean }) {
                     <button onClick={() => send('cancel_chairman')}>Снять председателя</button>
                     <button
                       onClick={() =>
-                        confirm('Принудительно завершить показ?', () => send('force_finish'))
+                        confirm('Принудительно завершить показ на всех устройствах и вернуть их к фону?', () => send('force_reset_show'))
                       }
                     >
-                      Завершить принудительно
+                      Принудительно завершить показ
                     </button>
                   </div>
                 </details>
@@ -377,6 +395,12 @@ export function Presentations({ active }: { active: boolean }) {
                   </span>
                 )}
                 <span className="bad">{g?.platform_error || p.error}</span>
+                {groupReset && (
+                  <small className={groupReset.state === 'confirmed' ? 'ok' : groupReset.state === 'running' ? 'muted' : 'bad'}>
+                    Аварийное завершение: {groupReset.state === 'running' ? 'команда отправлена; выполняется' : groupReset.state === 'confirmed' ? 'фон подтверждён всеми Agent' : groupReset.state === 'partial' ? 'частично выполнено' : groupReset.state === 'unavailable' ? 'Agent недоступны' : groupReset.state === 'unconfirmed' ? 'нет подтверждения' : 'ошибка'}
+                    {' · '}{groupReset.targets.filter((target) => target.state === 'confirmed').length}/{groupReset.targets.length}
+                  </small>
+                )}
                 {s.operations.slice(-3).map((op) => (
                   <small className="cut" title={op.message} key={op.id.sequence}>
                     {tr(op.state)} · {op.label}

@@ -170,6 +170,10 @@ pub enum ShowCommand {
     ForceFinish {
         saved: Option<Arc<SavedActiveShow>>,
     },
+    ForceResetShow,
+    ForceResetAgentShow {
+        agent_id: String,
+    },
     Next,
     Previous,
     GoToSlide(u32),
@@ -338,6 +342,57 @@ pub enum AppCommand {
 }
 
 impl AppCommand {
+    pub fn diagnostic_name(&self) -> &'static str {
+        match self {
+            Self::Material(command) => match command {
+                MaterialCommand::AddMaterials { .. } => "add_materials",
+                MaterialCommand::RemoveMaterial { .. } => "remove_material",
+                MaterialCommand::RenameMaterial { .. } => "rename_material",
+                MaterialCommand::MoveMaterial { .. } => "move_material",
+                MaterialCommand::SetRepeat { .. } => "set_repeat",
+                MaterialCommand::PrepareMaterial { .. } => "prepare_material",
+                MaterialCommand::RetryPreparation { .. } => "retry_preparation",
+                MaterialCommand::CancelPreparation { .. } => "cancel_preparation",
+                MaterialCommand::PreparationFinished { .. } => "preparation_finished",
+                MaterialCommand::IdentityReady { .. } => "identity_ready",
+                MaterialCommand::IdentityObserved { .. } => "identity_observed",
+                MaterialCommand::IdentityFailed { .. } => "identity_failed",
+                MaterialCommand::UpdatePages { .. } => "update_pages",
+                MaterialCommand::UpdateRasterReadiness { .. } => "update_raster_readiness",
+                MaterialCommand::UpdateTransferState { .. } => "update_transfer_state",
+                MaterialCommand::UpdateAgentReadiness { .. } => "update_agent_readiness",
+                MaterialCommand::SetActiveMaterial { .. } => "set_active_material",
+                MaterialCommand::ClearMaterials => "clear_materials",
+            },
+            Self::Show(command) => match command {
+                ShowCommand::StartAuto { .. } => "start_auto",
+                ShowCommand::StartSelected { .. } => "start_selected",
+                ShowCommand::Start { .. } => "start",
+                ShowCommand::Close { .. } => "close",
+                ShowCommand::ForceFinish { .. } => "force_finish",
+                ShowCommand::ForceResetShow => "force_reset_show",
+                ShowCommand::ForceResetAgentShow { .. } => "force_reset_agent_show",
+                ShowCommand::Next => "next",
+                ShowCommand::Previous => "previous",
+                ShowCommand::GoToSlide(_) => "go_to_slide",
+                ShowCommand::Synchronize => "synchronize",
+                ShowCommand::RestoreAll => "restore_all",
+                ShowCommand::RestoreDevice(_) => "restore_device",
+                ShowCommand::SetChairman(_) => "set_chairman",
+                ShowCommand::CancelChairman => "cancel_chairman",
+                ShowCommand::CaptureControl => "capture_control",
+                ShowCommand::SetAgentShowEnabled { .. } => "set_agent_show_enabled",
+                ShowCommand::SetAllAgentsShowEnabled { .. } => "set_all_agents_show_enabled",
+                ShowCommand::VideoControl { .. } => "video_control",
+                ShowCommand::MediaControl { .. } => "media_control",
+                ShowCommand::SetDisplayMode { .. } => "set_display_mode",
+                ShowCommand::SetForcedDisplayMode { .. } => "set_forced_display_mode",
+                _ => "show_internal",
+            },
+            _ => self.kind(),
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Recovery(_) => "recovery",

@@ -45,6 +45,7 @@ const DISPLAY_SWITCH_TIMEOUT: Duration = Duration::from_secs(30);
 const RECOVERY_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RECOVERY_OPENS: u8 = 3;
 const MAX_RETIRED_CLOSE_SENDS: u8 = 3;
+const CLOSE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(45);
 /// Подготовка режимов и позиции перед выдачей полномочий.
 const CHAIRMAN_PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Ожидание подтверждения применения полномочий Agent.
@@ -1196,6 +1197,7 @@ pub struct ActiveShow {
     /// Первый подтверждённый Shown участник этой группы.
     pub started_at: Option<Instant>,
     pub closing: bool,
+    pub close_deadline: Option<Instant>,
     /// Поколение последнего намерения оператора, а не фактического статуса Agent.
     pub intent_seq: u64,
     /// Общий Controller order явных Operator/Chairman intentions.
@@ -3798,6 +3800,7 @@ impl ShowCoordinator {
             total_slides: None,
             started_at: None,
             closing: false,
+            close_deadline: None,
             intent_seq: group_id,
             controller_order: 0,
             target_origin: TargetOrigin::OperatorCommand,
@@ -5149,6 +5152,9 @@ impl ShowCoordinator {
         self.cancel_native_actions("show closing", None);
         if let Some(active) = self.active.as_mut() {
             active.closing = true;
+            active
+                .close_deadline
+                .get_or_insert(Instant::now() + CLOSE_CONFIRM_TIMEOUT);
             active.intent_seq = active.intent_seq.saturating_add(1);
             let intent_seq = active.intent_seq;
             for participant in active.participants.values_mut() {
@@ -10539,9 +10545,14 @@ impl ShowCoordinator {
                     "не удалось отправить Close; повторите закрытие вручную".into()
                 });
             }
+            if let Some(retired) = self.retired.get_mut(&key) {
+                retired.participant.online = false;
+                retired.participant.phase = PresentationPhase::Failed;
+            }
         } else {
             state.retry_at = Some(now + RECOVERY_RETRY_DELAY);
         }
+        self.finish_active_if_closed();
     }
 
     pub fn recovery_requests(&self) -> Vec<OpenCommand> {
@@ -10724,18 +10735,80 @@ impl ShowCoordinator {
     /// установки базовой позиции, без обратного Goto локальному Controller.
 
     fn finish_active_if_closed(&mut self) {
-        let closed = self.retired.is_empty()
-            && self.active.as_ref().is_some_and(|active| {
-                // Локальный Idle не является намерением оператора завершить группу.
-                // Активное мероприятие снимается только после явного Close либо замены.
-                active.closing
-                    && active.participants.values().all(|participant| {
-                        participant.phase == PresentationPhase::Idle && participant.recovery.is_none()
-                    })
+        let Some(active) = self.active.as_mut() else { return };
+        if !active.closing {
+            return;
+        }
+        let material = active.material.clone();
+        let unconfirmed: Vec<String> = active
+            .participants
+            .values()
+            .filter(|participant| {
+                participant.phase != PresentationPhase::Idle
+                    && participant.phase == PresentationPhase::Failed
+            })
+            .map(|participant| participant.agent_id.clone())
+            .collect();
+        for agent_id in unconfirmed {
+            let Some(mut participant) = active.participants.remove(&agent_id) else { continue };
+            participant.online = false;
+            participant.pending = None;
+            participant.inflight = None;
+            participant.display_transition = None;
+            participant.recovery = None;
+            participant.video_recovery = None;
+            participant.error.get_or_insert_with(|| {
+                "закрытие показа не подтверждено Agent".into()
             });
-        if closed {
+            let key = (agent_id, participant.show_id);
+            self.retired_close_ops.remove(&key);
+            self.retired.insert(
+                key,
+                RetiredShow {
+                    material: material.clone(),
+                    participant,
+                },
+            );
+        }
+        // Локальный Idle не является намерением оператора завершить группу.
+        // Активное мероприятие снимается только после явного Close либо замены.
+        // Unconfirmed ресурсы остаются в retired и не блокируют следующий Start.
+        let retired_pending = self.retired.values().any(|retired| {
+            retired.participant.online
+                && retired.participant.phase != PresentationPhase::Idle
+        });
+        if !retired_pending
+            && active.participants.values().all(|participant| {
+                participant.phase == PresentationPhase::Idle && participant.recovery.is_none()
+            })
+        {
             self.active = None;
         }
+    }
+
+    pub fn on_close_timeout(
+        &mut self,
+        agent_id: &str,
+        session_id: u64,
+        show_id: u64,
+        error: String,
+    ) {
+        let Some(active) = self.active.as_mut() else { return };
+        if !active.closing {
+            return;
+        }
+        let Some(participant) = active.participants.get_mut(agent_id) else { return };
+        if participant.session_id != session_id || participant.show_id != show_id {
+            return;
+        }
+        participant.phase = PresentationPhase::Failed;
+        participant.online = false;
+        participant.error = Some(error);
+        presentator_diagnostics::jlog!(
+            "[ShowCoordinator] CLOSE_UNCONFIRMED agent={agent_id} show={show_id} group={}",
+            active.group_id
+        );
+        self.finish_active_if_closed();
     }
 
     pub fn on_open_error(&mut self, agent_id: &str, session_id: u64, show_id: u64, error: String) {
@@ -10922,6 +10995,35 @@ impl ShowCoordinator {
         if let Some(seek) = active.video_seek.as_mut() {
             seek.expire(now);
         }
+        let close_expired = active.closing
+            && active
+                .close_deadline
+                .is_some_and(|deadline| now >= deadline);
+        let expired: Vec<(String, u64, u64)> = if close_expired {
+            active
+                .participants
+                .values()
+                .filter(|participant| participant.phase != PresentationPhase::Idle)
+                .map(|participant| {
+                    (
+                        participant.agent_id.clone(),
+                        participant.session_id,
+                        participant.show_id,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for (agent_id, session_id, show_id) in expired {
+            self.on_close_timeout(
+                &agent_id,
+                session_id,
+                show_id,
+                "закрытие показа не подтверждено Agent за 45 с".into(),
+            );
+        }
+        self.finish_active_if_closed();
         self.expire_native_actions(now);
         let expired: Vec<u64> = self.active.as_ref().map_or_else(Vec::new, |active| {
             active

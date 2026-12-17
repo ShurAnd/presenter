@@ -237,6 +237,13 @@ struct QueuedOpen {
     raster: Option<RasterOpenSpec>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ForceResetWait {
+    operation_id: u64,
+    show_id: u64,
+    deadline: Instant,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GotoRequest {
     operation_id: u64,
@@ -354,11 +361,17 @@ fn open_decision(
     file: &FileMeta,
     stopping: bool,
 ) -> OpenDecision {
+    let show_id = current
+        .map(|current| current.show_id)
+        .or_else(|| finishing.map(|finishing| finishing.show_id))
+        .or_else(|| queued.map(|queued| queued.show_id))
+        .unwrap_or(1);
     open_decision_mode(
         current,
         finishing,
         queued,
         operation_id,
+        show_id,
         DisplayMode::Native,
         file,
         stopping,
@@ -370,6 +383,7 @@ fn open_decision_mode(
     finishing: Option<&AgentPresentation>,
     queued: Option<&QueuedOpen>,
     operation_id: u64,
+    show_id: u64,
     display_mode: DisplayMode,
     file: &FileMeta,
     stopping: bool,
@@ -391,29 +405,42 @@ fn open_decision_mode(
     }
     if let Some(current) = current {
         if current.closing {
-            if current.operation_id == operation_id && same_request(&current.file, current.display_mode) {
+            if current.show_id == show_id && same_request(&current.file, current.display_mode) {
                 return OpenDecision::Existing;
             }
             return OpenDecision::Queue;
         }
-        if same_request(&current.file, current.display_mode) {
+        if current.show_id == show_id && same_request(&current.file, current.display_mode) {
             return OpenDecision::Existing;
+        }
+        if same_request(&current.file, current.display_mode) {
+            return OpenDecision::Conflict;
         }
         return OpenDecision::Start;
     }
     if let Some(finishing) = finishing {
-        if finishing.operation_id == operation_id && same_request(&finishing.file, finishing.display_mode) {
+        if finishing.show_id == show_id
+            && finishing.operation_id == operation_id
+            && same_request(&finishing.file, finishing.display_mode)
+        {
             return OpenDecision::Existing;
         }
         return OpenDecision::Queue;
     }
     if let Some(queued) = queued {
-        if same_request(&queued.file, queued.display_mode) {
+        if queued.show_id == show_id && same_request(&queued.file, queued.display_mode) {
             return OpenDecision::Existing;
+        }
+        if same_request(&queued.file, queued.display_mode) {
+            return OpenDecision::Conflict;
         }
         return OpenDecision::Queue;
     }
     OpenDecision::Start
+}
+
+fn operation_precedes_force_reset(operation_id: u64, reset_floor: u64) -> bool {
+    operation_id != 0 && operation_id < reset_floor
 }
 
 fn same_material(a: &FileMeta, b: &FileMeta) -> bool {
@@ -487,6 +514,8 @@ pub(crate) struct AgentShow {
     /// Предыдущий показ, который ещё не подтвердил освобождение ресурсов.
     finishing: Option<AgentPresentation>,
     queued_open: Option<QueuedOpen>,
+    force_resets: Vec<ForceResetWait>,
+    force_reset_floor: u64,
     resolving: Option<(u64, Receiver<Result<PathBuf, String>>)>,
     /// Текущая ближайшая цель. Более новые последовательные намерения
     /// сохраняются в `goto_sequence`, пока предыдущее не подтверждено.
@@ -1430,6 +1459,8 @@ impl AgentShow {
             current: None,
             finishing: None,
             queued_open: None,
+            force_resets: Vec::new(),
+            force_reset_floor: 0,
             resolving: None,
             desired_goto: None,
             goto_in_flight: None,
@@ -1598,6 +1629,17 @@ impl AgentShow {
             return;
         }
         self.observe_command_session(session_id);
+        if !matches!(command, PresentationCommand::ForceReset { .. })
+            && operation_precedes_force_reset(command.operation_id(), self.force_reset_floor)
+        {
+            jlog!(
+                "[AgentShow] STALE_SHOW_EVENT_IGNORED reason=pre_force_reset_command operation={} show={} reset_floor={}",
+                command.operation_id(),
+                command.show_id(),
+                self.force_reset_floor
+            );
+            return;
+        }
         match command {
             PresentationCommand::Open { operation_id, show_id, file, display_mode } => {
                 self.session_changed_at = None;
@@ -1633,6 +1675,9 @@ impl AgentShow {
                 );
             }
             PresentationCommand::Close { operation_id, show_id } => self.close(operation_id, show_id),
+            PresentationCommand::ForceReset { operation_id, show_id } => {
+                self.force_reset(operation_id, show_id)
+            }
             PresentationCommand::GoToSlide { operation_id, show_id, slide_number } => {
                 self.go_to_slide(session_id, operation_id, show_id, slide_number, agent)
             }
@@ -2243,19 +2288,40 @@ impl AgentShow {
         let close_timed_out = self.current.as_ref().is_some_and(|current| {
             current.display_mode == DisplayMode::Pse
                 && current.close_requested_at.is_some_and(|since| since.elapsed() >= Duration::from_secs(10))
-        }) || self.finishing.as_ref().is_some_and(|current| {
+        });
+        let finishing_timed_out = self.finishing.as_ref().is_some_and(|current| {
             current.display_mode == DisplayMode::Pse
                 && current.close_requested_at.is_some_and(|since| since.elapsed() >= Duration::from_secs(10))
         });
-        if close_timed_out {
-            let error = "PSE Closed не подтверждён за 10 с; ресурс не освобождён";
-            if self.status.phase != PresentationPhase::Failed
-                || self.status.error.as_deref() != Some(error)
+        let error = "PSE Closed не подтверждён за 10 с; ресурс не освобождён";
+        if close_timed_out
+            && (self.status.phase != PresentationPhase::Failed
+                || self.status.error.as_deref() != Some(error))
+        {
+            self.status.phase = PresentationPhase::Failed;
+            self.status.error = Some(error.into());
+            self.dirty = true;
+        }
+        if finishing_timed_out {
+            if let Some(finishing) = self.finishing.as_mut() {
+                if finishing.failure.as_deref() != Some(error) {
+                    finishing.failure = Some(error.into());
+                    finishing.close_posted = false;
+                    presentator_diagnostics::jlog!(
+                        "[AgentShow] STALE_SHOW_EVENT_IGNORED reason=pse_close_timeout show={} current={}",
+                        finishing.show_id,
+                        self.current.as_ref().map_or(0, |current| current.show_id)
+                    );
+                }
+            }
+            if self.current.is_none()
+                && (self.status.phase != PresentationPhase::Failed
+                    || self.status.error.as_deref() != Some(error))
             {
                 self.status.phase = PresentationPhase::Failed;
                 self.status.error = Some(error.into());
-                self.dirty = true;
             }
+            self.dirty = true;
         }
         for event in self.pse.drain_events() {
             match event {
@@ -2669,6 +2735,7 @@ impl AgentShow {
             self.finishing.as_ref(),
             self.queued_open.as_ref(),
             operation_id,
+            show_id,
             DisplayMode::Raster,
             &file,
             self.stopping,
@@ -2764,6 +2831,7 @@ impl AgentShow {
             self.finishing.as_ref(),
             self.queued_open.as_ref(),
             operation_id,
+            show_id,
             display_mode,
             &file,
             self.stopping,
@@ -2811,81 +2879,41 @@ impl AgentShow {
 
     fn ack_existing(&mut self, operation_id: u64, show_id: u64, file: FileMeta, display_mode: DisplayMode) {
         self.reset_goto();
-        let matches = |candidate: &FileMeta| same_material(candidate, &file);
+        let matches = |candidate: &FileMeta, candidate_show: u64, candidate_mode: DisplayMode| {
+            candidate_show == show_id && candidate_mode == display_mode && same_material(candidate, &file)
+        };
         let target_queued = self
             .queued_open
             .as_ref()
-            .is_some_and(|q| q.operation_id == operation_id && matches(&q.file) && q.display_mode == display_mode);
+            .is_some_and(|queued| matches(&queued.file, queued.show_id, queued.display_mode));
         let target_current = !target_queued
             && self
                 .current
                 .as_ref()
-                .is_some_and(|c| c.operation_id == operation_id && matches(&c.file) && c.display_mode == display_mode);
+                .is_some_and(|current| matches(&current.file, current.show_id, current.display_mode));
         let target_finishing = !target_queued
             && !target_current
             && self
                 .finishing
                 .as_ref()
-                .is_some_and(|f| f.operation_id == operation_id && matches(&f.file) && f.display_mode == display_mode);
-        let by_material_current = !target_queued
-            && !target_current
-            && !target_finishing
-            && self.current.as_ref().is_some_and(|c| {
-                !c.closing && matches(&c.file) && c.display_mode == display_mode
-            });
-        let by_material_finishing = !target_queued
-            && !target_current
-            && !target_finishing
-            && !by_material_current
-            && self
-                .finishing
-                .as_ref()
-                .is_some_and(|f| matches(&f.file) && f.display_mode == display_mode);
-        let by_material_queued = !target_queued
-            && !target_current
-            && !target_finishing
-            && !by_material_current
-            && !by_material_finishing
-            && self
-                .queued_open
-                .as_ref()
-                .is_some_and(|q| matches(&q.file) && q.display_mode == display_mode);
+                .is_some_and(|finishing| matches(&finishing.file, finishing.show_id, finishing.display_mode));
 
-        if target_queued || by_material_queued {
-            if let Some(q) = self.queued_open.as_mut() {
-                q.operation_id = operation_id;
-                q.show_id = show_id;
-            }
-        } else if target_current || by_material_current {
-            if let Some(current) = self.current.as_mut() {
-                current.operation_id = operation_id;
-                current.show_id = show_id;
-            }
-        } else if target_finishing || by_material_finishing {
-            if let Some(finishing) = self.finishing.as_mut() {
-                finishing.operation_id = operation_id;
-                finishing.show_id = show_id;
-            }
+        if let Some(queued) = self.queued_open.as_mut().filter(|_| target_queued) {
+            queued.operation_id = operation_id;
+        } else if let Some(current) = self.current.as_mut().filter(|_| target_current) {
+            current.operation_id = operation_id;
+        } else if let Some(finishing) = self.finishing.as_mut().filter(|_| target_finishing) {
+            finishing.operation_id = operation_id;
         }
 
-        // Статус описывает либо текущий, либо (если его нет) завершающийся показ.
-        let status_target = if self.current.is_some() {
-            target_current || by_material_current
-        } else if self.finishing.is_some() {
-            target_finishing || by_material_finishing
-        } else {
-            false
-        };
-        if status_target {
+        if target_current || (self.current.is_none() && target_finishing) {
             self.status.operation_id = operation_id;
             self.status.show_id = show_id;
             self.status.file = Some(file);
             self.status.display_mode = display_mode;
-            self.dirty = true;
             jlog!("[AgentShow] REPEAT_OPEN_ACK operation={operation_id} show={show_id}");
-        } else {
-            self.dirty = true;
         }
+        self.dirty = true;
     }
 
     /// Отклонить новую команду, не выдавая фактическое состояние другого
@@ -3222,6 +3250,124 @@ impl AgentShow {
             self.status.operation_id,
             self.status.show_id
         );
+    }
+
+    fn force_reset(&mut self, operation_id: u64, show_id: u64) {
+        if operation_id == 0 || show_id == 0 {
+            self.push_released_absent(operation_id, show_id);
+            return;
+        }
+        self.force_reset_floor = self.force_reset_floor.max(operation_id);
+        self.reset_goto_for_show(show_id);
+        self.session_changed_at = None;
+        if self
+            .chairman_authority
+            .as_ref()
+            .is_some_and(|authority| authority.show_id == show_id)
+        {
+            self.chairman_authority = None;
+            self.explicit_capture_latched = false;
+        }
+        jlog!("[AgentShow] FORCE_AGENT_RESET_REQUESTED operation={operation_id} show={show_id}");
+        let queued_matches = self.queued_open.as_ref().is_some_and(|queued| queued.show_id == show_id);
+        if queued_matches {
+            if let Some(queued) = self.queued_open.take() {
+                self.unpin_file(&queued.file, queued.pinned);
+            }
+        }
+        let current_matches = self.current.as_ref().is_some_and(|current| current.show_id == show_id);
+        if current_matches {
+            self.keep_stage_after_close = true;
+            self.stage_visible = true;
+            self.native_action_inflight.clear();
+            self.pending_video_command = None;
+            self.pending_video_mute = None;
+            let pse = self.current.as_ref().is_some_and(|current| current.display_mode == DisplayMode::Pse);
+            if pse {
+                self.pse.force_reset(show_id);
+                self.finish_current();
+            } else {
+                let open_started = self.current.as_ref().is_some_and(|current| current.open_started);
+                if open_started {
+                    self.begin_close(operation_id, show_id);
+                } else {
+                    self.finish_current();
+                }
+            }
+        }
+        let finishing_matches = self.finishing.as_ref().is_some_and(|finishing| finishing.show_id == show_id);
+        if finishing_matches {
+            self.keep_stage_after_close = true;
+            self.stage_visible = true;
+            let pse = self.finishing.as_ref().is_some_and(|finishing| finishing.display_mode == DisplayMode::Pse);
+            if pse {
+                self.pse.force_reset(show_id);
+                self.release_finishing();
+            } else {
+                if let Some(finishing) = self.finishing.as_mut() {
+                    finishing.close_operation = operation_id;
+                    finishing.close_requested_at = Some(Instant::now());
+                    finishing.close_posted = false;
+                }
+                self.close_finishing();
+            }
+        }
+        if !queued_matches && !current_matches && !finishing_matches {
+            self.push_released_absent(operation_id, show_id);
+            jlog!("[AgentShow] FORCE_AGENT_RESET_CONFIRMED operation={operation_id} show={show_id} reason=already_absent");
+            return;
+        }
+        if self.force_resets.len() >= 16 {
+            let oldest = self.force_resets.remove(0);
+            self.push_released_absent(oldest.operation_id, oldest.show_id);
+        }
+        self.force_resets.push(ForceResetWait {
+            operation_id,
+            show_id,
+            deadline: Instant::now() + Duration::from_secs(5),
+        });
+        self.dirty = true;
+    }
+
+    fn complete_force_resets(&mut self) {
+        let now = Instant::now();
+        let mut remaining = Vec::with_capacity(self.force_resets.len());
+        for wait in std::mem::take(&mut self.force_resets) {
+            let busy = self.current.as_ref().is_some_and(|current| current.show_id == wait.show_id)
+                || self.finishing.as_ref().is_some_and(|finishing| finishing.show_id == wait.show_id)
+                || self.queued_open.as_ref().is_some_and(|queued| queued.show_id == wait.show_id);
+            let confirmed = !busy && self.stage_visible && self.native_stage.is_painted();
+            if now < wait.deadline && (busy || !confirmed) {
+                remaining.push(wait);
+                continue;
+            }
+            let mut status = PresentationStatus::idle();
+            status.operation_id = wait.operation_id;
+            status.show_id = wait.show_id;
+            if confirmed {
+                jlog!(
+                    "[AgentShow] FORCE_AGENT_RESET_CONFIRMED operation={} show={} background_painted=true",
+                    wait.operation_id,
+                    wait.show_id
+                );
+            } else {
+                status.phase = PresentationPhase::Failed;
+                status.error = Some(if busy {
+                    "аварийный сброс не подтвердил освобождение player; фон остаётся приоритетным".into()
+                } else {
+                    "аварийный сброс не подтвердил фактически нарисованный фон".into()
+                });
+                jlog!(
+                    "[AgentShow] FORCE_SHOW_RESET_UNCONFIRMED operation={} show={} resource_busy={busy} background_painted={}",
+                    wait.operation_id,
+                    wait.show_id,
+                    self.native_stage.is_painted()
+                );
+            }
+            self.releases.push(status);
+            self.dirty = true;
+        }
+        self.force_resets = remaining;
     }
 
     fn close(&mut self, operation_id: u64, show_id: u64) {
@@ -3978,6 +4124,7 @@ impl AgentShow {
             self.tick();
         }
         self.stage_window();
+        self.complete_force_resets();
         self.hold_show_windows();
         ppt::grab_esc(self.current.is_some() || self.background_scene_active());
         if self.current.is_none() {
@@ -6076,7 +6223,6 @@ impl AgentShow {
                 && current.phase == PptPhase::Shown
                 && self.status.phase == PresentationPhase::Shown
         }) {
-            self.native_stage.hide();
             return;
         }
         if !self.stage_visible {
