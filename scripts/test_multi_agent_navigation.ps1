@@ -1,6 +1,8 @@
 param(
     [string]$ExePath = '',
     [Parameter(Mandatory = $true)][string]$File,
+    [string]$AnimationSlides = '',
+    [string]$OutDir = '',
     [ValidateRange(1, 65535)][int]$Port = 16132,
     [ValidateRange(30, 180)][int]$TimeoutSeconds = 90,
     [switch]$Hyperlink,
@@ -22,6 +24,10 @@ $controllerProfile = "nav132-$stamp-$PID"
 $profileRoot = Join-Path $env:APPDATA 'presenter\profiles'
 $controllerLog = Join-Path $profileRoot "$controllerProfile\presentator.log"
 $agentProfiles = @("$controllerProfile-lab-agent-01", "$controllerProfile-lab-agent-02")
+if ($AnimationSlides -and -not $OutDir) {
+    $OutDir = Join-Path $root "target\fix1444-evidence\native-$stamp-$PID"
+}
+if ($OutDir) { New-Item -ItemType Directory -Force -Path $OutDir | Out-Null }
 $processes = @()
 $controller = $null
 $prepare = $null
@@ -58,6 +64,20 @@ function Save-FailureScreen([string]$Suffix = 'failure') {
     $bitmap.Dispose()
     Write-Output "TRIGGER_FAILURE_SCREENSHOT $path"
 }
+function Save-NativeFrame([int]$Sequence) {
+    $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    $bitmap = [System.Drawing.Bitmap]::new($bounds.Width, $bounds.Height)
+    try {
+        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        $graphics.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bitmap.Size)
+        $graphics.Dispose()
+        $path = Join-Path $OutDir ("native-step-{0:D2}.png" -f $Sequence)
+        $bitmap.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+        Write-Output "NATIVE_ANIMATION_FRAME sequence=$Sequence path=$path"
+    } finally {
+        $bitmap.Dispose()
+    }
+}
 function Wait-Until([scriptblock]$condition, [int]$seconds, [string]$message) {
     $deadline = (Get-Date).AddSeconds($seconds)
     while ((Get-Date) -lt $deadline) {
@@ -86,12 +106,15 @@ if ($Hyperlink) {
 } elseif ($Trigger) {
     $env:PRESENTATOR_PROBE_TRIGGER = '1'
     $env:PRESENTATOR_PROBE_TRIGGER_STAGES = '1'
+} elseif ($AnimationSlides) {
+    $env:PRESENTATOR_PROBE_ANIMATION = 'slides'
+    $env:PRESENTATOR_PROBE_ANIMATION_SLIDES = $AnimationSlides
 } else {
     $env:PRESENTATOR_PROBE_ANIMATION = 'long'
 }
 $env:PRESENTATOR_PROBE_REAL_AGENTS = '1'
 $env:PRESENTATOR_PROBE_HOLD_MS = '500'
-$env:PRESENTATOR_PROBE_STEP_HOLD_MS = '200'
+$env:PRESENTATOR_PROBE_STEP_HOLD_MS = $(if ($AnimationSlides) { '1200' } else { '200' })
 try {
     $prepareArgs = @(
         '--mode', 'controller', '--profile', $controllerProfile,
@@ -188,7 +211,20 @@ try {
         }
         Wait-Until { (Read-Log $controllerLog) -match 'OOXML_TRIGGER_OBSERVED stage=1.*native_required=true' } $TimeoutSeconds 'Native trigger visual observation was not confirmed'
     }
-    if (-not $controller.WaitForExit($TimeoutSeconds * 1000 + 90000)) {
+    if ($AnimationSlides) {
+        $deadline = (Get-Date).AddSeconds($TimeoutSeconds + 90)
+        $captured = 0
+        while (-not $controller.WaitForExit(250)) {
+            if ((Get-Date) -ge $deadline) { throw "Targeted Native animation probe timeout. Log: $controllerLog" }
+            $steps = [regex]::Matches((Read-Log $controllerLog), 'NATIVE_ANIMATION_STEP slide=')
+            while ($captured -lt $steps.Count) {
+                $captured += 1
+                Start-Sleep -Milliseconds 300
+                Save-NativeFrame $captured
+            }
+        }
+        if ($captured -eq 0) { throw 'No confirmed Native animation frames were captured' }
+    } elseif (-not $controller.WaitForExit($TimeoutSeconds * 1000 + 90000)) {
         throw "Real multi-Agent probe timeout. Log: $controllerLog"
     }
     $log = Read-Log $controllerLog
@@ -198,6 +234,16 @@ try {
     Write-Output $markers
     if ($controller.ExitCode -ne 0 -or $log -notmatch 'EMBEDDED_PLAYER_PROBE OK') {
         throw "Real multi-Agent probe failed with exit code $($controller.ExitCode)"
+    }
+    if ($AnimationSlides) {
+        foreach ($slide in ($AnimationSlides -split ',')) {
+            if ($log -notmatch "NATIVE_ANIMATION_SMOKE slide=$($slide.Trim()) ") {
+                throw "Targeted Native animation slide did not pass: $slide"
+            }
+        }
+        if ($log -match 'NATIVE_STALE_BASELINE_WITHHELD') {
+            throw 'Targeted Native animation was withheld by stale baseline'
+        }
     }
     $progress = ([regex]::Matches($log, 'AGENT_PROGRESS')).Count
     if ($progress -ne 2) { throw "Expected two per-Agent progress traces, got $progress" }
@@ -223,6 +269,7 @@ try {
     Remove-Item Env:PRESENTATOR_PROBE_TRIGGER -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_TRIGGER_STAGES -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_ANIMATION -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_ANIMATION_SLIDES -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_REAL_AGENTS -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_HOLD_MS -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_STEP_HOLD_MS -ErrorAction SilentlyContinue

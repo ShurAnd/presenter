@@ -105,12 +105,57 @@ fn ack(
     now: Instant,
     next: &mut dyn FnMut() -> u64,
 ) -> NavigationPlan {
+    ack_with_count(c, agent, show_id, operation_id, slide, click, 4, seq, now, next)
+}
+
+fn ack_with_count(
+    c: &mut ShowCoordinator,
+    agent: &str,
+    show_id: u64,
+    operation_id: u64,
+    slide: u32,
+    click: i32,
+    count: i32,
+    seq: u64,
+    now: Instant,
+    next: &mut dyn FnMut() -> u64,
+) -> NavigationPlan {
     c.on_status_reconciled(
         agent,
-        &status_click(show_id, slide, click, 4, operation_id, seq),
+        &status_click(show_id, slide, click, count, operation_id, seq),
         now,
         next,
     )
+}
+
+fn previous_semantic(
+    c: &mut ShowCoordinator,
+    effect_id: u64,
+    before: (u32, i32, bool),
+    after: (u32, i32, bool),
+    now: Instant,
+    next: &mut dyn FnMut() -> u64,
+) -> NavigationPlan {
+    c.begin_local_navigation(
+        effect_id,
+        crate::playback::PlaybackNavAction::Previous,
+        7,
+        now,
+        next,
+    )
+    .unwrap();
+    c.complete_local_navigation(
+        local_outcome(
+            effect_id,
+            crate::playback::PlaybackNavAction::Previous,
+            NavigationOutcome::PreviousStep,
+            before,
+            after,
+        ),
+        now,
+        next,
+    )
+    .unwrap()
 }
 
 fn sent(c: &mut ShowCoordinator, plan: &NavigationPlan, now: Instant) {
@@ -360,14 +405,22 @@ fn newer_intent_suppresses_stale_correction_and_unmapped_completion_is_withheld(
     let first = semantic(&mut c, 701, NavigationOutcome::AnimationStarted, (1, 0, false), (1, 1, true), now, &mut next);
     let second = semantic(&mut c, 702, NavigationOutcome::AnimationStarted, (1, 1, false), (1, 2, true), now, &mut next);
     assert!(second.native_actions.is_empty());
+    let second_operation = c.active().unwrap().native_actions.iter().find(|tracking| {
+        tracking.authority_agent == "a" && tracking.send_state == NativeActionSendState::Queued
+    }).unwrap().operation_id;
     let op_a = first.native_actions.iter().find(|command| command.agent_id == "a").unwrap().operation_id;
     ack(&mut c, "a", 10, op_a, 1, 0, 2, now, &mut next);
     assert!(!c.active().unwrap().native_actions.iter().any(|tracking| tracking.correction));
     let completed = semantic(&mut c, 703, NavigationOutcome::AnimationCompleted, (1, 2, true), (1, 2, false), now, &mut next);
-    assert!(completed.native_actions.is_empty());
+    assert_eq!(completed.native_actions.len(), 1);
+    assert_eq!(
+        completed.native_actions[0].operation_id,
+        second_operation,
+        "новый пользовательский AnimationStarted изучает mapping одним guarded Next"
+    );
     assert!(completed.commands.is_empty());
-    // Первый pump снимает устаревший head; следующий scheduler turn не должен
-    // отправить появившийся после него unmapped completion.
+    ack(&mut c, "a", 10, second_operation, 1, 0, 3, now, &mut next);
+    // Следующий scheduler turn не должен отправить unmapped completion.
     let follow_up = c.pump_native_actions(Some("a"), now);
     assert!(follow_up.native_actions.is_empty() && follow_up.commands.is_empty());
     assert!(
@@ -1104,4 +1157,350 @@ fn previous_slide_uses_initial_native_phase() {
     assert!(plan.commands.iter().any(|command| {
         command.agent_id == "raster" && command.click_index.is_none()
     }));
+}
+
+#[test]
+fn new_slide_waits_for_real_click_count_then_learns_unknown_mapping() {
+    let (mut c, now) = multi_group();
+    let mut id = 70_000;
+    let mut next = || { id += 1; id };
+    c.begin_local_navigation(7001, crate::playback::PlaybackNavAction::GoTo(2), 7, now, &mut next)
+        .unwrap();
+    let changed = c.complete_local_navigation(
+        local_outcome(
+            7001,
+            crate::playback::PlaybackNavAction::GoTo(2),
+            NavigationOutcome::SlideChanged,
+            (1, 0, false),
+            (2, 0, false),
+        ),
+        now,
+        &mut next,
+    ).unwrap();
+    assert_eq!(changed.commands.len(), 3);
+    for agent in ["a", "b"] {
+        let command = changed.commands.iter().find(|command| command.agent_id == agent).unwrap();
+        ack_with_count(
+            &mut c,
+            agent,
+            if agent == "a" { 10 } else { 20 },
+            command.operation_id,
+            2,
+            0,
+            0,
+            2,
+            now,
+            &mut next,
+        );
+        c.active.as_mut().unwrap().participants.get_mut(agent).unwrap().semantic_clicks.clear();
+    }
+    c.on_status("raster", &raster_status(30, 2, 0, 2), now);
+
+    let started = semantic(
+        &mut c,
+        7002,
+        NavigationOutcome::AnimationStarted,
+        (2, 0, false),
+        (2, 1, true),
+        now,
+        &mut next,
+    );
+    assert!(started.native_actions.is_empty() && started.commands.is_empty());
+    assert_eq!(c.active().unwrap().native_actions.len(), 2);
+    for agent in ["a", "b"] {
+        assert_eq!(
+            c.active().unwrap().participants[agent].native_navigation.last_outcome.as_deref(),
+            Some("native_click_count_pending")
+        );
+        c.on_status(
+            agent,
+            &status_click(if agent == "a" { 10 } else { 20 }, 2, 0, 2, 0, 3),
+            now,
+        );
+    }
+
+    let learning = c.pump_native_actions(None, now);
+    assert_eq!(learning.native_actions.len(), 2);
+    assert!(learning.native_actions.iter().all(|command| {
+        command.action == presentator_fleet::protocol::NativeAction::Next
+    }));
+    sent(&mut c, &learning, now);
+    for command in &learning.native_actions {
+        ack_with_count(
+            &mut c,
+            &command.agent_id,
+            if command.agent_id == "a" { 10 } else { 20 },
+            command.operation_id,
+            2,
+            1,
+            2,
+            4,
+            now,
+            &mut next,
+        );
+    }
+    for agent in ["a", "b"] {
+        let participant = &c.active().unwrap().participants[agent];
+        assert_eq!(participant.semantic_clicks.get(&(2, 1)), Some(&1));
+        assert_eq!(
+            participant.native_navigation.last_outcome.as_deref(),
+            Some("animation_step_observed")
+        );
+    }
+    assert_eq!(
+        c.active().unwrap().last_navigation.as_ref().unwrap().synchronization,
+        NavigationSynchronization::AnimationStepObserved
+    );
+}
+
+#[test]
+fn automatic_completion_learns_mapping_before_four_native_clicks() {
+    let (mut c, now) = multi_group();
+    let mut id = 71_000;
+    let mut next = || { id += 1; id };
+    let completion = semantic(
+        &mut c,
+        7101,
+        NavigationOutcome::AnimationCompleted,
+        (1, 1, true),
+        (1, 1, false),
+        now,
+        &mut next,
+    );
+    assert_eq!(completion.native_actions.len(), 2);
+    sent(&mut c, &completion, now);
+    for command in &completion.native_actions {
+        ack(
+            &mut c,
+            &command.agent_id,
+            if command.agent_id == "a" { 10 } else { 20 },
+            command.operation_id,
+            1,
+            1,
+            2,
+            now,
+            &mut next,
+        );
+    }
+    for agent in ["a", "b"] {
+        assert_eq!(c.active().unwrap().participants[agent].semantic_clicks.get(&(1, 1)), Some(&1));
+    }
+
+    for (offset, before, after) in [(0, 1, 2), (1, 2, 3), (2, 3, 4)] {
+        let started = semantic(
+            &mut c,
+            7110 + offset,
+            NavigationOutcome::AnimationStarted,
+            (1, before, false),
+            (1, after, true),
+            now,
+            &mut next,
+        );
+        assert_eq!(started.native_actions.len(), 2);
+        assert!(started.native_actions.iter().all(|command| {
+            command.action == presentator_fleet::protocol::NativeAction::Next
+        }));
+        sent(&mut c, &started, now);
+        for command in &started.native_actions {
+            ack(
+                &mut c,
+                &command.agent_id,
+                if command.agent_id == "a" { 10 } else { 20 },
+                command.operation_id,
+                1,
+                after,
+                10 + offset as u64,
+                now,
+                &mut next,
+            );
+        }
+    }
+
+    let beyond_last = semantic(
+        &mut c,
+        7120,
+        NavigationOutcome::AnimationStarted,
+        (1, 4, false),
+        (1, 5, true),
+        now,
+        &mut next,
+    );
+    assert!(beyond_last.native_actions.is_empty() && beyond_last.commands.is_empty());
+    assert!(c.active().unwrap().native_actions.is_empty());
+    for agent in ["a", "b"] {
+        assert_eq!(c.active().unwrap().participants[agent].current_click, Some(4));
+        assert_eq!(
+            c.active().unwrap().participants[agent].native_navigation.last_outcome.as_deref(),
+            Some("stale_native_baseline")
+        );
+    }
+}
+
+#[test]
+fn slow_next_previous_work_without_prelearned_mappings() {
+    let (mut c, now) = multi_group();
+    let mut id = 72_000;
+    let mut next = || { id += 1; id };
+    for (offset, before, after) in [(0, 0, 1), (1, 1, 2), (2, 2, 3)] {
+        let plan = semantic(
+            &mut c,
+            7201 + offset,
+            NavigationOutcome::AnimationStarted,
+            (1, before, false),
+            (1, after, true),
+            now,
+            &mut next,
+        );
+        assert_eq!(plan.native_actions.len(), 2);
+        sent(&mut c, &plan, now);
+        for command in &plan.native_actions {
+            ack(
+                &mut c,
+                &command.agent_id,
+                if command.agent_id == "a" { 10 } else { 20 },
+                command.operation_id,
+                1,
+                after,
+                2 + offset as u64,
+                now,
+                &mut next,
+            );
+        }
+    }
+    for agent in ["a", "b"] {
+        c.active.as_mut().unwrap().participants.get_mut(agent).unwrap().semantic_clicks.clear();
+    }
+    let previous = previous_semantic(&mut c, 7210, (1, 3, false), (1, 2, false), now, &mut next);
+    assert_eq!(previous.native_actions.len(), 2);
+    assert!(previous.native_actions.iter().all(|command| {
+        command.action == presentator_fleet::protocol::NativeAction::Previous
+    }));
+    sent(&mut c, &previous, now);
+    for command in &previous.native_actions {
+        ack(
+            &mut c,
+            &command.agent_id,
+            if command.agent_id == "a" { 10 } else { 20 },
+            command.operation_id,
+            1,
+            2,
+            10,
+            now,
+            &mut next,
+        );
+    }
+    for agent in ["a", "b"] {
+        assert_eq!(c.active().unwrap().participants[agent].semantic_clicks.get(&(1, 2)), Some(&2));
+        assert_eq!(c.active().unwrap().participants[agent].current_click, Some(2));
+    }
+}
+
+#[test]
+fn rapid_next_and_already_completed_native_effect_do_not_add_another_next() {
+    let (mut c, now) = multi_group();
+    let mut id = 73_000;
+    let mut next = || { id += 1; id };
+    let first = semantic(
+        &mut c,
+        7301,
+        NavigationOutcome::AnimationStarted,
+        (1, 0, false),
+        (1, 1, true),
+        now,
+        &mut next,
+    );
+    sent(&mut c, &first, now);
+    let second = semantic(
+        &mut c,
+        7302,
+        NavigationOutcome::AnimationStarted,
+        (1, 1, false),
+        (1, 2, true),
+        now,
+        &mut next,
+    );
+    assert!(second.native_actions.is_empty());
+    let first_a = first.native_actions.iter().find(|command| command.agent_id == "a").unwrap();
+    ack(&mut c, "a", 10, first_a.operation_id, 1, 1, 2, now, &mut next);
+    let dispatched = c.pump_native_actions(Some("a"), now);
+    assert_eq!(dispatched.native_actions.len(), 1);
+    sent(&mut c, &dispatched, now);
+    ack(&mut c, "a", 10, dispatched.native_actions[0].operation_id, 1, 2, 3, now, &mut next);
+
+    let completed = semantic(
+        &mut c,
+        7303,
+        NavigationOutcome::AnimationCompleted,
+        (1, 2, true),
+        (1, 2, false),
+        now,
+        &mut next,
+    );
+    assert!(completed.native_actions.is_empty() && completed.commands.is_empty());
+    assert!(c.active().unwrap().native_actions.iter().all(|tracking| tracking.authority_agent != "a"));
+    assert_eq!(c.active().unwrap().participants["a"].current_click, Some(2));
+}
+
+#[test]
+fn known_mapping_mismatch_is_still_withheld() {
+    let (mut c, now) = multi_group();
+    for agent in ["a", "b"] {
+        let participant = c.active.as_mut().unwrap().participants.get_mut(agent).unwrap();
+        participant.current_click = Some(2);
+        remember_semantic_click(participant, 1, 1, 1);
+    }
+    let mut id = 74_000;
+    let mut next = || { id += 1; id };
+    let plan = semantic(
+        &mut c,
+        7401,
+        NavigationOutcome::AnimationStarted,
+        (1, 1, false),
+        (1, 2, true),
+        now,
+        &mut next,
+    );
+    assert!(plan.native_actions.is_empty() && plan.commands.is_empty());
+    assert!(c.active().unwrap().native_actions.is_empty());
+    assert!(c.active().unwrap().native_action_history.iter().any(|terminal| {
+        terminal.result == NativeActionResult::Cancelled
+    }));
+    for agent in ["a", "b"] {
+        assert_eq!(
+            c.active().unwrap().participants[agent].native_navigation.last_outcome.as_deref(),
+            Some("stale_native_baseline")
+        );
+    }
+}
+
+#[test]
+fn close_cancels_intent_waiting_for_native_click_count() {
+    let (mut c, now) = multi_group();
+    for agent in ["a", "b"] {
+        c.on_status(
+            agent,
+            &status_click(if agent == "a" { 10 } else { 20 }, 1, 0, 0, 0, 2),
+            now,
+        );
+    }
+    let mut id = 75_000;
+    let mut next = || { id += 1; id };
+    let waiting = semantic(
+        &mut c,
+        7501,
+        NavigationOutcome::AnimationStarted,
+        (1, 0, false),
+        (1, 1, true),
+        now,
+        &mut next,
+    );
+    assert!(waiting.native_actions.is_empty());
+    assert_eq!(c.active().unwrap().native_actions.len(), 2);
+    let close = c.close_active();
+    assert_eq!(close.close.len(), 3);
+    assert!(c.active().unwrap().native_actions.is_empty());
+    assert!(c.active().unwrap().native_action_history.iter().any(|terminal| {
+        terminal.result == NativeActionResult::Cancelled
+    }));
+    assert!(c.pump_native_actions(None, now).native_actions.is_empty());
 }

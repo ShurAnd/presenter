@@ -7,6 +7,15 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
 Обязательные правила разработки — [`../../AGENTS.md`](../../AGENTS.md).
 Компактная история — [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
+## HOTFIX №14.4.4 · 17 декабря 2026
+
+[Native Animation Dispatch Regression](52_NATIVE_ANIMATION_DISPATCH.md) устраняет циклическую
+зависимость первого NativeAction от ещё не изученного mapping и сохраняет intent при временном
+ClickCount=0. Unknown mapping изучается одним guarded Next/Previous и ACK; доказанный target
+использует GotoClickAbsolute, stale/last-click/Previous guards сохранены. 66 coordinator
+regressions и реальный same-host Native PowerPoint слайдов 5–7 PASS; физическая приёмка владельца
+PENDING. Protocol 4 и Application API 1 сохранены.
+
 ## FIX №14.4.3 · 17 декабря 2026
 
 [Playback Consistency & Runtime Recovery](51_PLAYBACK_CONSISTENCY.md) фиксирует целевую

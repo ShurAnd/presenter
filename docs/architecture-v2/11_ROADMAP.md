@@ -497,6 +497,16 @@ legacy ждёт переноса регрессий в №4 и извлечен�
 - **Следующий пакет:** №14.5 начинается после внешнего ревью и ручной приёмки. Не начинать OOXML Agent,
   Android/Linux, Merger, удаление Legacy, streaming/drift correction или общий рефакторинг.
 
+### 14.4.4. Native Animation Dispatch Regression
+
+- **Объём:** только восстановление последовательных Native OnClick после №14.4.3,
+  временный ClickCount=0, ACK mapping и адресная диагностика.
+- **Статус:** unknown mapping больше не отменяет guarded Next/Previous; известное
+  противоречие baseline, границы и bounded correction сохранены. 66 coordinator regressions
+  и реальный same-host Native PowerPoint на исходных слайдах 5–7 Debug/Release PASS;
+  физическая приёмка владельца PENDING. Отчёт: [52_NATIVE_ANIMATION_DISPATCH.md](52_NATIVE_ANIMATION_DISPATCH.md).
+- **Следующий пакет:** не начинать до внешнего ревью и ручной приёмки HOTFIX.
+
 ### 15. Интеграция PDF, видео и изображений
 
 - **Объём:** PDFium/Hayro, video libmpv/MFPlay, image/Raster resources в новый GUI;

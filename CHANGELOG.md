@@ -4,6 +4,20 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## HOTFIX №14.4.4 · 17 декабря 2026
+
+- Исправлена циклическая зависимость Native dispatch от ещё не изученного semantic mapping:
+  один guarded Next/Previous и фактический ACK изучают соответствие; доказанные цели используют
+  существующий GotoClickAbsolute.
+- Временный ClickCount=0/None сохраняет intent в bounded ожидании свежей telemetry. Известный
+  stale baseline, последний Native шаг, Previous при нуле и повторная blind correction запрещены;
+  диагностика before/expected click исправлена.
+- 66 адресных coordinator regressions, workspace check и реальный same-host Native PowerPoint
+  на слайдах 5–7 исходной PPTX PASS, включая видимые OnClick и Previous. Физическая приёмка
+  владельца PENDING. Отчёт: `docs/architecture-v2/52_NATIVE_ANIMATION_DISPATCH.md`.
+- Штатная Release и Native smoke без Vite PASS; EXE 108229120 bytes, SHA-256
+  `d6b2ff1faad5d9cba272807d365baf3910dec83a3a289a7ac3ce86b8023bedfb`.
+
 ## FIX №14.4.3 · 17 декабря 2026
 
 - Быстрые PPTX Next/Previous переведены на accepted semantic target и доказанный per-Agent

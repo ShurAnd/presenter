@@ -3,6 +3,17 @@
 Обновлено для пакета №3 (7.6.4.4, 7.6.5, 7.6.4.5): этапы 6.2, 6.3, сокращённый 6.6, видео 6.4.1–6.4.4, анализ PPTX 6.7.1, шаги Native-анимаций 6.7.2, встроенное медиа 6.7.3, финальная интеграция 6.7.4, интерактивная групповая навигация локального PowerPoint Controller 6.7.5, визуальный HOTFIX анимаций 6.7.6, управление групповым показом, надёжная передача файлов и восстановление после reconnect завершены. Аудио 6.5 отложено. Сохранены технический долг Fleet, результаты ручной приёмки, задачи Vinteo и прежние сетевые задачи. Квадратики вместо символов (пункт 3.0.1) закрыты в 3.0.2:
 `scripts/scan_ui_symbols.py` чист, прогонять его перед каждым релизом.
 
+## Architecture v2, HOTFIX №14.4.4 — Native Animation Dispatch
+
+Причина регрессии, первоначальное изучение semantic→Native mapping, ожидание временного
+ClickCount=0 и адресные проверки: `architecture-v2/52_NATIVE_ANIMATION_DISPATCH.md`.
+
+| ID | Тема | Статус/ограничение |
+|---|---|---|
+| AV2-1444-01 | Последовательные Native OnClick | **Debug/Release и реальный same-host Native PowerPoint PASS:** слайды 5–7 оригинала `b9462878…c585`, первый/последующие Next, automatic completion и Previous; появление объектов подтверждено кадрами. Физические устройства владельца — OWNER PENDING |
+| AV2-1444-02 | Automatic/сложные фазы | **LIMITED/UNKNOWN сохранены:** ожидание ClickCount bounded, unknown mapping изучается одним guarded action; произвольная pixel/auto-phase синхронизация и blind correction не добавляются |
+| AV2-1444-03 | Ручная приёмка | **OWNER PENDING:** повторить обычные Next/Previous на слайдах 5–7 на физических Native Agent, проверить каждый видимый эффект, быстрые серии и Close во время ожидания/recovery |
+
 ## Architecture v2, FIX №14.4.3 — Playback Consistency & Runtime Recovery
 
 Первопричины, семантика Previous/Video Stop, освобождение ресурсов и адресные проверки:

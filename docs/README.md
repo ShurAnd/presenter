@@ -1,5 +1,13 @@
 # Документация Presentator
 
+## HOTFIX №14.4.4 · 17 декабря 2026
+
+[Native Animation Dispatch Regression](architecture-v2/52_NATIVE_ANIMATION_DISPATCH.md)
+документирует причину отмены NativeAction при unknown mapping/ClickCount=0, guarded первоначальное
+изучение mapping по ACK, сохранённые stale/boundary/Close guards и адресные regressions. Оригинальная
+PPTX прошла реальный same-host Native PowerPoint сценарий на слайдах 5–7 с визуальными кадрами;
+отдельная физическая приёмка владельца PENDING. Protocol 4 и Application API 1 сохранены.
+
 ## FIX №14.4.3 · 17 декабря 2026
 
 [Playback Consistency & Runtime Recovery](architecture-v2/51_PLAYBACK_CONSISTENCY.md)

@@ -1,5 +1,23 @@
 # Presentator — актуальное описание проекта
 
+## HOTFIX №14.4.4 · 17 декабря 2026
+
+[Native Animation Dispatch Regression](docs/architecture-v2/52_NATIVE_ANIMATION_DISPATCH.md)
+устраняет отмену последовательных NativeAction при ещё не изученном semantic→Native mapping.
+Один guarded Next/Previous с актуальными identity/baseline guards и ACK изучает соответствие;
+доказанная цель использует существующий GotoClickAbsolute. Временный ClickCount=0/None сохраняет
+intent в bounded ожидании; известные stale baseline, Native last-click, Previous=0 и повторная
+blind correction остаются запрещены. AnimationCompleted с доказанным ростом ClickIndex также
+сохраняет mapping, same-click completion остаётся VisualPhaseUnknown.
+
+66 адресных coordinator regressions и workspace check PASS. Оригинальная PPTX `b9462878…c585`
+прошла реальный same-host Native+Raster PowerPoint сценарий на слайдах 5–7: все первые и
+последующие OnClick, automatic completion и Previous подтверждены readback и визуальными кадрами;
+stale-withheld отсутствует, Close PASS. Физическая приёмка владельца PENDING. Protocol 4 и
+Application API 1 сохранены; остальные исправления №14.4.3 не отменены.
+Штатная Release и Native smoke без Vite PASS; EXE 108229120 bytes, SHA-256
+`d6b2ff1faad5d9cba272807d365baf3910dec83a3a289a7ac3ce86b8023bedfb`.
+
 ## FIX №14.4.3 · 17 декабря 2026
 
 [Playback Consistency & Runtime Recovery](docs/architecture-v2/51_PLAYBACK_CONSISTENCY.md)

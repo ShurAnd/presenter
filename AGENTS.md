@@ -4,6 +4,25 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
+## HOTFIX №14.4.4 · 17 декабря 2026
+
+Native Animation Dispatch Regression. Unknown semantic mapping больше не отменяет обычный
+NativeAction: один guarded Next/Previous при актуальных identity/slide/baseline и existing
+per-Agent pending/inflight изучает mapping через AnimationStepObserved/remember_semantic_click.
+Доказанный target использует существующий GotoClickAbsolute. Временный ClickCount=0/None
+сохраняет intent в bounded ожидании; известный stale baseline, Native last-click, Previous=0,
+лишний completion Next и повторная blind correction запрещены. Диагностика различает
+before/expected click и причины отказа. Initial-phase Previous между слайдами сохранён.
+
+66 адресных coordinator regressions и workspace checks PASS. Оригинальная PPTX
+`b9462878…c585` прошла реальный same-host Native+Raster PowerPoint на слайдах 5–7:
+первый/последующие OnClick, automatic completion, Previous и визуальные кадры PASS;
+физическая приёмка владельца PENDING. PDF/Video/Audio/Scene/Fleet Setup/TLS/cursor не
+изменены. Protocol 4 и API 1 сохранены. Причина, evidence и handoff:
+[52_NATIVE_ANIMATION_DISPATCH.md](docs/architecture-v2/52_NATIVE_ANIMATION_DISPATCH.md).
+Штатная Release-сборка и тот же Native animation smoke без Vite PASS; EXE 108229120 bytes,
+SHA-256 `d6b2ff1faad5d9cba272807d365baf3910dec83a3a289a7ac3ce86b8023bedfb`.
+
 ## FIX №14.4.3 · 17 декабря 2026
 
 Playback Consistency & Runtime Recovery. PPTX Next/Previous используют целевое accepted OOXML

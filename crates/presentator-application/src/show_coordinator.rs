@@ -919,6 +919,13 @@ enum SemanticNativeGuard {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeSequentialDecision {
+    Dispatch,
+    AwaitClickCount,
+    Withhold(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeActionResult {
     ActionCompleted,
     SlideObserved,
@@ -1416,49 +1423,124 @@ fn pump_native_action(
                     semantic_native_click(participant, slide, step)
                 })
             });
-            let click_valid = match navigation.outcome {
-                NavigationOutcome::AnimationCompleted => {
-                    let initial_completion = navigation.before.step == Some(1)
-                        && baseline_click == Some(0);
-                    let mapped_completion = expected_click.is_some()
-                        && expected_click == baseline_click;
-                    initial_completion || mapped_completion
+            let legacy_relative = !participant.absolute_click || !participant.animation_sync;
+            let decision = if !sequential {
+                NativeSequentialDecision::Dispatch
+            } else if navigation.before.slide != baseline_slide {
+                NativeSequentialDecision::Withhold("slide_mismatch")
+            } else {
+                match navigation.outcome {
+                    NavigationOutcome::AnimationCompleted => {
+                        let initial_completion = navigation.before.step == Some(1)
+                            && baseline_click == Some(0);
+                        let mapped_completion = expected_click.is_some()
+                            && expected_click == baseline_click;
+                        if initial_completion || mapped_completion {
+                            NativeSequentialDecision::Dispatch
+                        } else {
+                            NativeSequentialDecision::Withhold("completion_mapping_mismatch")
+                        }
+                    }
+                    NavigationOutcome::PreviousStep => {
+                        let mapping_contradicts = !legacy_relative
+                            && before_click.is_some_and(|click| Some(click) != baseline_click);
+                        if mapping_contradicts {
+                            NativeSequentialDecision::Withhold("previous_mapping_mismatch")
+                        } else if baseline_click.is_some_and(|click| click > 0) {
+                            NativeSequentialDecision::Dispatch
+                        } else {
+                            NativeSequentialDecision::Withhold("previous_native_boundary")
+                        }
+                    }
+                    NavigationOutcome::AnimationStarted => {
+                        let mapping_contradicts = !legacy_relative
+                            && before_click.is_some_and(|click| Some(click) != baseline_click);
+                        if mapping_contradicts {
+                            NativeSequentialDecision::Withhold("next_mapping_mismatch")
+                        } else {
+                            match baseline_click.zip(participant.current_click_count) {
+                                Some((click, count)) if count > 0 && click < count => {
+                                    NativeSequentialDecision::Dispatch
+                                }
+                                Some((click, count)) if count > 0 && click >= count => {
+                                    NativeSequentialDecision::Withhold("native_last_click")
+                                }
+                                Some((_, count)) if count >= 0 => {
+                                    NativeSequentialDecision::AwaitClickCount
+                                }
+                                _ if baseline_click.is_none() => {
+                                    NativeSequentialDecision::Withhold("native_click_unknown")
+                                }
+                                _ => NativeSequentialDecision::AwaitClickCount,
+                            }
+                        }
+                    }
+                    _ => NativeSequentialDecision::Dispatch,
                 }
-                NavigationOutcome::PreviousStep => {
-                    let legacy_relative = !participant.absolute_click || !participant.animation_sync;
-                    (before_click == baseline_click || legacy_relative)
-                        && baseline_click.is_some_and(|click| click > 0)
-                }
-                NavigationOutcome::AnimationStarted => {
-                    let next_click_exists = baseline_click
-                        .zip(participant.current_click_count)
-                        .is_some_and(|(click, count)| count >= 0 && click < count);
-                    let legacy_relative = !participant.absolute_click || !participant.animation_sync;
-                    (before_click == baseline_click || legacy_relative) && next_click_exists
-                }
-                _ => true,
             };
-            let baseline_valid = navigation.before.slide == baseline_slide
-                && (!sequential || click_valid);
-            if !baseline_valid {
-                finish_native_action(active, index, NativeActionResult::Cancelled, now);
-                if let Some(participant) = active.participants.get_mut(agent_id) {
-                    participant.native_navigation.requires_reconciliation = true;
-                    participant.native_navigation.visual_phase_unknown = true;
-                    participant.native_navigation.last_outcome = Some("stale_native_baseline".into());
+            match decision {
+                NativeSequentialDecision::Dispatch => {}
+                NativeSequentialDecision::AwaitClickCount => {
+                    if let Some(participant) = active.participants.get_mut(agent_id) {
+                        let first_wait = participant.native_navigation.last_outcome.as_deref()
+                            != Some("native_click_count_pending");
+                        participant.native_navigation.last_outcome =
+                            Some("native_click_count_pending".into());
+                        if first_wait {
+                            jlog!(
+                                "[ShowCoordinator] NATIVE_CLICK_COUNT_WAIT agent={} operation={} intent={} actual={:?}/{:?} count={:?}",
+                                agent_id,
+                                tracking.operation_id,
+                                intent_id,
+                                baseline_slide,
+                                baseline_click,
+                                participant.current_click_count
+                            );
+                        }
+                    }
+                    return;
                 }
-                refresh_navigation_synchronization(active, intent_id);
+                NativeSequentialDecision::Withhold(reason) => {
+                    finish_native_action(active, index, NativeActionResult::Cancelled, now);
+                    if let Some(participant) = active.participants.get_mut(agent_id) {
+                        participant.native_navigation.requires_reconciliation = true;
+                        participant.native_navigation.visual_phase_unknown = true;
+                        participant.native_navigation.last_outcome = Some("stale_native_baseline".into());
+                    }
+                    refresh_navigation_synchronization(active, intent_id);
+                    let diagnostic_click = if navigation.outcome == NavigationOutcome::AnimationCompleted {
+                        expected_click
+                    } else {
+                        before_click
+                    };
+                    jlog!(
+                        "[ShowCoordinator] NATIVE_STALE_BASELINE_WITHHELD agent={} operation={} intent={} expected={:?}/{:?} actual={:?}/{:?} reason={}",
+                        agent_id,
+                        tracking.operation_id,
+                        intent_id,
+                        navigation.before.slide,
+                        diagnostic_click,
+                        baseline_slide,
+                        baseline_click,
+                        reason
+                    );
+                    return;
+                }
+            }
+            if navigation.outcome == NavigationOutcome::AnimationStarted
+                && before_click.is_none()
+                && !legacy_relative
+            {
                 jlog!(
-                    "[ShowCoordinator] NATIVE_STALE_BASELINE_WITHHELD agent={} operation={} intent={} expected={:?}/{:?} actual={:?}/{:?}",
+                    "[ShowCoordinator] NATIVE_SEMANTIC_MAPPING_PROBE agent={} operation={} intent={} slide={:?} step={:?} baseline={:?}/{:?}",
                     agent_id,
                     tracking.operation_id,
                     intent_id,
                     navigation.before.slide,
-                    expected_click,
+                    navigation.before.step,
                     baseline_slide,
                     baseline_click
                 );
-                return;
             }
         }
     }
@@ -1647,6 +1729,10 @@ fn queue_native_correction(
     let no_progress = tracking.baseline_slide == status.current_slide
         && tracking.baseline_click.is_some()
         && tracking.baseline_click == status.click_index;
+    let next_click_confirmed = status
+        .click_index
+        .zip(status.click_count)
+        .is_some_and(|(click, count)| count > 0 && click < count);
     let newer_action = active
         .native_actions
         .iter()
@@ -1669,6 +1755,7 @@ fn queue_native_correction(
                     && participant.native_navigation.correction_attempts < MAX_NATIVE_CORRECTIONS
             });
     if !no_progress
+        || !next_click_confirmed
         || tracking.correction
         || tracking.superseded
         || newer_action
@@ -9262,6 +9349,12 @@ impl ShowCoordinator {
                 NativeActionResult::SlideObserved
             }
             Some(NavigationOutcome::AnimationStarted)
+                if tracking.baseline_slide == Some(slide)
+                    && click.zip(tracking.baseline_click).is_some_and(|(after, before)| after > before) =>
+            {
+                NativeActionResult::AnimationStepObserved
+            }
+            Some(NavigationOutcome::AnimationCompleted)
                 if tracking.baseline_slide == Some(slide)
                     && click.zip(tracking.baseline_click).is_some_and(|(after, before)| after > before) =>
             {

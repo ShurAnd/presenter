@@ -308,6 +308,119 @@ fn role_switch_probe_run(shell: Arc<ShellState>, app: tauri::AppHandle) {
     }
 }
 
+fn embedded_native_position(
+    api: &Arc<presentator_api::ApplicationApi>,
+) -> Option<(u32, i32, i32)> {
+    api.snapshot().playback.agent_navigation.first().and_then(|agent| {
+        Some((
+            agent.observed.slide?,
+            agent.observed.step?,
+            agent.observed.step_count?,
+        ))
+    })
+}
+
+fn embedded_native_animation_slides(
+    api: &Arc<presentator_api::ApplicationApi>,
+    sequence: &mut u64,
+) -> Result<(), String> {
+    let slides = std::env::var("PRESENTATOR_PROBE_ANIMATION_SLIDES")
+        .map_err(|_| "PRESENTATOR_PROBE_ANIMATION_SLIDES не задан".to_string())?;
+    let slides: Vec<u32> = slides
+        .split(',')
+        .map(|value| value.trim().parse::<u32>().map_err(|_| "некорректный список animation slides".to_string()))
+        .collect::<Result<_, _>>()?;
+    for slide in slides {
+        embedded_submit(api, presentator_api::UserCommand::GoToSlide { slide }, sequence)?;
+        embedded_wait(api, |_| {
+            embedded_native_position(api).is_some_and(|(actual, click, count)| {
+                actual == slide && click == 0 && count > 0
+            })
+        }, "fresh Native ClickCount after absolute GoTo")?;
+        let mut started_steps = 0u32;
+        let mut completions = 0u32;
+        loop {
+            let before = embedded_native_position(api)
+                .ok_or_else(|| "Native animation position отсутствует".to_string())?;
+            if before.0 != slide {
+                return Err(format!("Native покинул слайд {slide} до последнего OnClick: {before:?}"));
+            }
+            if before.1 >= before.2 {
+                break;
+            }
+            embedded_submit(api, presentator_api::UserCommand::Next, sequence)?;
+            embedded_wait(api, |snapshot| {
+                snapshot.playback.pending_operations == 0
+                    && snapshot.playback.pending_local_navigation.unwrap_or(0) == 0
+            }, "targeted Native animation terminal")?;
+            let after = embedded_native_position(api)
+                .ok_or_else(|| "Native animation position потеряна после Next".to_string())?;
+            let navigation = api.snapshot().playback.last_navigation.clone()
+                .ok_or_else(|| "Native animation outcome отсутствует".to_string())?;
+            match navigation.outcome.as_str() {
+                "animation_started" => {
+                    if after.0 != slide || after.1 != before.1 + 1 {
+                        return Err(format!(
+                            "AnimationStarted не дал ровно один Native OnClick: slide={slide} before={before:?} after={after:?} navigation={navigation:?}"
+                        ));
+                    }
+                    started_steps += 1;
+                }
+                "animation_completed" => {
+                    if after.0 != slide || after.1 < before.1 || after.1 > before.1 + 1 {
+                        return Err(format!(
+                            "AnimationCompleted изменил Native позицию небезопасно: slide={slide} before={before:?} after={after:?}"
+                        ));
+                    }
+                    completions += 1;
+                }
+                other => {
+                    return Err(format!(
+                        "Next до последнего Native OnClick вернул {other}: slide={slide} before={before:?} after={after:?}"
+                    ));
+                }
+            }
+            embedded_log(&format!(
+                "NATIVE_ANIMATION_STEP slide={slide} before_click={} after_click={} count={} outcome={} synchronization={}",
+                before.1,
+                after.1,
+                after.2,
+                navigation.outcome,
+                navigation.synchronization
+            ));
+            std::thread::sleep(std::time::Duration::from_millis(
+                std::env::var("PRESENTATOR_PROBE_STEP_HOLD_MS")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0),
+            ));
+        }
+        if started_steps == 0 {
+            return Err(format!("На слайде {slide} не подтверждён ни один AnimationStarted"));
+        }
+        let final_position = embedded_native_position(api).unwrap();
+        embedded_submit(api, presentator_api::UserCommand::Previous, sequence)?;
+        embedded_wait(api, |_| {
+            embedded_native_position(api).is_some_and(|(actual, click, count)| {
+                actual == slide && click == final_position.1 - 1 && count == final_position.2
+            })
+        }, "targeted Native Previous readback")?;
+        let previous = embedded_native_position(api).unwrap();
+        if previous.0 != slide || previous.1 != final_position.1 - 1 {
+            return Err(format!(
+                "Previous не вернул один Native OnClick: slide={slide} before={final_position:?} after={previous:?}"
+            ));
+        }
+        embedded_log(&format!(
+            "NATIVE_ANIMATION_SMOKE slide={slide} started={started_steps} completions={completions} final_click={}/{} previous_click={}",
+            final_position.1,
+            final_position.2,
+            previous.1
+        ));
+    }
+    Ok(())
+}
+
 fn embedded_player_probe_run(shell: Arc<ShellState>, app: tauri::AppHandle) {
     let result = embedded_player_probe(&shell, &app);
     match result {
@@ -1684,6 +1797,10 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             } else if std::env::var_os("PRESENTATOR_PROBE_SWITCH_BEFORE_CLOSE").is_some() {
                 embedded_log("EMBEDDED_PLAYER_PROBE MATERIAL_SWITCH ordinary_navigation=not_required");
             } else if let Some(animation) = std::env::var_os("PRESENTATOR_PROBE_ANIMATION") {
+                if animation == "slides" {
+                    embedded_native_animation_slides(&api, &mut sequence)?;
+                    embedded_log("EMBEDDED_PLAYER_PROBE OOXML_NAV native_animation_slides=verified rapid=not_requested");
+                } else {
                 let automatic = animation == "auto";
                 let count = if automatic { 2 } else { 3 };
                 let mut observations = Vec::new();
@@ -1772,6 +1889,7 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                     snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(2)
                 }, "OOXML GoToSlide observation")?;
                 embedded_log("EMBEDDED_PLAYER_PROBE OOXML_NAV animation=verified rapid=bounded previous=observed goto=2");
+                }
             } else {
                 let initial = api.snapshot().playback.observed.clone();
                 let initial_observation = controller.ooxml.last_observation();
