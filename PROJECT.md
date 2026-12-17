@@ -1,5 +1,23 @@
 # Presentator — актуальное описание проекта
 
+## FIX №14.4.7 · 18 декабря 2026
+
+[Show Lifecycle Stability & Emergency Recovery](docs/architecture-v2/55_SHOW_LIFECYCLE_STABILITY_EMERGENCY_RECOVERY.md)
+делает повторный Start идемпотентным на frontend/Runtime/Agent, изолирует старый PSE lifecycle
+и ограничивает Close честным Unconfirmed вместо бесконечного Closing. `force_reset_show` и
+`force_reset_agent_show` работают через Application API 1 и capability-gated Protocol 4 с
+отдельной приоритетной очередью и фактическим ACK фона. Auto-return после индивидуального Reset
+подавлен только для текущего ShowId; явный Restore создаёт новый ShowId.
+
+PSE background остаётся под fullscreen player. PreviewHost не отправляет одинаковые
+UpdateRasterReadiness; command diagnostics содержит точный subtype. Реальные same-host
+PSE/PDF/Image/Native/Raster/Video, Chairman revocation, offline Agent и Release smoke PASS,
+включая ForceReset на двух Agent, Video Start/Pause/Resume/Seek/Stop и внутренний hyperlink.
+Application API — 44 Debug и 42 Release scenarios. Оригинальные материалы, физические Agent,
+DPI/звук и fault-injection Image — OWNER PENDING/NOT TESTED. Protocol 4 и Application API 1
+сохранены. Штатная Release PASS; EXE 109423616 bytes, SHA-256
+`3dcfbc62a288cc016c750159e9cfe35ce9f3bdd724ac8488fbb42c541bbcacd0`.
+
 ## Пакет №14.4.6 · 17 декабря 2026
 
 [Fleet Stability, PSE Optimization, Navigation & Media Fixes](docs/architecture-v2/54_FLEET_STABILITY_PSE_OPTIMIZATION_MEDIA_FIXES.md)

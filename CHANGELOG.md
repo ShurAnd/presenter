@@ -4,6 +4,23 @@
 релизов и матрицы не копируются сюда: они сохранены в связанных документах и Git.
 Исторические результаты не являются повторной проверкой текущего HEAD.
 
+## FIX №14.4.7 · 18 декабря 2026
+
+- Повторный Start активного материала стал идемпотентным на frontend/Runtime/Agent; старый PSE
+  timeout изолирован от нового Image, Close получил bounded Unconfirmed. Добавлены аварийные
+  `force_reset_show` и `force_reset_agent_show` с приоритетной очередью и фактическим ACK фона.
+- Индивидуальный Reset подавляет auto-return только текущего ShowId; явный Restore создаёт новый
+  ShowId. Chairman отзывается, Fleet Server, connections, материалы, cache/trust и show_enabled
+  сохраняются. PSE background остаётся под fullscreen player.
+- UpdateRasterReadiness отправляется только по фактическим изменениям, command diagnostics
+  содержит точный subtype. Реальные same-host PSE/PDF/Image/Native/Raster/Video, Chairman,
+  offline Agent, ForceReset на двух Agent и внутренний hyperlink PASS.
+- Application API — 44 Debug и 42 Release scenarios. Оригинальные материалы, физические Agent,
+  DPI/звук и fault-injection Image — OWNER PENDING/NOT TESTED. Подробности:
+  `docs/architecture-v2/55_SHOW_LIFECYCLE_STABILITY_EMERGENCY_RECOVERY.md`.
+- Штатная Release PASS; EXE 109423616 bytes, SHA-256
+  `3dcfbc62a288cc016c750159e9cfe35ce9f3bdd724ac8488fbb42c541bbcacd0`.
+
 ## Пакет №14.4.6 · 17 декабря 2026
 
 - Восстановление активного показа предыдущего Operator удалено; старый `fleet_active_show` больше

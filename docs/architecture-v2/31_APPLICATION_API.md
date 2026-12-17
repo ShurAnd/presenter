@@ -67,7 +67,7 @@ Serde representation: `{"type":"snake_case_name","params":{...}}`; unit-кома
 |---|---|
 | Материалы | `add_materials`, `remove_material`, `rename_material`, `move_material`, `set_material_repeat`, `prepare_material`, `retry_material_preparation`, `cancel_material_preparation`, `select_preview_material`, `prepare_raster`, `cancel_raster_preparation` |
 | Мероприятие | `new_event`, `open_event`, `save_event`, `save_event_as`, `close_event` |
-| Показ | `start_show`, `close_show`, `force_finish`, `next`, `previous`, `go_to_slide`, `synchronize`, `restore_all`, `restore_device`, `set_chairman`, `cancel_chairman`, `capture_control`, `set_forced_display_mode`, `discard_recovery`, `continue_recovery` |
+| Показ | `start_show`, `close_show`, `force_finish`, `force_reset_show`, `force_reset_agent_show`, `next`, `previous`, `go_to_slide`, `synchronize`, `restore_all`, `restore_device`, `set_chairman`, `cancel_chairman`, `capture_control`, `set_forced_display_mode`, `discard_recovery`, `continue_recovery` |
 | Цели/режимы | `set_target_selected`, `select_all_targets`, `set_display_mode` |
 | Локальный показ | `open_standalone`, `close_standalone`, `reopen_standalone`, `set_local_playback_enabled` |
 | Видео/медиа | `video_control`, `embedded_media_control`; VideoControl: `start`, `pause`, `resume`, `stop`, `restart`, `set_muted`, `seek` |
@@ -84,6 +84,22 @@ hint/FileMeta/SHA-256/Controller generation. `plan_selected_start` в
 `presentator-application/src/runtime.rs` использует Material/Fleet/Sync snapshots,
 проверяет readiness, online/offline участников, capabilities и lifecycle, создаёт
 обычный Start и вызывает тот же `ShowRuntime::start`, что и desktop.
+
+Повторный Start текущего материала — идемпотентный no-op и для `start_show`, и для
+эквивалентного `start_show_selected`: GroupId, per-Agent ShowId, позиция, animations/media
+и player lease сохраняются. StartSelected с другими целями проходит обычную проверку
+участников, а не принимается как эквивалентный повтор. После нормального Close новый Start
+создаёт новую корректную identity.
+
+`force_reset_show` приоритетно инвалидирует текущую группу и pending operations, а
+`force_reset_agent_show` делает это только для одного Agent. Protocol 4 использует
+capability-gated `PresentationCommand::ForceReset` с отдельной bounded очередью. Accepted
+означает лишь приём команды: фактический результат публикуется в `snapshot.emergency`
+после подтверждения освобождения и фонового кадра либо честного partial/unconfirmed.
+Сетевые подключения, материалы, cache, trust, engine preferences и `show_enabled` сохраняются.
+Индивидуальный reset подавляет автоматическое возвращение только к сброшенному ShowId;
+явный `restore_device` создаёт новый ShowId, следующий материал восстанавливает обычную
+политику участия. Старый `force_finish` сохранён для совместимости.
 
 `next`/`previous` — одна семантическая команда. В runtime-потоке она выбирает
 групповой Show либо standalone Playback. Frontend не отправляет пару local+Fleet
@@ -240,6 +256,7 @@ SecretProtector, channels и debug mutable state отсутствуют. Instant
 | `vinteo` | public settings, favorites, has_password flags, auth/call/pending/stale/can_*; пароля/DPAPI нет |
 | `offline` | export generation/state/plan/warnings/progress/cancel; import availability |
 | `recovery` | prompt/enabled/finish/write/tracking/error/material hints без raw SavedActiveShow |
+| `emergency` | bounded аварийные reset identity/state и per-Agent targets: running/confirmed/partial/unconfirmed/unavailable/failed |
 | `operations` | bounded id/kind/label/state/message |
 | `shutdown` | confirmed outcome и ошибки/неподтверждённые ресурсы по подсистемам |
 | `readiness` | can_start/close/next/previous/seek/restore/synchronize/call/hang_up с reason code |

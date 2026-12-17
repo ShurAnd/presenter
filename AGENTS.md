@@ -4,6 +4,30 @@
 `PROJECT.md` и специализированных документов. Не читать весь проект без
 необходимости. Проверять вложенные `AGENTS.md` при работе в подкаталогах.
 
+## FIX №14.4.7 · 18 декабря 2026
+
+Show Lifecycle Stability & Emergency Recovery. Повторный Start текущего материала является
+идемпотентным no-op на frontend, Runtime и Agent, включая Preparing; GroupId, per-Agent ShowId,
+позиция и PSE lease сохраняются. StartSelected с другим составом участников отклоняется.
+Старый PSE timeout больше не меняет новый Image. Close получил 45-секундный bounded lifecycle
+с честным Unconfirmed вместо бесконечного Closing.
+
+Application API 1 получил `force_reset_show` и `force_reset_agent_show`; Protocol 4 сохранён
+и получил capability-gated `PresentationCommand::ForceReset` с отдельной bounded очередью.
+Accepted не является завершением: Agent подтверждает освобождение player и фактически
+нарисованный фон. Индивидуальный Reset подавляет auto-return только текущего ShowId,
+явный Restore создаёт новый ShowId, следующий материал восстанавливает обычное участие.
+Chairman корректно отзывается, Fleet Server/connections/cache/trust/show_enabled сохраняются.
+
+PSE background остаётся под fullscreen player. PreviewHost отправляет UpdateRasterReadiness
+только по фактическим изменениям; command diagnostics содержит точный subtype. Реальные same-host
+PSE/PDF/Image/Native/Raster/Video, Chairman revocation, offline Agent, Release API 42 и
+ForceReset/Video/hyperlink smoke PASS. Оригинальные материалы, физические Agent/DPI/звук,
+fault-injection Image и долгий soak — OWNER PENDING/NOT TESTED. Причины, измерения и handoff:
+[55_SHOW_LIFECYCLE_STABILITY_EMERGENCY_RECOVERY.md](docs/architecture-v2/55_SHOW_LIFECYCLE_STABILITY_EMERGENCY_RECOVERY.md).
+Штатная Release PASS; EXE 109423616 bytes, SHA-256
+`3dcfbc62a288cc016c750159e9cfe35ce9f3bdd724ac8488fbb42c541bbcacd0`.
+
 ## Пакет №14.4.6 · 17 декабря 2026
 
 Fleet Stability, PSE Optimization, Navigation & Media Fixes. Старый активный показ после

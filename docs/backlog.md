@@ -3,6 +3,20 @@
 Обновлено для пакета №3 (7.6.4.4, 7.6.5, 7.6.4.5): этапы 6.2, 6.3, сокращённый 6.6, видео 6.4.1–6.4.4, анализ PPTX 6.7.1, шаги Native-анимаций 6.7.2, встроенное медиа 6.7.3, финальная интеграция 6.7.4, интерактивная групповая навигация локального PowerPoint Controller 6.7.5, визуальный HOTFIX анимаций 6.7.6, управление групповым показом, надёжная передача файлов и восстановление после reconnect завершены. Аудио 6.5 отложено. Сохранены технический долг Fleet, результаты ручной приёмки, задачи Vinteo и прежние сетевые задачи. Квадратики вместо символов (пункт 3.0.1) закрыты в 3.0.2:
 `scripts/scan_ui_symbols.py` чист, прогонять его перед каждым релизом.
 
+## Architecture v2, пакет №14.4.7 — Show Lifecycle & Emergency Recovery
+
+Причины, семантика ForceReset и фактические проверки:
+`architecture-v2/55_SHOW_LIFECYCLE_STABILITY_EMERGENCY_RECOVERY.md`.
+
+| ID | Тема | Статус/ограничение |
+|---|---|---|
+| AV2-1447-01 | Оригинальные материалы владельца | **NOT TESTED:** `test (2).txt` и исходные PPTX/PDF/JPG отсутствуют на стенде. Проверены специализированные эквивалентные fixtures, SHA оригинального JPG не подтверждён |
+| AV2-1447-02 | Физические Agent и визуальный PSE transition | **OWNER PENDING:** same-host PSE/PDF/Image/Native/Raster и background frames PASS; физические мониторы, DPI, Windows 10 и звук проверяет владелец |
+| AV2-1447-03 | React StrictMode mount | **PENDING/intermittent:** один Chairman-запуск получил PSE Open Failed после двойного mount/attach, повторный полный сценарий PASS. Гонка не объявляется устранённой |
+| AV2-1447-04 | Fault injection Image → Close → PPTX | **NOT TESTED:** реальный GUI-сценарий не выполнен; unit/release lifecycle проверены отдельно |
+| AV2-1447-05 | Coordinator baseline | **3 исходных FAIL:** те же ошибки воспроизведены на чистом HEAD. Остальные 29 participants PASS; long-animation runners не выдаются за PASS |
+| AV2-1447-06 | `--application-probe` recovery | **Исходный FAIL:** ожидание prompt несовместимо с удалённым recovery Operator из №14.4.6; актуальный Application API probe — 44 Debug и 42 Release scenarios PASS |
+
 ## Architecture v2, пакет №14.4.6 — Fleet Stability & PSE Optimization
 
 Причины и проверки: `architecture-v2/54_FLEET_STABILITY_PSE_OPTIMIZATION_MEDIA_FIXES.md`.

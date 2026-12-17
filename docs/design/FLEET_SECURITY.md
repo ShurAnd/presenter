@@ -351,3 +351,20 @@ Windows capture ограничен четырьмя navigation keys текуще
 снимается при Close/revoke/shutdown. Глобальный low-level keyboard/mouse hook не
 используется; произвольные клавиши и пользовательский ввод в журнал не записываются.
 Секреты, credentials и platform handles отсутствуют в intent/ACK и snapshots.
+
+
+## Аварийный сброс показа (пакет №14.4.7)
+
+`ForceReset` исполняется только внутри авторизованной WSS session и только с
+совпадающими AgentId/session/ShowId и negotiated `emergency_reset` capability.
+Controller не принимает identity устройства из произвольного payload. Agent проверяет
+сессию повторно в точке принятия, а операции старше reset boundary не исполняет.
+Команда не содержит путей, произвольных действий ОС или процессов; чужие PowerPoint
+процессы не завершаются.
+
+Групповой и индивидуальный reset не отзывают trust, сертификаты, кэш и не разрывают
+соединения. Подтверждение фона и release привязаны к reset operation/ShowId; stale ACK
+не активирует старый player и не меняет новый показ. Сброшенный Chairman теряет
+authority, права Operator сохраняются. Ошибка release/background публикуется как
+partial/Failed/Unconfirmed, а не как полный успех. Секреты и credentials в emergency
+projection и журналы не включаются.

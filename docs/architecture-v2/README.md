@@ -7,6 +7,15 @@ Controller, Agent, Fleet Protocol 4 и существующих форматов
 Обязательные правила разработки — [`../../AGENTS.md`](../../AGENTS.md).
 Компактная история — [`../../CHANGELOG.md`](../../CHANGELOG.md).
 
+## FIX №14.4.7 · 18 декабря 2026
+
+[Show Lifecycle Stability & Emergency Recovery](55_SHOW_LIFECYCLE_STABILITY_EMERGENCY_RECOVERY.md)
+исправляет повторный Start, изоляцию PSE lifecycle и bounded Close, добавляет typed
+ForceResetShow/ForceResetAgentShow с фактическим ACK фона и suppress auto-return. Материальные
+переходы, Native/PSE/Raster, Chairman, offline Agent, Release probes и command-load измерены
+в проверенном объёме. Оригинальные файлы, физические Agent/DPI/звук и fault-injection Image —
+OWNER PENDING/NOT TESTED. Protocol 4 и Application API 1 сохранены; следующие пакеты не начинать.
+
 ## Пакет №14.4.5 · 17 декабря 2026
 
 [PSE Agent & Engine Selection](53_PSE_AGENT_ENGINE_SELECTION.md) подключает общий PSE к Agent,

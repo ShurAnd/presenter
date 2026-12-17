@@ -164,6 +164,10 @@ impl ShowRuntime {
         }
     }
 
+    pub fn is_emergency_excluded(&self, agent_id: &str) -> bool {
+        self.reset_excluded.contains_key(agent_id)
+    }
+
     /// Точечное исключение участника через существующий scoped Close/retired
     /// lifecycle. Остальные участники и группа не меняются.
     pub fn exclude_participant(
@@ -191,6 +195,7 @@ impl ShowRuntime {
         registry: &AgentRegistry,
     ) -> Result<(), String> {
         self.service.include_participant(seed.clone(), mode, now)?;
+        self.reset_excluded.remove(&seed.agent_id);
         let mut next = || next_presentation_id();
         let plan = self
             .service

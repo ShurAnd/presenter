@@ -55,6 +55,8 @@
     "set_all_agents_show_enabled",
     "close_show",
     "force_finish",
+    "force_reset_show",
+    "force_reset_agent_show",
     "next",
     "previous",
     "go_to_slide",
@@ -200,6 +202,17 @@
     "standalone_to_group": "LocalRebind preserves engine generation and decoder; late join uses existing recovery",
     "statuses": ["connected", "authorized", "ready", "show_enabled", "participating", "showing", "close_pending", "close_confirmed", "close_unconfirmed", "actual_state_known", "pending", "error", "restore_available"]
   },
+  "emergency_recovery": {
+    "commands": ["force_reset_show", "force_reset_agent_show"],
+    "fleet_command": "PresentationCommand::ForceReset { operation_id, show_id }",
+    "capability": "emergency_reset (optional, default false)",
+    "priority": "separate bounded Agent queue before ordinary Open/navigation; pre-reset operations are rejected by operation boundary",
+    "confirmation": "PresentationStatus Idle for the matching reset operation/show after actual background paint and resource release; Failed means partial or unconfirmed cleanup",
+    "projection": "snapshot.emergency with running/confirmed/partial/unconfirmed/unavailable/failed and per-Agent targets",
+    "accepted_is_completed": false,
+    "preserved": "Fleet Server, connections, materials, cache, trust, engine preferences and show_enabled",
+    "individual_recovery": "automatic rejoin is suppressed only for the reset ShowId; explicit RestoreDevice creates a new ShowId, next material restores ordinary participation"
+  },
   "shared_chairman": {
     "operator_navigation_always_available_subject_to_readiness": true,
     "operator_action_revokes_chairman": false,
@@ -291,8 +304,8 @@
     "native_drag_drop_target": "scripts/test_drag_drop_target.ps1",
     "frontend_drag_drop_selftest": "npm run selftest:dragdrop",
     "webview2_check": "--webview2-check",
-    "debug_scenarios": 40,
-    "release_scenarios": 38,
+    "debug_scenarios": 44,
+    "release_scenarios": 42,
     "standalone_group_handoff": "40_standalone_group_handoff_preserves_engine"
   }
 }

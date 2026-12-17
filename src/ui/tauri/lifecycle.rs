@@ -1124,6 +1124,240 @@ fn static_pptx_preview_probe(
     Ok("EMBEDDED_PLAYER_PROBE OK kind=PowerPoint static_preview=large close_next=4 reopen=2".into())
 }
 
+fn embedded_measure_load(api: &Arc<presentator_api::ApplicationApi>, phase: &str) {
+    let milliseconds = std::env::var("PRESENTATOR_PROBE_LOAD_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(30_000);
+    let before = api.snapshot();
+    embedded_log(&format!(
+        "COMMAND_LOAD_BEGIN phase={phase} commands={} revision={}",
+        before.metrics.commands,
+        before.revision
+    ));
+    std::thread::sleep(std::time::Duration::from_millis(milliseconds));
+    let after = api.snapshot();
+    let commands = after
+        .metrics
+        .commands
+        .to_u64()
+        .saturating_sub(before.metrics.commands.to_u64());
+    let revisions = after
+        .revision
+        .to_u64()
+        .saturating_sub(before.revision.to_u64());
+    embedded_log(&format!(
+        "COMMAND_LOAD_END phase={phase} elapsed_ms={} commands={} revisions={}",
+        milliseconds,
+        commands,
+        revisions
+    ));
+}
+
+fn embedded_simple_navigation_probe(
+    api: &Arc<presentator_api::ApplicationApi>,
+    real_agent_ids: &[String],
+    sequence: &mut u64,
+) -> Result<(), String> {
+    embedded_submit(api, presentator_api::UserCommand::Next, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(2)
+            && real_agent_ids.iter().all(|agent_id| {
+                snapshot.participation.agents.iter().any(|agent| {
+                    &agent.agent_id == agent_id && agent.current_slide == Some(2)
+                })
+            })
+    }, "simple navigation Next")?;
+    embedded_submit(api, presentator_api::UserCommand::Previous, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(1)
+            && real_agent_ids.iter().all(|agent_id| {
+                snapshot.participation.agents.iter().any(|agent| {
+                    &agent.agent_id == agent_id && agent.current_slide == Some(1)
+                })
+            })
+    }, "simple navigation Previous")?;
+    embedded_log("EMBEDDED_PLAYER_PROBE SIMPLE_NAVIGATION next_previous=observed");
+    Ok(())
+}
+
+fn embedded_duplicate_start_probe(
+    api: &Arc<presentator_api::ApplicationApi>,
+    real_agent_ids: &[String],
+    sequence: &mut u64,
+) -> Result<(), String> {
+    embedded_submit(api, presentator_api::UserCommand::Next, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(2)
+            && real_agent_ids.iter().all(|agent_id| {
+                snapshot.participation.agents.iter().any(|agent| {
+                    &agent.agent_id == agent_id && agent.current_slide == Some(2)
+                })
+            })
+    }, "duplicate Start initial Next")?;
+    let before = api.snapshot();
+    let active = before.active_show.as_ref().expect("duplicate active show");
+    let group_id = active.group_id.clone();
+    let target = active.target.clone();
+    let shows: std::collections::BTreeMap<_, _> = active
+        .participants
+        .iter()
+        .map(|(agent_id, participant)| (agent_id.clone(), participant.show_id.clone()))
+        .collect();
+    for _ in 0..3 {
+        embedded_submit(
+            api,
+            presentator_api::UserCommand::StartShow {
+                material_id: active.material_id.clone().expect("active MaterialId"),
+            },
+            sequence,
+        )?;
+    }
+    let after = api.snapshot();
+    let active = after.active_show.as_ref().expect("duplicate preserved show");
+    let after_shows: std::collections::BTreeMap<_, _> = active
+        .participants
+        .iter()
+        .map(|(agent_id, participant)| (agent_id.clone(), participant.show_id.clone()))
+        .collect();
+    if active.group_id != group_id || active.target != target || after_shows != shows {
+        return Err("real duplicate Start изменил GroupId/ShowId/позицию".into());
+    }
+    embedded_submit(api, presentator_api::UserCommand::Previous, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(1)
+    }, "duplicate Start Previous")?;
+    embedded_submit(api, presentator_api::UserCommand::Next, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(2)
+    }, "duplicate Start second Next")?;
+    embedded_submit(api, presentator_api::UserCommand::GoToSlide { slide: 1 }, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(1)
+    }, "duplicate Start absolute GoTo")?;
+    embedded_log("EMBEDDED_PLAYER_PROBE DUPLICATE_START same_group=true same_shows=true position_preserved=true navigation=next_previous_goto");
+    Ok(())
+}
+
+fn embedded_force_reset_probe(
+    api: &Arc<presentator_api::ApplicationApi>,
+    real_agent_ids: &[String],
+    sequence: &mut u64,
+) -> Result<(), String> {
+    let first = real_agent_ids[0].clone();
+    let second = real_agent_ids[1].clone();
+    if std::env::var_os("PRESENTATOR_PROBE_FORCE_CHAIRMAN").is_some() {
+        embedded_submit(
+            api,
+            presentator_api::UserCommand::SetChairman {
+                agent_id: first.clone(),
+            },
+            sequence,
+        )?;
+        embedded_wait(api, |snapshot| {
+            snapshot.active_show.as_ref().is_some_and(|show| {
+                show.chairman_agent_id.as_deref() == Some(first.as_str())
+                    && show.chairman_status.as_deref() == Some("active")
+            })
+        }, "Chairman before individual ForceReset")?;
+    }
+    let before = api.snapshot();
+    let active = before.active_show.as_ref().expect("force reset active show");
+    let group_id = active.group_id.clone();
+    let first_show = active.participants[&first].show_id.clone();
+    let second_show = active.participants[&second].show_id.clone();
+    let material_id = active.material_id.clone().expect("force reset MaterialId");
+    embedded_submit(
+        api,
+        presentator_api::UserCommand::ForceResetAgentShow {
+            agent_id: first.clone(),
+        },
+        sequence,
+    )?;
+    embedded_wait(api, |snapshot| {
+        let first_agent = snapshot.participation.agents.iter().find(|agent| agent.agent_id == first);
+        let second_agent = snapshot.participation.agents.iter().find(|agent| agent.agent_id == second);
+        snapshot.emergency.iter().any(|reset| {
+            reset.agent_id.as_deref() == Some(first.as_str())
+                && reset.targets.iter().all(|target| target.state == "confirmed")
+        }) && first_agent.is_some_and(|agent| !agent.showing)
+            && second_agent.is_some_and(|agent| agent.showing)
+    }, "individual ForceReset background ACK")?;
+    let isolated = api.snapshot();
+    let active = isolated.active_show.as_ref().expect("remaining group after individual reset");
+    if active.participants[&second].show_id != second_show {
+        return Err("individual Reset изменил ShowId второго Agent".into());
+    }
+    if active.chairman_agent_id.as_deref() == Some(first.as_str()) {
+        return Err("individual Reset сохранил полномочия сброшенного Chairman".into());
+    }
+    embedded_submit(api, presentator_api::UserCommand::Next, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.participation.agents.iter().any(|agent| {
+            agent.agent_id == second && agent.showing && agent.current_slide == Some(2)
+        })
+    }, "remaining Agent Next after individual reset")?;
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    if api.snapshot().participation.agents.iter().any(|agent| agent.agent_id == first && agent.showing) {
+        return Err("сброшенный Agent самопроизвольно вернулся к показу".into());
+    }
+    embedded_submit(
+        api,
+        presentator_api::UserCommand::RestoreDevice {
+            agent_id: first.clone(),
+        },
+        sequence,
+    )?;
+    embedded_wait(api, |snapshot| {
+        snapshot.active_show.as_ref().is_some_and(|show| {
+            show.participants.get(&first).is_some_and(|participant| {
+                participant.show_id != first_show
+            }) && show.participants.get(&second).is_some_and(|participant| {
+                participant.show_id == second_show
+            })
+        }) && snapshot.participation.agents.iter().any(|agent| {
+            agent.agent_id == first && agent.showing && agent.current_slide == Some(2)
+        })
+    }, "explicit Restore after individual reset")?;
+    embedded_log("EMBEDDED_PLAYER_PROBE FORCE_AGENT_RESET background_confirmed=true other_agent_continues=true explicit_restore=new_show");
+    embedded_submit(api, presentator_api::UserCommand::ForceResetShow, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.active_show.is_none()
+            && snapshot.emergency.iter().any(|reset| {
+                reset.group_id == group_id
+                    && reset.agent_id.is_none()
+                    && reset.targets.iter().all(|target| target.state == "confirmed")
+            })
+    }, "group ForceReset background ACK")?;
+    let reset = api.snapshot();
+    if !reset.fleet.server_running
+        || real_agent_ids.iter().any(|agent_id| {
+            reset.participation.agents.iter().any(|agent| {
+                &agent.agent_id == agent_id && (!agent.connected || !agent.show_enabled)
+            })
+        })
+    {
+        return Err("group Reset остановил Fleet или изменил участие Agent".into());
+    }
+    embedded_submit(
+        api,
+        presentator_api::UserCommand::StartShow {
+            material_id,
+        },
+        sequence,
+    )?;
+    embedded_wait(api, |snapshot| {
+        snapshot.active_show.as_ref().is_some_and(|show| show.group_id != group_id)
+            && real_agent_ids.iter().all(|agent_id| {
+                snapshot.participation.agents.iter().any(|agent| {
+                    &agent.agent_id == agent_id && agent.showing
+                })
+            })
+    }, "new Start after group ForceReset")?;
+    embedded_log("EMBEDDED_PLAYER_PROBE FORCE_SHOW_RESET backgrounds_confirmed=true fleet_preserved=true new_start=shown");
+    Ok(())
+}
+
 fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Result<String, String> {
     let path = std::env::var_os("PRESENTATOR_PROBE_FILE")
         .map(PathBuf::from)
@@ -1144,6 +1378,10 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
     let mut real_agent_ids = Vec::new();
     embedded_wait(&api, |_| shell.frontend_ready(), "frontend readiness")?;
     let mut sequence = 0u64;
+    let load_stage = std::env::var("PRESENTATOR_PROBE_LOAD_STAGE").unwrap_or_default();
+    if load_stage == "idle" {
+        embedded_measure_load(&api, "idle");
+    }
     if real_agents {
         let expected_agents = std::env::var("PRESENTATOR_PROBE_AGENT_COUNT")
             .ok()
@@ -1237,6 +1475,9 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             presentator_api::UserCommand::SetForcedDisplayMode { mode },
             &mut sequence,
         )?;
+    }
+    if load_stage == "ready" {
+        embedded_measure_load(&api, "ready");
     }
     let auto_group = real_agents && std::env::var_os("PRESENTATOR_PROBE_AUTO_GROUP").is_some();
     let open_started = std::time::Instant::now();
@@ -1546,12 +1787,25 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         "EMBEDDED_PLAYER_PROBE READY kind={kind:?} generation={generation} open_ms={}",
         open_started.elapsed().as_millis()
     ));
-    std::thread::sleep(std::time::Duration::from_millis(
-        std::env::var("PRESENTATOR_PROBE_HOLD_MS")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(1200),
-    ));
+    if load_stage == "active" {
+        embedded_measure_load(&api, "active");
+    } else {
+        std::thread::sleep(std::time::Duration::from_millis(
+            std::env::var("PRESENTATOR_PROBE_HOLD_MS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(1200),
+        ));
+    }
+    if real_agents && std::env::var_os("PRESENTATOR_PROBE_SIMPLE_NAVIGATION").is_some() {
+        embedded_simple_navigation_probe(&api, &real_agent_ids, &mut sequence)?;
+    }
+    if real_agents && std::env::var_os("PRESENTATOR_PROBE_DUPLICATE_START").is_some() {
+        embedded_duplicate_start_probe(&api, &real_agent_ids, &mut sequence)?;
+    }
+    if real_agents && std::env::var_os("PRESENTATOR_PROBE_FORCE_RESET").is_some() {
+        embedded_force_reset_probe(&api, &real_agent_ids, &mut sequence)?;
+    }
     if kind == presentator_core::material::MaterialKind::PowerPoint
         && std::env::var_os("PRESENTATOR_PROBE_MEDIA").is_some()
     {
@@ -1917,6 +2171,8 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                 embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_LIFECYCLE ordinary_next=not_required");
             } else if std::env::var_os("PRESENTATOR_PROBE_SWITCH_BEFORE_CLOSE").is_some() {
                 embedded_log("EMBEDDED_PLAYER_PROBE MATERIAL_SWITCH ordinary_navigation=not_required");
+            } else if std::env::var_os("PRESENTATOR_PROBE_SIMPLE_NAVIGATION").is_some() {
+                embedded_log("EMBEDDED_PLAYER_PROBE SIMPLE_NAVIGATION long_animation=not_requested");
             } else if let Some(animation) = std::env::var_os("PRESENTATOR_PROBE_ANIMATION") {
                 if animation == "slides" {
                     embedded_native_animation_slides(&api, &mut sequence)?;
@@ -2504,6 +2760,15 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             return Err("второй PPTX не использует OOXML engine".into());
         }
         embedded_log(&format!("EMBEDDED_PLAYER_PROBE SECOND_ACTIVE kind={second_kind:?}"));
+        if real_agents {
+            embedded_wait(&api, |snapshot| {
+                real_agent_ids.iter().all(|agent_id| {
+                    snapshot.participation.agents.iter().any(|agent| {
+                        &agent.agent_id == agent_id && agent.showing
+                    })
+                })
+            }, "second material real Agents Shown")?;
+        }
         std::thread::sleep(std::time::Duration::from_millis(
             std::env::var("PRESENTATOR_PROBE_SECOND_HOLD_MS")
                 .ok()
@@ -2540,7 +2805,9 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             embedded_wait(&api, |snapshot| {
                 snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
                     && ((third_kind == presentator_core::material::MaterialKind::Video && snapshot.playback.engine == "video")
-                        || (third_kind == presentator_core::material::MaterialKind::Pdf && snapshot.playback.engine == "pdf"))
+                        || (third_kind == presentator_core::material::MaterialKind::Pdf && snapshot.playback.engine == "pdf")
+                        || (third_kind == presentator_core::material::MaterialKind::Image && snapshot.playback.engine == "image")
+                        || (third_kind == presentator_core::material::MaterialKind::PowerPoint && snapshot.playback.engine == "ooxml-powerpoint"))
             }, "third material Active")?;
             if real_agents {
                 embedded_wait(&api, |snapshot| {
@@ -2928,9 +3195,9 @@ fn runtime_stability_capture(
     if agent_ids.is_empty() {
         return Ok(());
     }
-    let ready = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_READY")
-        .map(PathBuf::from)
-        .ok_or_else(|| "runtime capture ready path отсутствует".to_string())?;
+    let Some(ready) = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_READY").map(PathBuf::from) else {
+        return Ok(());
+    };
     let done = std::env::var_os("PRESENTATOR_PROBE_CHAIRMAN_DONE")
         .map(PathBuf::from)
         .ok_or_else(|| "runtime capture done path отсутствует".to_string())?;

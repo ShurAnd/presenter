@@ -13,6 +13,20 @@ legacy ждёт переноса регрессий в №4 и извлечен�
 запускаются только согласованные целевые проверки; финальный полный прогон требует
 отдельного решения владельца.
 
+### Актуальный пакет №14.4.7 — Show Lifecycle Stability & Emergency Recovery
+
+- Повторный Start текущего материала идемпотентен на frontend/Runtime/Agent, старый
+  PSE lifecycle изолирован от нового материала, Close получил bounded Unconfirmed.
+- `force_reset_show` и `force_reset_agent_show` используют API 1/Protocol 4 с
+  capability-gated ForceReset, отдельной приоритетной очередью и фактическим ACK фона.
+- Индивидуальный Reset подавляет auto-return только текущего ShowId; явный Restore
+  создаёт новый ShowId, следующий материал восстанавливает обычное участие.
+- Same-host PSE/PDF/Image/Native/Raster, Chairman revocation, offline Agent и Release
+  smoke подтверждены в проверенном объёме. Material readiness отправляется по изменениям.
+- Оригинальные материалы, физические Agent/DPI/звук, fault-injection Image и длительный
+  soak остаются OWNER PENDING/NOT TESTED. Следующие пакеты №14.5/15 не начинать.
+- Причины, проверки и handoff: [55_SHOW_LIFECYCLE_STABILITY_EMERGENCY_RECOVERY.md](55_SHOW_LIFECYCLE_STABILITY_EMERGENCY_RECOVERY.md).
+
 ## 2. Пакеты
 
 ### 1. Полный архитектурный аудит

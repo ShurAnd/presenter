@@ -847,6 +847,31 @@ fn run_in(dir: &Path) -> Result<String, String> {
     require(start.status == CommandStatus::Queued, "StartShow не принят")?;
     let start_accepted = wait_receipt(&api, "start-show", CommandStatus::Accepted)?;
     require(start_accepted.operation.is_some(), "StartShow не создал OperationId")?;
+    let preparing = api.snapshot();
+    let preparing = preparing.active_show.as_ref().expect("preparing show");
+    let preparing_group = preparing.group_id.clone();
+    let preparing_show = preparing.participants["api-agent"].show_id.clone();
+    submit_simple(
+        &api,
+        "duplicate-preparing",
+        UserCommand::StartShowSelected {
+            material_id: pdf_id.clone(),
+            targets: vec![ShowTarget {
+                agent_id: "api-agent".into(),
+                display_mode: None,
+            }],
+        },
+    )?;
+    let preparing_receipt = wait_receipt(&api, "duplicate-preparing", CommandStatus::Accepted)?;
+    require(preparing_receipt.operation.is_none(), "Preparing duplicate создал OperationId")?;
+    let preparing_after = api.snapshot();
+    require(
+        preparing_after.active_show.as_ref().is_some_and(|show| {
+            show.group_id == preparing_group
+                && show.participants["api-agent"].show_id == preparing_show
+        }),
+        "Preparing duplicate изменил GroupId/ShowId",
+    )?;
     effects.pump(16);
     let active = api.snapshot();
     let active_show = active.active_show.as_ref().expect("active show");
@@ -856,6 +881,44 @@ fn run_in(dir: &Path) -> Result<String, String> {
         "Start plan не использовал authoritative identities",
     )?;
     check(&mut checks, "20_start_show_without_frontend_seeds")?;
+
+    let duplicate_group = active_show.group_id.clone();
+    let duplicate_show = active_show.participants["api-agent"].show_id.clone();
+    let duplicate_target = active_show.target.clone();
+    for (request_id, command) in [
+        (
+            "duplicate-selected",
+            UserCommand::StartShowSelected {
+                material_id: pdf_id.clone(),
+                targets: vec![ShowTarget {
+                    agent_id: "api-agent".into(),
+                    display_mode: None,
+                }],
+            },
+        ),
+        (
+            "duplicate-auto",
+            UserCommand::StartShow {
+                material_id: pdf_id.clone(),
+            },
+        ),
+    ] {
+        submit_simple(&api, request_id, command)?;
+        let receipt = wait_receipt(&api, request_id, CommandStatus::Accepted)?;
+        require(
+            receipt.operation.is_none(),
+            "duplicate Start создал новую OperationId",
+        )?;
+    }
+    let duplicate = api.snapshot();
+    let duplicate = duplicate.active_show.as_ref().expect("duplicate active show");
+    require(
+        duplicate.group_id == duplicate_group
+            && duplicate.participants["api-agent"].show_id == duplicate_show
+            && duplicate.target == duplicate_target,
+        "duplicate Start изменил GroupId/ShowId/позицию",
+    )?;
+    check(&mut checks, "20A_duplicate_start_is_idempotent")?;
 
     // 21: невозможный Start отклоняется Runtime, без optimistic Shown.
     submit_simple(
@@ -1374,6 +1437,183 @@ fn run_in(dir: &Path) -> Result<String, String> {
         )?;
     }
     check(&mut checks, "27_frontend_internal_commands_denied")?;
+
+    // Аварийный Reset изолирует Agent, явный Restore получает новый ShowId, а
+    // групповой Reset освобождает Operator для следующего Start без Fleet restart.
+    submit_simple(&api, "reset-prepare", UserCommand::ForceResetShow)?;
+    wait_receipt(&api, "reset-prepare", CommandStatus::Accepted)?;
+    require(
+        api.snapshot().active_show.is_none(),
+        "подготовительный ForceReset не освободил прежнюю группу",
+    )?;
+    submit_simple(
+        &api,
+        "reset-enable-second",
+        UserCommand::SetAgentShowEnabled {
+            agent_id: "api-agent-2".into(),
+            enabled: true,
+        },
+    )?;
+    wait_receipt(&api, "reset-enable-second", CommandStatus::Accepted)?;
+    ensure_probe_readiness(&api, &image_id, &["api-agent", "api-agent-2"])?;
+    submit_simple(
+        &api,
+        "reset-start",
+        UserCommand::StartShow {
+            material_id: image_id.clone(),
+        },
+    )?;
+    wait_receipt(&api, "reset-start", CommandStatus::Accepted)?;
+    let reset_active = api.snapshot();
+    let reset_active = reset_active.active_show.as_ref().expect("reset active show").clone();
+    let old_first_show = reset_active.participants["api-agent"].show_id.clone();
+    let old_second_show = reset_active.participants["api-agent-2"].show_id.clone();
+    submit_simple(
+        &api,
+        "reset-first-agent",
+        UserCommand::ForceResetAgentShow {
+            agent_id: "api-agent".into(),
+        },
+    )?;
+    wait_receipt(&api, "reset-first-agent", CommandStatus::Accepted)?;
+    let isolated = api.snapshot();
+    let isolated_show = isolated.active_show.as_ref().expect("remaining group").clone();
+    require(
+        !isolated_show.participants.contains_key("api-agent")
+            && isolated_show.participants["api-agent-2"].show_id == old_second_show
+            && isolated
+                .participation
+                .agents
+                .iter()
+                .filter(|agent| agent.agent_id == "api-agent" || agent.agent_id == "api-agent-2")
+                .all(|agent| agent.show_enabled),
+        "individual Reset затронул второго Agent или show_enabled",
+    )?;
+    submit_simple(
+        &api,
+        "reset-restore-first",
+        UserCommand::RestoreDevice {
+            agent_id: "api-agent".into(),
+        },
+    )?;
+    wait_receipt(&api, "reset-restore-first", CommandStatus::Accepted)?;
+    let restored = api.snapshot();
+    let restored_show = restored.active_show.as_ref().expect("restored group").clone();
+    require(
+        restored_show.participants["api-agent"].show_id != old_first_show
+            && restored_show.participants["api-agent-2"].show_id == old_second_show,
+        "explicit Restore не создал новый ShowId только для сброшенного Agent",
+    )?;
+    check(&mut checks, "41_individual_reset_isolated_and_explicitly_restored")?;
+
+    fleet_tx
+        .send(FleetEvent::AgentOffline {
+            agent_id: "api-agent-2".into(),
+            session_id: reset_active.participants["api-agent-2"].session_id.to_u64(),
+            error: "probe unavailable before group reset".into(),
+        })
+        .map_err(|error| error.to_string())?;
+    api.handle.fleet_wake().wake();
+    require(
+        wait_until(Duration::from_secs(2), || {
+            api.handle.snapshot().fleet.registry.get("api-agent-2").is_some_and(|agent| {
+                agent.state != AgentConnectionState::Online
+            })
+        }),
+        "второй Agent не перешёл offline перед group reset",
+    )?;
+    let fleet_running = api.snapshot().fleet.server_running;
+    let material_count = api.snapshot().materials.items.len();
+    submit_simple(&api, "reset-whole-show", UserCommand::ForceResetShow)?;
+    wait_receipt(&api, "reset-whole-show", CommandStatus::Accepted)?;
+    let reset = api.snapshot();
+    require(
+        reset.active_show.is_none()
+            && reset.fleet.server_running == fleet_running
+            && reset.materials.items.len() == material_count,
+        "group Reset сохранил блокирующую группу или изменил Fleet/materials",
+    )?;
+    let emergency = reset
+        .emergency
+        .iter()
+        .filter(|item| item.group_id == reset_active.group_id && item.agent_id.is_none())
+        .last()
+        .cloned()
+        .expect("group emergency projection");
+    require(!emergency.targets.is_empty(), "group Reset не имеет targets")?;
+    submit_simple(
+        &api,
+        "reset-next-start",
+        UserCommand::StartShow {
+            material_id: image_id.clone(),
+        },
+    )?;
+    wait_receipt(&api, "reset-next-start", CommandStatus::Accepted)?;
+    let restarted_show = api.snapshot();
+    let restarted_show = restarted_show.active_show.as_ref().expect("show after reset").clone();
+    require(
+        restarted_show.group_id != reset_active.group_id
+            && restarted_show.participants.contains_key("api-agent")
+            && !restarted_show.participants.contains_key("api-agent-2"),
+        "Start после ForceReset с недоступным Agent не создал корректную доступную группу",
+    )?;
+    let restarted_target = restarted_show.target.clone();
+    let old_file = presentator_fleet::protocol::FileMeta {
+        sha256: reset_active.material_sha256.clone(),
+        size: reset_active.material_size.to_u64(),
+        name: reset_active.material_name.clone(),
+    };
+    let mut late_shown = presentator_fleet::protocol::PresentationStatus::idle();
+    late_shown.session_id = reset_active.participants["api-agent"].session_id.to_u64();
+    late_shown.show_id = old_first_show.to_u64();
+    late_shown.phase = presentator_fleet::protocol::PresentationPhase::Shown;
+    late_shown.file = Some(old_file);
+    late_shown.current_slide = Some(1);
+    late_shown.state_seq = u64::MAX - 10;
+    fleet_tx
+        .send(FleetEvent::PresentationState {
+            agent_id: "api-agent".into(),
+            status: late_shown,
+        })
+        .map_err(|error| error.to_string())?;
+    for target in emergency.targets.iter().filter(|target| target.agent_id != "api-agent-2") {
+        let mut ack = presentator_fleet::protocol::PresentationStatus::idle();
+        ack.session_id = target.session_id.to_u64();
+        ack.operation_id = target.operation_id.to_u64();
+        ack.show_id = target.show_id.to_u64();
+        ack.state_seq = u64::MAX - 9;
+        fleet_tx
+            .send(FleetEvent::PresentationState {
+                agent_id: target.agent_id.clone(),
+                status: ack,
+            })
+            .map_err(|error| error.to_string())?;
+    }
+    api.handle.fleet_wake().wake();
+    require(
+        wait_until(Duration::from_secs(2), || {
+            let snapshot = api.snapshot();
+            snapshot.emergency.iter().any(|item| {
+                item.id == emergency.id
+                    && item.targets.iter().all(|target| {
+                        if target.agent_id == "api-agent-2" {
+                            target.state == "unavailable"
+                        } else {
+                            target.state == "confirmed"
+                        }
+                    })
+            })
+        }),
+        "typed Reset ACK не подтвердил фон",
+    )?;
+    let after_late = api.snapshot();
+    require(
+        after_late.active_show.as_ref().is_some_and(|show| {
+            show.group_id == restarted_show.group_id && show.target == restarted_target
+        }),
+        "запоздалый Shown старого ShowId изменил новый показ",
+    )?;
+    check(&mut checks, "42_group_reset_allows_new_start_and_ignores_stale_events")?;
 
     // Перед проверкой shutdown освобождаем локальный playback/Show lifecycle:
     // неподтверждённое освобождение не должно маскироваться, но и не должно

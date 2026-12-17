@@ -1,5 +1,12 @@
 # Документация Presentator
 
+## FIX №14.4.7 · 18 декабря 2026
+
+[Show Lifecycle Stability & Emergency Recovery](architecture-v2/55_SHOW_LIFECYCLE_STABILITY_EMERGENCY_RECOVERY.md)
+документирует идемпотентный Start, bounded Close, ForceReset группы/Agent, подтверждение фона,
+PSE/Native/Raster/PDF/Image/Video smoke и command-load. Оригинальные материалы и физическая
+приёмка остаются PENDING. Protocol 4 и Application API 1 сохранены.
+
 ## Пакет №14.4.6 · 17 декабря 2026
 
 [Fleet Stability, PSE Optimization, Navigation & Media Fixes](architecture-v2/54_FLEET_STABILITY_PSE_OPTIMIZATION_MEDIA_FIXES.md)

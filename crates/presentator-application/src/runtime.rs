@@ -1679,6 +1679,16 @@ fn start_local_standalone(
             message: "сначала завершите выбор восстановления мероприятия".into(),
         });
     }
+    let playback = runtime.playback.snapshot();
+    if playback.standalone
+        && playback.phase != presentator_engine_api::PlaybackPhase::Idle
+        && playback.material_id == Some(material_id)
+    {
+        presentator_diagnostics::jlog!(
+            "[ShowRuntime] DUPLICATE_START_IGNORED material={material_id} group=0 standalone=true"
+        );
+        return CommandReply::Accepted { operation: None };
+    }
     let show = runtime.show.snapshot();
     if show.active().is_some() {
         return CommandReply::Rejected(AppError {
@@ -2100,6 +2110,7 @@ fn reconcile_auto_participants(
         }
         if !runtime.participation.show_enabled(&agent.agent_id)
             || active.participants.contains_key(&agent.agent_id)
+            || runtime.show.is_emergency_excluded(&agent.agent_id)
         {
             continue;
         }
@@ -2416,21 +2427,9 @@ fn handle_show_command(
     wake: &Arc<dyn Fn() + Send + Sync>,
 ) -> CommandReply {
     let now = Instant::now();
-    if let ShowCommand::StartAuto { material_id }
-    | ShowCommand::StartSelected { material_id, .. } = &command
-    {
+    if let ShowCommand::StartAuto { material_id } = &command {
         if let Some((group_id, sha256)) = duplicate_active_start(runtime, *material_id) {
             return duplicate_start_ignored(*material_id, group_id, &sha256);
-        }
-        let playback = runtime.playback.snapshot();
-        if playback.standalone
-            && playback.phase != presentator_engine_api::PlaybackPhase::Idle
-            && playback.material_id == Some(*material_id)
-        {
-            presentator_diagnostics::jlog!(
-                "[ShowRuntime] DUPLICATE_START_IGNORED material={material_id} group=0 standalone=true"
-            );
-            return CommandReply::Accepted { operation: None };
         }
     }
     let registry = runtime.fleet.snapshot().registry;
@@ -2506,14 +2505,33 @@ fn handle_show_command(
                 };
                 (material, record.kind, record.slide_total())
             };
-            if runtime.show.snapshot().active().is_some_and(|active| {
+            if let Some(active) = runtime.show.snapshot().active().filter(|active| {
                 active.material.size == material.0.size
                     && active
                         .material
                         .sha256
                         .eq_ignore_ascii_case(&material.0.sha256)
             }) {
-                let group_id = runtime.show.snapshot().group_id;
+                let equivalent = active.participants.len() == seeds.len()
+                    && seeds.iter().all(|seed| {
+                        active.participants.get(&seed.agent_id).is_some_and(|participant| {
+                            let expected_mode = if active.kind
+                                == Some(presentator_core::material::MaterialKind::PowerPoint)
+                            {
+                                modes.get(&seed.agent_id).copied().unwrap_or(participant.display_mode)
+                            } else {
+                                presentator_core::material::DisplayMode::Native
+                            };
+                            participant.session_id == seed.session_id
+                                && participant.display_mode == expected_mode
+                        })
+                    });
+                if !equivalent {
+                    return reject(
+                        "текущий материал уже демонстрируется с другим составом или режимом участников; используйте Close либо аварийный сброс".into(),
+                    );
+                }
+                let group_id = active.group_id;
                 return duplicate_start_ignored(material_id, group_id, &material.0.sha256);
             }
             let mut recovery_hint = recovery_hint;

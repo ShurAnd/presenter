@@ -29,6 +29,7 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $ExePath) { $ExePath = Join-Path $root 'target\debug\presentator.exe' }
 $ExePath = (Resolve-Path -LiteralPath $ExePath).Path
 $File = (Resolve-Path -LiteralPath $File).Path
+$isPowerPointProbe = [IO.Path]::GetExtension($File).ToLowerInvariant() -in @('.pptx', '.ppsx')
 if ($SecondFile) { $SecondFile = (Resolve-Path -LiteralPath $SecondFile).Path }
 if ($ThirdFile) { $ThirdFile = (Resolve-Path -LiteralPath $ThirdFile).Path }
 if ($ThirdFile -and -not $SecondFile) { throw 'ThirdFile requires SecondFile' }
@@ -289,7 +290,7 @@ try {
         }
         Wait-Until { (Read-Log $controllerLog) -match 'OOXML_TRIGGER_OBSERVED stage=1.*native_required=true' } $TimeoutSeconds 'Native trigger visual observation was not confirmed'
     }
-    if ($AnimationSlides) {
+    if ($AnimationSlides -and ($modeList -contains 'native')) {
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds + 90)
         $captured = 0
         while (-not $controller.WaitForExit(250)) {
@@ -399,7 +400,7 @@ try {
     $expectedModes = @(if ($ForcedMode -and $ForcedMode -ne 'auto') { for ($index = 0; $index -lt $modeList.Count; $index += 1) { $ForcedMode.ToLowerInvariant() } } else { $modeList })
     $actualKey = @($actualModes | Sort-Object) -join ','
     $expectedKey = @($expectedModes | Sort-Object) -join ','
-    if (-not $CloseDuringOpen -and $actualKey -ne $expectedKey) {
+    if ($isPowerPointProbe -and -not $CloseDuringOpen -and $actualKey -ne $expectedKey) {
         throw "Actual Agent engines differ from requested: actual=$actualKey expected=$expectedKey"
     }
     if ($ReturnAuto) {
@@ -410,7 +411,7 @@ try {
             throw "Return to Agent preferences failed: actual=$autoKey expected=$preferenceKey"
         }
     }
-    if ($AnimationSlides) {
+    if ($AnimationSlides -and ($modeList -contains 'native')) {
         foreach ($slide in ($AnimationSlides -split ',')) {
             if ($log -notmatch "NATIVE_ANIMATION_SMOKE slide=$($slide.Trim()) ") {
                 throw "Targeted Native animation slide did not pass: $slide"
@@ -427,7 +428,7 @@ try {
     })
     $nativeLog = ($agentLogs | Where-Object { $_ -match 'COM_OPEN' } | Select-Object -First 1)
     $combined = $agentLogs -join "`n"
-    if (-not $Hyperlink -and -not $Scenes -and -not $Media -and -not $SecondFile -and -not $Chairman -and -not $ForcedMode -and ($modeList -contains 'native') -and $combined -notmatch 'NATIVE_NAV_ACTION_DISPATCHED') {
+    if ($isPowerPointProbe -and -not $Hyperlink -and -not $Scenes -and -not $Media -and -not $SecondFile -and -not $Chairman -and -not $ForcedMode -and -not $env:PRESENTATOR_PROBE_SIMPLE_NAVIGATION -and ($modeList -contains 'native') -and $combined -notmatch 'NATIVE_NAV_ACTION_DISPATCHED') {
         throw 'No real NativeAction execution trace was found'
     }
     if (-not $Hyperlink -and -not $CloseDuringOpen -and -not $Scenes -and -not $SecondFile -and ($modeList -contains 'pse') -and $combined -notmatch 'PSE_(ACTION|GOTO)_QUEUED') {
