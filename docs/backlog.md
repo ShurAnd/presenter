@@ -13,7 +13,7 @@
 | PSE-001 | P0 | PSE lifecycle | Устранить intermittent PSE Open Failed; связать причину с фактическим lease/player state и повторяемым сценарием | OPEN |
 | PSE-002 | P0 | React/PSE | Исправить потерю Open при втором StrictMode attach и неатомарные `pending/detach`; проверить replay policy для одноразовых действий | FAIL |
 | RESET-001 | P0 | ForceReset/Agent | Разделить Closed/ResourceReleased/BackgroundPainted/BackgroundVisible; PSE Reset не должен подтверждаться до фактического release; `is_painted` не доказывает отсутствие перекрытия | OPEN |
-| RESET-002 | P1 | ForceReset/Fleet | Обеспечить приоритет Reset на всём маршруте React→Runtime→ControllerReq→WSS→Agent→Player; проверить saturation, backpressure и честный terminal result | OPEN |
+| RESET-002 | P0 | ForceReset/Fleet | Обеспечить приоритет Reset на всём маршруте React→Runtime→ControllerReq→WSS→Agent→Player; проверить saturation, backpressure и честный terminal result | OPEN |
 | RESET-003 | P0 | ForceReset/Agent | Устранить ложный Idle при `force_resets.len() >= 16`: вытесненный busy player сейчас подтверждается без release/фона; коалесцировать повторы без продления первого deadline | FAIL |
 | LIFE-001 | P0 | AgentShow lifecycle | `close_finishing()` при ошибке постановки прежнего PSE Close меняет общий status нового материала на Failed; записывать ошибку только старому lifecycle | FAIL |
 | NAV-001 | P0 | Agent navigation | `reset_goto_for_show()` оставляет команды сбрасываемого ShowId из-за `retain_show`; удалить именно target и запретить replay после Reset/reconnect | FAIL |
@@ -23,7 +23,7 @@
 | COORD-003 | P1 | Coordinator | `native_status_cannot_claim_raster_participant_is_synchronized`: FAIL только в ожидании «PPTX»; проверять Native→Raster error и OutOfSync | FAIL |
 | PROBE-001 | P2 | Diagnostics | Обновить устаревший `--application-probe`: ожидание recovery prompt несовместимо с отключённым восстановлением прежнего Operator show; FAIL воспроизведён на 1c38a36 | FAIL |
 | QUEUE-001 | P1 | Runtime/Queues | Устранить unbounded Agent release/rejection/cache, Sync Input и PPT channels; сделать журнал bounded async без `flush()` под глобальным Mutex в caller | OPEN |
-| FLEET-004 | P1 | Fleet Controller | Не останавливать весь Controller при критическом FleetEvent overflow; обеспечить per-Agent terminal buffers/resync и тест paused Runtime | OPEN |
+| FLEET-004 | P0 | Fleet Controller | Не останавливать весь Controller при критическом FleetEvent overflow; обеспечить per-Agent terminal buffers/resync и тест paused Runtime | OPEN |
 | STAGE-001 | P0 | StageHost/Recovery | Вынести фон/Z-order/монитор/DPI/cursor из AgentShow в persistent StageHost; подтверждать FirstFrame и фактическую видимость, исключить desktop flash при player crash/reset | OPEN |
 | ARCH-001 | P1 | Architecture v3 | Выполнять поэтапную миграцию по `architecture/ROADMAP_V3.md`; исходники, доказательства и границы отказов — `architecture/ARCHITECTURE_V3.md` | OPEN |
 | TEST-001 | P2 | Native diagnostics | Восстановить SHA-matching `Presentator_1421_coordinates.json` и `Presentator_143_media_coordinates.json`; в исходном дереве они отсутствовали, runners принимают явный `-CoordinatesFile` | BLOCKED |
