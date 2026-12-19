@@ -5,7 +5,7 @@ use super::auth;
 use super::protocol::{
     encode, AgentToController, AuthRejectCode, ChairmanAuthorityAck, ChairmanAuthorityState,
     ChairmanInputMode, ChairmanNavigationEvent, ChairmanVideoCommand, ChairmanMediaCommand, CommandOutcome, ControllerToAgent,
-    DisconnectReason, FileMeta, FleetCommand, InteractiveIntent, InteractiveIntentAck, PresentationCommand, PresentationStatus, SceneState,
+    DisconnectReason, FileMeta, FleetCommand, InteractiveIntent, InteractiveIntentAck, PresentationCommand, PresentationPhase, PresentationStatus, SceneState,
     FLEET_PROTOCOL_VERSION,
     COMMAND_TIMEOUT_SECS, HANDSHAKE_TIMEOUT_SECS, HEARTBEAT_SECS, INACTIVITY_TIMEOUT_SECS,
     MAX_MESSAGE_BYTES,
@@ -59,6 +59,7 @@ const INTERNAL_QUEUE: usize = 2048;
 /// Ограниченная очередь управляющих операций GUI. Отдельный диспетчер
 /// перекладывает их в сервер, поэтому GUI никогда не ждёт освобождения очереди.
 const CONTROL_QUEUE: usize = 64;
+const EMERGENCY_QUEUE: usize = 16;
 /// Отдельная очередь подтверждений управляющих операций. GUI вычитывает её
 /// каждый кадр, поэтому переполнение общего канала событий её не затрагивает.
 const CONTROL_RESULTS: usize = 256;
@@ -463,6 +464,7 @@ enum ControllerReq {
 /// Ручка сервера для GUI. Отмена приоритетная (AtomicBool + Notify), без ожидания.
 pub struct ControllerHandle {
     req: mpsc::Sender<ControllerReq>,
+    emergency_req: mpsc::Sender<ControllerReq>,
     control_tx: std::sync::mpsc::SyncSender<ControllerReq>,
     control_results: SharedControlResults,
     control_ops: SharedControlOps,
@@ -491,8 +493,9 @@ impl ControllerHandle {
         }
         // Сессия выбрана вызывающим кодом при формировании команды. Повторно
         // по AgentId она не выбирается: reconnect не переадресует ожидание.
-        self.req
-            .try_send(ControllerReq::Presentation { targets, command })
+        let emergency = matches!(command, PresentationCommand::ForceReset { .. });
+        let tx = if emergency { &self.emergency_req } else { &self.req };
+        tx.try_send(ControllerReq::Presentation { targets, command })
             .map_err(|_| "очередь сервера заполнена".to_string())
     }
 
@@ -842,6 +845,7 @@ pub fn start_with_sync(
 ) -> ControllerHandle {
     reset_critical_overflow();
     let (req_tx, req_rx) = mpsc::channel(128);
+    let (emergency_tx, emergency_rx) = mpsc::channel(EMERGENCY_QUEUE);
     let manual_policy = Arc::new(AtomicBool::new(settings.manual_approval()));
     let (control_tx, control_rx) = std::sync::mpsc::sync_channel(CONTROL_QUEUE);
     let control_results: SharedControlResults = Arc::new(Mutex::new(VecDeque::new()));
@@ -878,13 +882,14 @@ pub fn start_with_sync(
             }
         };
         runtime.block_on(run_server(
-            settings, identity, security, ev, wake, req_rx, c, n, s, policy, results.clone(), ops.clone(), sync,
+            settings, identity, security, ev, wake, req_rx, emergency_rx, c, n, s, policy, results.clone(), ops.clone(), sync,
         ));
         finish_control_ops(&results, &ops, Some(&ev_after), &wake_after, "сервер остановлен");
         d.store(true, Ordering::SeqCst);
     });
     ControllerHandle {
         req: req_tx,
+        emergency_req: emergency_tx,
         control_tx,
         control_results,
         control_ops,
@@ -1147,6 +1152,7 @@ async fn run_server(
     ev: SyncSender<FleetEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
     mut req_rx: mpsc::Receiver<ControllerReq>,
+    mut emergency_rx: mpsc::Receiver<ControllerReq>,
     cancel: Arc<AtomicBool>,
     notify: Arc<NotifyWrapper>,
     snapshot: SharedSnapshot,
@@ -1197,6 +1203,7 @@ async fn run_server(
     let auth_gate = Arc::new(tokio::sync::Mutex::new(()));
     let mut sweep = tokio::time::interval(COMMAND_SWEEP);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ordinary_pending = None;
 
     loop {
         if cancel.load(Ordering::SeqCst) {
@@ -1208,7 +1215,44 @@ async fn run_server(
             snapshot_server_failed(&snapshot, message);
             break;
         }
+        if ordinary_pending.is_none() {
+            if let Ok(req) = req_rx.try_recv() {
+                ordinary_pending = Some(req);
+            }
+        }
+        if ordinary_pending.as_ref().is_some_and(|req| matches!(req, ControllerReq::Presentation { .. })) {
+            let Some(ControllerReq::Presentation { targets, command }) = ordinary_pending.take() else {
+                unreachable!("presentation checked")
+            };
+            handle_presentation_request(
+                &sessions,
+                &security,
+                &snapshot,
+                &ev,
+                &wake,
+                targets,
+                command,
+            );
+            continue;
+        }
         tokio::select! {
+            biased;
+            Some(req) = emergency_rx.recv(), if ordinary_pending.is_none() => {
+                if let ControllerReq::Presentation { targets, command } = req {
+                    handle_presentation_request(
+                        &sessions,
+                        &security,
+                        &snapshot,
+                        &ev,
+                        &wake,
+                        targets,
+                        command,
+                    );
+                }
+                if let Ok(req) = req_rx.try_recv() {
+                    ordinary_pending = Some(req);
+                }
+            }
             _ = notify.0.notified() => {}
             accepted = listener.accept() => {
                 let Ok((stream, peer)) = accepted else { continue };
@@ -1489,7 +1533,13 @@ async fn run_server(
                     }
                 }
             }
-            Some(req) = req_rx.recv() => {
+            Some(req) = async {
+                if let Some(req) = ordinary_pending.take() {
+                    Some(req)
+                } else {
+                    req_rx.recv().await
+                }
+            } => {
                 match req {
                     ControllerReq::Disconnect { op_id, agent_id, reply } => {
                         let result = security.set_operator_disconnected(&agent_id, true);
@@ -1762,121 +1812,15 @@ async fn run_server(
                         });
                     }
                     ControllerReq::Presentation { targets, command } => {
-                        for (id, bound_session) in targets {
-                            let session = sessions.get(&id);
-                            let current_session = session.map_or(0, |s| s.session_id);
-                            let needs_slide_sync = matches!(command, PresentationCommand::GoToSlide { .. });
-                            let needs_slide_animations = matches!(command, PresentationCommand::GoToClick { .. });
-                            let needs_native_action = matches!(command, PresentationCommand::NativeAction { .. });
-                            let needs_native_trigger = matches!(
-                                command,
-                                PresentationCommand::NativeAction {
-                                    action: super::protocol::NativeAction::ActivateTrigger { .. },
-                                    ..
-                                }
-                            );
-                            let needs_embedded_media = matches!(command, PresentationCommand::MediaControl { .. });
-                            let video_control = matches!(command, PresentationCommand::VideoControl { .. });
-                            let video_seek = matches!(
-                                command,
-                                PresentationCommand::VideoControl {
-                                    control: super::protocol::VideoControl::Seek(_),
-                                    ..
-                                }
-                            );
-                            let raster_open =
-                                command.display_mode() == presentator_core::material::DisplayMode::Raster;
-                            let pse_prepare = matches!(command, PresentationCommand::PsePrepare { .. });
-                            let force_reset = matches!(command, PresentationCommand::ForceReset { .. });
-                            let open_kind = match &command {
-                                PresentationCommand::Open { file, .. }
-                                | PresentationCommand::PsePrepare { file, .. } => {
-                                    Some(MaterialKind::from_name(&file.name))
-                                }
-                                _ => None,
-                            };
-                            let supported = snapshot_lock(&snapshot)
-                                .agents
-                                .get(&id)
-                                .is_some_and(|rec| {
-                                    (if force_reset {
-                                        rec.capabilities.emergency_reset
-                                    } else {
-                                        rec.capabilities.remote_show
-                                    })
-                                        && (!pse_prepare || rec.capabilities.pse)
-                                        && (!raster_open || rec.capabilities.supports_raster_show())
-                                        && open_kind.as_ref().is_none_or(|kind| {
-                                            kind.is_some_and(|kind| rec.capabilities.supports_remote_show(kind))
-                                        })
-                                        && (!needs_slide_sync || rec.capabilities.slide_sync)
-                                        && (!needs_slide_animations
-                                            || rec.capabilities.supports_slide_animations())
-                                        && (!needs_native_action
-                                            || rec.capabilities.supports_native_action())
-                                        && (!needs_native_trigger || rec.capabilities.native_trigger)
-                                        && (!needs_embedded_media
-                                            || rec.capabilities.supports_embedded_media())
-                                        && (!video_control || rec.capabilities.supports_video_show())
-                                        && (!video_seek || rec.capabilities.supports_video_seek())
-                                        && rec.session_id == current_session
-                                });
-                            let rejection = if bound_session == 0 || session.is_none() {
-                                Some("устройство офлайн; команда не сохранена для будущей сессии".to_string())
-                            } else if current_session != bound_session {
-                                Some("сессия Agent сменилась; ожидающая команда не переносится в новую сессию".to_string())
-                            } else if security.session_state(&id) != SessionState::Allowed {
-                                Some("устройство офлайн; команда не сохранена для будущей сессии".to_string())
-                            } else if !supported {
-                                Some(if raster_open {
-                                    "эта сборка Agent не поддерживает удалённый показ изображений слайдов".into()
-                                } else if open_kind.is_some() {
-                                    "эта сборка Agent не поддерживает удалённый показ этого формата".into()
-                                } else if needs_embedded_media {
-                                    "эта сборка Agent не поддерживает управление встроенным медиа".into()
-                                } else if video_seek {
-                                    "эта сборка Agent не поддерживает групповую перемотку видео".into()
-                                } else if needs_native_trigger {
-                                    "эта сборка Agent не поддерживает конкретный Native trigger PowerPoint".into()
-                                } else if needs_native_action {
-                                    "эта сборка Agent не поддерживает прямое Native-действие PowerPoint".into()
-                                } else if needs_slide_animations {
-                                    "эта сборка Agent не поддерживает синхронизацию шагов анимации".into()
-                                } else if needs_slide_sync {
-                                    "эта сборка Agent не поддерживает синхронизацию слайдов".into()
-                                } else {
-                                    "эта сборка Agent не поддерживает удалённый показ".into()
-                                })
-                            } else {
-                                None
-                            };
-                            let sent = rejection.is_none() && session.is_some_and(|s| {
-                                let message = ControllerToAgent::PresentationCommand {
-                                    session_id: bound_session,
-                                    command: command.clone(),
-                                };
-                                if force_reset {
-                                    s.ack_tx.try_send(message).is_ok()
-                                } else {
-                                    s.tx.try_send(message).is_ok()
-                                }
-                            });
-                            if rejection.is_some() || !sent {
-                                let error = rejection.unwrap_or_else(|| "очередь команд Agent заполнена".into());
-                                presentator_diagnostics::jlog!(
-                                    "[FleetController] PRESENTATION_REJECTED agent={id} session={bound_session} operation={} show={} reason={error}",
-                                    command.operation_id(),
-                                    command.show_id()
-                                );
-                                emit(&ev, &wake, FleetEvent::PresentationRejected {
-                                    agent_id: id,
-                                    session_id: bound_session,
-                                    operation_id: command.operation_id(),
-                                    show_id: command.show_id(),
-                                    error,
-                                });
-                            }
-                        }
+                        handle_presentation_request(
+                            &sessions,
+                            &security,
+                            &snapshot,
+                            &ev,
+                            &wake,
+                            targets,
+                            command,
+                        );
                     }
                     ControllerReq::Scene { targets, operation_id, scene } => {
                         for (id, bound_session) in targets {
@@ -2058,6 +2002,127 @@ async fn sink_send(sink: &mut ServerSink, msg: Message) -> Result<(), String> {
 
 async fn sink_close(sink: &mut ServerSink) {
     let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, sink.close()).await;
+}
+
+fn handle_presentation_request(
+    sessions: &HashMap<String, Session>,
+    security: &SecurityStore,
+    snapshot: &SharedSnapshot,
+    ev: &SyncSender<FleetEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    targets: Vec<(String, u64)>,
+    command: PresentationCommand,
+) {
+    for (id, bound_session) in targets {
+        let session = sessions.get(&id);
+        let current_session = session.map_or(0, |s| s.session_id);
+        let needs_slide_sync = matches!(command, PresentationCommand::GoToSlide { .. });
+        let needs_slide_animations = matches!(command, PresentationCommand::GoToClick { .. });
+        let needs_native_action = matches!(command, PresentationCommand::NativeAction { .. });
+        let needs_native_trigger = matches!(
+            command,
+            PresentationCommand::NativeAction {
+                action: super::protocol::NativeAction::ActivateTrigger { .. },
+                ..
+            }
+        );
+        let needs_embedded_media = matches!(command, PresentationCommand::MediaControl { .. });
+        let video_control = matches!(command, PresentationCommand::VideoControl { .. });
+        let video_seek = matches!(
+            command,
+            PresentationCommand::VideoControl {
+                control: super::protocol::VideoControl::Seek(_),
+                ..
+            }
+        );
+        let raster_open = command.display_mode() == DisplayMode::Raster;
+        let pse_prepare = matches!(command, PresentationCommand::PsePrepare { .. });
+        let force_reset = matches!(command, PresentationCommand::ForceReset { .. });
+        let open_kind = match &command {
+            PresentationCommand::Open { file, .. } | PresentationCommand::PsePrepare { file, .. } => {
+                Some(MaterialKind::from_name(&file.name))
+            }
+            _ => None,
+        };
+        let supported = snapshot_lock(snapshot)
+            .agents
+            .get(&id)
+            .is_some_and(|rec| {
+                (if force_reset {
+                    rec.capabilities.emergency_reset
+                } else {
+                    rec.capabilities.remote_show
+                })
+                    && (!pse_prepare || rec.capabilities.pse)
+                    && (!raster_open || rec.capabilities.supports_raster_show())
+                    && open_kind.as_ref().is_none_or(|kind| {
+                        kind.is_some_and(|kind| rec.capabilities.supports_remote_show(kind))
+                    })
+                    && (!needs_slide_sync || rec.capabilities.slide_sync)
+                    && (!needs_slide_animations || rec.capabilities.supports_slide_animations())
+                    && (!needs_native_action || rec.capabilities.supports_native_action())
+                    && (!needs_native_trigger || rec.capabilities.native_trigger)
+                    && (!needs_embedded_media || rec.capabilities.supports_embedded_media())
+                    && (!video_control || rec.capabilities.supports_video_show())
+                    && (!video_seek || rec.capabilities.supports_video_seek())
+                    && rec.session_id == current_session
+            });
+        let rejection = if bound_session == 0 || session.is_none() {
+            Some("устройство офлайн; команда не сохранена для будущей сессии".to_string())
+        } else if current_session != bound_session {
+            Some("сессия Agent сменилась; ожидающая команда не переносится в новую сессию".to_string())
+        } else if security.session_state(&id) != SessionState::Allowed {
+            Some("устройство офлайн; команда не сохранена для будущей сессии".to_string())
+        } else if !supported {
+            Some(if raster_open {
+                "эта сборка Agent не поддерживает удалённый показ изображений слайдов".into()
+            } else if open_kind.is_some() {
+                "эта сборка Agent не поддерживает удалённый показ этого формата".into()
+            } else if needs_embedded_media {
+                "эта сборка Agent не поддерживает управление встроенным медиа".into()
+            } else if video_seek {
+                "эта сборка Agent не поддерживает групповую перемотку видео".into()
+            } else if needs_native_trigger {
+                "эта сборка Agent не поддерживает конкретный Native trigger PowerPoint".into()
+            } else if needs_native_action {
+                "эта сборка Agent не поддерживает прямое Native-действие PowerPoint".into()
+            } else if needs_slide_animations {
+                "эта сборка Agent не поддерживает синхронизацию шагов анимации".into()
+            } else if needs_slide_sync {
+                "эта сборка Agent не поддерживает синхронизацию слайдов".into()
+            } else {
+                "эта сборка Agent не поддерживает удалённый показ".into()
+            })
+        } else {
+            None
+        };
+        let sent = rejection.is_none() && session.is_some_and(|s| {
+            let message = ControllerToAgent::PresentationCommand {
+                session_id: bound_session,
+                command: command.clone(),
+            };
+            if force_reset {
+                s.ack_tx.try_send(message).is_ok()
+            } else {
+                s.tx.try_send(message).is_ok()
+            }
+        });
+        if rejection.is_some() || !sent {
+            let error = rejection.unwrap_or_else(|| "очередь команд Agent заполнена".into());
+            jlog!(
+                "[FleetController] PRESENTATION_REJECTED agent={id} session={bound_session} operation={} show={} reason={error}",
+                command.operation_id(),
+                command.show_id()
+            );
+            emit(ev, wake, FleetEvent::PresentationRejected {
+                agent_id: id,
+                session_id: bound_session,
+                operation_id: command.operation_id(),
+                show_id: command.show_id(),
+                error,
+            });
+        }
+    }
 }
 
 /// Одно соединение: весь путь от TCP до регистрации ограничен одним абсолютным
@@ -2551,6 +2616,15 @@ impl CancelledTransfers {
     }
 }
 
+fn reset_cancels_command(command: &PresentationCommand, reset_show: u64, reset_operation: u64) -> bool {
+    if matches!(command, PresentationCommand::Close { show_id: 0, .. }) {
+        return true;
+    }
+    command.show_id() == reset_show
+        && !matches!(command, PresentationCommand::PsePrepare { .. } | PresentationCommand::ForceReset { .. })
+        && (command.operation_id() == 0 || command.operation_id() < reset_operation)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn session_loop(
     hello: super::protocol::AgentHello,
@@ -2573,6 +2647,7 @@ async fn session_loop(
     let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel::<super::sync::CancelRequest>();
     let (reset_tx, mut reset_rx) = mpsc::unbounded_channel::<()>();
     let mut cancelled = CancelledTransfers::default();
+    let mut retained_commands = VecDeque::new();
     if let Some(sync) = &sync {
         let _ = sync.send(super::sync::Input::AgentOnline {
             agent_id: hello.agent_id.clone(),
@@ -2595,7 +2670,7 @@ async fn session_loop(
     let mut interactive_count = 0usize;
     let mut interval = tokio::time::interval(Duration::from_millis(500));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let result = loop {
+    let result = 'session: loop {
         tokio::select! {
             biased;
             _ = &mut kick_rx => {
@@ -2613,6 +2688,38 @@ async fn session_loop(
                 break Err("сессия сброшена: отмена не подтверждена Agent".to_string());
             }
             Some(ack) = ack_rx.recv() => {
+                if let ControllerToAgent::PresentationCommand {
+                    command: PresentationCommand::ForceReset { operation_id, show_id },
+                    ..
+                } = &ack
+                {
+                    let mut cancelled_commands = Vec::new();
+                    while let Ok(queued) = out_rx.try_recv() {
+                        match queued {
+                            ControllerToAgent::PresentationCommand { command, .. }
+                                if reset_cancels_command(&command, *show_id, *operation_id) =>
+                            {
+                                cancelled_commands.push(command);
+                            }
+                            other => retained_commands.push_back(other),
+                        }
+                    }
+                    for command in cancelled_commands {
+                        let mut status = PresentationStatus::idle();
+                        status.session_id = session;
+                        status.operation_id = command.operation_id();
+                        status.show_id = command.show_id();
+                        status.phase = PresentationPhase::Failed;
+                        status.error = Some("команда отменена последующим аварийным сбросом".into());
+                        if internal.send(Internal::Presentation {
+                            agent_id: hello.agent_id.clone(),
+                            session_id: session,
+                            status,
+                        }).await.is_err() {
+                            break 'session Err("сервер остановлен".into());
+                        }
+                    }
+                }
                 if let Ok(text) = encode(&ack) {
                     if let Err(e) = sink_send(&mut sink, Message::Text(text.into())).await {
                         break Err(format!("не удалось отправить interactive ACK: {e}"));
@@ -2839,7 +2946,13 @@ async fn session_loop(
                     }
                 }
             }
-            Some(msg) = out_rx.recv() => {
+            Some(msg) = async {
+                if let Some(msg) = retained_commands.pop_front() {
+                    Some(msg)
+                } else {
+                    out_rx.recv().await
+                }
+            } => {
                 if !cancelled.drops_message(&msg) {
                     if let Ok(text) = encode(&msg) {
                         if let Err(e) = sink_send(&mut sink, Message::Text(text.into())).await {
@@ -3050,6 +3163,7 @@ mod tests {
     fn handle_for_test(control_tx: std::sync::mpsc::SyncSender<ControllerReq>) -> ControllerHandle {
         ControllerHandle {
             req: mpsc::channel(1).0,
+            emergency_req: mpsc::channel(EMERGENCY_QUEUE).0,
             control_tx,
             control_results: Arc::new(Mutex::new(VecDeque::new())),
             control_ops: Arc::new(Mutex::new(HashMap::new())),
@@ -3060,6 +3174,71 @@ mod tests {
             done: Arc::new(AtomicBool::new(false)),
             snapshot: Arc::new(Mutex::new(ControllerSnapshot::default())),
         }
+    }
+
+    #[test]
+    fn full_ordinary_request_queue_accepts_bounded_emergency_reset() {
+        let (control_tx, _control_rx) = std::sync::mpsc::sync_channel(1);
+        let (ordinary, ordinary_rx) = mpsc::channel(1);
+        ordinary
+            .try_send(ControllerReq::Presentation {
+                targets: vec![("a".into(), 1)],
+                command: PresentationCommand::Close { operation_id: 1, show_id: 2 },
+            })
+            .unwrap();
+        let (emergency, mut emergency_rx) = mpsc::channel(EMERGENCY_QUEUE);
+        let mut handle = handle_for_test(control_tx);
+        handle.req = ordinary;
+        handle.emergency_req = emergency;
+        handle
+            .force_reset_presentation("a".into(), 1, 100, 2)
+            .expect("Reset не зависит от заполненного ordinary ControllerReq");
+        let request = emergency_rx.try_recv().unwrap();
+        assert!(matches!(
+            request,
+            ControllerReq::Presentation {
+                command: PresentationCommand::ForceReset { operation_id: 100, show_id: 2 },
+                ..
+            }
+        ));
+        drop(ordinary_rx);
+    }
+
+    #[test]
+    fn emergency_request_queue_is_bounded_and_reports_overflow() {
+        let (control_tx, _control_rx) = std::sync::mpsc::sync_channel(1);
+        let (emergency, _emergency_rx) = mpsc::channel(EMERGENCY_QUEUE);
+        let mut handle = handle_for_test(control_tx);
+        handle.emergency_req = emergency;
+        for operation in 1..=EMERGENCY_QUEUE as u64 {
+            handle.force_reset_presentation("a".into(), 1, operation, 2).unwrap();
+        }
+        assert!(handle
+            .force_reset_presentation("a".into(), 1, 999, 2)
+            .is_err());
+    }
+
+    #[test]
+    fn reset_cancellation_preserves_newer_start_and_other_show() {
+        let old_next = PresentationCommand::GoToSlide {
+            operation_id: 10,
+            show_id: 5,
+            slide_number: 2,
+        };
+        let new_start = PresentationCommand::Open {
+            operation_id: 101,
+            show_id: 5,
+            file: FileMeta { name: "new.pptx".into(), sha256: "a".repeat(64), size: 1 },
+            display_mode: DisplayMode::Pse,
+        };
+        let other = PresentationCommand::GoToSlide {
+            operation_id: 10,
+            show_id: 6,
+            slide_number: 2,
+        };
+        assert!(reset_cancels_command(&old_next, 5, 100));
+        assert!(!reset_cancels_command(&new_start, 5, 100));
+        assert!(!reset_cancels_command(&other, 5, 100));
     }
 
     #[test]

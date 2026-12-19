@@ -251,7 +251,15 @@ fn make_invite(port: u16, require_approval: bool, max: u32) -> (crate::fleet::tr
         .unwrap()
 }
 
-fn start_agent(mut settings: AgentSettings, secret: &str) -> (AgentHandle, Receiver<AgentEvent>) {
+fn start_agent(settings: AgentSettings, secret: &str) -> (AgentHandle, Receiver<AgentEvent>) {
+    start_agent_with_platform(settings, secret, Default::default())
+}
+
+fn start_agent_with_platform(
+    mut settings: AgentSettings,
+    secret: &str,
+    platform: agent::AgentPlatformInfo,
+) -> (AgentHandle, Receiver<AgentEvent>) {
     if settings.enrollment_token_blob.is_none() {
         let store = test_security(settings.port);
         store.add_trusted_for_test(&settings.agent_id, SECRET).expect("trusted test device");
@@ -265,7 +273,7 @@ fn start_agent(mut settings: AgentSettings, secret: &str) -> (AgentHandle, Recei
         Arc::new(|| {}),
         Arc::new(presentator_platform_windows::DpapiSecretProtector),
         Arc::new(presentator_platform_windows::WindowsFileLockProvider),
-        Default::default(),
+        platform,
     );
     (h, rx)
 }

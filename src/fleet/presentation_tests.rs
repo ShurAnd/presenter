@@ -97,6 +97,82 @@ fn presentation_states_are_independent_and_diagnosis_works_during_start() {
 }
 
 #[test]
+fn reset_bypasses_saturated_agent_queue_and_targets_only_one_agent() {
+    let (controller, _events, addr) = start_controller(0);
+    let port = addr_port(&addr);
+    let platform = || crate::fleet::agent::AgentPlatformInfo {
+        capabilities: crate::fleet::protocol::AgentCapabilities {
+            remote_show: true,
+            emergency_reset: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (agent_a, _events_a) = start_agent_with_platform(
+        agent_settings(port, "reset-a", "Reset A", false),
+        SECRET,
+        platform(),
+    );
+    let (agent_b, _events_b) = start_agent_with_platform(
+        agent_settings(port, "reset-b", "Reset B", false),
+        SECRET,
+        platform(),
+    );
+    wait_snapshot(&controller, 5.0, |s| {
+        ["reset-a", "reset-b"].iter().all(|id| {
+            s.agents.get(*id).is_some_and(|agent| agent.state == AgentConnectionState::Online)
+        })
+    }).unwrap();
+    let session_a = agent_a.current_session();
+    controller
+        .open_presentation(
+            vec![("reset-a".into(), session_a)],
+            50,
+            1_099,
+            presentation_file("deck.pptx"),
+        )
+        .unwrap();
+    assert!(matches!(
+        wait_presentation_command(&agent_a).1,
+        PresentationCommand::Open { operation_id: 50, show_id: 1_099, .. }
+    ));
+    let mut rejected = false;
+    for operation in 100..2_100 {
+        if controller
+            .open_presentation(
+                vec![("reset-a".into(), session_a)],
+                operation,
+                operation + 1_000,
+                presentation_file("deck.pptx"),
+            )
+            .is_err()
+        {
+            rejected = true;
+            break;
+        }
+    }
+    assert!(rejected, "обычная очередь должна достичь предела без удаления команд");
+    controller
+        .force_reset_presentation("reset-a".into(), session_a, 10_000, 1_100)
+        .expect("Reset обгоняет заполненный ordinary input");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let reset = loop {
+        let commands = agent_a.drain_force_reset_commands();
+        if let Some((session, _epoch, command)) = commands.into_iter().next() {
+            break (session, command);
+        }
+        assert!(Instant::now() < deadline, "Reset не достиг Agent priority queue");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(reset.0, session_a);
+    assert!(matches!(reset.1, PresentationCommand::ForceReset { operation_id: 10_000, show_id: 1_100 }));
+    assert!(agent_b.drain_force_reset_commands().is_empty());
+    agent_a.stop();
+    agent_b.stop();
+    controller.stop();
+}
+
+#[test]
 fn presentation_reconnect_reports_actual_state_without_repeating_open() {
     let (controller, _events, addr) = start_controller(0);
     let port = addr_port(&addr);

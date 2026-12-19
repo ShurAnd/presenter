@@ -639,16 +639,16 @@ impl ShowRuntime {
             "[ShowRuntime] FORCE_SHOW_RESET_REQUESTED group={group_id} targets={}",
             targets.len()
         );
-        self.pending_presentations.clear();
+        // Dispatched commands завершаются ACK/offline/deadline, а не исчезают из учёта.
         let cancelled = self.pending_effects.len();
-        self.pending_effects.clear();
+        // Pending effects сохраняют identity и существующий confirmation deadline.
         self.return_sent.clear();
         self.last_chairman_send = None;
         self.reset_excluded.clear();
         let _ = self.service.force_finish_active();
         self.set_auto_plan(false);
         presentator_diagnostics::jlog!(
-            "[ShowRuntime] PENDING_OPERATIONS_CANCELLED group={group_id} effects={cancelled}"
+            "[ShowRuntime] RESET_PENDING_OPERATIONS_RETAINED group={group_id} effects={cancelled}"
         );
         let local = (group_id != 0).then(|| {
             let effect_id = self.allocate_effect();
@@ -699,8 +699,7 @@ impl ShowRuntime {
             "[ShowRuntime] FORCE_AGENT_RESET_REQUESTED group={group_id} agent={agent_id} targets={}",
             targets.len()
         );
-        self.pending_presentations
-            .retain(|(id, _), _| id != agent_id);
+        // Pending Agent operations сохраняются до фактического terminal result.
         let _ = self.service.exclude_participant(agent_id, now);
         let _ = self.service.validate_chairman();
         for ((_, show_id), (session_id, display_mode)) in &targets {
@@ -727,6 +726,29 @@ impl ShowRuntime {
         registry: &AgentRegistry,
         now: Instant,
     ) -> ShowDispatch {
+        if self.emergency.len() >= MAX_EMERGENCY_RESETS {
+            self.expire_emergency(now);
+            let terminal = self
+                .emergency
+                .iter()
+                .find(|(_, reset)| reset.state != "running")
+                .map(|(id, _)| *id);
+            if let Some(terminal) = terminal {
+                self.emergency.remove(&terminal);
+            }
+            if self.emergency.len() >= MAX_EMERGENCY_RESETS {
+                let failed = targets.len() + usize::from(local.is_some());
+                self.last_effect_error = Some(
+                    "журнал аварийных сбросов заполнен активными операциями; новый Reset отклонён".into(),
+                );
+                self.last_dispatch_failed = failed;
+                self.dirty = true;
+                return ShowDispatch {
+                    close_failed: failed,
+                    ..ShowDispatch::default()
+                };
+            }
+        }
         let id = next_presentation_id();
         let local = local.map(|(effect_id, generation)| {
             let pending = self.pending_effects.contains_key(&effect_id);
@@ -809,10 +831,6 @@ impl ShowRuntime {
             );
         }
         self.emergency.insert(id, emergency);
-        while self.emergency.len() > MAX_EMERGENCY_RESETS {
-            let Some(oldest) = self.emergency.keys().next().copied() else { break };
-            self.emergency.remove(&oldest);
-        }
         self.last_dispatch_sent = dispatch.sent;
         self.last_dispatch_failed = dispatch.failed;
         self.dirty = true;
@@ -2619,6 +2637,50 @@ mod tests {
             Instant::now(),
         );
         assert_eq!(runtime.emergency[&1].state, "confirmed");
+    }
+
+    #[test]
+    fn active_emergency_journal_rejects_new_reset_without_eviction() {
+        let (effects, _rx) = std::sync::mpsc::sync_channel(1);
+        let mut runtime = ShowRuntime::new(effects);
+        for id in 1..=MAX_EMERGENCY_RESETS as u64 {
+            let mut reset = reset(Some("running"), None);
+            reset.id = id;
+            runtime.emergency.insert(id, reset);
+        }
+        let dispatch = runtime.begin_emergency(
+            5,
+            None,
+            BTreeMap::from([(("a".into(), 10), (3, DisplayMode::Native))]),
+            None,
+            &AgentRegistry::default(),
+            Instant::now(),
+        );
+        assert_eq!(dispatch.close_failed, 1);
+        assert_eq!(runtime.emergency.len(), MAX_EMERGENCY_RESETS);
+    }
+
+    #[test]
+    fn reset_retains_dispatched_operations_until_terminal_or_deadline() {
+        let (effects, _rx) = std::sync::mpsc::sync_channel(1);
+        let mut runtime = ShowRuntime::new(effects);
+        runtime.pending_presentations.insert(
+            ("a".into(), 100),
+            PendingPresentation {
+                session_id: 3,
+                show_id: 10,
+                kind: PendingKind::Open,
+                result_deadline: Instant::now() + Duration::from_secs(1),
+            },
+        );
+        runtime.pending_effects.insert(500, PendingEffect {
+            generation: 7,
+            kind: "open".into(),
+            deadline: Instant::now() + Duration::from_secs(1),
+        });
+        runtime.force_reset_show(&AgentRegistry::default(), Instant::now());
+        assert!(runtime.pending_presentations.contains_key(&("a".into(), 100)));
+        assert!(runtime.pending_effects.contains_key(&500));
     }
 
     #[test]

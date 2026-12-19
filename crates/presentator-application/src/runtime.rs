@@ -34,6 +34,8 @@ use super::show_runtime::ShowRuntime;
 use super::snapshot::{ApplicationSnapshot, RuntimeMetrics, ShutdownReport};
 
 const INPUT_CAPACITY: usize = 256;
+const EMERGENCY_INPUT_CAPACITY: usize = 16;
+const MAX_EMERGENCY_PER_ITERATION: usize = 4;
 /// Отдельный резерв доставки terminal/observation результатов материалов.
 /// GUI-команды не могут вытеснить terminal result из этого канала.
 const MATERIAL_RESULT_CAPACITY: usize = 128;
@@ -179,6 +181,7 @@ impl ApplicationDependencies {
 pub struct ApplicationHandle {
     instance_id: u64,
     tx: SyncSender<RuntimeInput>,
+    emergency_tx: SyncSender<RuntimeInput>,
     material_tx: SyncSender<RuntimeInput>,
     events: EventDispatcher,
     // Receivers are wrapped so the shared handle is Sync for the Tauri
@@ -203,6 +206,29 @@ pub struct ApplicationHandle {
     next_command: AtomicU64,
     journal: Arc<Mutex<CommandJournal>>,
     startup_failed: Option<String>,
+}
+
+fn is_emergency_command(command: &AppCommand) -> bool {
+    matches!(
+        command,
+        AppCommand::Show(ShowCommand::ForceResetShow | ShowCommand::ForceResetAgentShow { .. })
+    )
+}
+
+fn send_routed_input(
+    ordinary: &SyncSender<RuntimeInput>,
+    emergency: &SyncSender<RuntimeInput>,
+    id: CommandId,
+    command: AppCommand,
+    reply: SyncSender<CommandReply>,
+) -> Result<(), TrySendError<RuntimeInput>> {
+    let is_emergency = is_emergency_command(&command);
+    let tx = if is_emergency { emergency } else { ordinary };
+    let result = tx.try_send(RuntimeInput::Command { id, command, reply });
+    if result.is_ok() && is_emergency {
+        let _ = ordinary.try_send(RuntimeInput::Wake);
+    }
+    result
 }
 
 impl ApplicationHandle {
@@ -255,6 +281,7 @@ impl ApplicationHandle {
             recovery.view(),
         ))));
         let (tx, rx) = sync_channel(INPUT_CAPACITY);
+        let (emergency_tx, emergency_rx) = sync_channel(EMERGENCY_INPUT_CAPACITY);
         let (material_tx, material_rx) = sync_channel(MATERIAL_RESULT_CAPACITY);
         let (event_tx, events) = sync_channel(EVENT_CAPACITY);
         let (effect_tx, platform_effects) = sync_channel(EFFECT_CAPACITY);
@@ -289,6 +316,7 @@ impl ApplicationHandle {
                         fleet,
                         thread_snapshot,
                         rx,
+                        emergency_rx,
                         material_rx,
                         event_tx,
                         effect_tx,
@@ -320,6 +348,7 @@ impl ApplicationHandle {
         Self {
             instance_id,
             tx,
+            emergency_tx,
             material_tx,
             events: EventDispatcher::new(events),
             fleet_events: Mutex::new(fleet_events),
@@ -370,7 +399,7 @@ impl ApplicationHandle {
             .register(id);
         // Команда пользователя не должна теряться молча. Очередь ограничена;
         // при полном канале честно сообщаем busy, не выдавая команду за принятую.
-        match self.tx.try_send(RuntimeInput::Command { id, command, reply: reply_tx }) {
+        match send_routed_input(&self.tx, &self.emergency_tx, id, command, reply_tx) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 self.journal
@@ -448,7 +477,7 @@ impl ApplicationHandle {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .register(id);
-        match self.tx.try_send(RuntimeInput::Command { id, command, reply: reply_tx }) {
+        match send_routed_input(&self.tx, &self.emergency_tx, id, command, reply_tx) {
             Ok(()) => Ok(id),
             Err(TrySendError::Full(RuntimeInput::Command { command, .. })) => {
                 self.journal
@@ -898,6 +927,8 @@ struct RuntimeState {
     /// Явный StartShow без готовых Agent ждёт только закрытие прежней Fleet
     /// группы; встроенный проигрыватель затем открывается без сетевого флага.
     pending_local_start: Option<u64>,
+    reset_command_floor: u64,
+    agent_reset_floors: BTreeMap<String, u64>,
     last_pse_prepare: Option<(u64, u64)>,
     audio: super::audio::AudioService,
     preview: super::preview::PreviewService,
@@ -988,6 +1019,7 @@ fn run_runtime(
     mut fleet: FleetService,
     snapshot_cell: Arc<RwLock<Arc<ApplicationSnapshot>>>,
     input: Receiver<RuntimeInput>,
+    emergency_input: Receiver<RuntimeInput>,
     material_input: Receiver<RuntimeInput>,
     events: SyncSender<SequencedApplicationEvent>,
     effects: SyncSender<PlatformEffect>,
@@ -1034,6 +1066,8 @@ fn run_runtime(
             cancelled_effects,
         ),
         pending_local_start: None,
+        reset_command_floor: 0,
+        agent_reset_floors: BTreeMap::new(),
         last_pse_prepare: None,
         audio,
         preview: super::preview::PreviewService::default(),
@@ -1073,6 +1107,20 @@ fn run_runtime(
         let mut immediate = false;
         let timeout = scheduler.wait_timeout(now, IDLE_WAIT);
         let mut processed = 0usize;
+        let mut emergency = 0usize;
+        while !stop.load(Ordering::SeqCst)
+            && processed < MAX_INPUTS_PER_ITERATION
+            && emergency < MAX_EMERGENCY_PER_ITERATION
+        {
+            match emergency_input.try_recv() {
+                Ok(message) => {
+                    processed += 1;
+                    emergency += 1;
+                    handle_input(message, &mut runtime, &events, &wake, &snapshot_cell, &stop);
+                }
+                Err(_) => break,
+            }
+        }
         // Terminal/observation материалов имеет приоритет и отдельный резерв
         // канала: GUI-команды не могут занять это место.
         while !stop.load(Ordering::SeqCst) && processed < MAX_INPUTS_PER_ITERATION {
@@ -1351,6 +1399,53 @@ fn cancel_pending_commands(input: &Receiver<RuntimeInput>, runtime: &mut Runtime
     cancelled
 }
 
+fn record_reset_boundary(id: CommandId, command: &AppCommand, runtime: &mut RuntimeState) {
+    match command {
+        AppCommand::Show(ShowCommand::ForceResetShow) => {
+            runtime.reset_command_floor = runtime.reset_command_floor.max(id.0);
+            runtime.agent_reset_floors.clear();
+        }
+        AppCommand::Show(ShowCommand::ForceResetAgentShow { agent_id }) => {
+            runtime.agent_reset_floors.insert(agent_id.clone(), id.0);
+        }
+        _ => {}
+    }
+}
+
+fn cancelled_by_reset(id: CommandId, command: &AppCommand, runtime: &RuntimeState) -> bool {
+    if id.0 != 0 && id.0 < runtime.reset_command_floor {
+        return matches!(
+            command,
+            AppCommand::Show(_) | AppCommand::Navigate(_) | AppCommand::Playback(_) | AppCommand::VideoControl { .. }
+        );
+    }
+    let AppCommand::Show(command) = command else {
+        return match command {
+            AppCommand::VideoControl { agent_id: Some(agent_id), .. } => runtime
+                .agent_reset_floors
+                .get(agent_id)
+                .is_some_and(|floor| id.0 < *floor),
+            _ => false,
+        };
+    };
+    let agent_id = match command {
+        ShowCommand::RestoreDevice(agent_id)
+        | ShowCommand::SetAgentShowEnabled { agent_id, .. }
+        | ShowCommand::SetDisplayMode { agent_id, .. }
+        | ShowCommand::SetTargetSelected { agent_id, .. } => Some(agent_id),
+        ShowCommand::VideoControl { agent_id, .. } | ShowCommand::MediaControl { agent_id, .. } => {
+            agent_id.as_ref()
+        }
+        _ => None,
+    };
+    agent_id.is_some_and(|agent_id| {
+        runtime
+            .agent_reset_floors
+            .get(agent_id)
+            .is_some_and(|floor| id.0 < *floor)
+    })
+}
+
 fn handle_input(
     message: RuntimeInput,
     runtime: &mut RuntimeState,
@@ -1387,10 +1482,21 @@ fn handle_input(
                 let _ = reply.send(result);
                 return;
             }
+            record_reset_boundary(id, &command, runtime);
+            if cancelled_by_reset(id, &command, runtime) {
+                let result = CommandReply::Cancelled { command: id };
+                runtime
+                    .journal
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .record(id, result.clone());
+                let _ = reply.send(result);
+                return;
+            }
             runtime.metrics.commands = runtime.metrics.commands.saturating_add(1);
             let command_kind = command.kind();
             let diagnostic_name = command.diagnostic_name();
-            let mut result = handle_command(command, runtime, events, wake);
+            let mut result = handle_command(id, command, runtime, events, wake);
             presentator_diagnostics::jlog!(
                 "[Application] COMMAND_RESULT runtime={} id={} type={} subtype={} result={}",
                 runtime.instance_id,
@@ -1574,6 +1680,7 @@ fn handle_scene_command(
         SceneCommand::Show { kind } => {
             if show.active().is_some_and(|active| !active.closing) {
                 let close = handle_show_command(
+                    CommandId(0),
                     ShowCommand::Close { saved: None },
                     runtime,
                     events,
@@ -1589,6 +1696,7 @@ fn handle_scene_command(
         SceneCommand::Close => {
             if show.active().is_some() || show.retired().next().is_some() {
                 let close = handle_show_command(
+                    CommandId(0),
                     ShowCommand::Close { saved: None },
                     runtime,
                     events,
@@ -1626,14 +1734,16 @@ fn handle_scene_command(
 enum AutoStartPlan {
     Remote(ShowCommand),
     Local { material_id: u64 },
+    Cancelled,
 }
 
 fn plan_auto_start(
     runtime: &mut RuntimeState,
     registry: &presentator_fleet::AgentRegistry,
     material_id: u64,
+    command_id: CommandId,
 ) -> Result<AutoStartPlan, String> {
-    let targets: Vec<String> = registry
+    let mut targets: Vec<String> = registry
         .agents()
         .iter()
         .filter(|agent| {
@@ -1642,8 +1752,19 @@ fn plan_auto_start(
         })
         .map(|agent| agent.agent_id.clone())
         .collect();
+    let had_targets = !targets.is_empty();
+    targets.retain(|agent_id| {
+        runtime
+            .agent_reset_floors
+            .get(agent_id)
+            .is_none_or(|floor| command_id.0 >= *floor)
+    });
     if targets.is_empty() {
-        return Ok(AutoStartPlan::Local { material_id });
+        return Ok(if had_targets && command_id.0 != 0 {
+            AutoStartPlan::Cancelled
+        } else {
+            AutoStartPlan::Local { material_id }
+        });
     }
     match plan_selected_start(
         runtime,
@@ -2079,6 +2200,7 @@ fn reconcile_auto_participants(
         if material_ready {
             let position = playback.position.slide;
             let result = handle_show_command(
+                CommandId(0),
                 ShowCommand::StartAuto { material_id },
                 runtime,
                 events,
@@ -2091,6 +2213,7 @@ fn reconcile_auto_participants(
                 );
             } else if let Some(slide) = position.filter(|slide| *slide > 1) {
                 let _ = handle_show_command(
+                    CommandId(0),
                     ShowCommand::GoToSlide(slide),
                     runtime,
                     events,
@@ -2421,6 +2544,7 @@ fn duplicate_start_ignored(material_id: u64, group_id: u64, sha256: &str) -> Com
 }
 
 fn handle_show_command(
+    command_id: CommandId,
     command: ShowCommand,
     runtime: &mut RuntimeState,
     events: &SyncSender<SequencedApplicationEvent>,
@@ -2449,11 +2573,12 @@ fn handle_show_command(
                 &runtime.show.snapshot(),
                 &runtime.materials.snapshot().0,
             );
-            match plan_auto_start(runtime, &registry, material_id) {
+            match plan_auto_start(runtime, &registry, material_id, command_id) {
                 Ok(AutoStartPlan::Remote(command)) => command,
                 Ok(AutoStartPlan::Local { material_id }) => {
                     if runtime.show.snapshot().active().is_some() {
                         let result = handle_show_command(
+                            CommandId(0),
                             ShowCommand::Close { saved: None },
                             runtime,
                             events,
@@ -2466,17 +2591,32 @@ fn handle_show_command(
                     }
                     return start_local_standalone(runtime, material_id);
                 }
+                Ok(AutoStartPlan::Cancelled) => {
+                    return CommandReply::Cancelled { command: command_id };
+                }
                 Err(error) => return reject(error),
             }
         }
         ShowCommand::StartSelected {
             material_id,
-            targets,
-            modes,
-        } => match plan_selected_start(runtime, &registry, material_id, targets, modes) {
-            Ok(command) => command,
-            Err(error) => return reject(error),
-        },
+            mut targets,
+            mut modes,
+        } => {
+            targets.retain(|agent_id| {
+                runtime
+                    .agent_reset_floors
+                    .get(agent_id)
+                    .is_none_or(|floor| command_id.0 >= *floor)
+            });
+            modes.retain(|agent_id, _| targets.contains(agent_id));
+            if targets.is_empty() {
+                return CommandReply::Cancelled { command: command_id };
+            }
+            match plan_selected_start(runtime, &registry, material_id, targets, modes) {
+                Ok(command) => command,
+                Err(error) => return reject(error),
+            }
+        }
         command => command,
     };
     match command {
@@ -3551,6 +3691,7 @@ fn finish_show_operation(
 }
 
 fn handle_command(
+    command_id: CommandId,
     command: AppCommand,
     runtime: &mut RuntimeState,
     events: &SyncSender<SequencedApplicationEvent>,
@@ -3615,11 +3756,12 @@ fn handle_command(
             CommandReply::Accepted { operation: None }
         }
         AppCommand::Show(command) => {
-            handle_show_command(command, runtime, events, wake)
+            handle_show_command(command_id, command, runtime, events, wake)
         }
         AppCommand::Navigate(command) => {
             if runtime.show.snapshot().active().is_some() {
                 return handle_show_command(
+                    command_id,
                     match command {
                         crate::commands::NavigationCommand::Next => ShowCommand::Next,
                         crate::commands::NavigationCommand::Previous => ShowCommand::Previous,
@@ -3654,6 +3796,7 @@ fn handle_command(
         AppCommand::VideoControl { agent_id, control } => {
             if runtime.show.snapshot().active().is_some() {
                 return handle_show_command(
+                    command_id,
                     ShowCommand::VideoControl { agent_id, control },
                     runtime,
                     events,
@@ -3904,5 +4047,66 @@ mod chairman_ooxml_tests {
             accepted_chairman_ooxml_action(&accepted),
             Some(crate::playback::PlaybackNavAction::Next)
         );
+    }
+}
+
+
+#[cfg(test)]
+mod reset_routing_tests {
+    use super::*;
+
+    #[test]
+    fn full_ordinary_input_does_not_block_emergency_command() {
+        let (ordinary_tx, ordinary_rx) = sync_channel(1);
+        let (emergency_tx, emergency_rx) = sync_channel(EMERGENCY_INPUT_CAPACITY);
+        let (reply, _reply_rx) = sync_channel(1);
+        send_routed_input(
+            &ordinary_tx,
+            &emergency_tx,
+            CommandId(1),
+            AppCommand::Navigate(crate::commands::NavigationCommand::Next),
+            reply,
+        ).unwrap();
+        let (reply, _reply_rx) = sync_channel(1);
+        send_routed_input(
+            &ordinary_tx,
+            &emergency_tx,
+            CommandId(2),
+            AppCommand::Show(ShowCommand::ForceResetShow),
+            reply,
+        ).unwrap();
+        assert!(matches!(
+            emergency_rx.try_recv(),
+            Ok(RuntimeInput::Command {
+                id: CommandId(2),
+                command: AppCommand::Show(ShowCommand::ForceResetShow),
+                ..
+            })
+        ));
+        drop(ordinary_rx);
+    }
+
+    #[test]
+    fn emergency_input_has_a_bounded_saturation_result() {
+        let (ordinary_tx, _ordinary_rx) = sync_channel(1);
+        let (emergency_tx, _emergency_rx) = sync_channel(EMERGENCY_INPUT_CAPACITY);
+        for index in 0..EMERGENCY_INPUT_CAPACITY {
+            let (reply, _reply_rx) = sync_channel(1);
+            send_routed_input(
+                &ordinary_tx,
+                &emergency_tx,
+                CommandId(index as u64 + 1),
+                AppCommand::Show(ShowCommand::ForceResetAgentShow { agent_id: "a".into() }),
+                reply,
+            ).unwrap();
+        }
+        let (reply, _reply_rx) = sync_channel(1);
+        assert!(send_routed_input(
+            &ordinary_tx,
+            &emergency_tx,
+            CommandId(999),
+            AppCommand::Show(ShowCommand::ForceResetShow),
+            reply,
+        ).is_err());
     }
 }
