@@ -11,7 +11,21 @@ fn chairman_authority_roundtrips_real_agent_session() {
     let (controller, events, addr, _security) = start_controller_sync(0, None);
     let port = addr_port(&addr);
     let cfg = agent_settings(port, "chair-agent", "Chair Agent", false);
-    let (agent, _agent_events) = start_agent_cached(cfg, SECRET, cache);
+    let (agent, _agent_events) = start_agent_cached_with_platform(
+        cfg,
+        SECRET,
+        cache,
+        crate::fleet::agent::AgentPlatformInfo {
+            capabilities: AgentCapabilities {
+                remote_show: true,
+                slide_sync: true,
+                chairman_control: true,
+                chairman_ack: true,
+                ..AgentCapabilities::default()
+            },
+            ..crate::fleet::agent::AgentPlatformInfo::default()
+        },
+    );
     let record = match wait_controller(&events, 10.0, |event| matches!(event, FleetEvent::AgentUpsert(_))) {
         Some(FleetEvent::AgentUpsert(record)) => record,
         _ => panic!("Agent не зарегистрировался")

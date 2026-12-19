@@ -54,7 +54,9 @@ release и native background; недоступные/частичные резу
 новый ShowId; следующий материал восстанавливает обычную политику участия.
 
 Reconnect/Restore использует актуальный material и absolute target, не replay старых
-relative actions. Неизвестная animation phase остаётся Unknown и не называется Restored.
+relative actions. Неизвестная animation phase остаётся Unknown, Restore завершается `Unconfirmed`
+и не называется Restored. Chairman `RequiresReconciliation` допускает только абсолютную OOXML
+correction; один accepted outcome не создаёт повторное действие ни до, ни после terminal result.
 Прежний Operator show после перезапуска не восстанавливается автоматически.
 
 ## Scene и завершение процесса

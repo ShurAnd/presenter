@@ -1109,6 +1109,80 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
+    fn chairman_reconciliation_executes_one_absolute_action_without_outcome_replay() {
+        let (mut c, now) = chairman_group();
+        let epoch = complete_assignment(&mut c, "a", now).unwrap();
+        prepare_ooxml_chairman(&mut c, 0, 3);
+        let mut id = 12_100;
+        let next = &mut || { id += 1; id };
+        let mut cross_slide = chairman_event(epoch, 1, 2);
+        cross_slide.click_index = Some(1);
+        cross_slide.click_count = Some(2);
+        let plan = c.on_chairman_navigation("a", 1, &cross_slide, now, next).unwrap();
+        let outcome = plan.chairman_navigation.unwrap();
+        assert_eq!(outcome.disposition, ChairmanNavigationDisposition::RequiresReconciliation);
+        assert_eq!(outcome.ooxml_action, Some(crate::playback::PlaybackNavAction::GoTo(2)));
+
+        let mut relative = outcome.clone();
+        relative.ooxml_action = Some(crate::playback::PlaybackNavAction::Next);
+        assert!(c.begin_chairman_navigation(
+            12_101,
+            crate::playback::PlaybackNavAction::Next,
+            7,
+            &relative,
+            now,
+            next,
+        ).is_err());
+        assert!(c.active().unwrap().local_navigation.is_empty());
+
+        c.begin_chairman_navigation(
+            12_102,
+            crate::playback::PlaybackNavAction::GoTo(2),
+            7,
+            &outcome,
+            now,
+            next,
+        ).unwrap();
+        assert_eq!(c.active().unwrap().local_navigation.len(), 1);
+        assert!(c.begin_chairman_navigation(
+            12_103,
+            crate::playback::PlaybackNavAction::GoTo(2),
+            7,
+            &outcome,
+            now,
+            next,
+        ).is_err());
+        assert_eq!(c.active().unwrap().local_navigation.len(), 1);
+
+        let mut terminal = correction_outcome(
+            &c,
+            12_102,
+            crate::playback::PlaybackNavAction::GoTo(2),
+            0,
+            1,
+            NavigationOutcome::SlideChanged,
+        );
+        terminal.observation.before.slide = Some(1);
+        terminal.observation.after.slide = Some(2);
+        let completed = c.complete_local_navigation(terminal, now, next).unwrap();
+        assert!(completed.commands.is_empty() && completed.native_actions.is_empty());
+        assert!(c.active().unwrap().local_navigation.is_empty());
+        assert!(c.begin_chairman_navigation(
+            12_104,
+            crate::playback::PlaybackNavAction::GoTo(2),
+            7,
+            &outcome,
+            now,
+            next,
+        ).is_err());
+        assert!(c.active().unwrap().local_navigation.is_empty());
+
+        let duplicate = c.on_chairman_navigation("a", 1, &cross_slide, now, next).unwrap();
+        assert_eq!(duplicate.chairman_navigation.unwrap().disposition, ChairmanNavigationDisposition::Duplicate);
+        assert!(duplicate.commands.is_empty() && duplicate.native_actions.is_empty());
+    }
+
+    #[test]
     fn deferred_chairman_event_is_bounded_duplicate_safe_and_revalidated() {
         let (mut c, now) = chairman_group();
         let epoch = complete_assignment(&mut c, "a", now).unwrap();

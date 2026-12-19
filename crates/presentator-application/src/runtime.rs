@@ -2281,13 +2281,15 @@ fn reconcile_auto_participants(
 fn accepted_chairman_ooxml_action(
     outcome: &super::show_coordinator::ChairmanNavigationOutcome,
 ) -> Option<super::playback::PlaybackNavAction> {
-    matches!(
-        outcome.disposition,
-        super::show_coordinator::ChairmanNavigationDisposition::Accepted
-            | super::show_coordinator::ChairmanNavigationDisposition::RequiresReconciliation
-    )
-        .then_some(outcome.ooxml_action)
-        .flatten()
+    use super::show_coordinator::ChairmanNavigationDisposition;
+    use super::playback::PlaybackNavAction;
+    match outcome.disposition {
+        ChairmanNavigationDisposition::Accepted => outcome.ooxml_action,
+        ChairmanNavigationDisposition::RequiresReconciliation => outcome.ooxml_action.filter(|action| {
+            matches!(action, PlaybackNavAction::GoTo(_) | PlaybackNavAction::GoToLastViewed(_))
+        }),
+        _ => None,
+    }
 }
 
 fn sync_chairman_ooxml(
@@ -4074,6 +4076,20 @@ mod chairman_ooxml_tests {
             accepted_chairman_ooxml_action(&accepted),
             Some(crate::playback::PlaybackNavAction::Next)
         );
+        for action in [
+            crate::playback::PlaybackNavAction::Next,
+            crate::playback::PlaybackNavAction::Previous,
+        ] {
+            let relative = outcome(ChairmanNavigationDisposition::RequiresReconciliation, Some(action));
+            assert_eq!(accepted_chairman_ooxml_action(&relative), None, "{action:?}");
+        }
+        for action in [
+            crate::playback::PlaybackNavAction::GoTo(2),
+            crate::playback::PlaybackNavAction::GoToLastViewed(2),
+        ] {
+            let absolute = outcome(ChairmanNavigationDisposition::RequiresReconciliation, Some(action));
+            assert_eq!(accepted_chairman_ooxml_action(&absolute), Some(action));
+        }
     }
 }
 

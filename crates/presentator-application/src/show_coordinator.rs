@@ -162,6 +162,9 @@ pub struct ChairmanAuthority {
     pub input_mode: ChairmanInputMode,
     last_explicit_sequence: u64,
     interactive_history: VecDeque<InteractiveIntentRecord>,
+    /// Observation correction запускается не более одного раза, включая повтор
+    /// уже завершённого outcome с новым effect_id.
+    started_navigation_sequence: Option<u64>,
     /// Отдельная последовательность команд видео.
     pub last_video_sequence: u64,
     /// Отдельная последовательность команд встроенному медиа PowerPoint.
@@ -2935,6 +2938,7 @@ impl ShowCoordinator {
             input_mode,
             last_explicit_sequence: 0,
             interactive_history: VecDeque::new(),
+            started_navigation_sequence: None,
             last_video_sequence: 0,
             last_media_sequence: 0,
             last_click_index,
@@ -5510,6 +5514,9 @@ impl ShowCoordinator {
                     }
                 }
             };
+            if !needs_action {
+                continue;
+            }
             if let Some(active) = self.active.as_mut() {
                 if let Some(participant) = active.participants.get_mut(&agent_id) {
                     if active.local_ooxml
@@ -5522,9 +5529,6 @@ impl ShowCoordinator {
                         );
                     }
                 }
-            }
-            if !needs_action {
-                continue;
             }
             if let Some(operation) = self.restore_operations.get_mut(&agent_id) {
                 operation.action_required = true;
@@ -5926,7 +5930,8 @@ impl ShowCoordinator {
             } else if restore_participant_ready(active, participant) {
                 let animation_unknown = active.local_ooxml
                     && active.kind == Some(MaterialKind::PowerPoint)
-                    && participant.display_mode == DisplayMode::Native;
+                    && participant.display_mode == DisplayMode::Native
+                    && participant.native_navigation.visual_phase_unknown;
                 match participant.focus {
                     PresentationFocus::Unconfirmed => Some((
                         RestoreOutcome::Unconfirmed,
@@ -5937,11 +5942,13 @@ impl ShowCoordinator {
                         RestoreOutcome::Unconfirmed,
                         "Показ подтверждён, но состояние клавиатурного фокуса неизвестно".into()
                     )),
+                    _ if animation_unknown => Some((
+                        RestoreOutcome::Unconfirmed,
+                        "Слайд восстановлен; подтверждённое соответствие фазы анимации неизвестно".into()
+                    )),
                     _ => Some((
                         if operation.action_required { RestoreOutcome::Restored } else { RestoreOutcome::AlreadyHealthy },
-                        if animation_unknown {
-                            "Слайд восстановлен; подтверждённое соответствие фазы анимации неизвестно".into()
-                        } else if operation.action_required {
+                        if operation.action_required {
                             "Актуальные материал, режим и позиция подтверждены".into()
                         } else {
                             "Перезапуск и дополнительные команды не потребовались".into()
@@ -6729,6 +6736,9 @@ impl ShowCoordinator {
         next_operation: &mut dyn FnMut() -> u64,
     ) -> Result<u64, String> {
         let chairman = self.chairman.as_ref().ok_or("председатель не назначен")?;
+        if chairman.started_navigation_sequence == Some(outcome.sequence) {
+            return Err("Chairman outcome уже запущен; повторное действие запрещено".into());
+        }
         let valid_disposition = outcome.disposition == ChairmanNavigationDisposition::Accepted
             || (outcome.disposition == ChairmanNavigationDisposition::RequiresReconciliation
                 && matches!(action, crate::playback::PlaybackNavAction::GoTo(_) | crate::playback::PlaybackNavAction::GoToLastViewed(_)));
@@ -6743,7 +6753,7 @@ impl ShowCoordinator {
         {
             return Err("Chairman correction не соответствует принятому authority outcome".into());
         }
-        self.begin_local_navigation_inner(
+        let operation = self.begin_local_navigation_inner(
             effect_id,
             action,
             engine_generation,
@@ -6755,7 +6765,11 @@ impl ShowCoordinator {
             },
             now,
             next_operation,
-        )
+        )?;
+        if let Some(chairman) = self.chairman.as_mut() {
+            chairman.started_navigation_sequence = Some(outcome.sequence);
+        }
+        Ok(operation)
     }
 
     fn remember_interactive_intent(&mut self, intent: &InteractiveIntent, ack: InteractiveIntentAck) {

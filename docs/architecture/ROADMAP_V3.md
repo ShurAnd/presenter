@@ -71,10 +71,11 @@ DPI, мониторы, звук и визуальную приёмку.
 
 **Состояние:** исправления реализованы, включая action-aware PSE handoff, коалесцирование Reset,
 session-scoped boundary, bounded emergency ingress и разделение active/next display mode. Добавлены
-постоянные regressions и diagnostic Image failure/Open-Close сценарии. Same-host проверки выполнены;
-физическая приёмка — **OWNER PENDING**. Hung Runtime/finishing, Player Supervisor, process isolation и
-независимый Emergency Controller остаются в следующих пакетах. Отдельные старые FAIL application/coordinator
-tests, не относящиеся к заданным COORD-001…003, остаются в backlog.
+постоянные regressions и diagnostic Image failure/Open-Close сценарии. Regression baseline coordinator
+и Fleet presentation стабилизирован; повторный Chairman outcome и относительная reconciliation
+заблокированы, неизвестная animation phase после Restore остаётся `Unconfirmed`. Same-host проверки
+выполнены; физическая приёмка — **OWNER PENDING**. Hung Runtime/finishing, Player Supervisor,
+process isolation и независимый Emergency Controller остаются в следующих пакетах.
 
 **Цель:** устранить только доказанные нарушения корректности и подготовить воспроизводимые проверки для
 последующей миграции. Это не Player API, StageHost, процессная изоляция или Desired/Observed rewrite.

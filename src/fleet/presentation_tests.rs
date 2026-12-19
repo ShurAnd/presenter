@@ -1,11 +1,27 @@
 use super::*;
 use crate::fleet::protocol::{
-    FileMeta, FleetCommand, PresentationCommand, PresentationPhase, PresentationStatus, SceneKind,
-    SceneState, SceneTimer,
+    AgentCapabilities, FileMeta, FleetCommand, PresentationCommand, PresentationPhase,
+    PresentationStatus, SceneKind, SceneState, SceneTimer,
 };
 
 fn presentation_file(name: &str) -> FileMeta {
     FileMeta { sha256: "a".repeat(64), size: 100, name: name.into() }
+}
+
+fn start_presentation_agent(settings: AgentSettings, secret: &str) -> (AgentHandle, Receiver<AgentEvent>) {
+    start_agent_with_platform(
+        settings,
+        secret,
+        crate::fleet::agent::AgentPlatformInfo {
+            capabilities: AgentCapabilities {
+                remote_show: true,
+                slide_sync: true,
+                scene_control: true,
+                ..AgentCapabilities::default()
+            },
+            ..crate::fleet::agent::AgentPlatformInfo::default()
+        },
+    )
 }
 
 fn targets(controller: &ControllerHandle, ids: &[&str]) -> Vec<(String, u64)> {
@@ -54,8 +70,8 @@ fn presentation_status(operation_id: u64, show_id: u64, phase: PresentationPhase
 fn presentation_states_are_independent_and_diagnosis_works_during_start() {
     let (controller, _events, addr) = start_controller(0);
     let port = addr_port(&addr);
-    let (agent_a, _events_a) = start_agent(agent_settings(port, "show-a", "Show A", false), SECRET);
-    let (agent_b, _events_b) = start_agent(agent_settings(port, "show-b", "Show B", false), SECRET);
+    let (agent_a, _events_a) = start_presentation_agent(agent_settings(port, "show-a", "Show A", false), SECRET);
+    let (agent_b, _events_b) = start_presentation_agent(agent_settings(port, "show-b", "Show B", false), SECRET);
     wait_snapshot(&controller, 5.0, |s| s.agents.values().filter(|a| a.state == AgentConnectionState::Online).count() == 2)
         .expect("два Agent не подключились");
     controller.open_presentation(targets(&controller, &["show-a", "show-b"]), 71, 9, presentation_file("deck.pptx")).unwrap();
@@ -176,7 +192,7 @@ fn reset_bypasses_saturated_agent_queue_and_targets_only_one_agent() {
 fn presentation_reconnect_reports_actual_state_without_repeating_open() {
     let (controller, _events, addr) = start_controller(0);
     let port = addr_port(&addr);
-    let (agent, _agent_events) = start_agent(agent_settings(port, "show-reconnect", "Show reconnect", true), SECRET);
+    let (agent, _agent_events) = start_presentation_agent(agent_settings(port, "show-reconnect", "Show reconnect", true), SECRET);
     wait_snapshot(&controller, 5.0, |s| s.agents.get("show-reconnect").is_some_and(|a| a.state == AgentConnectionState::Online))
         .expect("Agent не подключился");
     controller.open_presentation(targets(&controller, &["show-reconnect"]), 81, 12, presentation_file("deck.pptx")).unwrap();
@@ -283,7 +299,7 @@ fn new_agent_does_not_send_presentation_messages_to_legacy_controller() {
         });
     });
     let port = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    let (agent, _events) = start_agent(agent_settings(port, "new-agent-old-controller", "New Agent", false), SECRET);
+    let (agent, _events) = start_presentation_agent(agent_settings(port, "new-agent-old-controller", "New Agent", false), SECRET);
     server.join().unwrap();
     agent.stop();
 }
@@ -323,7 +339,7 @@ fn stale_queued_open_from_previous_session_is_not_executed_after_reconnect() {
     use crate::fleet::agent::current_presentation_commands;
     let (controller, _events, addr) = start_controller(0);
     let port = addr_port(&addr);
-    let (agent, _agent_events) = start_agent(agent_settings(port, "show-stale-open", "Stale Open", true), SECRET);
+    let (agent, _agent_events) = start_presentation_agent(agent_settings(port, "show-stale-open", "Stale Open", true), SECRET);
     wait_snapshot(&controller, 5.0, |s| {
         s.agents.get("show-stale-open").is_some_and(|a| a.state == AgentConnectionState::Online)
     })
@@ -363,7 +379,7 @@ fn stale_queued_open_from_previous_session_is_not_executed_after_reconnect() {
 fn slide_goto_and_actual_position_use_current_session() {
     let (controller, _events, addr) = start_controller(0);
     let port = addr_port(&addr);
-    let (agent, _agent_events) = start_agent(agent_settings(port, "slide-agent", "Slide Agent", false), SECRET);
+    let (agent, _agent_events) = start_presentation_agent(agent_settings(port, "slide-agent", "Slide Agent", false), SECRET);
     wait_snapshot(&controller, 5.0, |s| s.agents.get("slide-agent").is_some_and(|a| a.state == AgentConnectionState::Online))
         .expect("Agent не подключился");
     let session = agent.current_session();
@@ -394,7 +410,7 @@ fn scene_status_roundtrip_keeps_controller_responsive() {
     let (controller, events, addr) = start_controller(0);
     let port = addr_port(&addr);
     let (agent, _agent_events) =
-        start_agent(agent_settings(port, "scene-a", "Scene A", false), SECRET);
+        start_presentation_agent(agent_settings(port, "scene-a", "Scene A", false), SECRET);
     wait_snapshot(&controller, 5.0, |s| {
         s.agents
             .get("scene-a")

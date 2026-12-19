@@ -35,6 +35,8 @@
   навигация прежнего ShowId удаляется без затрагивания следующего показа.
 - Active StartSelected mode отделён от next preference и сохраняется при scoped rejoin;
   `--application-probe` обновлён для отключённого recovery prompt.
+- Chairman reconciliation допускает только абсолютную correction и не повторяет один outcome;
+  OOXML→Native Restore с неизвестной animation phase сообщает `Unconfirmed`.
 - Native background остаётся под fullscreen PSE до готовности и при Close/Error.
 
 ### Fleet, PSE и воспроизведение

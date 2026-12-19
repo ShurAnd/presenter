@@ -73,10 +73,10 @@
   авторитетное предпочтение Agent, а не UI default;
 - `--application-probe` и `--application-api-probe` проходят без production recovery prompt.
 
-Заданные coordinator regressions проходят. Полный coordinator suite имеет 259 PASS и один ранее
-воспроизведённый FAIL `ooxml_reconnect_restores_slide_without_inventing_native_click`; второй старый
-FAIL `only_currently_accepted_outcome_can_start_ooxml_navigation` находится в application tests. Они
-не закрыты этим пакетом и перечислены в backlog.
+Заданные coordinator regressions проходят. Coordinator и Fleet presentation suites не имеют
+известных FAIL. `RequiresReconciliation` допускает только абсолютную OOXML correction; один Chairman
+outcome не запускает действие повторно. OOXML→Native Restore с неизвестной animation phase завершается
+`Unconfirmed`, а не `Restored`; выдуманный ClickIndex и относительный Next не создаются.
 
 Физические мониторы, Windows 10, настоящий hung Runtime/COM/WebView и process isolation не проверены;
 они остаются границами последующих пакетов и физической приёмки.

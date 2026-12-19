@@ -15,7 +15,6 @@
 | FLEET-004 | P0 | Fleet Controller | Не останавливать весь Controller при критическом FleetEvent overflow; обеспечить per-Agent terminal buffers/resync и тест paused Runtime | OPEN |
 | STAGE-001 | P0 | StageHost/Recovery | Вынести фон/Z-order/монитор/DPI/cursor из AgentShow в persistent StageHost; подтверждать FirstFrame и фактическую видимость, исключить desktop flash при player crash/reset | OPEN |
 | ARCH-001 | P1 | Architecture v3 | Выполнять поэтапную миграцию по `architecture/ROADMAP_V3.md`; исходники, доказательства и границы отказов — `architecture/ARCHITECTURE_V3.md` | OPEN |
-| TEST-002 | P2 | Application diagnostics | Устранить старые несоответствия `only_currently_accepted_outcome_can_start_ooxml_navigation` и `ooxml_reconnect_restores_slide_without_inventing_native_click`; оба FAIL воспроизведены на исходной реализации, не ослаблять assertions без анализа | FAIL |
 | TEST-001 | P2 | Native diagnostics | Восстановить SHA-matching `Presentator_1421_coordinates.json` и `Presentator_143_media_coordinates.json`; в исходном дереве они отсутствовали, runners принимают явный `-CoordinatesFile` | BLOCKED |
 | PHYS-1447 | P0 | Приёмка №14.4.7 | На физических Agent проверить duplicate Start/Preparing, PSE↔Image, PDF→PPTX→Image, Close ошибок, оба Reset, Restore, Chairman и новый Start | OWNER PENDING |
 | FAULT-001 | P1 | Lifecycle | Выполнить серии отказов остальных движков при переключении материалов; GUI Image Failed → ForceReset → PSE Shown уже проверен, hung Runtime/worker остаётся в пакетах Supervisor/isolation | OPEN |

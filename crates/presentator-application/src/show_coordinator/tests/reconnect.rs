@@ -958,10 +958,56 @@ use super::*;
         );
 
         let restore = c.restore_agent_at("a", now, &mut next).unwrap();
-        assert!(restore.commands.is_empty() && restore.open.is_empty());
+        assert_eq!(restore.commands.len(), 1);
+        assert!(restore.open.is_empty());
+        assert!(restore.native_actions.is_empty());
+        assert!(restore.media.is_empty());
+        assert_eq!(restore.commands[0].position, ShowPosition::Indexed(5));
+        assert_eq!(restore.commands[0].click_index, None);
+        assert!(!restore.commands[0].absolute_click);
         assert_eq!(c.active().unwrap().target_click, None);
         assert_eq!(c.active().unwrap().restore_click, None);
+
+        let restore_operation = restore.commands[0].operation_id;
+        let mut restored = status_click(10, 5, 0, 5, restore_operation, 4);
+        restored.session_id = 2;
+        let confirmation = c.on_status_reconciled("a", &restored, now, &mut next);
+        assert!(confirmation.commands.is_empty() && confirmation.native_actions.is_empty());
+        let repeated = c.on_status_reconciled("a", &restored, now, &mut next);
+        assert!(repeated.commands.is_empty() && repeated.native_actions.is_empty());
         c.restore_tick(now + Duration::from_millis(10));
         let result = c.restore_result("a").unwrap();
+        assert_eq!(result.outcome, RestoreOutcome::Unconfirmed);
         assert!(result.detail.contains("фазы анимации неизвестно"));
+    }
+
+    #[test]
+    fn ooxml_restore_keeps_confirmed_animation_phase_known() {
+        let mut c = coordinator(false);
+        let now = Instant::now();
+        let mut next = || 10_200;
+        c.authorize_session("a", 1);
+        c.update_slide_animation_capability("a", true);
+        c.update_absolute_click_capability("a", true);
+        c.on_status("a", &status_click(10, 5, 1, 5, 0, 1), now);
+        {
+            let active = c.active.as_mut().unwrap();
+            active.local_ooxml = true;
+            active.target_slide = ShowPosition::Indexed(5);
+            active.operator_observed = Some(PlaybackPosition {
+                slide: Some(5),
+                click: Some(1),
+                click_count: Some(5),
+            });
+            active
+                .participants
+                .get_mut("a")
+                .unwrap()
+                .semantic_clicks
+                .insert((5, 1), 1);
+        }
+        let restore = c.restore_agent_at("a", now, &mut next).unwrap();
+        assert!(restore.commands.is_empty() && restore.native_actions.is_empty(), "{restore:#?}");
+        assert!(!c.active().unwrap().participants["a"].native_navigation.visual_phase_unknown);
+        assert_eq!(c.restore_result("a").unwrap().outcome, RestoreOutcome::AlreadyHealthy);
     }
