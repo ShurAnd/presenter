@@ -28,7 +28,11 @@ readiness, `show_enabled`, participation, showing и pending. Online authorized 
 
 Heartbeat и reconnect не меняют durable trust. Offline Agent не считается готовым.
 Stale session/show/operation events отклоняются. Close и ForceReset имеют приоритет;
-недоступный Agent получает unavailable/unconfirmed, а не ложный успех.
+недоступный Agent получает unavailable/unconfirmed, а не ложный успех. ControllerReq имеет
+отдельный bounded emergency вход; на Agent reset boundary ограничен монотонным handshake epoch,
+поэтому повторно используемый числовой SessionId не продлевает действие старого floor. Обычные
+очереди не блокируют постановку Reset при работающем исполнителе; уже отправленные WSS-кадры и
+выполняющийся блокирующий player call не обгоняются.
 
 ## Синхронизация материалов
 

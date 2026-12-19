@@ -10,25 +10,15 @@
 |---|---|---|---|---|
 | OPS-001 | P0 | Operator/Runtime | Обеспечить восстановление при зависшем Application/Agent Runtime и WebView: Supervisor, независимый Emergency Controller и heartbeat; текущий Runtime остаётся SPOF | OPEN |
 | OPS-002 | P0 | Engines/Runtime | Устранить блокировку нового материала при зависшем `AgentShow.finishing`; ввести Player Supervisor без выдачи timeout за release и изолировать отказ от остальных Agent | OPEN |
-| PSE-001 | P0 | PSE lifecycle | Устранить intermittent PSE Open Failed; связать причину с фактическим lease/player state и повторяемым сценарием | OPEN |
-| PSE-002 | P0 | React/PSE | Исправить потерю Open при втором StrictMode attach и неатомарные `pending/detach`; проверить replay policy для одноразовых действий | FAIL |
-| RESET-001 | P0 | ForceReset/Agent | Разделить Closed/ResourceReleased/BackgroundPainted/BackgroundVisible; PSE Reset не должен подтверждаться до фактического release; `is_painted` не доказывает отсутствие перекрытия | OPEN |
-| RESET-002 | P0 | ForceReset/Fleet | Обеспечить приоритет Reset на всём маршруте React→Runtime→ControllerReq→WSS→Agent→Player; проверить saturation, backpressure и честный terminal result | OPEN |
-| RESET-003 | P0 | ForceReset/Agent | Устранить ложный Idle при `force_resets.len() >= 16`: вытесненный busy player сейчас подтверждается без release/фона; коалесцировать повторы без продления первого deadline | FAIL |
-| LIFE-001 | P0 | AgentShow lifecycle | `close_finishing()` при ошибке постановки прежнего PSE Close меняет общий status нового материала на Failed; записывать ошибку только старому lifecycle | FAIL |
-| NAV-001 | P0 | Agent navigation | `reset_goto_for_show()` оставляет команды сбрасываемого ShowId из-за `retain_show`; удалить именно target и запретить replay после Reset/reconnect | FAIL |
-| RESET-004 | P1 | ForceReset/Identity | Ограничить `force_reset_floor` текущей session/Controller boundary; проверить меньший operation ID после смены Controller, reconnect/restart и отката часов | OPEN |
-| COORD-001 | P1 | Coordinator | `agent_reporting_wrong_mode_fails_without_reopen_loop`: FAIL только в текстовом assertion «Картинки»; заменить проверкой Native→Raster, Failed и отсутствия reopen | FAIL |
-| COORD-002 | P1 | Coordinator | `mixed_start_preserves_modes_for_scoped_rejoin`: устранить противоречие active Start modes и next-mode persistence; тест сейчас падает до rejoin | FAIL |
-| COORD-003 | P1 | Coordinator | `native_status_cannot_claim_raster_participant_is_synchronized`: FAIL только в ожидании «PPTX»; проверять Native→Raster error и OutOfSync | FAIL |
-| PROBE-001 | P2 | Diagnostics | Обновить устаревший `--application-probe`: ожидание recovery prompt несовместимо с отключённым восстановлением прежнего Operator show; FAIL воспроизведён на 1c38a36 | FAIL |
+| PSE-001 | P0 | PSE lifecycle | Продолжить поиск intermittent PSE Open Failed на физических Agent; attach race исправлен, 20 same-host Open/Close не дают terminal failure, но не заменяют приёмку | OPEN |
 | QUEUE-001 | P1 | Runtime/Queues | Устранить unbounded Agent release/rejection/cache, Sync Input и PPT channels; сделать журнал bounded async без `flush()` под глобальным Mutex в caller | OPEN |
 | FLEET-004 | P0 | Fleet Controller | Не останавливать весь Controller при критическом FleetEvent overflow; обеспечить per-Agent terminal buffers/resync и тест paused Runtime | OPEN |
 | STAGE-001 | P0 | StageHost/Recovery | Вынести фон/Z-order/монитор/DPI/cursor из AgentShow в persistent StageHost; подтверждать FirstFrame и фактическую видимость, исключить desktop flash при player crash/reset | OPEN |
 | ARCH-001 | P1 | Architecture v3 | Выполнять поэтапную миграцию по `architecture/ROADMAP_V3.md`; исходники, доказательства и границы отказов — `architecture/ARCHITECTURE_V3.md` | OPEN |
+| TEST-002 | P2 | Application diagnostics | Устранить старые несоответствия `only_currently_accepted_outcome_can_start_ooxml_navigation` и `ooxml_reconnect_restores_slide_without_inventing_native_click`; оба FAIL воспроизведены на исходной реализации, не ослаблять assertions без анализа | FAIL |
 | TEST-001 | P2 | Native diagnostics | Восстановить SHA-matching `Presentator_1421_coordinates.json` и `Presentator_143_media_coordinates.json`; в исходном дереве они отсутствовали, runners принимают явный `-CoordinatesFile` | BLOCKED |
 | PHYS-1447 | P0 | Приёмка №14.4.7 | На физических Agent проверить duplicate Start/Preparing, PSE↔Image, PDF→PPTX→Image, Close ошибок, оба Reset, Restore, Chairman и новый Start | OWNER PENDING |
-| FAULT-001 | P1 | Lifecycle | Выполнить реальный GUI fault-injection Image → Close → PPTX и серии отказов при переключении материалов; проверить изоляцию старого Failed | OPEN |
+| FAULT-001 | P1 | Lifecycle | Выполнить серии отказов остальных движков при переключении материалов; GUI Image Failed → ForceReset → PSE Shown уже проверен, hung Runtime/worker остаётся в пакетах Supervisor/isolation | OPEN |
 | SOAK-001 | P1 | Все подсистемы | Длительный soak PPT/PDF/Image/Video, open/close, reconnect и Reset с памятью, handles, очередями, звуком и отзывчивостью | OWNER PENDING |
 | PHYS-001 | P0 | Fleet/Agent | Провести приёмку нескольких физических Agent, реального Wi-Fi, Windows 10, DPI 125/150 % и нескольких мониторов | OWNER PENDING |
 | MEDIA-001 | P1 | Audio/Embedded media | Проверить слышимый звук, остаточный звук после Close/Stop и фактический per-device mute на каждом типе Agent | OWNER PENDING |

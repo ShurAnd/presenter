@@ -21,13 +21,20 @@
 - Повторный Start текущего материала стал идемпотентным на frontend, Runtime и Agent;
   GroupId, per-Agent ShowId, позиция и player lease сохраняются, включая Preparing.
 - Close получил ограниченный lifecycle с Unconfirmed вместо бесконечного Closing.
-  Старые PSE timeout/ACK/Failed изолированы от нового материала.
+  Старые PSE timeout/ACK/Failed и ошибки постановки Close изолированы от нового материала.
+  PSE attach/pending/detach стали атомарными, Open/Close сохраняются при замене player, а
+  одноразовые действия не повторяются после неопределённого результата.
 - Application API 1 получил `force_reset_show` и `force_reset_agent_show`; Protocol 4
   сохранён и расширен capability-gated `PresentationCommand::ForceReset`.
 - Индивидуальный Reset отзывает только соответствующий показ/Chairman и подавляет
   auto-return старого ShowId; Restore и следующий материал восстанавливают участие.
 - Аварийный сброс сохраняет Fleet Server, соединения, кэш, trust, настройки и права
   остальных участников. Подтверждение разделяет принятие команды и фактический release.
+- Runtime/Controller emergency queues имеют приоритет и ограниченную ёмкость; повторные Reset
+  коалесцируются без ложного Idle и продления deadline. Reset boundary привязан к handshake epoch;
+  навигация прежнего ShowId удаляется без затрагивания следующего показа.
+- Active StartSelected mode отделён от next preference и сохраняется при scoped rejoin;
+  `--application-probe` обновлён для отключённого recovery prompt.
 - Native background остаётся под fullscreen PSE до готовности и при Close/Error.
 
 ### Fleet, PSE и воспроизведение

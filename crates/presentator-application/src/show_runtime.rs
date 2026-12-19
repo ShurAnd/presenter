@@ -2596,6 +2596,37 @@ mod tests {
     }
 
     #[test]
+    fn next_pptx_preference_is_not_replaced_by_ui_projection_default() {
+        let (effects, _rx) = std::sync::mpsc::sync_channel(1);
+        let mut runtime = ShowRuntime::new(effects);
+        runtime.service.start_with_modes(
+            1,
+            FileMeta { sha256: "a".repeat(64), size: 1, name: "deck.pptx".into() },
+            vec![ParticipantSeed {
+                agent_id: "a".into(),
+                session_id: 1,
+                show_id: 10,
+                slide_sync: true,
+                chairman_control: true,
+                raster_show: true,
+                chairman_ack: true,
+            }],
+            &BTreeMap::from([("a".into(), DisplayMode::Pse)]),
+        );
+        runtime.service.force_finish_active();
+        assert_eq!(
+            runtime.snapshot().next_display_mode_for("a", DisplayMode::Pse),
+            DisplayMode::Native,
+            "legacy snapshot сохраняет UI-значение по умолчанию"
+        );
+        assert_eq!(
+            runtime.next_display_mode_for("a", DisplayMode::Pse),
+            DisplayMode::Pse,
+            "авторитетный next preference сохраняет выбор Agent"
+        );
+    }
+
+    #[test]
     fn empty_reset_has_no_resources_instead_of_false_confirmation() {
         assert_eq!(emergency_state(&reset(None, None)), "no_resources");
         assert_eq!(emergency_state(&reset(None, Some("running"))), "running");

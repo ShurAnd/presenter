@@ -1925,7 +1925,7 @@ fn plan_selected_start(
             modes
                 .get(&agent_id)
                 .copied()
-                .unwrap_or_else(|| show.next_display_mode_for(&agent_id, agent.preferred_display_mode))
+                .unwrap_or_else(|| runtime.show.next_display_mode_for(&agent_id, agent.preferred_display_mode))
         } else {
             presentator_core::material::DisplayMode::Native
         };

@@ -2760,6 +2760,16 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             return Err("второй PPTX не использует OOXML engine".into());
         }
         embedded_log(&format!("EMBEDDED_PLAYER_PROBE SECOND_ACTIVE kind={second_kind:?}"));
+        if real_agents && std::env::var_os("PRESENTATOR_PROBE_IMAGE_RECOVERY").is_some() {
+            embedded_image_failure_recovery_probe(
+                &controller,
+                &api,
+                &material_id,
+                &real_agent_ids,
+                &mut sequence,
+            )?;
+            return Ok("EMBEDDED_PLAYER_PROBE OK kind=PowerPoint image_error_recovered=true".into());
+        }
         if real_agents {
             embedded_wait(&api, |snapshot| {
                 real_agent_ids.iter().all(|agent_id| {
@@ -2905,6 +2915,37 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         }
         embedded_log(&format!("EMBEDDED_PLAYER_PROBE REOPEN same_material=true closed=true return_auto={return_auto}"));
     }
+    if let Some(raw) = std::env::var_os("PRESENTATOR_PROBE_OPEN_CLOSE_CYCLES") {
+        let count = raw.to_string_lossy().parse::<usize>().ok()
+            .filter(|count| (1..=50).contains(count))
+            .ok_or_else(|| "PRESENTATOR_PROBE_OPEN_CLOSE_CYCLES должен быть в диапазоне 1..=50".to_string())?;
+        if kind != presentator_core::material::MaterialKind::PowerPoint {
+            return Err("repeated Open/Close probe требует PPTX".into());
+        }
+        let mut previous_generation = api.snapshot().playback.engine_generation;
+        for cycle in 1..=count {
+            match embedded_open_close_cycle(
+                &controller,
+                &api,
+                &material_id,
+                &real_agent_ids,
+                previous_generation,
+                &mut sequence,
+            ) {
+                Ok(generation) => previous_generation = generation,
+                Err(error) => {
+                    embedded_log(&format!(
+                        "EMBEDDED_PLAYER_PROBE OPEN_CLOSE_CYCLES completed={} failed_cycle={cycle}",
+                        cycle - 1
+                    ));
+                    return Err(error);
+                }
+            }
+        }
+        embedded_log(&format!(
+            "EMBEDDED_PLAYER_PROBE OPEN_CLOSE_CYCLES requested={count} completed={count} failed=0"
+        ));
+    }
     if let Some(path) = std::env::var_os("PRESENTATOR_PROBE_AUDIO").map(PathBuf::from) {
         embedded_audio_probe(&api, path, &mut sequence)?;
     }
@@ -2917,6 +2958,95 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         }
     }
     Ok(format!("EMBEDDED_PLAYER_PROBE OK kind={kind:?} generation={generation} closed=true"))
+}
+
+fn embedded_image_failure_recovery_probe(
+    controller: &super::composition::ControllerState,
+    api: &Arc<presentator_api::ApplicationApi>,
+    material_id: &presentator_api::JsId,
+    real_agent_ids: &[String],
+    sequence: &mut u64,
+) -> Result<(), String> {
+    embedded_wait(api, |snapshot| {
+        let failed = snapshot.participation.agents.iter().filter(|agent| {
+            real_agent_ids.contains(&agent.agent_id)
+                && agent.phase == Some(presentator_api::PresentationPhaseDto::Failed)
+        }).count();
+        let healthy = snapshot.participation.agents.iter().filter(|agent| {
+            real_agent_ids.contains(&agent.agent_id) && agent.showing
+        }).count();
+        failed == 1 && healthy == 1
+    }, "injected Image failure and healthy second Agent")?;
+    embedded_log("EMBEDDED_PLAYER_PROBE IMAGE_OPEN_FAILED isolated=true other_agent=shown");
+    let group_id = api.snapshot().active_show.as_ref()
+        .ok_or_else(|| "активный показ потерян до Reset после Image failure".to_string())?
+        .group_id.clone();
+    embedded_submit(api, presentator_api::UserCommand::ForceResetShow, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.active_show.is_none() && snapshot.emergency.iter().any(|reset| {
+            reset.group_id == group_id && reset.targets.len() == real_agent_ids.len()
+                && reset.targets.iter().all(|target| target.state == "confirmed")
+        })
+    }, "ForceReset after Image failure")?;
+    embedded_submit(api, presentator_api::UserCommand::StartShow {
+        material_id: material_id.clone(),
+    }, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
+            && snapshot.active_show.as_ref().is_some_and(|show| show.group_id != group_id)
+            && real_agent_ids.iter().all(|agent_id| {
+                snapshot.participation.agents.iter().any(|agent| {
+                    &agent.agent_id == agent_id && agent.showing
+                        && agent.actual_display_mode == Some(presentator_api::commands::DisplayModeDto::Pse)
+                })
+            })
+    }, "PSE reopen after Image failure and Reset")?;
+    embedded_submit(api, presentator_api::UserCommand::CloseShow, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle
+            && real_agent_ids.iter().all(|agent_id| snapshot.participation.agents.iter()
+                .any(|agent| &agent.agent_id == agent_id && !agent.showing))
+    }, "Close after Image failure recovery")?;
+    if controller.ooxml.diagnostics() != (0, 0, 0) {
+        return Err("Image failure recovery оставил OOXML resource".into());
+    }
+    embedded_log("EMBEDDED_PLAYER_PROBE IMAGE_ERROR_RECOVERY reset=confirmed pptx_reopen=shown close=idle");
+    Ok(())
+}
+
+fn embedded_open_close_cycle(
+    controller: &super::composition::ControllerState,
+    api: &Arc<presentator_api::ApplicationApi>,
+    material_id: &presentator_api::JsId,
+    real_agent_ids: &[String],
+    previous_generation: presentator_api::JsId,
+    sequence: &mut u64,
+) -> Result<presentator_api::JsId, String> {
+    embedded_submit(api, presentator_api::UserCommand::StartShow {
+        material_id: material_id.clone(),
+    }, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
+            && snapshot.playback.engine_generation != previous_generation
+            && real_agent_ids.iter().all(|agent_id| {
+                snapshot.participation.agents.iter().any(|agent| {
+                    &agent.agent_id == agent_id && agent.showing
+                        && agent.actual_display_mode == Some(presentator_api::commands::DisplayModeDto::Pse)
+                })
+            })
+    }, "repeated PSE Open")?;
+    let generation = api.snapshot().playback.engine_generation;
+    embedded_submit(api, presentator_api::UserCommand::CloseShow, sequence)?;
+    embedded_wait(api, |snapshot| {
+        snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle
+            && snapshot.active_show.is_none()
+            && real_agent_ids.iter().all(|agent_id| snapshot.participation.agents.iter()
+                .any(|agent| &agent.agent_id == agent_id && !agent.showing))
+    }, "repeated PSE Close")?;
+    if controller.ooxml.diagnostics() != (0, 0, 0) {
+        return Err("repeated PSE Close оставил OOXML resource".into());
+    }
+    Ok(generation)
 }
 
 fn embedded_wait_scene(

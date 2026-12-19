@@ -4528,6 +4528,13 @@ impl AgentShow {
             return;
         }
         let Some(path) = current.path.clone() else { return };
+        #[cfg(debug_assertions)]
+        if crate::storage::profile::is_lab()
+            && std::env::var_os("PRESENTATOR_PROBE_AGENT_IMAGE_FAILURE").is_some()
+        {
+            self.fail_current("инжектированная ошибка Image Open".into());
+            return;
+        }
         let max_side = 8192;
         match agent_image::ImageRuntime::new(gen, path, max_side) {
             Ok(runtime) => {

@@ -86,9 +86,14 @@ Absolute recovery используется вместо replay устаревш�
 
 Повторный Start текущего материала идемпотентен. Close ограничен по времени и может
 завершиться честным Unconfirmed. ForceReset инвалидирует старый lifecycle, отзывает
-соответствующий Chairman и сохраняет Fleet, кэш, trust и настройки. Accepted не считается
-фактическим закрытием: требуется подтверждение release и фонового кадра либо явный
-partial/unconfirmed результат.
+соответствующий Chairman и сохраняет Fleet, кэш, trust и настройки. Runtime и Fleet Controller
+используют ограниченные emergency входы; повторный Reset коалесцируется, а boundary действует
+только внутри текущего авторизованного handshake/epoch. Accepted не считается фактическим
+закрытием: требуется подтверждение release и фонового кадра либо явный partial/unconfirmed
+результат.
+
+Active StartSelected mode не перезаписывает next preference. Scoped rejoin сохраняет режим
+текущего показа; при новом Start планировщик учитывает авторитетное предпочтение Agent.
 
 Все callbacks проверяются по session/group/show/material/generation/operation identity.
 Timeout не доказывает закрытие COM или worker. Смена роли ждёт подтверждённого shutdown;

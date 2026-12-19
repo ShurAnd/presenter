@@ -31,6 +31,15 @@ LocalOpen/LocalStep/LocalClose/LocalRebind проходят через Applicati
 bridge с player/generation/operation identity. Semantic outcome разделяет before/after,
 слайд и animation phase. Неизвестная фаза публикуется как Unknown/Limited.
 
+Attach, выдача pending и detach атомарны относительно текущего player. Повторный attach той же
+generation получает незавершённые Open/Close; старый detach не удаляет replacement. Получение
+одноразовой Next/Previous/Trigger/Media/LastViewed не доказывает исполнение: после замены player
+такая операция получает Failed/Unconfirmed и не replay-ится автоматически. Reset сохраняет lease
+до соответствующего Closed или честного terminal failure.
+
+StartSelected override относится к активному показу; next preference меняется только отдельной
+командой. Планирование нового запуска использует авторитетный Runtime, а не UI default в snapshot.
+
 Hyperlink identity включает Material SHA-256, persistent slide id, Shape.Id,
 action/relationship и text-run fragment. Координаты служат только для hit-test.
 Поддержаны specific/First/Last/Next/Previous/LastViewed и текущие/hidden slides.

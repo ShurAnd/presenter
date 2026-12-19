@@ -1,6 +1,6 @@
 # Architecture v3 — аудит отказоустойчивости и технический проект
 
-Статус: проект миграции для пакета №15.0, не описание уже внесённых изменений.
+Статус: аудит исходного состояния и проект дальнейшей миграции; реализация №15.1 отмечена в §2.1.
 База аудита: `1c38a369c05c2f346e4a862594095c3406e6579d`, ветка `v3.2`.
 Версии Application API 1, Fleet Protocol 4, `.fleet` 2 и `.presentatorpack` 1 сохраняются.
 
@@ -55,7 +55,33 @@
 | `cargo run --locked -- --application-api-probe` | PASS, 44 сценария; `event_gaps=1091` относится к нагрузочным проверкам probe |
 | Physical Agents, настоящий зависший COM/WebView, видимый desktop, 8 часов, 1000 переключений | NOT TESTED в №15.0 |
 
-Временные probes были удалены после выполнения; выводы сохранены в
+### 2.1. Состояние после реализации №15.1
+
+Таблица выше фиксирует исходный аудит, а не текущие FAIL. В действующей реализации:
+
+- ошибка старого `finishing` хранится отдельно и не меняет новый current; повторный Close не
+  продлевает первый deadline;
+- Agent и Operator PSE handoff атомарны по player identity; Open/Close передаются до terminal
+  readiness, одноразовые действия после неопределённого claim получают Failed/Unconfirmed;
+- Reset коалесцирует ожидание одного ресурса без потери busy state; `force_reset_floor` ограничен
+  монотонным epoch авторизованного handshake, включая повторно используемый числовой SessionId;
+- PSE lease живёт до matching Closed. Empty Reset scope публикует `no_resources`; native background
+  подтверждается window visibility/minimized/owner evidence, отсутствие доказательства — Unconfirmed;
+- Runtime и ControllerReq имеют отдельные bounded emergency входы; старые queued команды отменяются
+  по scope, новый Start и другие Agent сохраняются. Приоритет относится к работающим исполнителям;
+- active Start override и next preference разделены; повторный PPT после Image/PDF использует
+  авторитетное предпочтение Agent, а не UI default;
+- `--application-probe` и `--application-api-probe` проходят без production recovery prompt.
+
+Заданные coordinator regressions проходят. Полный coordinator suite имеет 259 PASS и один ранее
+воспроизведённый FAIL `ooxml_reconnect_restores_slide_without_inventing_native_click`; второй старый
+FAIL `only_currently_accepted_outcome_can_start_ooxml_navigation` находится в application tests. Они
+не закрыты этим пакетом и перечислены в backlog.
+
+Физические мониторы, Windows 10, настоящий hung Runtime/COM/WebView и process isolation не проверены;
+они остаются границами последующих пакетов и физической приёмки.
+
+Временные probes исходного аудита были удалены после выполнения; выводы сохранены в
 `target/test-results/architecture-v3/`, который не входит в Git. Ни один FAIL не используется как
 доказательство первопричины реальных зависаний владельца.
 
