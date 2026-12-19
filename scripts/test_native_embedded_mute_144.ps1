@@ -4,7 +4,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-if (-not $File) { $File = Join-Path $root 'review_packages\package144_input\Presentator_144_Integrated_Test.pptx' }
+if (-not $File) { $File = Join-Path $root 'tests\fixtures\interactive\Presentator_144_Integrated_Test.pptx' }
 $File = (Resolve-Path -LiteralPath $File).Path
 if (-not $OutDir) { $OutDir = Join-Path $root 'target\package144-evidence\native-mute' }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null

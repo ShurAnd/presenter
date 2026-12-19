@@ -34,7 +34,7 @@ public static class TriggerInput {
 }
 '@
 $profile = New-TestProfileName ('trigger-' + $Prefix + '-' + (Get-Date -Format 'HHmmss') + '-' + $PID)
-$outDir = Join-Path $root 'review_packages\Presentator_package142_evidence'
+$outDir = Join-Path $root 'target\test-results\pptx-triggers'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $stdout = Join-Path $outDir ($Prefix + '.out.log')
 $stderr = Join-Path $outDir ($Prefix + '.err.log')

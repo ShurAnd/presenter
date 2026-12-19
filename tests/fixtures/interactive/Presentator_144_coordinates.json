@@ -1,0 +1,1562 @@
+{
+  "fixture": "Presentator_144_Integrated_Test.pptx",
+  "sha256": "a704331a270980a31f57d77d274bdc2408aaccea0d332d833c270b047bf9d78c",
+  "slide_size_pt": [
+    720,
+    405
+  ],
+  "slide_size_emu": [
+    9144000,
+    5143500
+  ],
+  "full_hd_assumption": "1920x1080, origin (0,0), full rendered slide, no cropping",
+  "formula": "screen = full_rendered_slide_origin + normalized * full_rendered_slide_size; do not use visible clipped bounds",
+  "slides": [
+    {
+      "slide": 1,
+      "persistent_slide_id": 260,
+      "part": "/ppt/slides/slide1.xml",
+      "title": "INTEGRATED TEST / MENU",
+      "hidden": false,
+      "timing": false
+    },
+    {
+      "slide": 2,
+      "persistent_slide_id": 261,
+      "part": "/ppt/slides/slide2.xml",
+      "title": "CLEAN NAVIGATION",
+      "hidden": false,
+      "timing": false
+    },
+    {
+      "slide": 3,
+      "persistent_slide_id": 262,
+      "part": "/ppt/slides/slide3.xml",
+      "title": "SEQUENTIAL APPEAR",
+      "hidden": false,
+      "timing": true
+    },
+    {
+      "slide": 4,
+      "persistent_slide_id": 263,
+      "part": "/ppt/slides/slide4.xml",
+      "title": "AUTO FADE + LINK",
+      "hidden": false,
+      "timing": true
+    },
+    {
+      "slide": 5,
+      "persistent_slide_id": 264,
+      "part": "/ppt/slides/slide5.xml",
+      "title": "INDEPENDENT TRIGGERS",
+      "hidden": false,
+      "timing": true
+    },
+    {
+      "slide": 6,
+      "persistent_slide_id": 265,
+      "part": "/ppt/slides/slide6.xml",
+      "title": "GROUP TRIGGER / HIDE",
+      "hidden": false,
+      "timing": true
+    },
+    {
+      "slide": 7,
+      "persistent_slide_id": 266,
+      "part": "/ppt/slides/slide7.xml",
+      "title": "HIDDEN / COVERED TRIGGERS",
+      "hidden": false,
+      "timing": true
+    },
+    {
+      "slide": 8,
+      "persistent_slide_id": 256,
+      "part": "/ppt/slides/slide8.xml",
+      "title": "VIDEO / AUTO",
+      "hidden": false,
+      "timing": true
+    },
+    {
+      "slide": 9,
+      "persistent_slide_id": 257,
+      "part": "/ppt/slides/slide9.xml",
+      "title": "VIDEO / CLICK",
+      "hidden": false,
+      "timing": true
+    },
+    {
+      "slide": 10,
+      "persistent_slide_id": 258,
+      "part": "/ppt/slides/slide10.xml",
+      "title": "AUDIO / AUTO",
+      "hidden": false,
+      "timing": true
+    },
+    {
+      "slide": 11,
+      "persistent_slide_id": 259,
+      "part": "/ppt/slides/slide11.xml",
+      "title": "AUDIO / CLICK",
+      "hidden": false,
+      "timing": true
+    },
+    {
+      "slide": 12,
+      "persistent_slide_id": 267,
+      "part": "/ppt/slides/slide12.xml",
+      "title": "TEXT / IMAGE / REGIONS",
+      "hidden": false,
+      "timing": false
+    },
+    {
+      "slide": 13,
+      "persistent_slide_id": 268,
+      "part": "/ppt/slides/slide13.xml",
+      "title": "RELATIVE ACTIONS",
+      "hidden": false,
+      "timing": false
+    },
+    {
+      "slide": 14,
+      "persistent_slide_id": 269,
+      "part": "/ppt/slides/slide14.xml",
+      "title": "HIDDEN SLIDE",
+      "hidden": true,
+      "timing": false
+    },
+    {
+      "slide": 15,
+      "persistent_slide_id": 270,
+      "part": "/ppt/slides/slide15.xml",
+      "title": "HISTORY / RETURN / SECURITY",
+      "hidden": false,
+      "timing": false
+    }
+  ],
+  "objects": [
+    {
+      "slide": 1,
+      "name": "MENU_ANIM",
+      "shape_id": 4,
+      "kind": "shape_hyperlink",
+      "bounds_pt": {
+        "left": 36.0,
+        "top": 102.0,
+        "width": 312.0,
+        "height": 110.0
+      },
+      "click_pt": [
+        192.0,
+        157.0
+      ],
+      "normalized": [
+        0.266666667,
+        0.387654321
+      ],
+      "full_hd_px": [
+        512,
+        419
+      ],
+      "expected": "slide 3",
+      "target_slide": 3,
+      "persistent_slide_id": 260,
+      "part": "/ppt/slides/slide1.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinksldjump",
+          "relationship_id": "rId2",
+          "relationship_target": "slide3.xml"
+        }
+      ]
+    },
+    {
+      "slide": 1,
+      "name": "MENU_TRIGGER",
+      "shape_id": 5,
+      "kind": "shape_hyperlink",
+      "bounds_pt": {
+        "left": 372.0,
+        "top": 102.0,
+        "width": 312.0,
+        "height": 110.0
+      },
+      "click_pt": [
+        528.0,
+        157.0
+      ],
+      "normalized": [
+        0.733333333,
+        0.387654321
+      ],
+      "full_hd_px": [
+        1408,
+        419
+      ],
+      "expected": "slide 5",
+      "target_slide": 5,
+      "persistent_slide_id": 260,
+      "part": "/ppt/slides/slide1.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinksldjump",
+          "relationship_id": "rId3",
+          "relationship_target": "slide5.xml"
+        }
+      ]
+    },
+    {
+      "slide": 1,
+      "name": "MENU_MEDIA",
+      "shape_id": 6,
+      "kind": "shape_hyperlink",
+      "bounds_pt": {
+        "left": 36.0,
+        "top": 234.0,
+        "width": 312.0,
+        "height": 110.0
+      },
+      "click_pt": [
+        192.0,
+        289.0
+      ],
+      "normalized": [
+        0.266666667,
+        0.713580247
+      ],
+      "full_hd_px": [
+        512,
+        771
+      ],
+      "expected": "slide 8",
+      "target_slide": 8,
+      "persistent_slide_id": 260,
+      "part": "/ppt/slides/slide1.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinksldjump",
+          "relationship_id": "rId4",
+          "relationship_target": "slide8.xml"
+        }
+      ]
+    },
+    {
+      "slide": 1,
+      "name": "MENU_LINKS",
+      "shape_id": 7,
+      "kind": "shape_hyperlink",
+      "bounds_pt": {
+        "left": 372.0,
+        "top": 234.0,
+        "width": 312.0,
+        "height": 110.0
+      },
+      "click_pt": [
+        528.0,
+        289.0
+      ],
+      "normalized": [
+        0.733333333,
+        0.713580247
+      ],
+      "full_hd_px": [
+        1408,
+        771
+      ],
+      "expected": "slide 12",
+      "target_slide": 12,
+      "persistent_slide_id": 260,
+      "part": "/ppt/slides/slide1.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinksldjump",
+          "relationship_id": "rId5",
+          "relationship_target": "slide12.xml"
+        }
+      ]
+    },
+    {
+      "slide": 3,
+      "name": "ChairmanStep1",
+      "shape_id": 3,
+      "kind": "animation_target",
+      "bounds_pt": {
+        "left": 45.0,
+        "top": 132.0,
+        "width": 194.0,
+        "height": 158.0
+      },
+      "click_pt": [
+        142.0,
+        211.0
+      ],
+      "normalized": [
+        0.197222222,
+        0.520987654
+      ],
+      "full_hd_px": [
+        379,
+        563
+      ],
+      "expected": "visible after ordinary Next #1",
+      "clickable": false,
+      "persistent_slide_id": 262,
+      "part": "/ppt/slides/slide3.xml"
+    },
+    {
+      "slide": 3,
+      "name": "ChairmanStep2",
+      "shape_id": 4,
+      "kind": "animation_target",
+      "bounds_pt": {
+        "left": 263.0,
+        "top": 132.0,
+        "width": 194.0,
+        "height": 158.0
+      },
+      "click_pt": [
+        360.0,
+        211.0
+      ],
+      "normalized": [
+        0.5,
+        0.520987654
+      ],
+      "full_hd_px": [
+        960,
+        563
+      ],
+      "expected": "visible after ordinary Next #2",
+      "clickable": false,
+      "persistent_slide_id": 262,
+      "part": "/ppt/slides/slide3.xml"
+    },
+    {
+      "slide": 3,
+      "name": "ChairmanStep3",
+      "shape_id": 5,
+      "kind": "animation_target",
+      "bounds_pt": {
+        "left": 481.0,
+        "top": 132.0,
+        "width": 194.0,
+        "height": 158.0
+      },
+      "click_pt": [
+        578.0,
+        211.0
+      ],
+      "normalized": [
+        0.802777778,
+        0.520987654
+      ],
+      "full_hd_px": [
+        1541,
+        563
+      ],
+      "expected": "visible after ordinary Next #3",
+      "clickable": false,
+      "persistent_slide_id": 262,
+      "part": "/ppt/slides/slide3.xml"
+    },
+    {
+      "slide": 4,
+      "name": "AutoFadeTarget",
+      "shape_id": 3,
+      "kind": "animation_target",
+      "bounds_pt": {
+        "left": 42.0,
+        "top": 110.0,
+        "width": 382.0,
+        "height": 224.0
+      },
+      "click_pt": [
+        233.0,
+        222.0
+      ],
+      "normalized": [
+        0.323611111,
+        0.548148148
+      ],
+      "full_hd_px": [
+        621,
+        592
+      ],
+      "expected": "fade in automatically",
+      "clickable": false,
+      "persistent_slide_id": 263,
+      "part": "/ppt/slides/slide4.xml"
+    },
+    {
+      "slide": 4,
+      "name": "FADE_EXIT",
+      "shape_id": 4,
+      "kind": "shape_hyperlink",
+      "bounds_pt": {
+        "left": 456.0,
+        "top": 110.0,
+        "width": 222.0,
+        "height": 140.0
+      },
+      "click_pt": [
+        567.0,
+        180.0
+      ],
+      "normalized": [
+        0.7875,
+        0.444444444
+      ],
+      "full_hd_px": [
+        1512,
+        480
+      ],
+      "expected": "slide 15",
+      "target_slide": 15,
+      "persistent_slide_id": 263,
+      "part": "/ppt/slides/slide4.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinksldjump",
+          "relationship_id": "rId2",
+          "relationship_target": "slide15.xml"
+        }
+      ]
+    },
+    {
+      "slide": 5,
+      "name": "TriggerA",
+      "shape_id": 3,
+      "kind": "trigger",
+      "bounds_pt": {
+        "left": 117.0,
+        "top": 96.0,
+        "width": 216.0,
+        "height": 108.0
+      },
+      "click_pt": [
+        225.0,
+        150.0
+      ],
+      "normalized": [
+        0.3125,
+        0.37037037
+      ],
+      "full_hd_px": [
+        600,
+        400
+      ],
+      "expected": "only target A appears; slide stays 5; main ClickIndex unchanged",
+      "trigger_group": "A",
+      "persistent_slide_id": 264,
+      "part": "/ppt/slides/slide5.xml"
+    },
+    {
+      "slide": 5,
+      "name": "TriggerB",
+      "shape_id": 4,
+      "kind": "trigger",
+      "bounds_pt": {
+        "left": 387.0,
+        "top": 96.0,
+        "width": 216.0,
+        "height": 108.0
+      },
+      "click_pt": [
+        495.0,
+        150.0
+      ],
+      "normalized": [
+        0.6875,
+        0.37037037
+      ],
+      "full_hd_px": [
+        1320,
+        400
+      ],
+      "expected": "only target B appears; slide stays 5; main ClickIndex unchanged",
+      "trigger_group": "B",
+      "persistent_slide_id": 264,
+      "part": "/ppt/slides/slide5.xml"
+    },
+    {
+      "slide": 5,
+      "name": "TargetA",
+      "shape_id": 5,
+      "kind": "trigger_target",
+      "bounds_pt": {
+        "left": 135.0,
+        "top": 243.0,
+        "width": 180.0,
+        "height": 108.0
+      },
+      "click_pt": [
+        155,
+        260
+      ],
+      "normalized": [
+        0.215277778,
+        0.641975309
+      ],
+      "full_hd_px": [
+        413,
+        693
+      ],
+      "expected": "A becomes visible",
+      "clickable": false,
+      "sample_rgb": "#159447",
+      "persistent_slide_id": 264,
+      "part": "/ppt/slides/slide5.xml"
+    },
+    {
+      "slide": 5,
+      "name": "TargetB",
+      "shape_id": 6,
+      "kind": "trigger_target",
+      "bounds_pt": {
+        "left": 405.0,
+        "top": 243.0,
+        "width": 180.0,
+        "height": 108.0
+      },
+      "click_pt": [
+        425,
+        260
+      ],
+      "normalized": [
+        0.590277778,
+        0.641975309
+      ],
+      "full_hd_px": [
+        1133,
+        693
+      ],
+      "expected": "B becomes visible",
+      "clickable": false,
+      "sample_rgb": "#159447",
+      "persistent_slide_id": 264,
+      "part": "/ppt/slides/slide5.xml"
+    },
+    {
+      "slide": 6,
+      "name": "TriggerGroup",
+      "shape_id": 3,
+      "kind": "trigger",
+      "bounds_pt": {
+        "left": 40.0,
+        "top": 120.0,
+        "width": 255.0,
+        "height": 190.0
+      },
+      "click_pt": [
+        167.5,
+        215.0
+      ],
+      "normalized": [
+        0.232638889,
+        0.530864198
+      ],
+      "full_hd_px": [
+        447,
+        573
+      ],
+      "expected": "click 1: A appears + B fades; click 2: A hides; compare PowerPoint reference",
+      "persistent_slide_id": 265,
+      "part": "/ppt/slides/slide6.xml"
+    },
+    {
+      "slide": 6,
+      "name": "GroupTargetA",
+      "shape_id": 4,
+      "kind": "trigger_target",
+      "bounds_pt": {
+        "left": 350.0,
+        "top": 110.0,
+        "width": 330.0,
+        "height": 106.0
+      },
+      "click_pt": [
+        370,
+        125
+      ],
+      "normalized": [
+        0.513888889,
+        0.308641975
+      ],
+      "full_hd_px": [
+        987,
+        333
+      ],
+      "expected": "visual state of group target A",
+      "clickable": false,
+      "persistent_slide_id": 265,
+      "part": "/ppt/slides/slide6.xml"
+    },
+    {
+      "slide": 6,
+      "name": "GroupTargetB",
+      "shape_id": 5,
+      "kind": "trigger_target",
+      "bounds_pt": {
+        "left": 350.0,
+        "top": 238.0,
+        "width": 330.0,
+        "height": 106.0
+      },
+      "click_pt": [
+        370,
+        253
+      ],
+      "normalized": [
+        0.513888889,
+        0.624691358
+      ],
+      "full_hd_px": [
+        987,
+        675
+      ],
+      "expected": "visual state of group target B",
+      "clickable": false,
+      "persistent_slide_id": 265,
+      "part": "/ppt/slides/slide6.xml"
+    },
+    {
+      "slide": 7,
+      "name": "CoveredTrigger",
+      "shape_id": 3,
+      "kind": "negative_trigger",
+      "bounds_pt": {
+        "left": 42.0,
+        "top": 110.0,
+        "width": 294.0,
+        "height": 100.0
+      },
+      "click_pt": [
+        189.0,
+        160.0
+      ],
+      "normalized": [
+        0.2625,
+        0.395061728
+      ],
+      "full_hd_px": [
+        504,
+        427
+      ],
+      "expected": "must not activate covered target",
+      "clickable": false,
+      "persistent_slide_id": 266,
+      "part": "/ppt/slides/slide7.xml"
+    },
+    {
+      "slide": 7,
+      "name": "CoveredTarget",
+      "shape_id": 4,
+      "kind": "trigger_target",
+      "bounds_pt": {
+        "left": 42.0,
+        "top": 248.0,
+        "width": 294.0,
+        "height": 92.0
+      },
+      "click_pt": [
+        189.0,
+        294.0
+      ],
+      "normalized": [
+        0.2625,
+        0.725925926
+      ],
+      "full_hd_px": [
+        504,
+        784
+      ],
+      "expected": "must stay hidden when clicking blocker",
+      "clickable": false,
+      "persistent_slide_id": 266,
+      "part": "/ppt/slides/slide7.xml"
+    },
+    {
+      "slide": 7,
+      "name": "OpaqueBlocker",
+      "shape_id": 5,
+      "kind": "negative_click",
+      "bounds_pt": {
+        "left": 42.0,
+        "top": 110.0,
+        "width": 294.0,
+        "height": 100.0
+      },
+      "click_pt": [
+        189.0,
+        160.0
+      ],
+      "normalized": [
+        0.2625,
+        0.395061728
+      ],
+      "full_hd_px": [
+        504,
+        427
+      ],
+      "expected": "must not activate CoveredTrigger; normal Next may occur",
+      "persistent_slide_id": 266,
+      "part": "/ppt/slides/slide7.xml"
+    },
+    {
+      "slide": 7,
+      "name": "InitiallyHiddenTrigger",
+      "shape_id": 6,
+      "kind": "trigger",
+      "bounds_pt": {
+        "left": 384.0,
+        "top": 110.0,
+        "width": 294.0,
+        "height": 100.0
+      },
+      "click_pt": [
+        531.0,
+        160.0
+      ],
+      "normalized": [
+        0.7375,
+        0.395061728
+      ],
+      "full_hd_px": [
+        1416,
+        427
+      ],
+      "expected": "only after main Next reveals the trigger, click should reveal right target",
+      "persistent_slide_id": 266,
+      "part": "/ppt/slides/slide7.xml"
+    },
+    {
+      "slide": 7,
+      "name": "HiddenTarget",
+      "shape_id": 7,
+      "kind": "trigger_target",
+      "bounds_pt": {
+        "left": 384.0,
+        "top": 248.0,
+        "width": 294.0,
+        "height": 92.0
+      },
+      "click_pt": [
+        531.0,
+        294.0
+      ],
+      "normalized": [
+        0.7375,
+        0.725925926
+      ],
+      "full_hd_px": [
+        1416,
+        784
+      ],
+      "expected": "must stay hidden before trigger is visible",
+      "clickable": false,
+      "persistent_slide_id": 266,
+      "part": "/ppt/slides/slide7.xml"
+    },
+    {
+      "slide": 8,
+      "name": "S8_VIDEO_AUTO",
+      "shape_id": 6,
+      "kind": "embedded_media",
+      "bounds_pt": {
+        "left": 40.0,
+        "top": 92.0,
+        "width": 400.0,
+        "height": 225.0
+      },
+      "click_pt": [
+        240.0,
+        204.5
+      ],
+      "normalized": [
+        0.333333333,
+        0.504938272
+      ],
+      "full_hd_px": [
+        640,
+        545
+      ],
+      "expected": "VIDEO AUTO: local playback; Pause/Resume/Stop/Restart; no extra Next",
+      "clickable": true,
+      "media_kind": "video",
+      "start_mode": "auto",
+      "duration_ms": 12000,
+      "persistent_slide_id": 256,
+      "part": "/ppt/slides/slide8.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://media",
+          "relationship_id": "",
+          "relationship_target": null
+        }
+      ],
+      "media_relationships": [
+        {
+          "id": "rId2",
+          "type": "http://schemas.microsoft.com/office/2007/relationships/media",
+          "target": "../media/media1.mp4"
+        },
+        {
+          "id": "rId3",
+          "type": "http://schemas.openxmlformats.org/officeDocument/2006/relationships/video",
+          "target": "../media/media1.mp4"
+        }
+      ]
+    },
+    {
+      "slide": 8,
+      "name": "S8_EXIT",
+      "shape_id": 17,
+      "kind": "shape_hyperlink",
+      "bounds_pt": {
+        "left": 464.0,
+        "top": 326.0,
+        "width": 230.0,
+        "height": 63.0
+      },
+      "click_pt": [
+        579.0,
+        357.5
+      ],
+      "normalized": [
+        0.804166667,
+        0.882716049
+      ],
+      "full_hd_px": [
+        1544,
+        953
+      ],
+      "expected": "slide 15",
+      "target_slide": 15,
+      "persistent_slide_id": 256,
+      "part": "/ppt/slides/slide8.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinksldjump",
+          "relationship_id": "rId5",
+          "relationship_target": "slide15.xml"
+        }
+      ]
+    },
+    {
+      "slide": 9,
+      "name": "S9_VIDEO_CLICK",
+      "shape_id": 6,
+      "kind": "embedded_media",
+      "bounds_pt": {
+        "left": 40.0,
+        "top": 92.0,
+        "width": 400.0,
+        "height": 225.0
+      },
+      "click_pt": [
+        240.0,
+        204.5
+      ],
+      "normalized": [
+        0.333333333,
+        0.504938272
+      ],
+      "full_hd_px": [
+        640,
+        545
+      ],
+      "expected": "VIDEO CLICK: local playback; Pause/Resume/Stop/Restart; no extra Next",
+      "clickable": true,
+      "media_kind": "video",
+      "start_mode": "click",
+      "duration_ms": 12000,
+      "persistent_slide_id": 257,
+      "part": "/ppt/slides/slide9.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://media",
+          "relationship_id": "",
+          "relationship_target": null
+        }
+      ],
+      "media_relationships": [
+        {
+          "id": "rId2",
+          "type": "http://schemas.microsoft.com/office/2007/relationships/media",
+          "target": "../media/media1.mp4"
+        },
+        {
+          "id": "rId3",
+          "type": "http://schemas.openxmlformats.org/officeDocument/2006/relationships/video",
+          "target": "../media/media1.mp4"
+        }
+      ]
+    },
+    {
+      "slide": 9,
+      "name": "S9_EXIT",
+      "shape_id": 17,
+      "kind": "shape_hyperlink",
+      "bounds_pt": {
+        "left": 464.0,
+        "top": 326.0,
+        "width": 230.0,
+        "height": 63.0
+      },
+      "click_pt": [
+        579.0,
+        357.5
+      ],
+      "normalized": [
+        0.804166667,
+        0.882716049
+      ],
+      "full_hd_px": [
+        1544,
+        953
+      ],
+      "expected": "slide 15",
+      "target_slide": 15,
+      "persistent_slide_id": 257,
+      "part": "/ppt/slides/slide9.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinksldjump",
+          "relationship_id": "rId5",
+          "relationship_target": "slide15.xml"
+        }
+      ]
+    },
+    {
+      "slide": 10,
+      "name": "S10_AUDIO_AUTO",
+      "shape_id": 6,
+      "kind": "embedded_media",
+      "bounds_pt": {
+        "left": 40.0,
+        "top": 113.0,
+        "width": 400.0,
+        "height": 170.0
+      },
+      "click_pt": [
+        240.0,
+        198.0
+      ],
+      "normalized": [
+        0.333333333,
+        0.488888889
+      ],
+      "full_hd_px": [
+        640,
+        528
+      ],
+      "expected": "AUDIO AUTO: local playback; Pause/Resume/Stop/Restart; no extra Next",
+      "clickable": true,
+      "media_kind": "audio",
+      "start_mode": "auto",
+      "duration_ms": 12000,
+      "persistent_slide_id": 258,
+      "part": "/ppt/slides/slide10.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://media",
+          "relationship_id": "",
+          "relationship_target": null
+        }
+      ],
+      "media_relationships": [
+        {
+          "id": "rId2",
+          "type": "http://schemas.microsoft.com/office/2007/relationships/media",
+          "target": "../media/media2.wav"
+        },
+        {
+          "id": "rId3",
+          "type": "http://schemas.openxmlformats.org/officeDocument/2006/relationships/audio",
+          "target": "../media/media2.wav"
+        }
+      ]
+    },
+    {
+      "slide": 10,
+      "name": "S10_EXIT",
+      "shape_id": 17,
+      "kind": "shape_hyperlink",
+      "bounds_pt": {
+        "left": 464.0,
+        "top": 326.0,
+        "width": 230.0,
+        "height": 63.0
+      },
+      "click_pt": [
+        579.0,
+        357.5
+      ],
+      "normalized": [
+        0.804166667,
+        0.882716049
+      ],
+      "full_hd_px": [
+        1544,
+        953
+      ],
+      "expected": "slide 15",
+      "target_slide": 15,
+      "persistent_slide_id": 258,
+      "part": "/ppt/slides/slide10.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinksldjump",
+          "relationship_id": "rId5",
+          "relationship_target": "slide15.xml"
+        }
+      ]
+    },
+    {
+      "slide": 11,
+      "name": "S11_AUDIO_CLICK",
+      "shape_id": 6,
+      "kind": "embedded_media",
+      "bounds_pt": {
+        "left": 40.0,
+        "top": 113.0,
+        "width": 400.0,
+        "height": 170.0
+      },
+      "click_pt": [
+        240.0,
+        198.0
+      ],
+      "normalized": [
+        0.333333333,
+        0.488888889
+      ],
+      "full_hd_px": [
+        640,
+        528
+      ],
+      "expected": "AUDIO CLICK: local playback; Pause/Resume/Stop/Restart; no extra Next",
+      "clickable": true,
+      "media_kind": "audio",
+      "start_mode": "click",
+      "duration_ms": 12000,
+      "persistent_slide_id": 259,
+      "part": "/ppt/slides/slide11.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://media",
+          "relationship_id": "",
+          "relationship_target": null
+        }
+      ],
+      "media_relationships": [
+        {
+          "id": "rId2",
+          "type": "http://schemas.microsoft.com/office/2007/relationships/media",
+          "target": "../media/media2.wav"
+        },
+        {
+          "id": "rId3",
+          "type": "http://schemas.openxmlformats.org/officeDocument/2006/relationships/audio",
+          "target": "../media/media2.wav"
+        }
+      ]
+    },
+    {
+      "slide": 11,
+      "name": "S11_EXIT",
+      "shape_id": 17,
+      "kind": "shape_hyperlink",
+      "bounds_pt": {
+        "left": 464.0,
+        "top": 326.0,
+        "width": 230.0,
+        "height": 63.0
+      },
+      "click_pt": [
+        579.0,
+        357.5
+      ],
+      "normalized": [
+        0.804166667,
+        0.882716049
+      ],
+      "full_hd_px": [
+        1544,
+        953
+      ],
+      "expected": "slide 15",
+      "target_slide": 15,
+      "persistent_slide_id": 259,
+      "part": "/ppt/slides/slide11.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinksldjump",
+          "relationship_id": "rId5",
+          "relationship_target": "slide15.xml"
+        }
+      ]
+    },
+    {
+      "slide": 12,
+      "name": "TEXT_LINK",
+      "shape_id": 5,
+      "kind": "text_hyperlink",
+      "bounds_pt": {
+        "left": 44.0,
+        "top": 114.0,
+        "width": 300.0,
+        "height": 65.0
+      },
+      "click_pt": [
+        194,
+        146.5
+      ],
+      "normalized": [
+        0.269444444,
+        0.361728395
+      ],
+      "full_hd_px": [
+        517,
+        391
+      ],
+      "expected": "slide 13",
+      "target_slide": 13,
+      "persistent_slide_id": 267,
+      "part": "/ppt/slides/slide12.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinksldjump",
+          "relationship_id": "rId3",
+          "relationship_target": "slide13.xml"
+        }
+      ]
+    },
+    {
+      "slide": 12,
+      "name": "IMAGE_LINK",
+      "shape_id": 7,
+      "kind": "image_hyperlink",
+      "bounds_pt": {
+        "left": 372.0,
+        "top": 104.0,
+        "width": 308.0,
+        "height": 105.0
+      },
+      "click_pt": [
+        526.0,
+        156.5
+      ],
+      "normalized": [
+        0.730555556,
+        0.386419753
+      ],
+      "full_hd_px": [
+        1403,
+        417
+      ],
+      "expected": "slide 1",
+      "target_slide": 1,
+      "persistent_slide_id": 267,
+      "part": "/ppt/slides/slide12.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinksldjump",
+          "relationship_id": "rId4",
+          "relationship_target": "slide1.xml"
+        }
+      ]
+    },
+    {
+      "slide": 12,
+      "name": "TransparentLink",
+      "shape_id": 9,
+      "kind": "transparent_hyperlink",
+      "bounds_pt": {
+        "left": 40.0,
+        "top": 232.0,
+        "width": 308.0,
+        "height": 110.0
+      },
+      "click_pt": [
+        194.0,
+        287.0
+      ],
+      "normalized": [
+        0.269444444,
+        0.708641975
+      ],
+      "full_hd_px": [
+        517,
+        765
+      ],
+      "expected": "hidden slide 14 via specific link; verify Native reference",
+      "target_slide": 14,
+      "persistent_slide_id": 267,
+      "part": "/ppt/slides/slide12.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinksldjump",
+          "relationship_id": "rId5",
+          "relationship_target": "slide14.xml"
+        }
+      ]
+    },
+    {
+      "slide": 12,
+      "name": "GroupedLink",
+      "shape_id": 11,
+      "kind": "group_child_hyperlink",
+      "bounds_pt": {
+        "left": 372.0,
+        "top": 232.0,
+        "width": 308.0,
+        "height": 110.0
+      },
+      "click_pt": [
+        526,
+        287
+      ],
+      "normalized": [
+        0.730555556,
+        0.708641975
+      ],
+      "full_hd_px": [
+        1403,
+        765
+      ],
+      "expected": "slide 15",
+      "target_slide": 15,
+      "group_shape_id": 10,
+      "persistent_slide_id": 267,
+      "part": "/ppt/slides/slide12.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinksldjump",
+          "relationship_id": "rId6",
+          "relationship_target": "slide15.xml"
+        }
+      ]
+    },
+    {
+      "slide": 13,
+      "name": "S13_previousslide",
+      "shape_id": 4,
+      "kind": "show_jump",
+      "bounds_pt": {
+        "left": 36.0,
+        "top": 104.0,
+        "width": 312.0,
+        "height": 110.0
+      },
+      "click_pt": [
+        192.0,
+        159.0
+      ],
+      "normalized": [
+        0.266666667,
+        0.392592593
+      ],
+      "full_hd_px": [
+        512,
+        424
+      ],
+      "expected": "slide 12",
+      "action": "previousslide",
+      "persistent_slide_id": 268,
+      "part": "/ppt/slides/slide13.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinkshowjump?jump=previousslide",
+          "relationship_id": "",
+          "relationship_target": null
+        }
+      ]
+    },
+    {
+      "slide": 13,
+      "name": "S13_nextslide",
+      "shape_id": 5,
+      "kind": "show_jump",
+      "bounds_pt": {
+        "left": 372.0,
+        "top": 104.0,
+        "width": 312.0,
+        "height": 110.0
+      },
+      "click_pt": [
+        528.0,
+        159.0
+      ],
+      "normalized": [
+        0.733333333,
+        0.392592593
+      ],
+      "full_hd_px": [
+        1408,
+        424
+      ],
+      "expected": "slide 15 expected (14 is hidden); compare PowerPoint",
+      "action": "nextslide",
+      "persistent_slide_id": 268,
+      "part": "/ppt/slides/slide13.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinkshowjump?jump=nextslide",
+          "relationship_id": "",
+          "relationship_target": null
+        }
+      ]
+    },
+    {
+      "slide": 13,
+      "name": "S13_firstslide",
+      "shape_id": 6,
+      "kind": "show_jump",
+      "bounds_pt": {
+        "left": 36.0,
+        "top": 234.0,
+        "width": 312.0,
+        "height": 110.0
+      },
+      "click_pt": [
+        192.0,
+        289.0
+      ],
+      "normalized": [
+        0.266666667,
+        0.713580247
+      ],
+      "full_hd_px": [
+        512,
+        771
+      ],
+      "expected": "slide 1",
+      "action": "firstslide",
+      "persistent_slide_id": 268,
+      "part": "/ppt/slides/slide13.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinkshowjump?jump=firstslide",
+          "relationship_id": "",
+          "relationship_target": null
+        }
+      ]
+    },
+    {
+      "slide": 13,
+      "name": "S13_lastslide",
+      "shape_id": 7,
+      "kind": "show_jump",
+      "bounds_pt": {
+        "left": 372.0,
+        "top": 234.0,
+        "width": 312.0,
+        "height": 110.0
+      },
+      "click_pt": [
+        528.0,
+        289.0
+      ],
+      "normalized": [
+        0.733333333,
+        0.713580247
+      ],
+      "full_hd_px": [
+        1408,
+        771
+      ],
+      "expected": "slide 15",
+      "action": "lastslide",
+      "persistent_slide_id": 268,
+      "part": "/ppt/slides/slide13.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinkshowjump?jump=lastslide",
+          "relationship_id": "",
+          "relationship_target": null
+        }
+      ]
+    },
+    {
+      "slide": 14,
+      "name": "HIDDEN_RETURN",
+      "shape_id": 5,
+      "kind": "shape_hyperlink",
+      "bounds_pt": {
+        "left": 188.0,
+        "top": 247.0,
+        "width": 344.0,
+        "height": 94.0
+      },
+      "click_pt": [
+        360.0,
+        294.0
+      ],
+      "normalized": [
+        0.5,
+        0.725925926
+      ],
+      "full_hd_px": [
+        960,
+        784
+      ],
+      "expected": "slide 1",
+      "target_slide": 1,
+      "persistent_slide_id": 269,
+      "part": "/ppt/slides/slide14.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinksldjump",
+          "relationship_id": "rId2",
+          "relationship_target": "slide1.xml"
+        }
+      ]
+    },
+    {
+      "slide": 15,
+      "name": "S15_lastslideviewed",
+      "shape_id": 4,
+      "kind": "show_jump",
+      "bounds_pt": {
+        "left": 36.0,
+        "top": 104.0,
+        "width": 312.0,
+        "height": 110.0
+      },
+      "click_pt": [
+        192.0,
+        159.0
+      ],
+      "normalized": [
+        0.266666667,
+        0.392592593
+      ],
+      "full_hd_px": [
+        512,
+        424
+      ],
+      "expected": "actual previous visited slide",
+      "action": "lastslideviewed",
+      "persistent_slide_id": 270,
+      "part": "/ppt/slides/slide15.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinkshowjump?jump=lastslideviewed",
+          "relationship_id": "",
+          "relationship_target": null
+        }
+      ]
+    },
+    {
+      "slide": 15,
+      "name": "FINAL_HOME",
+      "shape_id": 5,
+      "kind": "shape_hyperlink",
+      "bounds_pt": {
+        "left": 372.0,
+        "top": 104.0,
+        "width": 312.0,
+        "height": 110.0
+      },
+      "click_pt": [
+        528.0,
+        159.0
+      ],
+      "normalized": [
+        0.733333333,
+        0.392592593
+      ],
+      "full_hd_px": [
+        1408,
+        424
+      ],
+      "expected": "slide 1",
+      "target_slide": 1,
+      "persistent_slide_id": 270,
+      "part": "/ppt/slides/slide15.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinksldjump",
+          "relationship_id": "rId3",
+          "relationship_target": "slide1.xml"
+        }
+      ]
+    },
+    {
+      "slide": 15,
+      "name": "FINAL_SELF",
+      "shape_id": 6,
+      "kind": "shape_hyperlink",
+      "bounds_pt": {
+        "left": 36.0,
+        "top": 234.0,
+        "width": 312.0,
+        "height": 110.0
+      },
+      "click_pt": [
+        192.0,
+        289.0
+      ],
+      "normalized": [
+        0.266666667,
+        0.713580247
+      ],
+      "full_hd_px": [
+        512,
+        771
+      ],
+      "expected": "slide 15",
+      "target_slide": 15,
+      "persistent_slide_id": 270,
+      "part": "/ppt/slides/slide15.xml",
+      "hyperlink_xml": [
+        {
+          "action": "ppaction://hlinksldjump",
+          "relationship_id": "rId4",
+          "relationship_target": "slide15.xml"
+        }
+      ]
+    },
+    {
+      "slide": 15,
+      "name": "EXTERNAL_HTTPS",
+      "shape_id": 7,
+      "kind": "external_hyperlink",
+      "bounds_pt": {
+        "left": 372.0,
+        "top": 234.0,
+        "width": 312.0,
+        "height": 110.0
+      },
+      "click_pt": [
+        528.0,
+        289.0
+      ],
+      "normalized": [
+        0.733333333,
+        0.713580247
+      ],
+      "full_hd_px": [
+        1408,
+        771
+      ],
+      "expected": "Controller confirmation; cancel; no Agent browser",
+      "url": "https://example.com/",
+      "persistent_slide_id": 270,
+      "part": "/ppt/slides/slide15.xml",
+      "hyperlink_xml": [
+        {
+          "action": null,
+          "relationship_id": "rId2",
+          "relationship_target": "https://example.com/"
+        }
+      ]
+    }
+  ],
+  "notes": [
+    "Timing on slides 3,5,6,7 copied from actual prior COM-generated fixtures. Slide 4 is adapted to auto-start from native Fade fixture; validate in PowerPoint.",
+    "Media slides 8-11 retain original media timing and resources. Added exit hyperlinks.",
+    "Slide 5 retains transparent main-sequence dummy; ordinary Next comparison is diagnostic, not a clean navigation test.",
+    "PowerPoint runtime and Presentator runtime are not verified in Linux."
+  ]
+}

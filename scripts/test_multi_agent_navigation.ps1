@@ -79,7 +79,7 @@ function Read-Log([string]$path) {
     return ''
 }
 function Save-FailureScreen([string]$Suffix = 'failure') {
-    $outDir = Join-Path $root 'review_packages\Presentator_package142_evidence'
+    $outDir = Join-Path $root 'target\test-results\multi-agent-navigation'
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
     $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
     $bitmap = [System.Drawing.Bitmap]::new($bounds.Width, $bounds.Height)

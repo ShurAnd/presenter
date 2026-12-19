@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-#[ignore = "requires real PowerPoint and explicit opt-in: scripts/verify_stage12.ps1 -Native"]
+#[ignore = "requires real PowerPoint and explicit opt-in on an isolated desktop"]
 fn stage12_native_ppt_three_slides_navigation_and_close() {
     let fixture = preflight();
     let (tx, rx) = mpsc::channel();
@@ -27,7 +27,7 @@ fn stage12_native_ppt_three_slides_navigation_and_close() {
 }
 
 #[test]
-#[ignore = "requires real PowerPoint and explicit opt-in: scripts/verify_stage12.ps1 -Native"]
+#[ignore = "requires real PowerPoint and explicit opt-in on an isolated desktop"]
 fn stage12_native_ppt_missing_file_then_recover() {
     let fixture = preflight();
     let absent = std::env::temp_dir().join(format!(
@@ -86,7 +86,7 @@ fn stage87_native_ppt_repeated_open_close_releases_document() {
 }
 
 #[test]
-#[ignore = "terminates the PowerPoint process started by this test; run only on an isolated test desktop via scripts/verify_stage14.ps1 -Native"]
+#[ignore = "terminates only the PowerPoint process started by this test; run on an isolated test desktop"]
 fn stage14_native_ppt_process_termination_then_reopen() {
     let fixture = preflight();
     let (tx, rx) = mpsc::channel();
@@ -130,7 +130,7 @@ fn stage14_wait_does_not_ignore_current_session_error() {
 }
 
 #[test]
-#[ignore = "restarts real PowerPoint three times; scripts/verify_stage15.ps1 -Native on an isolated desktop"]
+#[ignore = "restarts real PowerPoint three times; explicit opt-in on an isolated desktop"]
 fn stage15_native_ppt_three_restarts_keep_navigation_working() {
     let fixture = preflight();
     let (tx, rx) = mpsc::channel();

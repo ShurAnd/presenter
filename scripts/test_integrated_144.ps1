@@ -17,11 +17,11 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $PSScriptRoot 'test_profile.ps1')
 if (-not $ExePath) { $ExePath = Join-Path $root 'target\debug\presentator.exe' }
 $ExePath = (Resolve-Path -LiteralPath $ExePath).Path
-if (-not $File) { $File = Join-Path $root 'review_packages\package144_input\Presentator_144_Integrated_Test.pptx' }
+if (-not $File) { $File = Join-Path $root 'tests\fixtures\interactive\Presentator_144_Integrated_Test.pptx' }
 $File = (Resolve-Path -LiteralPath $File).Path
 if (-not $CoordinatesFile) { $CoordinatesFile = Join-Path (Split-Path -Parent $File) 'Presentator_144_coordinates.json' }
 $CoordinatesFile = (Resolve-Path -LiteralPath $CoordinatesFile).Path
-if (-not $SecondFile) { $SecondFile = Join-Path $root 'review_packages\package144_input\reference\Presentator_143_Clean_Navigation_Test.pptx' }
+if (-not $SecondFile) { $SecondFile = Join-Path $root 'tests\fixtures\interactive\reference\Presentator_143_Clean_Navigation_Test.pptx' }
 $SecondFile = (Resolve-Path -LiteralPath $SecondFile).Path
 if (-not $OutDir) { $OutDir = Join-Path $root 'target\package144-evidence\integrated-debug' }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null

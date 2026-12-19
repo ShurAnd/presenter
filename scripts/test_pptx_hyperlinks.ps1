@@ -37,7 +37,7 @@ public static class HyperlinkInput {
 }
 '@
 $profile = New-TestProfileName ('hyperlink-' + $Prefix + '-' + (Get-Date -Format 'HHmmss') + '-' + $PID)
-$outDir = Join-Path $root 'review_packages\Presentator_package141_evidence'
+$outDir = Join-Path $root 'target\test-results\pptx-hyperlinks'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $stdout = Join-Path $outDir ($Prefix + '.out.log')
 $stderr = Join-Path $outDir ($Prefix + '.err.log')

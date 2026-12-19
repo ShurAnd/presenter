@@ -50,7 +50,7 @@ public static class OoxmlProbeWindow {
 }
 '@
 $profile = New-TestProfileName ('ooxml-player-' + $Prefix + '-' + (Get-Date -Format 'HHmmss') + '-' + $PID)
-$outDir = Join-Path $root 'review_packages\Presentator_package12_evidence'
+$outDir = Join-Path $root 'target\test-results\ooxml-player'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $stdout = Join-Path $outDir ($Prefix + '.out.log')
 $stderr = Join-Path $outDir ($Prefix + '.err.log')

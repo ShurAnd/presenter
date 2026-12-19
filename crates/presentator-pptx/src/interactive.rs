@@ -751,7 +751,7 @@ mod trigger_tests {
     #[test]
     fn compact_powerpoint_trigger_corpus_has_expected_groups() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../prototypes/ooxml-controller/fixtures");
+            .join("../../tests/fixtures/ooxml/fixtures");
         let basic = super::super::analyze_pptx(&root.join("triggers-basic.pptx")).unwrap();
         assert_eq!(basic.interactive_triggers.len(), 2);
         assert_ne!(basic.interactive_triggers[0].id.shape_id, basic.interactive_triggers[1].id.shape_id);

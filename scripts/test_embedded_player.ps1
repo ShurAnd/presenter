@@ -46,7 +46,7 @@ public static class EmbeddedProbeWindow {
 }
 '@
 $profile = New-TestProfileName ('embedded-player-' + $Prefix + '-' + (Get-Date -Format 'HHmmss') + '-' + $PID)
-$outDir = Join-Path $root 'review_packages\Presentator_package114_evidence'
+$outDir = Join-Path $root 'target\test-results\embedded-player'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $stdout = Join-Path $outDir ($Prefix + '.out.log')
 $stderr = Join-Path $outDir ($Prefix + '.err.log')

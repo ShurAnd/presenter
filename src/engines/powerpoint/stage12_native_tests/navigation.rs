@@ -49,7 +49,7 @@ fn native_last_animation_completion_stays_until_separate_next() {
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("prototypes/ooxml-controller/fixtures/long-animation.pptx")
+                .join("tests/fixtures/ooxml/fixtures/long-animation.pptx")
         });
     assert!(fixture.is_file(), "missing navigation fixture: {}", fixture.display());
     let (tx, rx) = mpsc::channel();
@@ -98,7 +98,7 @@ fn native_last_animation_completion_stays_until_separate_next() {
 fn native_automatic_group_completion_does_not_change_slide() {
     let _ = preflight();
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("prototypes/ooxml-controller/fixtures/auto-text.pptx");
+        .join("tests/fixtures/ooxml/fixtures/auto-text.pptx");
     assert!(fixture.is_file(), "missing automatic animation fixture");
     let (tx, rx) = mpsc::channel();
     let host = Host::new(move |sid, event| {
@@ -130,7 +130,7 @@ fn native_automatic_group_completion_does_not_change_slide() {
 fn native_next_after_natural_completion_changes_slide() {
     let _ = preflight();
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("prototypes/ooxml-controller/fixtures/long-animation.pptx");
+        .join("tests/fixtures/ooxml/fixtures/long-animation.pptx");
     let (tx, rx) = mpsc::channel();
     let host = Host::new(move |sid, event| {
         let _ = tx.send((sid, event));

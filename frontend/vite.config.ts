@@ -4,7 +4,7 @@ import path from 'node:path';
 
 const localViewer = path.resolve(
   __dirname,
-  '../prototypes/ooxml-controller/vendor/pptx-vanilla-viewer/dist/index.js',
+  './vendor/ooxml/pptx-vanilla-viewer/dist/index.js',
 );
 
 export default defineConfig({

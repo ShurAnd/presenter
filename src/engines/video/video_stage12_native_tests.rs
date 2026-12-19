@@ -4,12 +4,12 @@ use super::*;
 use std::time::{Duration, Instant};
 
 #[test]
-#[ignore = "requires a Windows interactive test session: scripts/verify_stage12.ps1 -Native"]
+#[ignore = "requires a Windows interactive test session and explicit opt-in"]
 fn stage12_native_video_play_end_rearm_and_replay() {
     assert_eq!(
         std::env::var("PRESENTATOR_STAGE12_NATIVE").ok().as_deref(),
         Some("I_UNDERSTAND"),
-        "Native video tests require explicit opt-in via scripts/verify_stage12.ps1 -Native"
+        "Native video tests require explicit opt-in on an isolated desktop"
     );
     let src = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/stage12_video.mp4");
@@ -85,7 +85,7 @@ fn stage15_wait_video(
 }
 
 #[test]
-#[ignore = "real native playback controls; scripts/verify_stage15.ps1 -Native on an isolated desktop"]
+#[ignore = "real native playback controls; explicit opt-in on an isolated desktop"]
 fn stage15_native_video_pause_seek_resume_then_finish() {
     assert_eq!(std::env::var("PRESENTATOR_STAGE12_NATIVE").ok().as_deref(), Some("I_UNDERSTAND"));
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stage12_video.mp4");
@@ -108,7 +108,7 @@ fn stage15_native_video_pause_seek_resume_then_finish() {
 }
 
 #[test]
-#[ignore = "native video loop and stop transition; scripts/verify_stage16.ps1 -Native on an isolated desktop"]
+#[ignore = "native video loop and stop transition; explicit opt-in on an isolated desktop"]
 fn stage16_native_video_repeat_loops_then_stops_cleanly() {
     assert_eq!(std::env::var("PRESENTATOR_STAGE12_NATIVE").ok().as_deref(), Some("I_UNDERSTAND"));
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stage12_video.mp4");
@@ -213,12 +213,12 @@ fn stage87_native_video_repeated_open_close_releases_windows_and_file() {
 }
 
 #[test]
-#[ignore = "requires a Windows interactive test session and real media engine; scripts/verify_stage14.ps1 -Native"]
+#[ignore = "requires a Windows interactive test session and real media engine with explicit opt-in"]
 fn stage14_native_video_invalid_media_then_valid_recovery() {
     assert_eq!(
         std::env::var("PRESENTATOR_STAGE12_NATIVE").ok().as_deref(),
         Some("I_UNDERSTAND"),
-        "Native video recovery test requires explicit opt-in via scripts/verify_stage14.ps1 -Native"
+        "Native video recovery test requires explicit opt-in on an isolated desktop"
     );
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/stage12_video.mp4");

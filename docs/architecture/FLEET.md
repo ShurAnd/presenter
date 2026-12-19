@@ -1,0 +1,60 @@
+# Fleet Controller и Agent
+
+## Транспорт и протокол
+
+Fleet Protocol **4** — единственный удалённый транспорт. Соединение:
+TCP → TLS 1.2/1.3 → WebSocket WSS → Hello → регистрация/HMAC authorization.
+Незашифрованный WS и общий пароль не поддерживаются. Порт по умолчанию — 15900.
+
+Controller имеет постоянный ControllerId и самоподписанный сертификат; приватный ключ
+и секреты защищены DPAPI. Agent закрепляет DER/fingerprint из `.fleet` v2. Приглашение
+содержит временный token; постоянная авторизация использует индивидуальный секрет Agent,
+одноразовый challenge и HMAC-SHA256.
+
+Control JSON message ≤ 64 КиБ. Содержимое файлов передаётся отдельными bounded blocks.
+Полный handshake, writes, heartbeat и очереди ограничены. Подробные security limits,
+trust lifecycle и threat model — `../design/FLEET_SECURITY.md`.
+
+Новые сообщения/поля требуют обратной совместимости и capability negotiation.
+InteractiveIntent, ActivateTrigger, embedded media и ForceReset имеют отдельные
+capabilities; отсутствие capability не заменяется скрытым fallback.
+
+## Соединения и участие
+
+Controller вручную запускает Server. Agent registry различает connection, authorization,
+readiness, `show_enabled`, participation, showing и pending. Online authorized Agent с
+`show_enabled` автоматически входят в Start plan; ручное исключение сохраняется в рабочей
+сессии и применяется через scoped Close/recovery.
+
+Heartbeat и reconnect не меняют durable trust. Offline Agent не считается готовым.
+Stale session/show/operation events отклоняются. Close и ForceReset имеют приоритет;
+недоступный Agent получает unavailable/unconfirmed, а не ложный успех.
+
+## Синхронизация материалов
+
+Controller — единственный источник списка материалов. SyncService формирует desired set,
+проверяет Agent cache/readiness и управляет retry/cancel. Передачи привязаны к
+`session_id` и `transfer_id`; поддержаны отмена, параллелизм, rate limit и докачка.
+
+Кэш профиля Agent содержит `objects/`, `incoming/` и `index.json`. Частичные `.part`
+не считаются готовыми. Объект публикуется атомарно только после полного SHA-256.
+Pinned objects не заменяются; `FileCancel` не теряется при заполненных каналах.
+Fleet file limit — 10 ГиБ включительно; PSE дополнительно ограничивает PPTX 256 МиБ.
+
+Raster preparation связана с SHA исходника и профилем экспорта. Offline import использует
+тот же SharedCache, но отдельные temporary paths и не смешивается с сетевой докачкой.
+Формат пакета описан в `../design/OFFLINE_PACK.md`.
+
+## Показ и recovery
+
+ShowCommand выполняется только внутри авторизованной сессии и с актуальной identity.
+Native/PSE/Raster имеют собственные подтверждения. Навигация использует bounded per-Agent
+queues; observation не порождает второй пользовательский intent.
+
+Chairman может быть назначен одному поддерживаемому Agent без отзыва постоянных прав
+Operator. AuthorityEpoch и accepted outcome предотвращают anti-echo. Reset Chairman
+отзывает его authority; Restore создаёт новый ShowId.
+
+Локальный стенд описан в `../testing/FLEET_LAB.md`, регистрация — в
+`../testing/FLEET_ENROLLMENT.md`. Same-host Lab не доказывает работу физической сети,
+нескольких PowerPoint, DPI или звука.

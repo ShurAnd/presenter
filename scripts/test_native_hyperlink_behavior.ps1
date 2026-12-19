@@ -4,9 +4,10 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-if (-not $File) { $File = Join-Path $root 'prototypes\ooxml-controller\fixtures\hyperlinks-regions.pptx' }
+if (-not $File) { $File = Join-Path $root 'tests\fixtures\ooxml\fixtures\hyperlinks-regions.pptx' }
 $File = (Resolve-Path -LiteralPath $File).Path
-if (-not $OutFile) { $OutFile = Join-Path $root 'review_packages\Presentator_package141_evidence\native-hyperlink-behavior.json' }
+if (-not $OutFile) { $OutFile = Join-Path $root 'target\test-results\native-hyperlink\behavior.json' }
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $OutFile) | Out-Null
 if (-not [Environment]::UserInteractive) { throw 'An interactive Windows desktop is required.' }
 Add-Type @'
 using System;

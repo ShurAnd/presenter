@@ -9,7 +9,7 @@ fn preflight() -> PathBuf {
     assert_eq!(
         std::env::var("PRESENTATOR_STAGE12_NATIVE").ok().as_deref(),
         Some("I_UNDERSTAND"),
-        "Native PowerPoint tests require explicit opt-in via scripts/verify_stage12.ps1 -Native"
+        "Native PowerPoint tests require explicit opt-in on an isolated desktop"
     );
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/stage12_three_slides.pptx");

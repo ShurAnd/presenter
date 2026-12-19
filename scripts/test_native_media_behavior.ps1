@@ -5,7 +5,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-if (-not $File) { $File = Join-Path $root 'review_packages\package143_input\Presentator_143_Embedded_Media_Test.pptx' }
+if (-not $File) { $File = Join-Path $root 'tests\fixtures\interactive\Presentator_143_Embedded_Media_Test.pptx' }
 $File = (Resolve-Path -LiteralPath $File).Path
 if (-not $CoordinatesFile) { $CoordinatesFile = Join-Path (Split-Path -Parent $File) 'Presentator_143_media_coordinates.json' }
 $CoordinatesFile = (Resolve-Path -LiteralPath $CoordinatesFile).Path

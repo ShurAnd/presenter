@@ -349,7 +349,7 @@ try {
             $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
             $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bitmap.Size)
             $graphics.Dispose()
-            $evidenceDir = Join-Path $root 'review_packages\Presentator_package141_evidence'
+            $evidenceDir = Join-Path $root 'target\test-results\shared-chairman'
             New-Item -ItemType Directory -Force -Path $evidenceDir | Out-Null
             $bitmap.Save((Join-Path $evidenceDir "package141-shared-native-before-$PID.png"), [System.Drawing.Imaging.ImageFormat]::Png)
             $bitmap.Dispose()

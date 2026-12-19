@@ -1,0 +1,70 @@
+# PSE, PowerPoint и интерактивные материалы
+
+## Production PSE
+
+PSE — TypeScript player для `.pptx/.ppsx` в Controller и Agent. Rust предоставляет
+SHA-checked raw resource и trusted lifecycle bridge; React adapter находится в
+`frontend/src/players/ooxml/`, Windows/IPC bridge — `src/ui/tauri/ooxml.rs`,
+Agent bridge — `src/ui/agent/pse.rs`.
+
+Vite направляет `pptx-vanilla-viewer` в
+`frontend/vendor/ooxml/pptx-vanilla-viewer/dist/index.js`. Закреплены upstream commit
+`f9cd986f0c9b7e9c76f77aa9f4f57fd50ecb2996`, package 4.10.1, исходники, patches,
+lockfile, dist, locale bundle, LICENSE/NOTICE и third-party notices. `node_modules`
+не редактируется и не хранится в Git.
+
+Пересборка viewer после изменения его исходников:
+
+```powershell
+npm --prefix frontend\vendor\ooxml\pptx-vanilla-viewer ci
+npm --prefix frontend\vendor\ooxml\pptx-vanilla-viewer run build
+npm --prefix frontend run build
+```
+
+PSE остаётся TypeScript-адаптером, а не обязательной зависимостью Rust core.
+Внешние сетевые ресурсы не загружаются свободно; действуют CSP, ZIP/XML limits и
+256 МиБ limit для PSE PPTX.
+
+## Навигация и interactive identity
+
+LocalOpen/LocalStep/LocalClose/LocalRebind проходят через Application Runtime и trusted
+bridge с player/generation/operation identity. Semantic outcome разделяет before/after,
+слайд и animation phase. Неизвестная фаза публикуется как Unknown/Limited.
+
+Hyperlink identity включает Material SHA-256, persistent slide id, Shape.Id,
+action/relationship и text-run fragment. Координаты служат только для hit-test.
+Поддержаны specific/First/Last/Next/Previous/LastViewed и текущие/hidden slides.
+HTTP/HTTPS требуют явного подтверждения; local/network/unsupported routes блокируются.
+
+Trigger identity дополнительно включает sequence/group. Поддерживаются проверенные
+shape-click reveal/hide и bounded scoped сценарии с hidden/covered guards. Произвольная
+групповая trigger sync не заявляется.
+
+Embedded video/audio имеют MediaIdentity и поддерживают Auto/Click, Play/Pause/Resume/
+Stop/Restart и cleanup. Group/scoped mute использует фактический readback и capability;
+Windows endpoint не изменяется. Точной групповой синхронизации playhead нет.
+
+## Native и Raster
+
+Native Agent использует PowerPoint COM и сохраняет шаги анимаций. Semantic→ClickIndex
+mapping создаётся только из подтверждённых observations; guarded recovery не превращается
+в повторяющийся blind Next. Native triggers ограничены проверенными initial Appear groups
+и target observation. Typed Native Chairman trigger/media input не поддержан.
+
+Raster — последовательность подготовленных PNG. Он получает только абсолютный слайд,
+не имитирует анимации, triggers или embedded media. COM export/thumbnails и Raster
+preparation используются независимо от PSE playback.
+
+## Fixtures и проверки
+
+- `tests/fixtures/ooxml/fixtures/` — upstream/synthetic corpus анимаций, hyperlink,
+  trigger, media, fidelity и long-animation сценариев.
+- `tests/fixtures/ooxml/scripts/` — необязательные PowerPoint COM generators.
+- `tests/fixtures/interactive/` — интегрированный комплект, coordinates и Clean reference.
+- `tests/fixtures/3.0/` — общие PDF/PPTX/Image/Video/Audio входы.
+
+Frontend: `npm --prefix frontend run selftest:ooxml`. Реальные GUI runners находятся
+в `scripts/test_ooxml_player.ps1`, `test_pptx_hyperlinks.ps1`, `test_pptx_triggers.ps1`,
+`test_ooxml_media.ps1` и `test_integrated_144.ps1`. Они требуют явного разрешения,
+интерактивный desktop и актуальные DOM/foreground/DPI guards. Результаты пишутся
+в `target/test-results/` и не становятся входами сборки.
