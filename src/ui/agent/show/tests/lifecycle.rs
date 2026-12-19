@@ -1101,9 +1101,110 @@ use super::*;
         assert_eq!(released.len(), 1);
         assert_eq!(released[0].operation_id, 90);
         assert_eq!(released[0].show_id, 10);
-        assert_eq!(released[0].phase, PresentationPhase::Idle);
+        assert_eq!(released[0].phase, PresentationPhase::Failed);
+        assert!(released[0].error.as_deref().is_some_and(|error| error.contains("фон")));
         assert_eq!(show.current.as_ref().unwrap().show_id, 20);
         assert_eq!(show.status.phase, PresentationPhase::Shown);
+    }
+
+    #[test]
+    fn reset_overflow_never_reports_idle_for_busy_native() {
+        let mut show = empty_show();
+        let mut presentation = current(1, 10, file("a.pptx", 'a'));
+        presentation.open_started = true;
+        show.current = Some(presentation);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        for operation in 100..117 {
+            show.force_reset(operation, 10);
+        }
+        let released = show.take_released();
+        assert!(released.iter().all(|status| status.phase != PresentationPhase::Idle));
+        assert!(show.current.is_some() || show.finishing.is_some());
+        assert!(show.force_resets.len() <= 16);
+    }
+
+    #[test]
+    fn one_hundred_repeated_resets_share_original_deadline_and_waiter() {
+        let mut show = empty_show();
+        let mut presentation = current(1, 10, file("a.pptx", 'a'));
+        presentation.open_started = true;
+        show.current = Some(presentation);
+        show.force_reset(100, 10);
+        let deadline = show.force_resets[0].deadline;
+        for _ in 0..100 {
+            show.force_reset(100, 10);
+        }
+        assert_eq!(show.force_resets.len(), 1);
+        assert_eq!(show.force_resets[0].deadline, deadline);
+        assert!(show.take_released().is_empty());
+    }
+
+    #[test]
+    fn reset_without_closed_or_visibility_evidence_is_not_confirmed() {
+        let mut show = empty_show();
+        show.observe_command_session(3, 1);
+        let mut presentation = current(1, 10, file("a.pptx", 'a'));
+        presentation.display_mode = DisplayMode::Pse;
+        presentation.open_started = true;
+        show.current = Some(presentation);
+        show.force_reset(100, 10);
+        assert!(show.current.is_some());
+        assert!(show.take_released().is_empty());
+        show.force_resets[0].deadline = Instant::now() - Duration::from_millis(1);
+        show.complete_force_resets();
+        let released = show.take_released();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].phase, PresentationPhase::Failed);
+        assert_eq!(released[0].session_id, 3);
+        assert!(show.current.is_some(), "Failed не освобождает PSE resource");
+
+        let mut painted = empty_show();
+        painted.observe_command_session(3, 1);
+        painted.stage_visible = true;
+        painted.native_stage.test_mark_painted_without_window();
+        assert!(painted.native_stage.is_painted());
+        assert!(!painted.native_stage.has_visibility_evidence());
+        painted.force_resets.push(ForceResetWait {
+            session_id: 3,
+            session_epoch: 1,
+            show_id: 10,
+            generation: Some(4),
+            operation_ids: vec![100, 101],
+            deadline: Instant::now() - Duration::from_millis(1),
+        });
+        painted.complete_force_resets();
+        let released = painted.take_released();
+        assert_eq!(released.len(), 2);
+        assert!(released.iter().all(|status| {
+            status.phase == PresentationPhase::Failed && status.session_id == 3
+        }));
+    }
+
+    #[test]
+    fn full_reset_scope_queue_rejects_without_evicting_busy_resources() {
+        let mut show = empty_show();
+        show.observe_command_session(3, 1);
+        show.force_resets = (0..MAX_FORCE_RESET_SCOPES)
+            .map(|index| ForceResetWait {
+                session_id: 3,
+                session_epoch: 1,
+                show_id: 1_000 + index as u64,
+                generation: Some(index as u64 + 1),
+                operation_ids: vec![index as u64 + 1],
+                deadline: Instant::now() + Duration::from_secs(5),
+            })
+            .collect();
+        let mut presentation = current(1, 10, file("a.pptx", 'a'));
+        presentation.open_started = true;
+        show.current = Some(presentation);
+        show.force_reset(999, 10);
+        let released = show.take_released();
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].phase, PresentationPhase::Failed);
+        assert_eq!(released[0].operation_id, 999);
+        assert_eq!(show.force_resets.len(), MAX_FORCE_RESET_SCOPES);
+        assert!(show.current.as_ref().is_some_and(|current| !current.closing));
     }
 
     #[test]

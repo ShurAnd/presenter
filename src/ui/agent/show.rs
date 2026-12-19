@@ -122,6 +122,7 @@ fn resolve_native_media(
 struct AgentNativeActionFlight {
     request_id: u64,
     operation_id: u64,
+    show_id: u64,
     deadline: Instant,
     trigger: Option<TriggerIdentity>,
 }
@@ -237,12 +238,18 @@ struct QueuedOpen {
     raster: Option<RasterOpenSpec>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct ForceResetWait {
-    operation_id: u64,
+    session_id: u64,
+    session_epoch: u64,
     show_id: u64,
+    generation: Option<u64>,
+    operation_ids: Vec<u64>,
     deadline: Instant,
 }
+
+const MAX_FORCE_RESET_SCOPES: usize = 16;
+const MAX_FORCE_RESET_WAITERS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GotoRequest {
@@ -309,8 +316,8 @@ impl GotoSequence {
         self.queue.pop_front()
     }
 
-    fn retain_show(&mut self, show_id: u64) {
-        self.queue.retain(|request| request.show_id == show_id);
+    fn remove_show(&mut self, show_id: u64) {
+        self.queue.retain(|request| request.show_id != show_id);
     }
 }
 
@@ -527,6 +534,7 @@ pub(crate) struct AgentShow {
     /// Авторизованная сессия последней принятой команды. Смена сессии
     /// отбрасывает старые последовательные намерения до reconnect.
     last_command_session: u64,
+    last_command_epoch: u64,
     session_changed_at: Option<Instant>,
     /// Raster не использует COM-переход: ожидание проверяется по фактически
     /// показанному кадру и ограниченному таймеру повторных resolve.
@@ -1466,6 +1474,7 @@ impl AgentShow {
             goto_in_flight: None,
             goto_sequence: GotoSequence::default(),
             last_command_session: 0,
+            last_command_epoch: 0,
             session_changed_at: None,
             raster_wait_slide: None,
             raster_retry_at: Instant::now(),
@@ -1600,6 +1609,7 @@ impl AgentShow {
 
     fn push_released(&mut self, operation_id: u64, show_id: u64, file: FileMeta, failure: Option<String>) {
         let mut status = PresentationStatus::idle();
+        status.session_id = self.last_command_session;
         status.operation_id = operation_id;
         status.show_id = show_id;
         status.file = Some(file);
@@ -1612,15 +1622,35 @@ impl AgentShow {
 
     fn push_released_absent(&mut self, operation_id: u64, show_id: u64) {
         let mut status = PresentationStatus::idle();
+        status.session_id = self.last_command_session;
         status.operation_id = operation_id;
         status.show_id = show_id;
         self.releases.push(status);
     }
 
-    pub(crate) fn handle(&mut self, session_id: u64, command: PresentationCommand, agent: &AgentHandle) {
+    fn push_force_reset_failure(&mut self, operation_id: u64, show_id: u64, error: &str) {
+        let mut status = PresentationStatus::idle();
+        status.session_id = self.last_command_session;
+        status.operation_id = operation_id;
+        status.show_id = show_id;
+        status.phase = PresentationPhase::Failed;
+        status.error = Some(error.into());
+        self.releases.push(status);
+        self.dirty = true;
+    }
+
+    pub(crate) fn handle(
+        &mut self,
+        session_id: u64,
+        session_epoch: u64,
+        command: PresentationCommand,
+        agent: &AgentHandle,
+    ) {
         // Команда сохраняет сессию до точки принятия: переподключение между
         // извлечением из очереди и исполнением не должно запустить старую команду.
-        if !fleet::agent::presentation_command_session_ok(session_id, agent.current_session()) {
+        if !fleet::agent::presentation_command_session_ok(session_id, agent.current_session())
+            || session_epoch != agent.current_session_epoch()
+        {
             jlog!(
                 "[AgentShow] STALE_COMMAND_REJECTED session={session_id} current={} operation={}",
                 agent.current_session(),
@@ -1628,7 +1658,7 @@ impl AgentShow {
             );
             return;
         }
-        self.observe_command_session(session_id);
+        self.observe_command_session(session_id, session_epoch);
         if !matches!(command, PresentationCommand::ForceReset { .. })
             && operation_precedes_force_reset(command.operation_id(), self.force_reset_floor)
         {
@@ -2570,6 +2600,7 @@ impl AgentShow {
                     .push_back(AgentNativeActionFlight {
                         request_id,
                         operation_id,
+                        show_id,
                         deadline: Instant::now() + NATIVE_ACTION_CONFIRM_TIMEOUT,
                         trigger: trigger_for_flight,
                     });
@@ -3275,10 +3306,54 @@ impl AgentShow {
 
     fn force_reset(&mut self, operation_id: u64, show_id: u64) {
         if operation_id == 0 || show_id == 0 {
-            self.push_released_absent(operation_id, show_id);
+            self.push_force_reset_failure(
+                operation_id,
+                show_id,
+                "аварийный сброс требует ненулевые operation_id и show_id",
+            );
             return;
         }
         self.force_reset_floor = self.force_reset_floor.max(operation_id);
+        let generation = self
+            .current
+            .as_ref()
+            .filter(|current| current.show_id == show_id)
+            .map(|current| current.com_gen)
+            .or_else(|| {
+                self.finishing
+                    .as_ref()
+                    .filter(|finishing| finishing.show_id == show_id)
+                    .map(|finishing| finishing.com_gen)
+            });
+        if let Some(wait) = self.force_resets.iter_mut().find(|wait| {
+            wait.session_id == self.last_command_session
+                && wait.session_epoch == self.last_command_epoch
+                && wait.show_id == show_id
+                && wait.generation == generation
+        }) {
+            if wait.operation_ids.contains(&operation_id) {
+                return;
+            }
+            if wait.operation_ids.len() >= MAX_FORCE_RESET_WAITERS {
+                self.push_force_reset_failure(
+                    operation_id,
+                    show_id,
+                    "слишком много ожидающих подтверждений одного аварийного сброса",
+                );
+                return;
+            }
+            wait.operation_ids.push(operation_id);
+            self.dirty = true;
+            return;
+        }
+        if self.force_resets.len() >= MAX_FORCE_RESET_SCOPES {
+            self.push_force_reset_failure(
+                operation_id,
+                show_id,
+                "очередь аварийного сброса заполнена; занятые ресурсы сохранены",
+            );
+            return;
+        }
         self.reset_goto_for_show(show_id);
         self.session_changed_at = None;
         if self
@@ -3300,51 +3375,57 @@ impl AgentShow {
         if current_matches {
             self.keep_stage_after_close = true;
             self.stage_visible = true;
-            self.native_action_inflight.clear();
-            self.pending_video_command = None;
-            self.pending_video_mute = None;
+            self.native_action_inflight.retain(|flight| flight.show_id != show_id);
             let pse = self.current.as_ref().is_some_and(|current| current.display_mode == DisplayMode::Pse);
-            if pse {
-                self.pse.force_reset(show_id);
-                self.finish_current();
+            let open_started = self.current.as_ref().is_some_and(|current| current.open_started);
+            if open_started {
+                self.begin_close(operation_id, show_id);
             } else {
-                let open_started = self.current.as_ref().is_some_and(|current| current.open_started);
-                if open_started {
-                    self.begin_close(operation_id, show_id);
-                } else {
-                    self.finish_current();
-                }
+                self.finish_current();
+            }
+            if pse {
+                self.pse.mark_reset(show_id);
             }
         }
         let finishing_matches = self.finishing.as_ref().is_some_and(|finishing| finishing.show_id == show_id);
         if finishing_matches {
             self.keep_stage_after_close = true;
             self.stage_visible = true;
-            let pse = self.finishing.as_ref().is_some_and(|finishing| finishing.display_mode == DisplayMode::Pse);
-            if pse {
-                self.pse.force_reset(show_id);
-                self.release_finishing();
-            } else {
-                if let Some(finishing) = self.finishing.as_mut() {
-                    finishing.close_operation = operation_id;
-                    finishing.close_requested_at = Some(Instant::now());
-                    finishing.close_posted = false;
-                }
-                self.close_finishing();
+            if let Some(finishing) = self.finishing.as_mut() {
+                finishing.close_operation = operation_id;
+                finishing.close_requested_at.get_or_insert_with(Instant::now);
+                finishing.close_posted = false;
+            }
+            self.close_finishing();
+            if self.finishing.as_ref().is_some_and(|finishing| finishing.display_mode == DisplayMode::Pse) {
+                self.pse.mark_reset(show_id);
             }
         }
         if !queued_matches && !current_matches && !finishing_matches {
-            self.push_released_absent(operation_id, show_id);
-            jlog!("[AgentShow] FORCE_AGENT_RESET_CONFIRMED operation={operation_id} show={show_id} reason=already_absent");
+            let background_visible = self.current.is_none()
+                && self.finishing.is_none()
+                && self.queued_open.is_none()
+                && self.stage_visible
+                && self.native_stage.has_visibility_evidence();
+            if background_visible {
+                self.push_released_absent(operation_id, show_id);
+                jlog!("[AgentShow] FORCE_AGENT_RESET_CONFIRMED operation={operation_id} show={show_id} reason=absent_background_visible");
+            } else {
+                self.push_force_reset_failure(
+                    operation_id,
+                    show_id,
+                    "старый resource отсутствует; возврат устройства к видимому фону не подтверждён",
+                );
+                jlog!("[AgentShow] FORCE_SHOW_RESET_UNCONFIRMED operation={operation_id} show={show_id} reason=absent_background_unconfirmed");
+            }
             return;
         }
-        if self.force_resets.len() >= 16 {
-            let oldest = self.force_resets.remove(0);
-            self.push_released_absent(oldest.operation_id, oldest.show_id);
-        }
         self.force_resets.push(ForceResetWait {
-            operation_id,
+            session_id: self.last_command_session,
+            session_epoch: self.last_command_epoch,
             show_id,
+            generation,
+            operation_ids: vec![operation_id],
             deadline: Instant::now() + Duration::from_secs(5),
         });
         self.dirty = true;
@@ -3354,38 +3435,49 @@ impl AgentShow {
         let now = Instant::now();
         let mut remaining = Vec::with_capacity(self.force_resets.len());
         for wait in std::mem::take(&mut self.force_resets) {
-            let busy = self.current.as_ref().is_some_and(|current| current.show_id == wait.show_id)
-                || self.finishing.as_ref().is_some_and(|finishing| finishing.show_id == wait.show_id)
-                || self.queued_open.as_ref().is_some_and(|queued| queued.show_id == wait.show_id);
-            let confirmed = !busy && self.stage_visible && self.native_stage.is_painted();
-            if now < wait.deadline && (busy || !confirmed) {
+            let matches = |presentation: &AgentPresentation| {
+                presentation.show_id == wait.show_id
+                    && wait.generation.is_none_or(|generation| presentation.com_gen == generation)
+            };
+            let busy = self.current.as_ref().is_some_and(&matches)
+                || self.finishing.as_ref().is_some_and(&matches)
+                || self.queued_open.as_ref().is_some_and(|queued| {
+                    wait.generation.is_none() && queued.show_id == wait.show_id
+                });
+            let confirmed = !busy && self.stage_visible && self.native_stage.has_visibility_evidence();
+            if now < wait.deadline && !confirmed {
                 remaining.push(wait);
                 continue;
             }
-            let mut status = PresentationStatus::idle();
-            status.operation_id = wait.operation_id;
-            status.show_id = wait.show_id;
+            for operation_id in &wait.operation_ids {
+                let mut status = PresentationStatus::idle();
+                status.session_id = wait.session_id;
+                status.operation_id = *operation_id;
+                status.show_id = wait.show_id;
+                if !confirmed {
+                    status.phase = PresentationPhase::Failed;
+                    status.error = Some(if busy {
+                        "аварийный сброс не подтвердил освобождение player; ресурс сохранён".into()
+                    } else {
+                        "аварийный сброс не подтвердил видимость фона".into()
+                    });
+                }
+                self.releases.push(status);
+            }
             if confirmed {
                 jlog!(
-                    "[AgentShow] FORCE_AGENT_RESET_CONFIRMED operation={} show={} background_painted=true",
-                    wait.operation_id,
+                    "[AgentShow] FORCE_AGENT_RESET_CONFIRMED operations={} show={} background_visible=true",
+                    wait.operation_ids.len(),
                     wait.show_id
                 );
             } else {
-                status.phase = PresentationPhase::Failed;
-                status.error = Some(if busy {
-                    "аварийный сброс не подтвердил освобождение player; фон остаётся приоритетным".into()
-                } else {
-                    "аварийный сброс не подтвердил фактически нарисованный фон".into()
-                });
                 jlog!(
-                    "[AgentShow] FORCE_SHOW_RESET_UNCONFIRMED operation={} show={} resource_busy={busy} background_painted={}",
-                    wait.operation_id,
+                    "[AgentShow] FORCE_SHOW_RESET_UNCONFIRMED operations={} show={} resource_busy={busy} background_painted={}",
+                    wait.operation_ids.len(),
                     wait.show_id,
                     self.native_stage.is_painted()
                 );
             }
-            self.releases.push(status);
             self.dirty = true;
         }
         self.force_resets = remaining;
@@ -3971,17 +4063,35 @@ impl AgentShow {
         if self.desired_goto.is_some_and(|request| request.show_id == show_id) {
             self.desired_goto = None;
         }
-        self.goto_sequence.retain_show(show_id);
+        if self
+            .goto_in_flight
+            .is_some_and(|flight| flight.request.show_id == show_id)
+        {
+            self.goto_in_flight = None;
+        }
+        self.goto_sequence.remove_show(show_id);
+        self.native_action_inflight.retain(|flight| flight.show_id != show_id);
+        if self.pending_video_command.as_ref().is_some_and(|pending| pending.show_id == show_id) {
+            self.pending_video_command = None;
+        }
+        if self.pending_video_mute.as_ref().is_some_and(|pending| pending.show_id == show_id) {
+            self.pending_video_mute = None;
+        }
+        self.interactive_pending.retain(|pending| pending.intent.show_id != show_id);
+        self.pse_media_pending.retain(|command| command.show_id != show_id);
     }
 
     fn reset_sequence(&mut self) {
         self.goto_sequence.clear();
     }
 
-    pub(crate) fn observe_command_session(&mut self, session_id: u64) {
-        if self.last_command_session != 0 && self.last_command_session != session_id {
+    pub(crate) fn observe_command_session(&mut self, session_id: u64, session_epoch: u64) {
+        if self.last_command_session != 0
+            && (self.last_command_session != session_id || self.last_command_epoch != session_epoch)
+        {
             // Reconnect не должен доигрывать очередь прежней сессии. Новая
             // команда Controller снова задаст актуальную цель.
+            self.force_reset_floor = 0;
             self.reset_goto();
             self.session_changed_at = Some(Instant::now());
             jlog!(
@@ -3990,6 +4100,7 @@ impl AgentShow {
             );
         }
         self.last_command_session = session_id;
+        self.last_command_epoch = session_epoch;
     }
 
     /// Принять цель перехода, сохранив обязательные последовательные шаги.

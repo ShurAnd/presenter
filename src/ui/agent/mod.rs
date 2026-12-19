@@ -232,20 +232,23 @@ impl AgentApp {
             self.connect();
         }
         let commands = self.fleet.agent.handle.as_ref().map(|h| {
-            let current = h.current_session();
-            fleet::agent::current_presentation_commands(h.drain_presentation_commands(), current)
+            fleet::agent::current_presentation_commands(
+                h.drain_presentation_commands(),
+                h.current_session(),
+                h.current_session_epoch(),
+            )
         }).unwrap_or_default();
         if let Some(agent) = self.fleet.agent.handle.as_ref() {
-            let current = agent.current_session();
             let priority = fleet::agent::current_presentation_commands(
                 agent.drain_force_reset_commands(),
-                current,
+                agent.current_session(),
+                agent.current_session_epoch(),
             );
-            for (session_id, command) in priority {
-                self.show.handle(session_id, command, agent);
+            for (session_id, epoch, command) in priority {
+                self.show.handle(session_id, epoch, command, agent);
             }
-            for (session_id, command) in commands {
-                self.show.handle(session_id, command, agent);
+            for (session_id, epoch, command) in commands {
+                self.show.handle(session_id, epoch, command, agent);
             }
             if let Some((operation_id, scene)) = agent.take_scene_command() {
                 let session_id = agent.current_session();
@@ -438,9 +441,10 @@ impl AgentApp {
                 self.show.apply_interactive_ack(ack);
             }
         }
-        if let Some(session) = self.fleet.agent.handle.as_ref().map(|handle| handle.current_session()) {
+        if let Some(handle) = self.fleet.agent.handle.as_ref() {
+            let session = handle.current_session();
             if session != 0 {
-                self.show.observe_command_session(session);
+                self.show.observe_command_session(session, handle.current_session_epoch());
             }
         }
         self.show.poll();

@@ -27,7 +27,7 @@ mod imp {
     use std::collections::{HashMap, VecDeque};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
-    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
         CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
@@ -37,10 +37,11 @@ mod imp {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        PeekMessageW, RegisterClassW, SetCursor, SetForegroundWindow, ShowWindow, TranslateMessage,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor, GetClientRect,
+        GetWindowRect, IsIconic, IsWindowVisible, PeekMessageW, RegisterClassW, SetCursor,
+        SetForegroundWindow, ShowWindow, TranslateMessage, WindowFromPoint,
         CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, MSG, PM_REMOVE, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
-        SW_SHOW, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_PAINT, WM_SETCURSOR,
+        SW_SHOW, GA_ROOT, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_PAINT, WM_SETCURSOR,
         WNDCLASSW,
         WS_EX_TOPMOST, WS_POPUP,
     };
@@ -219,6 +220,37 @@ mod imp {
 
         pub(crate) fn is_painted(&self) -> bool {
             self.visible && self.painted_id == self.frame_id && self.frame_id != 0
+        }
+
+        pub(crate) fn has_visibility_evidence(&self) -> bool {
+            if !self.is_painted() || self.hwnd.0 as isize == 0 {
+                return false;
+            }
+            unsafe {
+                if !IsWindowVisible(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() {
+                    return false;
+                }
+                let mut rect = RECT::default();
+                if GetWindowRect(self.hwnd, &mut rect).is_err()
+                    || rect.right <= rect.left
+                    || rect.bottom <= rect.top
+                {
+                    return false;
+                }
+                let center = POINT {
+                    x: rect.left + (rect.right - rect.left) / 2,
+                    y: rect.top + (rect.bottom - rect.top) / 2,
+                };
+                let hit = WindowFromPoint(center);
+                hit == self.hwnd || GetAncestor(hit, GA_ROOT) == self.hwnd
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn test_mark_painted_without_window(&mut self) {
+            self.visible = true;
+            self.frame_id = 1;
+            self.painted_id = 1;
         }
 
         pub(crate) fn focus(&self) {
@@ -582,6 +614,9 @@ impl NativeStage {
         Ok(true)
     }
     pub(crate) fn is_painted(&self) -> bool { true }
+    pub(crate) fn has_visibility_evidence(&self) -> bool { false }
+    #[cfg(test)]
+    pub(crate) fn test_mark_painted_without_window(&mut self) {}
     pub(crate) fn focus(&self) {}
     pub(crate) fn hide(&mut self) {}
     pub(crate) fn pump(&mut self) -> Vec<NativeStageInput> {

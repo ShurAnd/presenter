@@ -92,6 +92,15 @@ struct EmergencyReset {
     deadline: Instant,
     state: String,
     targets: BTreeMap<(String, u64), EmergencyTarget>,
+    local: Option<EmergencyLocalReset>,
+}
+
+#[derive(Clone, Debug)]
+struct EmergencyLocalReset {
+    effect_id: EffectId,
+    generation: u64,
+    state: String,
+    error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -641,7 +650,7 @@ impl ShowRuntime {
         presentator_diagnostics::jlog!(
             "[ShowRuntime] PENDING_OPERATIONS_CANCELLED group={group_id} effects={cancelled}"
         );
-        if group_id != 0 {
+        let local = (group_id != 0).then(|| {
             let effect_id = self.allocate_effect();
             self.push_effect(
                 PlatformEffect::CloseLocalGroup {
@@ -653,8 +662,9 @@ impl ShowRuntime {
                 },
                 now,
             );
-        }
-        self.begin_emergency(group_id, None, targets, registry, now)
+            (effect_id, self.generation)
+        });
+        self.begin_emergency(group_id, None, targets, local, registry, now)
     }
 
     pub fn force_reset_agent(
@@ -705,7 +715,7 @@ impl ShowRuntime {
                 "[ShowRuntime] PLAYER_LIFECYCLE_INVALIDATED group={group_id} agent={agent_id} show={show_id}"
             );
         }
-        Ok(self.begin_emergency(group_id, Some(agent_id.to_string()), targets, registry, now))
+        Ok(self.begin_emergency(group_id, Some(agent_id.to_string()), targets, None, registry, now))
     }
 
     fn begin_emergency(
@@ -713,10 +723,20 @@ impl ShowRuntime {
         group_id: u64,
         agent_id: Option<String>,
         targets: BTreeMap<(String, u64), (u64, DisplayMode)>,
+        local: Option<(EffectId, u64)>,
         registry: &AgentRegistry,
         now: Instant,
     ) -> ShowDispatch {
         let id = next_presentation_id();
+        let local = local.map(|(effect_id, generation)| {
+            let pending = self.pending_effects.contains_key(&effect_id);
+            EmergencyLocalReset {
+                effect_id,
+                generation,
+                state: if pending { "running" } else { "failed" }.into(),
+                error: (!pending).then(|| "локальный Close не принят EffectHost".into()),
+            }
+        });
         let mut emergency = EmergencyReset {
             id,
             group_id,
@@ -725,6 +745,7 @@ impl ShowRuntime {
             deadline: now + FORCE_RESET_CONFIRM_TIMEOUT,
             state: "running".into(),
             targets: BTreeMap::new(),
+            local,
         };
         let mut dispatch = ShowDispatch::default();
         for ((target_agent, show_id), (session_id, _)) in targets {
@@ -776,9 +797,9 @@ impl ShowRuntime {
             );
         }
         refresh_emergency(&mut emergency);
-        if emergency.targets.is_empty() {
+        if emergency.targets.is_empty() && emergency.local.is_none() {
             presentator_diagnostics::jlog!(
-                "[ShowRuntime] FORCE_SHOW_RESET_COMPLETED reset={id} group={group_id} reason=no_resources"
+                "[ShowRuntime] FORCE_SHOW_RESET_NO_RESOURCES reset={id} group={group_id}"
             );
         } else {
             presentator_diagnostics::jlog!(
@@ -806,6 +827,10 @@ impl ShowRuntime {
                         target.state = "unconfirmed".into();
                         target.error = Some("Agent не подтвердил возврат к фону за 5 с".into());
                     }
+                }
+                if let Some(local) = reset.local.as_mut().filter(|local| local.state == "running") {
+                    local.state = "unconfirmed".into();
+                    local.error = Some("локальный release/видимость фона не подтверждены за 5 с".into());
                 }
             }
             refresh_emergency(reset);
@@ -835,6 +860,7 @@ impl ShowRuntime {
                             && target.operation_id == status.operation_id
                             && target.show_id == status.show_id
                             && target.session_id == status.session_id
+                            && target.state == "running"
                         {
                             target.state = terminal.into();
                             target.error = status.error.clone();
@@ -860,6 +886,7 @@ impl ShowRuntime {
                             && target.session_id == *session_id
                             && target.operation_id == *operation_id
                             && target.show_id == *show_id
+                            && target.state == "running"
                         {
                             target.state = "failed".into();
                             target.error = Some(error.clone());
@@ -1884,10 +1911,45 @@ impl ShowRuntime {
         self.dirty = true;
     }
 
+    fn observe_emergency_effect(&mut self, result: &PlatformEffectResult) {
+        for reset in self.emergency.values_mut() {
+            let Some(local) = reset.local.as_mut().filter(|local| {
+                local.state == "running"
+                    && local.effect_id == result.id
+                    && local.generation == result.generation
+            }) else {
+                continue;
+            };
+            match result.status {
+                EffectStatus::Queued | EffectStatus::Dispatched => {}
+                EffectStatus::Completed => {
+                    local.state = "unconfirmed".into();
+                    local.error = Some(
+                        "локальный player освобождён; видимость фона отдельно не подтверждена".into(),
+                    );
+                }
+                EffectStatus::Failed => {
+                    local.state = "failed".into();
+                    local.error = Some(
+                        result.error.clone().unwrap_or_else(|| "локальный Close завершился ошибкой".into()),
+                    );
+                }
+                EffectStatus::Cancelled | EffectStatus::Unconfirmed => {
+                    local.state = "unconfirmed".into();
+                    local.error = Some(
+                        result.error.clone().unwrap_or_else(|| "локальный Close не подтверждён".into()),
+                    );
+                }
+            }
+            refresh_emergency(reset);
+        }
+    }
+
     pub fn complete_effect(
         &mut self,
         result: PlatformEffectResult,
     ) {
+        self.observe_emergency_effect(&result);
         let Some(pending) = self.pending_effects.remove(&result.id) else {
             // Повторный completion не должен повторно менять состояние.
             return;
@@ -2392,22 +2454,30 @@ fn recovery_snapshot(
 }
 
 fn emergency_state(reset: &EmergencyReset) -> String {
-    if reset.targets.values().any(|target| target.state == "running") {
+    if reset.targets.is_empty() && reset.local.is_none() {
+        return "no_resources".into();
+    }
+    let local = reset.local.as_ref().map(|local| local.state.as_str());
+    if reset.targets.values().any(|target| target.state == "running") || local == Some("running") {
         return "running".into();
     }
-    if reset.targets.values().all(|target| target.state == "confirmed") {
+    let all = |state: &str| {
+        reset.targets.values().all(|target| target.state == state)
+            && local.is_none_or(|local| local == state)
+    };
+    if all("confirmed") {
         return "confirmed".into();
     }
-    if reset.targets.values().any(|target| target.state == "confirmed") {
+    if reset.targets.values().any(|target| target.state == "confirmed") || local == Some("confirmed") {
         return "partial".into();
     }
-    if reset.targets.values().all(|target| target.state == "unavailable") {
+    if all("unavailable") {
         return "unavailable".into();
     }
-    if reset.targets.values().all(|target| target.state == "failed") {
+    if all("failed") {
         return "failed".into();
     }
-    if reset.targets.values().all(|target| target.state == "unconfirmed") {
+    if all("unconfirmed") {
         return "unconfirmed".into();
     }
     "partial".into()
@@ -2421,6 +2491,7 @@ fn refresh_emergency(reset: &mut EmergencyReset) {
     reset.state = next.clone();
     let event = match next.as_str() {
         "confirmed" => "FORCE_SHOW_RESET_COMPLETED",
+        "no_resources" => "FORCE_SHOW_RESET_NO_RESOURCES",
         "unconfirmed" | "unavailable" => "FORCE_SHOW_RESET_UNCONFIRMED",
         _ => "FORCE_SHOW_RESET_PARTIAL",
     };
@@ -2464,5 +2535,105 @@ fn presentation_completed(status: &PresentationStatus, kind: PendingKind) -> boo
             status.phase,
             PresentationPhase::Idle | PresentationPhase::Failed
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reset(target_state: Option<&str>, local_state: Option<&str>) -> EmergencyReset {
+        let now = Instant::now();
+        let targets = target_state.map(|state| {
+            let target = EmergencyTarget {
+                agent_id: "a".into(),
+                session_id: 3,
+                show_id: 10,
+                operation_id: 100,
+                state: state.into(),
+                error: None,
+            };
+            BTreeMap::from([(("a".into(), 100), target)])
+        }).unwrap_or_default();
+        EmergencyReset {
+            id: 1,
+            group_id: 5,
+            agent_id: None,
+            started: now,
+            deadline: now + FORCE_RESET_CONFIRM_TIMEOUT,
+            state: "running".into(),
+            targets,
+            local: local_state.map(|state| EmergencyLocalReset {
+                effect_id: 500,
+                generation: 7,
+                state: state.into(),
+                error: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn empty_reset_has_no_resources_instead_of_false_confirmation() {
+        assert_eq!(emergency_state(&reset(None, None)), "no_resources");
+        assert_eq!(emergency_state(&reset(None, Some("running"))), "running");
+        assert_eq!(emergency_state(&reset(None, Some("unconfirmed"))), "unconfirmed");
+        assert_eq!(emergency_state(&reset(None, Some("failed"))), "failed");
+    }
+
+    #[test]
+    fn late_reset_ack_cannot_replace_terminal_result() {
+        let (effects, _rx) = std::sync::mpsc::sync_channel(1);
+        let mut runtime = ShowRuntime::new(effects);
+        runtime.emergency.insert(1, reset(Some("failed"), None));
+        let mut status = PresentationStatus::idle();
+        status.session_id = 3;
+        status.operation_id = 100;
+        status.show_id = 10;
+        status.phase = PresentationPhase::Idle;
+        status.confirmed = true;
+        runtime.observe_emergency(
+            &presentator_fleet::FleetEvent::PresentationState {
+                agent_id: "a".into(),
+                status: status.clone(),
+            },
+            Instant::now(),
+        );
+        assert_eq!(runtime.emergency[&1].targets[&("a".into(), 100)].state, "failed");
+
+        runtime.emergency.insert(1, reset(Some("running"), None));
+        runtime.observe_emergency(
+            &presentator_fleet::FleetEvent::PresentationState {
+                agent_id: "a".into(),
+                status: status.clone(),
+            },
+            Instant::now(),
+        );
+        assert_eq!(runtime.emergency[&1].state, "confirmed");
+        status.phase = PresentationPhase::Failed;
+        status.error = Some("late failure".into());
+        runtime.observe_emergency(
+            &presentator_fleet::FleetEvent::PresentationState {
+                agent_id: "a".into(),
+                status,
+            },
+            Instant::now(),
+        );
+        assert_eq!(runtime.emergency[&1].state, "confirmed");
+    }
+
+    #[test]
+    fn local_effect_completion_does_not_invent_background_visibility() {
+        let (effects, _rx) = std::sync::mpsc::sync_channel(1);
+        let mut runtime = ShowRuntime::new(effects);
+        runtime.emergency.insert(1, reset(None, Some("running")));
+        runtime.complete_effect(PlatformEffectResult {
+            id: 500,
+            generation: 7,
+            status: EffectStatus::Completed,
+            error: None,
+        });
+        let reset = &runtime.emergency[&1];
+        assert_eq!(reset.state, "unconfirmed");
+        assert_eq!(reset.local.as_ref().unwrap().state, "unconfirmed");
     }
 }

@@ -733,6 +733,7 @@ use super::*;
         show.native_action_inflight.push_back(AgentNativeActionFlight {
             request_id: 1,
             operation_id: 42,
+            show_id: 10,
             deadline: Instant::now() + Duration::from_secs(1),
             trigger: None,
         });
@@ -765,6 +766,7 @@ use super::*;
         show.native_action_inflight.push_back(AgentNativeActionFlight {
             request_id: 1,
             operation_id: 42,
+            show_id: 10,
             deadline: Instant::now() + Duration::from_secs(1),
             trigger: None,
         });

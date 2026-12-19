@@ -59,6 +59,7 @@ struct Lease {
     interactive_triggers: Vec<InteractiveTrigger>,
     embedded_media: Vec<EmbeddedMedia>,
     media_status: BTreeMap<i32, MediaObjectStatus>,
+    reset_requested: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -230,6 +231,7 @@ impl PseBridge {
             interactive_triggers,
             embedded_media,
             media_status: BTreeMap::new(),
+            reset_requested: false,
         });
         state.player = None;
         state.activations.clear();
@@ -253,6 +255,9 @@ impl PseBridge {
         let lease = state.lease.as_ref().ok_or("нет активного PSE resource")?;
         if state.stopped {
             return Err("PSE host остановлен".into());
+        }
+        if lease.reset_requested && operation.action != OoxmlPlayerAction::Close {
+            return Err("PSE operation отменена аварийным сбросом".into());
         }
         if operation.engine_generation.to_u64() != lease.generation
             || operation.show_id.to_u64() != lease.show_id
@@ -377,19 +382,18 @@ impl PseBridge {
         })
     }
 
-    pub fn force_reset(&self, show_id: u64) -> bool {
+    pub fn mark_reset(&self, show_id: u64) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        let Some(lease) = state.lease.as_ref() else {
+        let Some(lease) = state.lease.as_mut() else {
             return false;
         };
         if lease.show_id != show_id {
             return false;
         }
+        lease.reset_requested = true;
         let generation = lease.generation;
-        state.lease = None;
-        state.player = None;
-        state.operations.clear();
         state.activations.clear();
+        fail_reset_operations(&mut state, show_id);
         drop(state);
         presentator_diagnostics::jlog!(
             "[AgentPse] PLAYER_LIFECYCLE_INVALIDATED show={show_id} generation={generation} reason=force_reset"
@@ -483,6 +487,9 @@ impl PseBridge {
         {
             return Err(ApiError::new(ApiErrorCode::StaleIdentity, "PSE attach identity устарела"));
         }
+        if lease.reset_requested {
+            fail_reset_operations(&mut state, lease.show_id);
+        }
         state.next_player = state.next_player.saturating_add(1).max(1);
         let player = format!("agent-pse-{}-{}", self.instance_id, state.next_player);
         let operations = handoff_operations(&mut state, Some(&player))?;
@@ -508,6 +515,14 @@ impl PseBridge {
         self.validate_runtime(request.api_version, request.runtime_instance_id.to_u64())?;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         validate_attached_player(&state, &request.player_instance)?;
+        let reset_show = state
+            .lease
+            .as_ref()
+            .filter(|lease| lease.reset_requested)
+            .map(|lease| lease.show_id);
+        if let Some(show_id) = reset_show {
+            fail_reset_operations(&mut state, show_id);
+        }
         Ok(claim_operations(&mut state))
     }
 
@@ -832,12 +847,17 @@ impl PseBridge {
     }
 
     pub fn drain_events(&self) -> Vec<PseEvent> {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .events
-            .drain(..)
-            .collect()
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let events = state.events.drain(..).collect();
+        let reset_show = state
+            .lease
+            .as_ref()
+            .filter(|lease| lease.reset_requested)
+            .map(|lease| lease.show_id);
+        if let Some(show_id) = reset_show {
+            fail_reset_operations(&mut state, show_id);
+        }
+        events
     }
 
     pub fn current_media(&self, show_id: u64, slide: Option<u32>) -> Vec<MediaObjectStatus> {
@@ -943,7 +963,33 @@ fn handoff_operations(state: &mut State, new_player: Option<&str>) -> ApiResult<
     }
 }
 
+fn fail_reset_operations(state: &mut State, show_id: u64) {
+    loop {
+        if state.events.len() >= MAX_EVENTS {
+            return;
+        }
+        let Some(index) = state.operations.iter().position(|pending| {
+            pending.operation.show_id.to_u64() == show_id
+                && pending.operation.action != OoxmlPlayerAction::Close
+        }) else {
+            return;
+        };
+        let pending = state.operations.remove(index).expect("operation index checked");
+        state.events.push_back(PseEvent::Observation(operation_failure(
+            pending.operation,
+            "операция отменена аварийным сбросом PSE",
+        )));
+    }
+}
+
 fn uncertain_observation(operation: OoxmlPlayerOperation) -> OoxmlPlayerObservation {
+    operation_failure(
+        operation,
+        "результат прежнего player не подтверждён; одноразовая операция не повторяется",
+    )
+}
+
+fn operation_failure(operation: OoxmlPlayerOperation, error: &str) -> OoxmlPlayerObservation {
     OoxmlPlayerObservation {
         api_version: presentator_api::APPLICATION_API_VERSION,
         runtime_instance_id: 0.into(),
@@ -964,7 +1010,7 @@ fn uncertain_observation(operation: OoxmlPlayerOperation) -> OoxmlPlayerObservat
         navigation: None,
         trigger: None,
         media: None,
-        error: Some("результат прежнего player не подтверждён; одноразовая операция не повторяется".into()),
+        error: Some(error.into()),
     }
 }
 
@@ -1327,19 +1373,34 @@ mod tests {
     }
 
     #[test]
-    fn force_reset_invalidates_only_matching_lease_and_stale_player() {
+    fn reset_keeps_lease_until_matching_closed_and_cancels_open() {
         let bridge = bridge();
         open(&bridge);
         let session = attach(&bridge, 4);
-        assert!(!bridge.force_reset(7));
-        assert!(bridge.force_reset(2));
+        assert!(!bridge.mark_reset(7));
+        assert!(bridge.mark_reset(2));
+        assert_eq!(bridge.diagnostics().0, 1);
+        assert!(open_with_identity(&bridge, 6, 5).is_err());
+        assert!(bridge.navigate(8, 2, OoxmlPlayerAction::Next, None, None, false).is_err());
+        assert!(bridge.drain_events().iter().any(|event| matches!(
+            event,
+            PseEvent::Observation(observation)
+                if observation.effect_id.as_ref().map(|id| id.to_u64()) == Some(1)
+                    && observation.operation_outcome == Some(OoxmlOperationOutcome::Failed)
+        )));
+        bridge.close(5, 2).unwrap();
+        let pending = bridge.pending(OoxmlPlayerRequest {
+            api_version: 1,
+            runtime_instance_id: 42.into(),
+            player_instance: session.player_instance.clone(),
+        }).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].action, OoxmlPlayerAction::Close);
+        let mut closed = observation(session.player_instance, 4, OoxmlPlayerPhase::Closed);
+        closed.effect_id = Some(5.into());
+        closed.operation_outcome = Some(OoxmlOperationOutcome::Completed);
+        bridge.observe(closed).unwrap();
         assert_eq!(bridge.diagnostics().0, 0);
-        assert!(bridge
-            .observe(observation(session.player_instance.clone(), 4, OoxmlPlayerPhase::Ready))
-            .is_err());
         assert!(open_with_identity(&bridge, 6, 5).is_ok());
-        let reopened = attach(&bridge, 5);
-        assert_ne!(reopened.player_instance, session.player_instance);
-        assert_eq!(reopened.operations[0].effect_id.to_u64(), 6);
     }
 }

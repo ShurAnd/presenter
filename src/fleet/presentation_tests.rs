@@ -22,8 +22,8 @@ fn wait_presentation_command(handle: &AgentHandle) -> (u64, PresentationCommand)
     let end = Instant::now() + Duration::from_secs(5);
     while Instant::now() < end {
         let commands = handle.drain_presentation_commands();
-        if let Some(command) = commands.into_iter().next() {
-            return command;
+        if let Some((session, _epoch, command)) = commands.into_iter().next() {
+            return (session, command);
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -216,14 +216,18 @@ fn new_agent_does_not_send_presentation_messages_to_legacy_controller() {
 fn only_commands_of_the_current_authorized_session_are_released() {
     use crate::fleet::agent::current_presentation_commands;
     let command = PresentationCommand::Close { operation_id: 7, show_id: 9 };
-    assert!(current_presentation_commands(vec![(1, command.clone())], 2).is_empty());
+    assert!(current_presentation_commands(vec![(1, 1, command.clone())], 2, 1).is_empty());
     assert_eq!(
-        current_presentation_commands(vec![(2, command.clone())], 2),
-        vec![(2, command.clone())],
-        "идентификатор сессии сохраняется до принятия команды"
+        current_presentation_commands(vec![(2, 3, command.clone())], 2, 3),
+        vec![(2, 3, command.clone())],
+        "session и connection epoch сохраняются до принятия команды"
     );
     assert!(
-        current_presentation_commands(vec![(1, command)], 0).is_empty(),
+        current_presentation_commands(vec![(2, 2, command.clone())], 2, 3).is_empty(),
+        "повторно использованный числовой SessionId не воскрешает старый epoch"
+    );
+    assert!(
+        current_presentation_commands(vec![(1, 1, command)], 0, 0).is_empty(),
         "при отсутствии сессии старые команды не исполняются"
     );
 }
@@ -266,7 +270,11 @@ fn stale_queued_open_from_previous_session_is_not_executed_after_reconnect() {
     .expect("Agent не переподключился");
     let new_session = agent.current_session();
     assert!(new_session > 0 && new_session != old_session);
-    let released = current_presentation_commands(agent.drain_presentation_commands(), new_session);
+    let released = current_presentation_commands(
+        agent.drain_presentation_commands(),
+        new_session,
+        agent.current_session_epoch(),
+    );
     assert!(
         released.is_empty(),
         "Open старой сессии не должен исполняться после переподключения"

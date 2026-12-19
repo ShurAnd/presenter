@@ -646,8 +646,8 @@ fn stage642_video_fleet_smoke() {
     let pump = |shows: &mut [&mut crate::ui::agent::show::AgentShow],
                 agents: &[&crate::fleet::AgentHandle]| {
         for index in 0..shows.len() {
-            for (session, command) in agents[index].drain_presentation_commands() {
-                shows[index].handle(session, command, agents[index]);
+            for (session, epoch, command) in agents[index].drain_presentation_commands() {
+                shows[index].handle(session, epoch, command, agents[index]);
             }
             shows[index].poll_video_test();
             if shows[index].take_dirty() {

@@ -184,6 +184,7 @@ use super::*;
         show.native_action_inflight.push_back(AgentNativeActionFlight {
             request_id: 7,
             operation_id: 70,
+            show_id: 10,
             deadline: Instant::now() + Duration::from_secs(5),
             trigger: Some(identity.clone()),
         });
