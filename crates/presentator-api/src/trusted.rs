@@ -297,6 +297,12 @@ pub enum OoxmlPlayerAction {
     Rebind,
 }
 
+impl OoxmlPlayerAction {
+    pub fn replay_on_player_change(self) -> bool {
+        matches!(self, Self::Open | Self::Close | Self::Rebind)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OoxmlPlayerPhase {

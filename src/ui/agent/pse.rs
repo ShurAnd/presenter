@@ -1,6 +1,6 @@
 use presentator_api::{
     ApiError, ApiErrorCode, ApiResult, OoxmlCapabilities, OoxmlInteractionResult,
-    OoxmlInteractionStatus, OoxmlPlayerAction, OoxmlPlayerAttachRequest, OoxmlPlayerObservation,
+    OoxmlInteractionStatus, OoxmlOperationOutcome, OoxmlPlayerAction, OoxmlPlayerAttachRequest, OoxmlPlayerObservation,
     OoxmlPlayerOperation, OoxmlPlayerPhase, OoxmlPlayerRequest, OoxmlPlayerSession,
     OoxmlPlayerTriggerRequest, OoxmlPlayerInteractionRequest, OoxmlPlayerMediaRequest,
     OoxmlResourceRequest,
@@ -62,6 +62,12 @@ struct Lease {
 }
 
 #[derive(Clone, Debug)]
+struct PendingOperation {
+    operation: OoxmlPlayerOperation,
+    claimed_by: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 pub enum PseInteraction {
     Intent {
         action: InteractiveAction,
@@ -90,7 +96,7 @@ pub enum PseEvent {
 struct State {
     lease: Option<Lease>,
     player: Option<String>,
-    operations: VecDeque<OoxmlPlayerOperation>,
+    operations: VecDeque<PendingOperation>,
     events: VecDeque<PseEvent>,
     activations: VecDeque<(String, String)>,
     analysis_cache: BTreeMap<String, InteractiveAnalysis>,
@@ -227,7 +233,10 @@ impl PseBridge {
         });
         state.player = None;
         state.activations.clear();
-        state.operations.push_back(open_operation);
+        state.operations.push_back(PendingOperation {
+            operation: open_operation,
+            claimed_by: None,
+        });
         presentator_diagnostics::jlog!(
             "[AgentPse] OPEN_PREPARED show={} generation={} elapsed_ms={}",
             open.show_id,
@@ -256,7 +265,10 @@ impl PseBridge {
         if state.operations.len() >= MAX_OPERATIONS {
             return Err("PSE operation queue заполнена".into());
         }
-        state.operations.push_back(operation);
+        state.operations.push_back(PendingOperation {
+            operation,
+            claimed_by: None,
+        });
         drop(state);
         self.wake();
         Ok(())
@@ -409,23 +421,26 @@ impl PseBridge {
             show_id,
             current_show_id
         );
-        state.operations.push_back(OoxmlPlayerOperation {
-            effect_id: operation_id.into(),
-            authority_epoch: 0.into(),
-            action: OoxmlPlayerAction::Close,
-            engine_generation: generation.into(),
-            group_id: show_id.into(),
-            show_id: show_id.into(),
-            from_group_id: None,
-            material_id: Some(show_id.into()),
-            material_sha256,
-            target_slide: None,
-            target_click: None,
-            suppress_auto_media: true,
-            trigger: None,
-            media: None,
-            media_control: None,
-            standalone: Some(false),
+        state.operations.push_back(PendingOperation {
+            operation: OoxmlPlayerOperation {
+                effect_id: operation_id.into(),
+                authority_epoch: 0.into(),
+                action: OoxmlPlayerAction::Close,
+                engine_generation: generation.into(),
+                group_id: show_id.into(),
+                show_id: show_id.into(),
+                from_group_id: None,
+                material_id: Some(show_id.into()),
+                material_sha256,
+                target_slide: None,
+                target_click: None,
+                suppress_auto_media: true,
+                trigger: None,
+                media: None,
+                media_control: None,
+                standalone: Some(false),
+            },
+            claimed_by: None,
         });
         drop(state);
         self.wake();
@@ -470,8 +485,10 @@ impl PseBridge {
         }
         state.next_player = state.next_player.saturating_add(1).max(1);
         let player = format!("agent-pse-{}-{}", self.instance_id, state.next_player);
+        let operations = handoff_operations(&mut state, Some(&player))?;
         state.player = Some(player.clone());
-        let operations = state.operations.drain(..).collect();
+        drop(state);
+        self.wake();
         Ok(OoxmlPlayerSession {
             player_instance: player,
             authority_epoch: lease.authority_epoch.into(),
@@ -488,24 +505,28 @@ impl PseBridge {
     }
 
     pub fn pending(&self, request: OoxmlPlayerRequest) -> ApiResult<Vec<OoxmlPlayerOperation>> {
-        self.validate_player(&request)?;
+        self.validate_runtime(request.api_version, request.runtime_instance_id.to_u64())?;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        Ok(state.operations.drain(..).collect())
+        validate_attached_player(&state, &request.player_instance)?;
+        Ok(claim_operations(&mut state))
     }
 
     pub fn detach(&self, request: OoxmlPlayerRequest) -> ApiResult<()> {
-        self.validate_player(&request)?;
-        self.state.lock().unwrap_or_else(|error| error.into_inner()).player = None;
+        self.validate_runtime(request.api_version, request.runtime_instance_id.to_u64())?;
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        validate_attached_player(&state, &request.player_instance)?;
+        handoff_operations(&mut state, None)?;
+        state.player = None;
+        drop(state);
+        self.wake();
         Ok(())
     }
 
     pub fn observe(&self, observation: OoxmlPlayerObservation) -> ApiResult<()> {
         self.validate_runtime(observation.api_version, observation.runtime_instance_id.to_u64())?;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.player.as_deref() != Some(observation.player_instance.as_str()) {
-            return Err(ApiError::new(ApiErrorCode::StaleIdentity, "PSE player отозван"));
-        }
-        let lease = state.lease.as_mut().ok_or_else(|| {
+        validate_attached_player(&state, &observation.player_instance)?;
+        let lease = state.lease.as_ref().ok_or_else(|| {
             ApiError::new(ApiErrorCode::StaleIdentity, "PSE resource освобождён")
         })?;
         if lease.generation != observation.engine_generation.to_u64()
@@ -518,42 +539,54 @@ impl PseBridge {
         if observation.error.as_ref().is_some_and(|error| error.len() > 2048) {
             return Err(ApiError::invalid("PSE error превышает 2048 байт"));
         }
-        if let Some(slide) = observation.observed_slide {
-            lease.current_slide = Some(slide);
-        }
-        lease.current_step = observation.observed_step.or(lease.current_step);
-        lease.step_count = observation.step_count.or(lease.step_count);
-        lease.animation_running = observation.animation_running.or(lease.animation_running);
-        if let Some(media) = observation.media.as_ref() {
-            let Some(known) = lease.embedded_media.iter().find(|known| known.id == media.media).cloned() else {
-                return Err(ApiError::invalid("PSE media observation не зарегистрирована в material metadata"));
-            };
-            let shape_id = i32::try_from(media.media.shape_id)
-                .map_err(|_| ApiError::invalid("PSE media Shape.Id вне допустимого диапазона"))?;
-            let status = lease.media_status.entry(shape_id).or_insert_with(|| MediaObjectStatus {
-                shape_id,
-                name: format!("PSE media {shape_id}"),
-                video: known.kind == presentator_core::interactive::EmbeddedMediaKind::Video,
-                state: None,
-                position: None,
-                duration: None,
-                muted: None,
-                rect: [0.0; 4],
-            });
-            status.state = Some(match media.control {
-                presentator_api::commands::MediaControlDto::Stop => MediaPlaybackState::Stopped,
-                _ if media.playing => MediaPlaybackState::Playing,
-                _ => MediaPlaybackState::Paused,
-            });
-            status.position = media.position_ms.map(|value| (value / 1000).min(u32::MAX as u64) as u32);
-            status.duration = media.duration_ms.map(|value| (value / 1000).min(u32::MAX as u64) as u32);
-            status.muted = media.muted.or(status.muted);
-        }
+        let operation_index = validate_operation_claim(&state, &observation)?;
         if state.events.len() >= MAX_EVENTS {
             return Err(ApiError::busy("PSE observation queue заполнена"));
         }
         let closed = observation.phase == OoxmlPlayerPhase::Closed;
-        state.events.push_back(PseEvent::Observation(observation));
+        let ready = matches!(observation.phase, OoxmlPlayerPhase::Ready | OoxmlPlayerPhase::Playing);
+        if let Some(lease) = state.lease.as_mut() {
+            if let Some(slide) = observation.observed_slide {
+                lease.current_slide = Some(slide);
+            }
+            lease.current_step = observation.observed_step.or(lease.current_step);
+            lease.step_count = observation.step_count.or(lease.step_count);
+            lease.animation_running = observation.animation_running.or(lease.animation_running);
+            if let Some(media) = observation.media.as_ref() {
+                let Some(known) = lease.embedded_media.iter().find(|known| known.id == media.media).cloned() else {
+                    return Err(ApiError::invalid("PSE media observation не зарегистрирована в material metadata"));
+                };
+                let shape_id = i32::try_from(media.media.shape_id)
+                    .map_err(|_| ApiError::invalid("PSE media Shape.Id вне допустимого диапазона"))?;
+                let status = lease.media_status.entry(shape_id).or_insert_with(|| MediaObjectStatus {
+                    shape_id,
+                    name: format!("PSE media {shape_id}"),
+                    video: known.kind == presentator_core::interactive::EmbeddedMediaKind::Video,
+                    state: None,
+                    position: None,
+                    duration: None,
+                    muted: None,
+                    rect: [0.0; 4],
+                });
+                status.state = Some(match media.control {
+                    presentator_api::commands::MediaControlDto::Stop => MediaPlaybackState::Stopped,
+                    _ if media.playing => MediaPlaybackState::Playing,
+                    _ => MediaPlaybackState::Paused,
+                });
+                status.position = media.position_ms.map(|value| (value / 1000).min(u32::MAX as u64) as u32);
+                status.duration = media.duration_ms.map(|value| (value / 1000).min(u32::MAX as u64) as u32);
+                status.muted = media.muted.or(status.muted);
+            }
+        }
+        state.events.push_back(PseEvent::Observation(observation.clone()));
+        if let Some(index) = operation_index {
+            state.operations.remove(index);
+        } else if ready {
+            state.operations.retain(|pending| {
+                pending.operation.action != OoxmlPlayerAction::Open
+                    || pending.claimed_by.as_deref() != Some(observation.player_instance.as_str())
+            });
+        }
         if closed {
             state.lease = None;
             state.player = None;
@@ -856,20 +889,127 @@ impl PseBridge {
         Ok(())
     }
 
-    fn validate_player(&self, request: &OoxmlPlayerRequest) -> ApiResult<()> {
-        self.validate_runtime(request.api_version, request.runtime_instance_id.to_u64())?;
-        if self
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .player
-            .as_deref()
-            != Some(request.player_instance.as_str())
-        {
-            return Err(ApiError::new(ApiErrorCode::StaleIdentity, "PSE player не зарегистрирован"));
-        }
-        Ok(())
+}
+
+fn validate_attached_player(state: &State, player: &str) -> ApiResult<()> {
+    if state.player.as_deref() != Some(player) {
+        return Err(ApiError::new(ApiErrorCode::StaleIdentity, "PSE player не зарегистрирован"));
     }
+    Ok(())
+}
+
+fn claim_operations(state: &mut State) -> Vec<OoxmlPlayerOperation> {
+    let mut claimed = Vec::new();
+    for pending in &mut state.operations {
+        if pending.claimed_by.is_none() {
+            pending.claimed_by = state.player.clone();
+            if pending.claimed_by.is_some() {
+                claimed.push(pending.operation.clone());
+            }
+        }
+    }
+    claimed
+}
+
+fn handoff_operations(state: &mut State, new_player: Option<&str>) -> ApiResult<Vec<OoxmlPlayerOperation>> {
+    let uncertain = state
+        .operations
+        .iter()
+        .filter(|pending| {
+            pending.claimed_by.is_some() && !pending.operation.action.replay_on_player_change()
+        })
+        .count();
+    if state.events.len().saturating_add(uncertain) > MAX_EVENTS {
+        return Err(ApiError::busy("PSE terminal event queue заполнена"));
+    }
+    let mut index = 0;
+    while index < state.operations.len() {
+        let claimed = state.operations[index].claimed_by.is_some();
+        if claimed && !state.operations[index].operation.action.replay_on_player_change() {
+            let pending = state.operations.remove(index).expect("operation index checked");
+            state.events.push_back(PseEvent::Observation(uncertain_observation(pending.operation)));
+        } else {
+            if claimed {
+                state.operations[index].claimed_by = None;
+            }
+            index += 1;
+        }
+    }
+    if let Some(player) = new_player {
+        state.player = Some(player.to_string());
+        Ok(claim_operations(state))
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+fn uncertain_observation(operation: OoxmlPlayerOperation) -> OoxmlPlayerObservation {
+    OoxmlPlayerObservation {
+        api_version: presentator_api::APPLICATION_API_VERSION,
+        runtime_instance_id: 0.into(),
+        player_instance: String::new(),
+        material_id: operation.material_id.unwrap_or_else(|| operation.show_id.to_u64().into()),
+        material_sha256: operation.material_sha256,
+        engine_generation: operation.engine_generation,
+        group_id: operation.group_id,
+        authority_epoch: operation.authority_epoch,
+        effect_id: Some(operation.effect_id),
+        operation_outcome: Some(OoxmlOperationOutcome::Failed),
+        phase: OoxmlPlayerPhase::Failed,
+        observed_slide: None,
+        total_slides: None,
+        observed_step: None,
+        step_count: None,
+        animation_running: None,
+        navigation: None,
+        trigger: None,
+        media: None,
+        error: Some("результат прежнего player не подтверждён; одноразовая операция не повторяется".into()),
+    }
+}
+
+fn validate_operation_claim(state: &State, observation: &OoxmlPlayerObservation) -> ApiResult<Option<usize>> {
+    let Some(effect_id) = observation.effect_id.as_ref() else {
+        if observation.operation_outcome.is_some() {
+            return Err(ApiError::invalid("PSE outcome без EffectId"));
+        }
+        if observation.phase == OoxmlPlayerPhase::Closed {
+            return Err(ApiError::invalid("PSE Closed требует EffectId операции Close"));
+        }
+        return Ok(None);
+    };
+    let outcome = observation
+        .operation_outcome
+        .ok_or_else(|| ApiError::invalid("PSE operation observation без результата"))?;
+    let index = state
+        .operations
+        .iter()
+        .position(|pending| pending.operation.effect_id == *effect_id)
+        .ok_or_else(|| ApiError::stale("PSE operation уже завершена или отменена"))?;
+    let pending = &state.operations[index];
+    if pending.claimed_by.as_deref() != Some(observation.player_instance.as_str()) {
+        return Err(ApiError::new(ApiErrorCode::AccessDenied, "PSE operation принадлежит другому player"));
+    }
+    let operation = &pending.operation;
+    if operation.engine_generation != observation.engine_generation
+        || operation.group_id != observation.group_id
+        || operation.material_id.as_ref() != Some(&observation.material_id)
+        || !operation.material_sha256.eq_ignore_ascii_case(&observation.material_sha256)
+    {
+        return Err(ApiError::stale("PSE operation identity не совпадает"));
+    }
+    if observation.phase == OoxmlPlayerPhase::Closed
+        && (operation.action != OoxmlPlayerAction::Close || outcome != OoxmlOperationOutcome::Completed)
+    {
+        return Err(ApiError::invalid("PSE Closed требует Close Completed"));
+    }
+    if operation.action == OoxmlPlayerAction::Close
+        && outcome == OoxmlOperationOutcome::Completed
+        && observation.phase != OoxmlPlayerPhase::Closed
+    {
+        return Err(ApiError::invalid("PSE Close Completed требует Closed"));
+    }
+    Ok(Some(index))
 }
 
 fn operation(effect_id: u64, action: OoxmlPlayerAction, open: &PseOpen) -> OoxmlPlayerOperation {
@@ -1003,9 +1143,10 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].action, OoxmlPlayerAction::Close);
         assert_eq!(pending[0].show_id.to_u64(), 2);
-        bridge
-            .observe(observation(session.player_instance, 4, OoxmlPlayerPhase::Closed))
-            .unwrap();
+        let mut closed = observation(session.player_instance, 4, OoxmlPlayerPhase::Closed);
+        closed.effect_id = Some(9.into());
+        closed.operation_outcome = Some(OoxmlOperationOutcome::Completed);
+        bridge.observe(closed).unwrap();
         assert_eq!(bridge.diagnostics().0, 0);
     }
 
@@ -1025,9 +1166,10 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].action, OoxmlPlayerAction::Close);
         assert!(open_with_identity(&bridge, 6, 5).is_err());
-        bridge
-            .observe(observation(session.player_instance.clone(), 4, OoxmlPlayerPhase::Closed))
-            .unwrap();
+        let mut closed = observation(session.player_instance.clone(), 4, OoxmlPlayerPhase::Closed);
+        closed.effect_id = Some(5.into());
+        closed.operation_outcome = Some(OoxmlOperationOutcome::Completed);
+        bridge.observe(closed).unwrap();
         assert_eq!(bridge.diagnostics(), (0, 0, 1));
         assert!(bridge
             .pending(OoxmlPlayerRequest {
@@ -1042,6 +1184,146 @@ mod tests {
         assert_eq!(reopened.operations.len(), 1);
         assert_eq!(reopened.operations[0].action, OoxmlPlayerAction::Open);
         assert_eq!(reopened.operations[0].effect_id.to_u64(), 6);
+    }
+
+    #[test]
+    fn double_attach_hands_open_to_latest_player_without_stale_detach() {
+        let bridge = bridge();
+        open(&bridge);
+        let first = attach(&bridge, 4);
+        assert_eq!(first.operations.len(), 1);
+        let second = attach(&bridge, 4);
+        assert_eq!(second.operations.len(), 1);
+        assert_eq!(second.operations[0].action, OoxmlPlayerAction::Open);
+        let stale_request = OoxmlPlayerRequest {
+            api_version: 1,
+            runtime_instance_id: 42.into(),
+            player_instance: first.player_instance,
+        };
+        assert!(bridge.pending(stale_request.clone()).is_err());
+        assert!(bridge.detach(stale_request).is_err());
+        bridge
+            .observe(observation(second.player_instance, 4, OoxmlPlayerPhase::Ready))
+            .unwrap();
+        assert_eq!(bridge.diagnostics(), (1, 1, 1));
+    }
+
+    #[test]
+    fn claimed_one_shot_is_failed_instead_of_replayed_after_attach() {
+        let bridge = bridge();
+        open(&bridge);
+        let first = attach(&bridge, 4);
+        bridge.navigate(8, 2, OoxmlPlayerAction::Next, None, None, false).unwrap();
+        let request = OoxmlPlayerRequest {
+            api_version: 1,
+            runtime_instance_id: 42.into(),
+            player_instance: first.player_instance,
+        };
+        let pending = bridge.pending(request).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].action, OoxmlPlayerAction::Next);
+        let second = attach(&bridge, 4);
+        assert!(second.operations.iter().all(|operation| operation.action != OoxmlPlayerAction::Next));
+        assert!(bridge.drain_events().iter().any(|event| matches!(
+            event,
+            PseEvent::Observation(observation)
+                if observation.effect_id.as_ref().map(|id| id.to_u64()) == Some(8)
+                    && observation.operation_outcome == Some(presentator_api::OoxmlOperationOutcome::Failed)
+        )));
+    }
+
+    #[test]
+    fn detach_and_reattach_preserves_unconfirmed_open() {
+        let bridge = bridge();
+        open(&bridge);
+        let first = attach(&bridge, 4);
+        bridge.detach(OoxmlPlayerRequest {
+            api_version: 1,
+            runtime_instance_id: 42.into(),
+            player_instance: first.player_instance,
+        }).unwrap();
+        let second = attach(&bridge, 4);
+        assert_eq!(second.operations.len(), 1);
+        assert_eq!(second.operations[0].action, OoxmlPlayerAction::Open);
+        assert_eq!(bridge.diagnostics(), (1, 1, 1));
+    }
+
+    #[test]
+    fn close_is_handed_off_until_matching_closed() {
+        let bridge = bridge();
+        open(&bridge);
+        let first = attach(&bridge, 4);
+        bridge.close(5, 2).unwrap();
+        let pending = bridge.pending(OoxmlPlayerRequest {
+            api_version: 1,
+            runtime_instance_id: 42.into(),
+            player_instance: first.player_instance.clone(),
+        }).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].action, OoxmlPlayerAction::Close);
+        let second = attach(&bridge, 4);
+        assert!(second.operations.iter().any(|operation| operation.action == OoxmlPlayerAction::Close));
+        assert!(bridge.pending(OoxmlPlayerRequest {
+            api_version: 1,
+            runtime_instance_id: 42.into(),
+            player_instance: first.player_instance,
+        }).is_err());
+        let mut closed = observation(second.player_instance, 4, OoxmlPlayerPhase::Closed);
+        closed.effect_id = Some(5.into());
+        closed.operation_outcome = Some(OoxmlOperationOutcome::Completed);
+        bridge.observe(closed).unwrap();
+        assert_eq!(bridge.diagnostics().0, 0);
+    }
+
+    #[test]
+    fn every_claimed_one_shot_action_gets_failure_instead_of_replay() {
+        let bridge = bridge();
+        open(&bridge);
+        let first = attach(&bridge, 4);
+        let actions = [
+            OoxmlPlayerAction::Next,
+            OoxmlPlayerAction::Previous,
+            OoxmlPlayerAction::GoToSlide,
+            OoxmlPlayerAction::ActivateTrigger,
+            OoxmlPlayerAction::MediaControl,
+        ];
+        for (index, action) in actions.into_iter().enumerate() {
+            bridge.enqueue(OoxmlPlayerOperation {
+                effect_id: (10 + index as u64).into(),
+                authority_epoch: 0.into(),
+                action,
+                engine_generation: 4.into(),
+                group_id: 2.into(),
+                show_id: 2.into(),
+                from_group_id: None,
+                material_id: Some(2.into()),
+                material_sha256: "a".repeat(64),
+                target_slide: None,
+                target_click: None,
+                suppress_auto_media: false,
+                trigger: None,
+                media: None,
+                media_control: None,
+                standalone: Some(false),
+            }).unwrap();
+        }
+        let claimed = bridge.pending(OoxmlPlayerRequest {
+            api_version: 1,
+            runtime_instance_id: 42.into(),
+            player_instance: first.player_instance,
+        }).unwrap();
+        assert_eq!(claimed.len(), actions.len());
+        let second = attach(&bridge, 4);
+        assert!(second.operations.iter().all(|operation| operation.action.replay_on_player_change()));
+        let events = bridge.drain_events();
+        for effect_id in 10..15 {
+            assert!(events.iter().any(|event| matches!(
+                event,
+                PseEvent::Observation(observation)
+                    if observation.effect_id.as_ref().map(|id| id.to_u64()) == Some(effect_id)
+                        && observation.operation_outcome == Some(OoxmlOperationOutcome::Failed)
+            )));
+        }
     }
 
     #[test]

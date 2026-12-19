@@ -473,18 +473,15 @@ impl OoxmlHost {
         {
             return Err(ApiError::stale("OOXML attach identity не совпадает с lease"));
         }
-        state.detached.remove(&request.engine_generation.to_u64());
         state.next_player = state.next_player.saturating_add(1).max(1);
         let player_instance = format!(
             "ooxml-{}-{}",
             self.handle.instance_id(),
             state.next_player
         );
+        let operations = handoff_operations(&mut state, Some(&player_instance))?;
+        state.detached.remove(&request.engine_generation.to_u64());
         state.players.clear();
-        for operation in &mut state.operations {
-            operation.claimed_by = None;
-        }
-        let operations = claim_operations(&mut state, &player_instance);
         let position = snapshot
             .show
             .playback
@@ -518,6 +515,8 @@ impl OoxmlHost {
             lease.interactive_triggers.len(),
             lease.embedded_media.len()
         );
+        drop(state);
+        self.flush();
         Ok(OoxmlPlayerSession {
             player_instance,
             authority_epoch: snapshot.show.playback.authority_epoch.into(),
@@ -534,15 +533,25 @@ impl OoxmlHost {
     }
 
     pub fn pending(&self, request: OoxmlPlayerRequest) -> ApiResult<Vec<OoxmlPlayerOperation>> {
-        self.validate_player_request(&request)?;
+        validate_version(
+            request.api_version,
+            request.runtime_instance_id.to_u64(),
+            self.handle.instance_id(),
+        )?;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        validate_player_in_state(&state, &request.player_instance)?;
         Ok(claim_operations(&mut state, &request.player_instance))
     }
 
     pub fn detach(&self, request: OoxmlPlayerRequest) -> ApiResult<()> {
-        self.validate_player_request(&request)?;
+        validate_version(
+            request.api_version,
+            request.runtime_instance_id.to_u64(),
+            self.handle.instance_id(),
+        )?;
         let current_authority = self.handle.snapshot().show.playback.authority_epoch;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        validate_player_in_state(&state, &request.player_instance)?;
         detach_player(&mut state, &request, current_authority)?;
         drop(state);
         self.flush();
@@ -1111,11 +1120,15 @@ impl OoxmlHost {
             self.handle.instance_id(),
         )?;
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if !state.players.contains_key(&request.player_instance) {
-            return Err(ApiError::stale("OOXML player instance не зарегистрирован"));
-        }
-        Ok(())
+        validate_player_in_state(&state, &request.player_instance)
     }
+}
+
+fn validate_player_in_state(state: &State, player_instance: &str) -> ApiResult<()> {
+    if !state.players.contains_key(player_instance) {
+        return Err(ApiError::stale("OOXML player instance не зарегистрирован"));
+    }
+    Ok(())
 }
 
 fn apply_close(state: &mut State, id: u64, generation: u64) -> Result<(), String> {
@@ -1298,12 +1311,8 @@ fn detach_player(
             }
         }
     }
+    handoff_operations(state, None)?;
     state.players.remove(player_instance);
-    for operation in &mut state.operations {
-        if operation.claimed_by.as_deref() == Some(player_instance) {
-            operation.claimed_by = None;
-        }
-    }
     Ok(())
 }
 
@@ -1727,8 +1736,8 @@ fn operation_from_lease(
 fn claim_operations(state: &mut State, player_instance: &str) -> Vec<OoxmlPlayerOperation> {
     let mut result = Vec::new();
     for pending in &mut state.operations {
-        if pending.claimed_by.as_deref().is_none_or(|id| id == player_instance) {
-            if pending.claimed_by.is_none() && matches!(pending.operation.action, OoxmlPlayerAction::Open | OoxmlPlayerAction::Close | OoxmlPlayerAction::Rebind) {
+        if pending.claimed_by.is_none() {
+            if pending.operation.action.replay_on_player_change() {
                 presentator_diagnostics::jlog!(
                     "[TauriOoxml] LIFECYCLE_CLAIM player={player_instance} action={:?} effect={} generation={}",
                     pending.operation.action,
@@ -1741,6 +1750,41 @@ fn claim_operations(state: &mut State, player_instance: &str) -> Vec<OoxmlPlayer
         }
     }
     result
+}
+
+fn handoff_operations(state: &mut State, new_player: Option<&str>) -> ApiResult<Vec<OoxmlPlayerOperation>> {
+    let failures: Vec<AppCommand> = state
+        .operations
+        .iter()
+        .filter(|pending| {
+            pending.claimed_by.is_some() && !pending.operation.action.replay_on_player_change()
+        })
+        .map(|pending| {
+            result_command(
+                pending.operation.effect_id.to_u64(),
+                pending.operation.engine_generation.to_u64(),
+                EffectStatus::Unconfirmed,
+                Some("результат прежнего player не подтверждён; одноразовая операция не повторяется".into()),
+            )
+        })
+        .collect();
+    state
+        .outbound
+        .extend(failures, OutboundPriority::Critical)
+        .map_err(|_| ApiError::busy("OOXML terminal queue заполнена"))?;
+    let mut index = 0;
+    while index < state.operations.len() {
+        let claimed = state.operations[index].claimed_by.is_some();
+        if claimed && !state.operations[index].operation.action.replay_on_player_change() {
+            state.operations.remove(index);
+        } else {
+            if claimed {
+                state.operations[index].claimed_by = None;
+            }
+            index += 1;
+        }
+    }
+    Ok(new_player.map_or_else(Vec::new, |player| claim_operations(state, player)))
 }
 
 fn result_command(
@@ -2143,6 +2187,40 @@ mod tests {
             runtime_instance_id: 1.into(),
             player_instance: PLAYER.into(),
         }
+    }
+
+    #[test]
+    fn handoff_replays_open_but_not_claimed_one_shot() {
+        let mut state = state_with_player();
+        state.operations.push_back(PendingOperation {
+            operation: operation_from_lease(&90, OoxmlPlayerAction::Open, &lease(), None, None, 3),
+            claimed_by: None,
+        });
+        assert_eq!(claim_operations(&mut state, PLAYER).len(), 1);
+        add_navigation(&mut state, 1);
+        assert_eq!(claim_operations(&mut state, PLAYER).len(), 1);
+        let operations = handoff_operations(&mut state, Some("player-2")).unwrap();
+        assert_eq!(operations.len(), 1);
+        assert_eq!(operations[0].action, OoxmlPlayerAction::Open);
+        assert_eq!(results(&state), vec![(1, GENERATION, EffectStatus::Unconfirmed)]);
+        assert!(state.operations.iter().all(|pending| pending.operation.action != OoxmlPlayerAction::Next));
+    }
+
+    #[test]
+    fn stale_detach_cannot_remove_replacement_player() {
+        let mut state = state_with_player();
+        let replacement = lease();
+        state.players.clear();
+        state.players.insert("player-2".into(), Player {
+            lease: replacement,
+            current_slide: 1,
+            last_viewed_slide: None,
+            interactions: VecDeque::new(),
+            trigger_interactions: VecDeque::new(),
+            media_interactions: VecDeque::new(),
+        });
+        assert!(validate_player_in_state(&state, PLAYER).is_err());
+        assert!(state.players.contains_key("player-2"));
     }
 
     #[test]

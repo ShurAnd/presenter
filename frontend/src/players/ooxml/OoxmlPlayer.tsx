@@ -292,6 +292,7 @@ export function OoxmlPlayer({
             playback,
           );
           void transport.ooxmlLifecycle(`resource:${Math.round(performance.now() - mountStartedAt)}ms`, identity.generation).catch(() => {});
+          if (!alive || closed) throw new DOMException('PPTX closed', 'AbortError');
           await engine.open(
             bytes,
             target?.target_slide ?? session!.restore_slide,
@@ -300,7 +301,10 @@ export function OoxmlPlayer({
             session!.interactive_triggers ?? [],
             session!.embedded_media ?? [],
           );
-          if (!alive || closed) throw new DOMException('PPTX closed', 'AbortError');
+          if (!alive || closed) {
+            await engine.close();
+            throw new DOMException('PPTX closed', 'AbortError');
+          }
           isPresented = true;
           setPresented(true);
           void transport.ooxmlLifecycle(`first_frame:${Math.round(performance.now() - mountStartedAt)}ms`, identity.generation).catch(() => {});

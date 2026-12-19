@@ -1041,6 +1041,56 @@ use super::*;
     }
 
     #[test]
+    fn finishing_pse_enqueue_failure_does_not_mutate_current_image() {
+        let mut show = empty_show();
+        let mut old = current(1, 10, file("a.pptx", 'a'));
+        old.display_mode = DisplayMode::Pse;
+        old.open_started = true;
+        old.close_operation = 7;
+        show.finishing = Some(old);
+        show.current = Some(current(2, 20, file("photo.jpg", 'b')));
+        show.status.operation_id = 2;
+        show.status.show_id = 20;
+        show.status.file = Some(file("photo.jpg", 'b'));
+        show.status.phase = PresentationPhase::Shown;
+        show.status.display_mode = DisplayMode::Raster;
+        show.status.current_slide = Some(1);
+        let before = show.status.clone();
+        show.close_finishing();
+        assert_eq!(show.status.operation_id, before.operation_id);
+        assert_eq!(show.status.show_id, before.show_id);
+        assert_eq!(show.status.file, before.file);
+        assert_eq!(show.status.phase, before.phase);
+        assert_eq!(show.status.error, before.error);
+        assert_eq!(show.status.display_mode, before.display_mode);
+        assert_eq!(show.status.current_slide, before.current_slide);
+        assert_eq!(show.current.as_ref().map(|current| current.show_id), Some(20));
+        assert!(show.finishing.as_ref().unwrap().failure.is_some());
+        assert!(show.finishing.as_ref().unwrap().open_started);
+    }
+
+    #[test]
+    fn repeated_pse_close_preserves_first_deadline_and_retries_enqueue() {
+        let mut show = empty_show();
+        let mut presentation = current(1, 10, file("a.pptx", 'a'));
+        presentation.display_mode = DisplayMode::Pse;
+        presentation.open_started = true;
+        show.current = Some(presentation);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.begin_close(2, 10);
+        let deadline = show.current.as_ref().unwrap().close_requested_at;
+        assert!(deadline.is_some());
+        assert!(!show.current.as_ref().unwrap().close_posted);
+        assert_eq!(show.status.phase, PresentationPhase::Failed);
+        show.begin_close(3, 10);
+        assert_eq!(show.current.as_ref().unwrap().close_requested_at, deadline);
+        assert_eq!(show.current.as_ref().unwrap().close_operation, 3);
+        assert!(!show.current.as_ref().unwrap().close_posted);
+        assert!(show.current.is_some());
+    }
+
+    #[test]
     fn force_reset_absent_show_does_not_touch_current_material() {
         let mut show = empty_show();
         show.current = Some(current(2, 20, file("photo.jpg", 'b')));

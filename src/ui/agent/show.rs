@@ -2349,6 +2349,22 @@ impl AgentShow {
                         continue;
                     }
                     if !current_match {
+                        if observation.phase == presentator_api::OoxmlPlayerPhase::Failed {
+                            let error = observation
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "PSE viewer прежнего показа сообщил ошибку".into());
+                            if let Some(finishing) = self.finishing.as_mut() {
+                                if finishing.failure.is_none() {
+                                    finishing.failure = Some(error.clone());
+                                }
+                            }
+                            if self.current.is_none() {
+                                self.status.phase = PresentationPhase::Failed;
+                                self.status.error = Some(error);
+                            }
+                            self.dirty = true;
+                        }
                         continue;
                     }
                     self.dirty = true;
@@ -2377,13 +2393,18 @@ impl AgentShow {
                     }
                     match observation.phase {
                         presentator_api::OoxmlPlayerPhase::Ready | presentator_api::OoxmlPlayerPhase::Playing => {
+                            let closing = self.current.as_ref().is_some_and(|current| current.closing);
                             if let Some(current) = self.current.as_mut() {
                                 current.open_started = true;
-                                current.phase = PptPhase::Shown;
+                                if !closing {
+                                    current.phase = PptPhase::Shown;
+                                }
                             }
-                            self.status.phase = PresentationPhase::Shown;
-                            self.status.focus = PresentationFocus::NotApplicable;
-                            self.status.error = observation.error.clone();
+                            if !closing {
+                                self.status.phase = PresentationPhase::Shown;
+                                self.status.focus = PresentationFocus::NotApplicable;
+                                self.status.error = observation.error.clone();
+                            }
                         }
                         presentator_api::OoxmlPlayerPhase::Failed => {
                             self.status.phase = PresentationPhase::Failed;
@@ -3473,7 +3494,7 @@ impl AgentShow {
         self.last_close_operation = operation_id;
         current.closing = true;
         current.close_operation = operation_id;
-        current.close_requested_at = Some(Instant::now());
+        current.close_requested_at.get_or_insert_with(Instant::now);
         let net_show = current.show_id;
         let open_started = current.open_started;
         let kind = current.kind;
@@ -3513,8 +3534,15 @@ impl AgentShow {
         if need_post {
             if display_mode == DisplayMode::Pse {
                 if let Err(error) = self.pse.close(operation_id, net_show) {
+                    let error = format!("PSE Close не поставлен в очередь: {error}");
+                    if let Some(current) = self.current.as_mut() {
+                        current.close_posted = false;
+                        if current.failure.is_none() {
+                            current.failure = Some(error.clone());
+                        }
+                    }
                     self.status.phase = PresentationPhase::Failed;
-                    self.status.error = Some(format!("PSE Close не поставлен в очередь: {error}"));
+                    self.status.error = Some(error);
                 }
             } else if display_mode == DisplayMode::Raster {
                 self.stop_current_raster();
@@ -3546,9 +3574,19 @@ impl AgentShow {
         self.dirty = true;
         if need_post {
             if display_mode == DisplayMode::Pse {
-                if let Err(error) = self.pse.close(finishing.close_operation, finishing.show_id) {
-                    self.status.phase = PresentationPhase::Failed;
-                    self.status.error = Some(format!("PSE Close прежнего показа не поставлен в очередь: {error}"));
+                let close_result = self.pse.close(finishing.close_operation, finishing.show_id);
+                if let Err(error) = close_result {
+                    let error = format!("PSE Close прежнего показа не поставлен в очередь: {error}");
+                    if let Some(finishing) = self.finishing.as_mut() {
+                        finishing.close_posted = false;
+                        if finishing.failure.is_none() {
+                            finishing.failure = Some(error.clone());
+                        }
+                    }
+                    if self.current.is_none() {
+                        self.status.phase = PresentationPhase::Failed;
+                        self.status.error = Some(error);
+                    }
                 }
             } else if display_mode == DisplayMode::Raster {
                 self.stop_finishing_raster();

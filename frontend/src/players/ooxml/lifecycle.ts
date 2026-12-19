@@ -13,7 +13,7 @@ export async function attachOoxmlPlayer(
     try {
       return await client.ooxmlAttach(identity);
     } catch (cause) {
-      if (!isStaleObservationError(cause) || Date.now() >= deadline) throw cause;
+      if ((!isStaleObservationError(cause) && !isBusyError(cause)) || Date.now() >= deadline) throw cause;
       await new Promise<void>((resolve) => setTimeout(resolve, delay));
       delay = Math.min(100, delay * 2);
     }
@@ -89,6 +89,10 @@ export function isStaleObservationError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const code = (error as { code?: unknown }).code;
   return code === 'stale_identity' || code === 'cancelled' || code === 'runtime_stopped';
+}
+
+function isBusyError(error: unknown): boolean {
+  return Boolean(error && typeof error === 'object' && (error as { code?: unknown }).code === 'busy');
 }
 
 export function isCancellation(error: unknown): boolean {

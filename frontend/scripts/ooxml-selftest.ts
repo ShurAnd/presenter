@@ -153,6 +153,20 @@ const attachedSession = await attachOoxmlPlayer({
 }, () => true);
 assert.equal(attachedSession, session);
 assert.equal(attachAttempts, 2);
+let busyAttempts = 0;
+await attachOoxmlPlayer({
+  ooxmlAttach: async () => {
+    busyAttempts += 1;
+    if (busyAttempts === 1) throw { code: 'busy' };
+    return session;
+  },
+}, {
+  generation: playback.engine_generation,
+  groupId: playback.group_id,
+  materialId: playback.material_id!,
+  materialSha256: playback.material_sha256,
+}, () => true);
+assert.equal(busyAttempts, 2);
 await assert.rejects(attachOoxmlPlayer({
   ooxmlAttach: async () => session,
 }, {
