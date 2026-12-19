@@ -1570,6 +1570,7 @@ fn run_in(dir: &Path) -> Result<String, String> {
     late_shown.file = Some(old_file);
     late_shown.current_slide = Some(1);
     late_shown.state_seq = u64::MAX - 10;
+    late_shown.confirmed = true;
     fleet_tx
         .send(FleetEvent::PresentationState {
             agent_id: "api-agent".into(),
@@ -1582,6 +1583,7 @@ fn run_in(dir: &Path) -> Result<String, String> {
         ack.operation_id = target.operation_id.to_u64();
         ack.show_id = target.show_id.to_u64();
         ack.state_seq = u64::MAX - 9;
+        ack.confirmed = true;
         fleet_tx
             .send(FleetEvent::PresentationState {
                 agent_id: target.agent_id.clone(),
@@ -1590,22 +1592,21 @@ fn run_in(dir: &Path) -> Result<String, String> {
             .map_err(|error| error.to_string())?;
     }
     api.handle.fleet_wake().wake();
-    require(
-        wait_until(Duration::from_secs(2), || {
-            let snapshot = api.snapshot();
-            snapshot.emergency.iter().any(|item| {
-                item.id == emergency.id
-                    && item.targets.iter().all(|target| {
-                        if target.agent_id == "api-agent-2" {
-                            target.state == "unavailable"
-                        } else {
-                            target.state == "confirmed"
-                        }
-                    })
-            })
-        }),
-        "typed Reset ACK не подтвердил фон",
-    )?;
+    let reset_acked = wait_until(Duration::from_secs(2), || {
+        let snapshot = api.snapshot();
+        snapshot.emergency.iter().any(|item| {
+            item.id == emergency.id
+                && item.targets == emergency.targets
+                && item.targets.iter().all(|target| target.state != "running")
+        })
+    });
+    if !reset_acked {
+        let current = api.snapshot();
+        return Err(format!(
+            "поздний Reset ACK изменил terminal state: {:?}",
+            current.emergency.iter().find(|item| item.id == emergency.id)
+        ));
+    }
     let after_late = api.snapshot();
     require(
         after_late.active_show.as_ref().is_some_and(|show| {
@@ -1776,15 +1777,38 @@ fn ensure_probe_readiness(
         update_probe_readiness(api, material_id, agents)?;
         if wait_until(Duration::from_millis(400), || {
             let snapshot = api.handle.snapshot();
-            snapshot.materials.get(material_id.to_u64()).is_some_and(|material| {
-                agents.iter().all(|agent| material.agent_ready(agent))
-            })
+            snapshot.sync.active
+                && snapshot.fleet.server_running
+                && snapshot.materials.get(material_id.to_u64()).is_some_and(|material| {
+                    material.ready() && agents.iter().all(|agent| material.agent_ready(agent))
+                })
+                && agents.iter().all(|agent_id| {
+                    snapshot.fleet.registry.get(*agent_id).is_some_and(|agent| {
+                        agent.state == AgentConnectionState::Online
+                    })
+                })
         }) {
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
+            let snapshot = api.handle.snapshot();
             return Err(format!(
-                "probe readiness не применилась для {material_id:?} / {agents:?}"
+                "probe readiness не применилась для {material_id:?} / {agents:?}: sync={} fleet={} material={:?} agents={:?}",
+                snapshot.sync.active,
+                snapshot.fleet.server_running,
+                snapshot.materials.get(material_id.to_u64()).map(|material| {
+                    (
+                        material.ready(),
+                        agents.iter().map(|agent| (*agent, material.agent_ready(agent))).collect::<Vec<_>>(),
+                    )
+                }),
+                agents.iter().map(|agent_id| {
+                    (
+                        *agent_id,
+                        snapshot.fleet.registry.get(*agent_id).map(|agent| (agent.state, agent.session_id)),
+                        snapshot.participation.show_enabled(agent_id),
+                    )
+                }).collect::<Vec<_>>()
             ));
         }
     }

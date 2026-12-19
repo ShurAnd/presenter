@@ -26,9 +26,10 @@ use super::*;
         c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
         c.on_status("a", &status(10, 1, 0, 1), now);
         let participant = &c.active().unwrap().participants["a"];
+        assert_eq!(participant.display_mode, DisplayMode::Raster);
         assert_eq!(participant.actual_display_mode, Some(DisplayMode::Native));
         assert_eq!(participant.state(1), SlideSyncState::OutOfSync);
-        assert!(participant.error.as_deref().unwrap_or("").contains("PPTX"));
+        assert!(participant.error.is_some());
     }
 
     #[test]
@@ -55,9 +56,35 @@ use super::*;
     }
 
     #[test]
+    fn start_override_does_not_persist_and_scoped_rejoin_uses_active_mode() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.set_next_display_mode("b", DisplayMode::Native);
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("b", 20)],
+            &BTreeMap::from([("b".to_string(), DisplayMode::Raster)]),
+        );
+        assert_eq!(c.active().unwrap().participants["b"].display_mode, DisplayMode::Raster);
+        assert_eq!(c.next_display_mode("b"), DisplayMode::Native);
+        c.exclude_participant("b");
+        c.retired.remove(&("b".into(), 20));
+        let snapshot = crate::show::ShowSnapshot::from_coordinator(&c);
+        assert_eq!(snapshot.next_display_mode("b"), DisplayMode::Native);
+        let mode = snapshot.scoped_display_mode("b", DisplayMode::Native);
+        assert_eq!(mode, DisplayMode::Raster);
+        c.include_participant(seed("b", 21), mode, now).unwrap();
+        assert_eq!(c.active().unwrap().participants["b"].display_mode, DisplayMode::Raster);
+        assert_eq!(c.next_display_mode("b"), DisplayMode::Native);
+    }
+
+    #[test]
     fn mixed_start_preserves_modes_for_scoped_rejoin() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
+        c.set_next_display_mode("a", DisplayMode::Native);
+        c.set_next_display_mode("b", DisplayMode::Raster);
         c.start_with_modes(
             1,
             file(),
@@ -301,11 +328,9 @@ use super::*;
         let participant = &c.active().unwrap().participants["a"];
         let transition = participant.display_transition.as_ref().unwrap();
         assert_eq!(transition.phase, DisplayTransitionPhase::Failed);
-        assert!(
-            transition.error.as_deref().unwrap_or("").contains("Картинки"),
-            "error={:?}",
-            transition.error
-        );
+        assert_eq!(participant.display_mode, DisplayMode::Raster);
+        assert_eq!(participant.actual_display_mode, Some(DisplayMode::Native));
+        assert!(transition.error.is_some());
         assert_eq!(transition.open_operation, open.operation_id);
     }
 

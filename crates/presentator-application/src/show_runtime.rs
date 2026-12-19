@@ -578,9 +578,14 @@ impl ShowRuntime {
             self.build_recovery_snapshot(self.recovery_hint.as_ref(), true, None)
                 .map(Arc::new)
         });
+        let recovery_active = {
+            let snapshot = self.service.snapshot();
+            snapshot.active().is_some_and(|active| !active.participants.is_empty())
+                || !snapshot.retired.is_empty()
+        };
         let transaction = self.service.begin_transaction();
         let plan = self.service.force_finish_active();
-        if let Err(error) = recovery.save_critical(saved.as_deref(), true) {
+        if let Err(error) = recovery.save_critical(saved.as_deref(), recovery_active) {
             self.service.rollback(transaction);
             return Err(error);
         }
@@ -2424,9 +2429,6 @@ fn recovery_snapshot(
             muted: (kind == MaterialKind::Video).then_some(participant.video.desired_muted),
         })
         .collect();
-    if participants.is_empty() {
-        return None;
-    }
     let retired: Vec<SavedRetired> = snapshot
         .retired
         .iter()
@@ -2446,6 +2448,9 @@ fn recovery_snapshot(
             })
         })
         .collect();
+    if participants.is_empty() && retired.is_empty() {
+        return None;
+    }
     Some(SavedActiveShow {
         version: STATE_VERSION,
         phase: if force_closing || snapshot.closing {

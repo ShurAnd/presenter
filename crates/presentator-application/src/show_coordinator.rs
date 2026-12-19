@@ -1179,6 +1179,8 @@ pub struct ActiveShow {
     pub material: FileMeta,
     pub kind: Option<MaterialKind>,
     pub participants: BTreeMap<String, Participant>,
+    /// Active Start override для scoped rejoin; не является next preference.
+    pub(crate) assigned_display_modes: BTreeMap<String, DisplayMode>,
     /// Прежнее имя поля сохранено для компактной миграции; тип описывает
     /// слайд, страницу, одиночный материал или отсутствие позиции.
     pub target_slide: ShowPosition,
@@ -3540,6 +3542,9 @@ impl ShowCoordinator {
         }
         let agent_id = seed.agent_id.clone();
         let video = active.kind == Some(MaterialKind::Video);
+        active
+            .assigned_display_modes
+            .insert(seed.agent_id.clone(), display_mode);
         let mut participant = Participant::new(seed, display_mode);
         participant.phase = PresentationPhase::Preparing;
         participant.online = true;
@@ -3623,6 +3628,13 @@ impl ShowCoordinator {
     /// активного показа. По умолчанию Native.
     pub fn next_display_mode(&self, agent_id: &str) -> DisplayMode {
         self.next_display_modes.get(agent_id).copied().unwrap_or(DisplayMode::Native)
+    }
+
+    pub fn scoped_display_mode(&self, agent_id: &str) -> Option<DisplayMode> {
+        self.active
+            .as_ref()
+            .and_then(|active| active.assigned_display_modes.get(agent_id))
+            .copied()
     }
 
     pub fn forced_display_mode(&self) -> Option<DisplayMode> {
@@ -3776,10 +3788,22 @@ impl ShowCoordinator {
                 }
             }
         }
+        let assigned_display_modes = seeds
+            .iter()
+            .map(|seed| {
+                let mode = if kind == Some(MaterialKind::PowerPoint) {
+                    modes.get(&seed.agent_id).copied().unwrap_or(DisplayMode::Native)
+                } else {
+                    DisplayMode::Native
+                };
+                (seed.agent_id.clone(), mode)
+            })
+            .collect();
         self.active = Some(ActiveShow {
             group_id,
             material,
             kind,
+            assigned_display_modes,
             participants: seeds
                 .into_iter()
                 .map(|seed| {
@@ -4818,6 +4842,7 @@ impl ShowCoordinator {
         if participant.locally_closed {
             return Err("Локально закрытый показ нужно сначала вернуть; переключение режима недоступно".into());
         }
+        active.assigned_display_modes.insert(agent_id.into(), mode);
         participant.display_mode = mode;
         participant.error = None;
         if let Some(recovery) = participant.recovery.as_mut() {

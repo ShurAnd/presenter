@@ -2094,7 +2094,7 @@ fn set_agent_show_enabled(
             .kind
             .ok_or_else(|| "активный материал не определён".to_string())?;
         let mode = if kind == presentator_core::material::MaterialKind::PowerPoint {
-            active.next_display_mode_for(agent_id, agent.preferred_display_mode)
+            active.scoped_display_mode(agent_id, agent.preferred_display_mode)
         } else {
             presentator_core::material::DisplayMode::Native
         };
@@ -2238,7 +2238,7 @@ fn reconcile_auto_participants(
             continue;
         }
         let mode = if kind == presentator_core::material::MaterialKind::PowerPoint {
-            snapshot.next_display_mode_for(&agent.agent_id, agent.preferred_display_mode)
+            snapshot.scoped_display_mode(&agent.agent_id, agent.preferred_display_mode)
         } else {
             presentator_core::material::DisplayMode::Native
         };
@@ -2535,6 +2535,28 @@ fn duplicate_active_start(runtime: &RuntimeState, material_id: u64) -> Option<(u
     .then(|| (active.group_id, active.material.sha256.clone()))
 }
 
+fn duplicate_selected_start(
+    runtime: &RuntimeState,
+    material_id: u64,
+    targets: &[String],
+    modes: &BTreeMap<String, presentator_core::material::DisplayMode>,
+) -> Option<(u64, String)> {
+    let (group_id, sha256) = duplicate_active_start(runtime, material_id)?;
+    let active = runtime.show.snapshot().active()?.clone();
+    (active.participants.len() == targets.len()
+        && targets.iter().all(|agent_id| {
+            active.participants.get(agent_id).is_some_and(|participant| {
+                let expected = if active.kind == Some(presentator_core::material::MaterialKind::PowerPoint) {
+                    modes.get(agent_id).copied().unwrap_or(participant.display_mode)
+                } else {
+                    presentator_core::material::DisplayMode::Native
+                };
+                participant.display_mode == expected
+            })
+        }))
+    .then_some((group_id, sha256))
+}
+
 fn duplicate_start_ignored(material_id: u64, group_id: u64, sha256: &str) -> CommandReply {
     presentator_diagnostics::jlog!(
         "[ShowRuntime] DUPLICATE_START_IGNORED material={material_id} group={group_id} sha={}",
@@ -2611,6 +2633,11 @@ fn handle_show_command(
             modes.retain(|agent_id, _| targets.contains(agent_id));
             if targets.is_empty() {
                 return CommandReply::Cancelled { command: command_id };
+            }
+            if let Some((group_id, sha256)) =
+                duplicate_selected_start(runtime, material_id, &targets, &modes)
+            {
+                return duplicate_start_ignored(material_id, group_id, &sha256);
             }
             match plan_selected_start(runtime, &registry, material_id, targets, modes) {
                 Ok(command) => command,

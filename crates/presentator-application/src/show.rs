@@ -93,6 +93,7 @@ pub struct ShowSnapshot {
     /// show_enabled автоматически присоединяются через recovery.
     pub auto_plan: bool,
     pub next_display_modes: BTreeMap<String, DisplayMode>,
+    pub scoped_display_modes: BTreeMap<String, DisplayMode>,
     pub forced_display_mode: Option<DisplayMode>,
     pub control_source: ControlSource,
     pub chairman_appointment: Option<String>,
@@ -150,6 +151,7 @@ impl Default for ShowSnapshot {
             selected_targets: HashSet::new(),
             auto_plan: false,
             next_display_modes: BTreeMap::new(),
+            scoped_display_modes: BTreeMap::new(),
             forced_display_mode: None,
             control_source: ControlSource::Operator,
             chairman_appointment: None,
@@ -602,6 +604,9 @@ impl ShowService {
             selected_targets,
             auto_plan: false,
             next_display_modes,
+            scoped_display_modes: active
+                .map(|active| active.assigned_display_modes.clone())
+                .unwrap_or_default(),
             forced_display_mode: self.coordinator.forced_display_mode(),
             control_source: self.coordinator.control_source(),
             chairman_appointment: self.coordinator.chairman_appointment().map(str::to_string),
@@ -1762,6 +1767,13 @@ impl ShowSnapshot {
             .get(agent_id)
             .copied()
             .unwrap_or(DisplayMode::Native)
+    }
+
+    pub fn scoped_display_mode(&self, agent_id: &str, preference: DisplayMode) -> DisplayMode {
+        self.scoped_display_modes
+            .get(agent_id)
+            .copied()
+            .unwrap_or_else(|| self.next_display_mode_for(agent_id, preference))
     }
 
     pub fn next_display_mode_for(&self, agent_id: &str, preference: DisplayMode) -> DisplayMode {

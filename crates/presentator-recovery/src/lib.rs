@@ -233,7 +233,7 @@ impl SavedActiveShow {
         {
             return Err("недопустимый шаг анимации".into());
         }
-        if self.participants.is_empty() || self.participants.len() > 64 {
+        if (self.participants.is_empty() && self.retired.is_empty()) || self.participants.len() > 64 {
             return Err("недопустимое количество участников".into());
         }
         let mut ids = std::collections::HashSet::new();
@@ -1114,6 +1114,16 @@ mod tests {
             .unwrap();
         assert!(matches!(load(&path), LoadOutcome::Completed));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_retired_obligations_do_not_require_active_participants() {
+        let mut closing = state();
+        closing.phase = SavedPhase::Closing;
+        closing.participants.clear();
+        assert!(closing.validate().is_ok());
+        closing.retired.clear();
+        assert!(closing.validate().is_err());
     }
 
     #[test]

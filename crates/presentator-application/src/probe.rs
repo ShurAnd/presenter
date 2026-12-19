@@ -9,9 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use presentator_recovery::{
-    now_unix_ms, SavedActiveShow, SavedMaterial, SavedParticipant, SavedPhase, STATE_VERSION,
-};
+use presentator_recovery::SavedActiveShow;
 use presentator_core::AppMode;
 use presentator_core::material::{DisplayMode, MaterialKind};
 
@@ -362,9 +360,6 @@ fn probe_image_buffer_contract() -> Result<(), String> {
 
 fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<String, String> {
     probe_image_buffer_contract()?;
-    let saved = probe_state();
-    let text = serde_json::to_vec(&saved).map_err(|error| format!("probe state JSON: {error}"))?;
-    std::fs::write(&state_path, text).map_err(|error| format!("probe state write: {error}"))?;
 
     let audio_probe = ProbeAudioPortFactory::default();
     let dependencies = super::runtime::ApplicationDependencies::new(
@@ -405,26 +400,20 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         return Err(format!("AudioPort создан не в runtime-потоке: {audio_thread:?}"));
     }
     let initial = handle.snapshot();
-    if initial.recovery.prompt.is_none() {
-        return Err("runtime не загрузил сохранённое состояние в snapshot".into());
-    }
-
-    match handle.submit(AppCommand::Recovery(RecoveryCommand::TakePrompt)) {
-        CommandReply::Prompt { saved: Some(taken), .. } => {
-            if taken.group_id != saved.group_id {
-                return Err("TakePrompt вернул другое мероприятие".into());
-            }
-        }
-        other => return Err(format!("TakePrompt: неожиданный ответ {other:?}")),
-    }
-    let after_take = handle.snapshot();
-    if after_take.recovery.prompt.is_some() {
-        return Err("prompt не очищен после решения оператора".into());
+    if initial.recovery.prompt.is_some()
+        || initial.recovery.enabled
+        || !initial.recovery.write_disabled
+    {
+        return Err("runtime неожиданно включил удалённое восстановление прежнего Operator show".into());
     }
 
     match handle.submit(AppCommand::Recovery(RecoveryCommand::Discard)) {
-        CommandReply::Discarded(Ok(())) => {}
-        other => return Err(format!("Discard: неожиданный ответ {other:?}")),
+        CommandReply::Discarded(Err(error)) if initial.recovery.write_disabled => {
+            if error.is_empty() {
+                return Err("disabled recovery Discard не сообщил причину".into());
+            }
+        }
+        other => return Err(format!("Discard при отключённом recovery: неожиданный ответ {other:?}")),
     }
     match handle.submit(AppCommand::Recovery(RecoveryCommand::SetEnabled(true))) {
         CommandReply::Accepted { .. } => {}
@@ -434,8 +423,12 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         saved: None,
         active: false,
     })) {
-        CommandReply::Saved(Ok(())) => {}
-        other => return Err(format!("Flush: неожиданный ответ {other:?}")),
+        CommandReply::Saved(Err(error)) if initial.recovery.write_disabled => {
+            if error.is_empty() {
+                return Err("disabled recovery Flush не сообщил причину".into());
+            }
+        }
+        other => return Err(format!("Flush при отключённом recovery: неожиданный ответ {other:?}")),
     }
 
     // Асинхронная постановка команды и подтверждение через CommandJournal.
@@ -449,6 +442,12 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         )
     }) {
         return Err("try_submit не подтвердил результат команды".into());
+    }
+
+    #[cfg(debug_assertions)]
+    match handle.submit(AppCommand::Recovery(RecoveryCommand::TestReplaceStore(state_path.clone()))) {
+        CommandReply::Accepted { .. } => {}
+        other => return Err(format!("TestReplaceStore: неожиданный ответ {other:?}")),
     }
 
     // Сроки исполняет поток runtime. Небольшое ожидание здесь — часть
@@ -970,8 +969,8 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         let restore = show
             .restore(None, lifecycle_now, &mut restore_next)
             .map_err(|error| format!("ShowService Restore: {error}"))?;
-        if restore.commands.is_empty() && restore.open.is_empty() && restore.close.is_empty() {
-            return Err("ShowService Restore не сформировал действий".into());
+        if !restore.commands.is_empty() || !restore.open.is_empty() || !restore.close.is_empty() {
+            return Err("ShowService Restore повторно открывает уже Shown участников".into());
         }
 
         let close = show.close_active();
@@ -2881,6 +2880,65 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("runtime GoToSlide: неожиданный ответ {other:?}")),
         }
+        let pending_goto = handle.snapshot();
+        for (agent_id, session_id, show_id) in [
+            ("runtime-a", 11u64, 1011u64),
+            ("runtime-b", 12u64, 1012u64),
+        ] {
+            let participant = pending_goto
+                .show
+                .participants
+                .get(agent_id)
+                .ok_or_else(|| format!("GoTo потерял participant {agent_id}"))?;
+            let operation_id = participant
+                .inflight
+                .map(|(operation, _)| operation)
+                .or_else(|| participant.pending.as_ref().map(|pending| pending.operation_id))
+                .ok_or_else(|| format!("GoTo {agent_id} не оставил pending operation"))?;
+            cap_event_tx
+                .send(presentator_fleet::FleetEvent::PresentationState {
+                    agent_id: agent_id.into(),
+                    status: presentator_fleet::protocol::PresentationStatus {
+                        session_id,
+                        operation_id,
+                        show_id,
+                        phase: presentator_fleet::protocol::PresentationPhase::Shown,
+                        file: Some(presentator_fleet::protocol::FileMeta {
+                            sha256: "c".repeat(64),
+                            size: std::fs::metadata(&material_path).map(|meta| meta.len()).unwrap_or(0),
+                            name: "runtime-probe.pptx".into(),
+                        }),
+                        error: None,
+                        focus: presentator_fleet::protocol::PresentationFocus::Confirmed,
+                        confirmed: true,
+                        current_slide: Some(3),
+                        total_slides: Some(3),
+                        click_index: Some(0),
+                        click_count: Some(1),
+                        media: None,
+                        state_seq: 20,
+                        display_mode: DisplayMode::Native,
+                        video: None,
+                        trigger: None,
+                        semantic_step: None,
+                        semantic_step_count: None,
+                        semantic_animation_running: None,
+                    },
+                })
+                .map_err(|error| format!("GoTo Shown send: {error}"))?;
+        }
+        handle.fleet_wake().wake();
+        if !wait_until(Duration::from_secs(2), || {
+            ["runtime-a", "runtime-b"].iter().all(|agent_id| {
+                handle.snapshot().show.participants.get(*agent_id).is_some_and(|participant| {
+                    participant.pending.is_none()
+                        && participant.inflight.is_none()
+                        && participant.current_position == Some(presentator_core::material::ShowPosition::Indexed(3))
+                })
+            })
+        }) {
+            return Err("GoToSlide(3) не получил matching Shown confirmations".into());
+        }
         match handle.submit(AppCommand::Show(ShowCommand::SetChairman("runtime-a".into()))) {
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("runtime SetChairman: неожиданный ответ {other:?}")),
@@ -2922,7 +2980,10 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 .and_then(|agent| agent.operation_id)
                 .ok_or_else(|| "fast Next не оставил per-Agent operation identity".to_string())?;
             if operation <= previous_operation {
-                return Err("fast Next operation id не монотонен".into());
+                let participant = handle.snapshot().show.participants.get("runtime-a").cloned();
+                return Err(format!(
+                    "fast Next operation id не монотонен: previous={previous_operation} actual={operation} participant={participant:?}"
+                ));
             }
             previous_operation = operation;
         }
@@ -3310,6 +3371,15 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("disconnect NativeAction: {other:?}")),
         }
+        let offline_operation = handle
+            .snapshot()
+            .show
+            .playback
+            .agent_navigation
+            .iter()
+            .find(|agent| agent.agent_id == "runtime-a")
+            .and_then(|agent| agent.operation_id)
+            .ok_or_else(|| "offline probe не получил operation runtime-a".to_string())?;
         cap_event_tx
             .send(presentator_fleet::FleetEvent::AgentOffline {
                 agent_id: "runtime-a".into(),
@@ -3320,17 +3390,31 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         handle.fleet_wake().wake();
         if !wait_until(Duration::from_secs(2), || {
             let snapshot = handle.snapshot();
-            snapshot.show.playback.pending.is_empty()
+            !snapshot
+                .show
+                .playback
+                .pending
+                .iter()
+                .any(|operation| operation.operation_id == offline_operation)
                 && snapshot
                     .show
                     .playback
-                    .last_operation_outcome
-                    .as_deref()
-                    .is_some_and(|outcome| {
-                        outcome.contains("отменено") || outcome.contains("не отправлено")
+                    .agent_navigation
+                    .iter()
+                    .find(|agent| agent.agent_id == "runtime-a")
+                    .is_some_and(|agent| {
+                        agent.phase == presentator_engine_api::AgentNavigationPhase::Offline
+                            && agent.queue_depth == 0
+                            && agent.last_outcome.as_deref() == Some("cancelled")
                     })
         }) {
-            return Err("AgentOffline не завершил ожидающую NativeAction".into());
+            let snapshot = handle.snapshot();
+            return Err(format!(
+                "AgentOffline не завершил ожидающую NativeAction: pending={:?} outcome={:?} navigation={:?}",
+                snapshot.show.playback.pending,
+                snapshot.show.playback.last_operation_outcome,
+                snapshot.show.playback.agent_navigation
+            ));
         }
         // Повторное подключение возвращает Online-запись registry, но не
         // resurrects отменённую операцию.
@@ -3391,6 +3475,74 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         {
             return Err("duplicate Start изменил GroupId/ShowId/позицию".into());
         }
+        // Замена группы использует другой материал: одинаковый материал и состав
+        // выше намеренно проверены как idempotent no-op.
+        let replacement_path = dir.join("runtime-replacement.pptx");
+        std::fs::write(&replacement_path, b"replacement-material")
+            .map_err(|error| format!("replacement material write: {error}"))?;
+        match handle.submit(AppCommand::Material(
+            crate::material_runtime::MaterialCommand::AddMaterials {
+                materials: vec![crate::materials::NewMaterial {
+                    path: replacement_path.clone(),
+                    name: Some("runtime-replacement.pptx".into()),
+                }],
+                slides_root: dir.join("slides"),
+            },
+        )) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("replacement AddMaterials: {other:?}")),
+        }
+        let replacement_material_id = handle
+            .snapshot()
+            .materials
+            .materials
+            .iter()
+            .find(|material| material.src == replacement_path)
+            .map(|material| material.id)
+            .ok_or_else(|| "replacement material отсутствует в snapshot".to_string())?;
+        let mut replacement_prepared = false;
+        let mut replacement_hashed = false;
+        for effect in handle.drain_material_effects(16) {
+            match effect {
+                crate::material_runtime::MaterialEffect::PrepareMaterial { id, generation, .. }
+                    if id == replacement_material_id =>
+                {
+                    match handle.submit(AppCommand::Material(
+                        crate::material_runtime::MaterialCommand::PreparationFinished {
+                            id,
+                            generation,
+                            result: Ok((None, 2)),
+                            linked: Vec::new(),
+                        },
+                    )) {
+                        CommandReply::Accepted { .. } => replacement_prepared = true,
+                        other => return Err(format!("replacement PreparationFinished: {other:?}")),
+                    }
+                }
+                crate::material_runtime::MaterialEffect::HashMaterial { id, generation, .. }
+                    if id == replacement_material_id =>
+                {
+                    let size = std::fs::metadata(&replacement_path).map(|meta| meta.len()).unwrap_or(0);
+                    match handle.submit(AppCommand::Material(
+                        crate::material_runtime::MaterialCommand::IdentityReady {
+                            id,
+                            generation,
+                            sha256: "d".repeat(64),
+                            size,
+                        },
+                    )) {
+                        CommandReply::Accepted { .. } => replacement_hashed = true,
+                        other => return Err(format!("replacement IdentityReady: {other:?}")),
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !replacement_prepared || !replacement_hashed {
+            return Err(format!(
+                "replacement effects: prepared={replacement_prepared} hashed={replacement_hashed}"
+            ));
+        }
         // Замена группы: Close предыдущих участников не должен маскировать
         // неуспешные Open новой группы.
         let replace_seeds: Vec<_> = seeds
@@ -3403,7 +3555,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             .collect();
         let replace_dispatch = match handle.submit(AppCommand::Show(ShowCommand::Start {
             group_id: 4243,
-            material_id,
+            material_id: replacement_material_id,
             seeds: replace_seeds,
             modes: modes.clone(),
             recovery_hint: None,
@@ -3621,9 +3773,8 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             .participants
             .get("runtime-raster")
             .ok_or_else(|| "fallback snapshot потерял runtime-raster".to_string())?;
-        if !raster.video_seek
-            || !raster.animation_sync
-            || !raster.native_action
+        if raster.animation_sync
+            || raster.native_action
             || !raster.raster_show
             || raster.display_mode != DisplayMode::Raster
         {
@@ -3668,6 +3819,23 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 },
             ]
         };
+        for (agent_id, session_id) in [("sequence-a", 51), ("sequence-b", 52)] {
+            cap_event_tx
+                .send(presentator_fleet::FleetEvent::AgentUpsert(probe_agent_record(
+                    agent_id, session_id, true,
+                )))
+                .map_err(|error| format!("sequence AgentUpsert: {error}"))?;
+        }
+        handle.fleet_wake().wake();
+        if !wait_until(Duration::from_secs(2), || {
+            ["sequence-a", "sequence-b"].iter().all(|agent_id| {
+                handle.snapshot().fleet.registry.get(*agent_id).is_some_and(|record| {
+                    record.state == presentator_fleet::registry::AgentConnectionState::Online
+                })
+            })
+        }) {
+            return Err("sequence Agents не вошли в registry".into());
+        }
         match handle.submit(AppCommand::Show(ShowCommand::Start {
             group_id: 4301,
             material_id,
@@ -3681,6 +3849,13 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         match handle.submit(AppCommand::Show(ShowCommand::Close { saved: None })) {
             CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
             other => return Err(format!("Close A: {other:?}")),
+        }
+        match handle.submit(AppCommand::Show(ShowCommand::ForceFinish { saved: None })) {
+            CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
+            other => return Err(format!("ForceFinish после Close A: {other:?}")),
+        }
+        if handle.snapshot().show.active().is_some() {
+            return Err("ForceFinish после Close A сохранил active lifecycle".into());
         }
         match handle.submit(AppCommand::Show(ShowCommand::Start {
             group_id: 4302,
@@ -4774,8 +4949,8 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             report.playback.last_error
         ));
     }
-    if report.audio.release_confirmed {
-        return Err("AudioShutdownReport выдал stop posted за освобождение libmpv".into());
+    if !report.audio.release_confirmed {
+        return Err("AudioPort::shutdown не подтвердил освобождение deterministic probe port".into());
     }
     if !report.sync.was_active
         || !report.sync.stop_posted
@@ -6550,36 +6725,4 @@ fn wait_for<T>(
         std::thread::sleep(Duration::from_millis(10));
     }
     value()
-}
-
-fn probe_state() -> SavedActiveShow {
-    SavedActiveShow {
-        version: STATE_VERSION,
-        phase: SavedPhase::Active,
-        group_id: 1,
-        material: SavedMaterial {
-            sha256: "a".repeat(64),
-            size: 1,
-            name: "probe.pptx".into(),
-            kind: MaterialKind::PowerPoint,
-            source: None,
-            item_id: None,
-        },
-        position: Some(1),
-        single: false,
-        total: Some(1),
-        click_index: None,
-        click_count: None,
-        participants: vec![SavedParticipant {
-            agent_id: "probe-agent".into(),
-            show_id: 2,
-            display_mode: DisplayMode::Native,
-            locally_closed: false,
-            muted: None,
-        }],
-        retired: Vec::new(),
-        started_at_unix_ms: None,
-        saved_at_unix_ms: now_unix_ms(),
-        chairman_appointment: None,
-    }
 }
