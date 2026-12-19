@@ -257,7 +257,7 @@ impl AgentApp {
                         // Принято, но прежний материал может ещё закрываться.
                         // applied будет отправлен только после фактического
                         // освобождения runtime и готовности сцены.
-                        agent.publish_scene_status(
+                        let _ = agent.publish_scene_status(
                             session_id,
                             operation_id,
                             true,
@@ -274,7 +274,7 @@ impl AgentApp {
                         );
                     }
                     Err(error) => {
-                        agent.publish_scene_status(
+                        let _ = agent.publish_scene_status(
                             session_id,
                             operation_id,
                             false,
@@ -289,7 +289,7 @@ impl AgentApp {
                 // Совместимое уведомление: accepted=false, applied=false без
                 // ошибки означает локальное закрытие фона. Старый Controller
                 // проигнорирует его как отсутствие подтверждения.
-                agent.publish_scene_status(
+                let _ = agent.publish_scene_status(
                     agent.current_session(),
                     0,
                     false,
@@ -317,7 +317,7 @@ impl AgentApp {
                             self.show.scene_state(),
                         ) {
                             if self.show.scene_ready_for_ack() {
-                                agent.publish_scene_status(
+                                let _ = agent.publish_scene_status(
                                     agent.current_session(),
                                     scene.revision,
                                     true,
@@ -450,7 +450,7 @@ impl AgentApp {
         self.show.poll();
         if let Some(agent) = self.fleet.agent.handle.as_ref() {
             if let Some((operation_id, scene)) = self.show.take_scene_ack() {
-                agent.publish_scene_status(
+                let _ = agent.publish_scene_status(
                     agent.current_session(),
                     operation_id,
                     true,
@@ -507,8 +507,14 @@ impl AgentApp {
         }
         let released = self.show.take_released();
         if let Some(agent) = self.fleet.agent.handle.as_ref() {
+            let mut deferred = Vec::new();
             for status in released {
-                agent.publish_presentation_release(status);
+                if let Err(status) = agent.publish_presentation_release(status) {
+                    deferred.push(status);
+                }
+            }
+            if !deferred.is_empty() {
+                self.show.restore_released(deferred);
             }
         } else if !released.is_empty() {
             // Нет соединения: подтверждения сохраняются до следующего Agent.

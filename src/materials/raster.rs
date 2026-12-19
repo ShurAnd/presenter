@@ -643,7 +643,12 @@ impl RasterPreparation {
         }
         self.published = sources.clone();
         if let Some(sync) = sync {
-            sync.set_raster_tasks(sources);
+            if let Err(error) = sync.set_raster_tasks(sources.clone()) {
+                self.published.clear();
+                presentator_diagnostics::jlog_critical!(
+                    "[Raster] SYNC_TASKS_DEFERRED reason={error}"
+                );
+            }
         }
     }
 

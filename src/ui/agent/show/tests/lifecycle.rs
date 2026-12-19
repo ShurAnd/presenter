@@ -1214,3 +1214,95 @@ use super::*;
         assert!(!operation_precedes_force_reset(101, 100));
         assert!(!operation_precedes_force_reset(0, 100), "Close operation=0 сохраняет identity через show_id");
     }
+
+
+    fn delayed_pse_show() -> (
+        AgentShow,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+        let analyzer = std::sync::Arc::new(move |_: &std::path::Path, _: &str| {
+            let _ = entered_tx.send(());
+            let release = release_rx.lock().unwrap_or_else(|error| error.into_inner());
+            let _ = release.recv();
+            Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()))
+        });
+        let bridge = crate::ui::agent::pse::PseBridge::new_with_analyzer(77, analyzer);
+        (
+            AgentShow::new_with_pse(0, None, bridge),
+            release_tx,
+            entered_rx,
+        )
+    }
+
+    fn start_delayed_pse(show: &mut AgentShow) {
+        let mut presentation = current(1, 10, file("slow.pptx", 'a'));
+        presentation.display_mode = DisplayMode::Pse;
+        presentation.path = Some(PathBuf::from("slow.pptx"));
+        show.current = Some(presentation);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Starting;
+        show.start_pse(10);
+        assert!(!show.current.as_ref().unwrap().open_started);
+        assert_eq!(show.pse.diagnostics().0, 0);
+    }
+
+    #[test]
+    fn reset_during_delayed_pse_analysis_is_accepted_without_waiting() {
+        let (mut show, release, entered) = delayed_pse_show();
+        start_delayed_pse(&mut show);
+        entered.recv_timeout(Duration::from_secs(1)).unwrap();
+        let started = Instant::now();
+        show.force_reset(100, 10);
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(250), "Reset ждал PSE analysis: {elapsed:?}");
+        assert!(show.current.is_none());
+        assert_eq!(show.pse.diagnostics().0, 0);
+        release.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        show.poll_pse();
+        assert!(show.current.is_none());
+        eprintln!("F2 PASS reset_elapsed_us={}", elapsed.as_micros());
+    }
+
+    #[test]
+    fn image_can_start_during_delayed_pse_analysis_and_late_result_is_stale() {
+        let (mut show, release, entered) = delayed_pse_show();
+        start_delayed_pse(&mut show);
+        entered.recv_timeout(Duration::from_secs(1)).unwrap();
+        show.force_reset(100, 10);
+        test_open(&mut show, 2, 20, file("photo.jpg", 'b'));
+        assert_eq!(show.current.as_ref().map(|current| current.show_id), Some(20));
+        assert_eq!(show.current.as_ref().map(|current| current.kind), Some(MaterialKind::Image));
+        release.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        show.poll_pse();
+        assert_eq!(show.current.as_ref().map(|current| current.show_id), Some(20));
+        assert_eq!(show.status.show_id, 20);
+        assert_ne!(show.status.phase, PresentationPhase::Failed);
+        assert_eq!(show.pse.diagnostics().0, 0);
+        eprintln!("F3 PASS current=image show=20 stale_pse_lease=0");
+    }
+
+
+    #[test]
+    fn continuous_release_producer_has_bounded_pending_memory() {
+        let mut releases = Vec::new();
+        for operation_id in 1..=10_000u64 {
+            let mut status = PresentationStatus::idle();
+            status.operation_id = operation_id;
+            status.show_id = 20;
+            push_bounded_release(&mut releases, status);
+            assert!(releases.len() <= MAX_RELEASE_BACKLOG);
+        }
+        assert!(releases.iter().any(|status| status.operation_id == 10_000));
+        assert!(releases.iter().any(|status| {
+            status.phase == PresentationPhase::Failed
+                && !status.confirmed
+                && status.error.as_deref().is_some_and(|error| error.starts_with("release backlog unconfirmed"))
+        }));
+        eprintln!("F12 PASS release_backlog={} capacity={}", releases.len(), MAX_RELEASE_BACKLOG);
+    }

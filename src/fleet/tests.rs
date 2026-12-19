@@ -130,7 +130,7 @@ fn start_controller_with(
 
 fn start_controller_sync(
     port: u16,
-    sync: Option<std::sync::mpsc::Sender<sync::Input>>,
+    sync: Option<sync::InputSender>,
 ) -> (ControllerHandle, Receiver<FleetEvent>, String, Arc<SecurityStore>) {
     let settings = ControllerSettings {
         listen: "127.0.0.1".into(),

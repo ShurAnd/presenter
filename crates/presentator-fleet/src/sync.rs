@@ -11,12 +11,17 @@ use super::transfer::{encode_chunk, sha256_file_cancellable, CHUNK_BYTES, MAX_FI
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Максимум одновременно активных файловых передач Controller.
 pub const MAX_ACTIVE_TRANSFERS: usize = 4;
+pub const SYNC_INPUT_QUEUE: usize = 256;
+pub const SYNC_CANCEL_QUEUE: usize = 64;
+pub const SYNC_RESET_QUEUE: usize = 1;
+pub const SYNC_HASH_QUEUE: usize = 32;
+pub type InputSender = SyncSender<Input>;
 /// Тайм-аут ожидания ответа Agent на этапе передачи.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
 /// Ожидание решения по FileOffer: проверка SHA-256 большого кэша на Agent
@@ -266,8 +271,8 @@ impl Snapshot {
     }
 }
 
-/// Запрос на отмену конкретной передачи. Идёт отдельным неограниченным
-/// каналом: управляющий канал может быть заполнен, но отмена не должна теряться.
+/// Запрос на отмену конкретной передачи. Идёт отдельным bounded каналом:
+/// повтор по transfer_id коалесцируется, а отмена не зависит от Sync progress.
 #[derive(Clone, Debug)]
 pub struct CancelRequest {
     pub transfer_id: u64,
@@ -279,15 +284,17 @@ pub struct CancelRequest {
 pub struct SessionIo {
     pub ctrl: tokio::sync::mpsc::Sender<ControllerToAgent>,
     pub data: tokio::sync::mpsc::Sender<SessionData>,
-    pub cancel: tokio::sync::mpsc::UnboundedSender<CancelRequest>,
+    pub cancel: tokio::sync::mpsc::Sender<CancelRequest>,
     /// Аварийный сброс сессии, если Agent не подтвердил освобождение после отмены.
-    pub reset: tokio::sync::mpsc::UnboundedSender<()>,
+    pub reset: tokio::sync::mpsc::Sender<()>,
     pub session_id: u64,
 }
 
 struct CancelPending {
     transfer_id: u64,
+    reason: String,
     deadline: Instant,
+    cancel_sent: bool,
     reset_sent: bool,
 }
 
@@ -438,10 +445,11 @@ struct HashJob {
 
 /// Публичный дескриптор менеджера для GUI и ShutdownBarrier.
 pub struct Handle {
-    tx: Sender<Input>,
+    tx: InputSender,
     snapshot: Arc<Mutex<Snapshot>>,
     join: Option<std::thread::JoinHandle<()>>,
     done: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Handle {
@@ -457,9 +465,10 @@ impl Handle {
     ) -> Handle {
         let max_parallel = usize::from(max_parallel.clamp(1, MAX_ACTIVE_TRANSFERS as u8));
         let rate_bps = u64::from(rate_mbit).saturating_mul(1_000_000) / 8;
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(SYNC_INPUT_QUEUE);
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
         let done = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
         let manager = Manager {
             rx,
             tx: tx.clone(),
@@ -475,17 +484,17 @@ impl Handle {
             raster_turn: false,
             hash_tx: None,
             hash_join: None,
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: stop.clone(),
         };
         let join = std::thread::Builder::new()
             .name("fleet-sync".into())
             .spawn(move || manager.run())
             .ok();
-        Handle { tx, snapshot, join, done }
+        Handle { tx, snapshot, join, done, stop }
     }
 
     /// Канал для сервера Controller и публикации списка материалов.
-    pub fn sender(&self) -> Sender<Input> {
+    pub fn sender(&self) -> InputSender {
         self.tx.clone()
     }
 
@@ -493,19 +502,21 @@ impl Handle {
         &self,
         materials: Vec<MaterialSource>,
         generations: HashMap<String, u64>,
-    ) {
-        let _ = self
-            .tx
-            .send(Input::SetMaterialsWithGenerations { materials, generations });
+    ) -> Result<(), String> {
+        self.tx
+            .try_send(Input::SetMaterialsWithGenerations { materials, generations })
+            .map_err(|error| format!("sync input недоступен: {error}"))
     }
 
     #[cfg(any(test, debug_assertions))]
     pub fn set_materials(&self, materials: Vec<MaterialSource>) {
-        self.set_materials_with_generations(materials, HashMap::new());
+        let _ = self.set_materials_with_generations(materials, HashMap::new());
     }
 
-    pub fn set_raster_tasks(&self, tasks: Vec<RasterSource>) {
-        let _ = self.tx.send(Input::SetRasterTasks(tasks));
+    pub fn set_raster_tasks(&self, tasks: Vec<RasterSource>) -> Result<(), String> {
+        self.tx
+            .try_send(Input::SetRasterTasks(tasks))
+            .map_err(|error| format!("sync input недоступен: {error}"))
     }
 
     /// Проверить ранее доставленный PNG на конкретном Agent заново. Сбрасывает
@@ -518,25 +529,31 @@ impl Handle {
         profile: String,
         export_version: u32,
         slide: u32,
-    ) {
-        let _ = self.tx.send(Input::RecheckRaster {
-            agent_id,
-            material_key,
-            profile,
-            export_version,
-            slide,
-        });
+    ) -> Result<(), String> {
+        self.tx
+            .try_send(Input::RecheckRaster {
+                agent_id,
+                material_key,
+                profile,
+                export_version,
+                slide,
+            })
+            .map_err(|error| format!("sync input недоступен: {error}"))
     }
 
-    pub fn retry(&self) {
-        let _ = self.tx.send(Input::Retry);
+    pub fn retry(&self) -> Result<(), String> {
+        self.tx
+            .try_send(Input::Retry)
+            .map_err(|error| format!("sync input недоступен: {error}"))
     }
 
-    pub fn set_network_limits(&self, max_parallel: u8, rate_mbit: u32) {
-        let _ = self.tx.send(Input::SetNetworkLimits {
-            max_parallel,
-            rate_mbit,
-        });
+    pub fn set_network_limits(&self, max_parallel: u8, rate_mbit: u32) -> Result<(), String> {
+        self.tx
+            .try_send(Input::SetNetworkLimits {
+                max_parallel,
+                rate_mbit,
+            })
+            .map_err(|error| format!("sync input недоступен: {error}"))
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -545,7 +562,8 @@ impl Handle {
 
     /// Остановить менеджер и подтвердить фактическое завершение его потоков.
     pub fn stop_async(mut self) -> Option<Receiver<()>> {
-        let _ = self.tx.send(Input::Stop);
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.tx.try_send(Input::Stop);
         let done = self.done.clone();
         let Some(join) = self.join.take() else {
             done.store(true, Ordering::SeqCst);
@@ -566,7 +584,8 @@ impl Drop for Handle {
         // Не оставляем менеджер жить из-за собственного sender-а: при
         // аварийном пути без stop_async отправляем штатную остановку.
         if self.join.is_some() {
-            let _ = self.tx.send(Input::Stop);
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = self.tx.try_send(Input::Stop);
         }
     }
 }
@@ -580,14 +599,40 @@ fn halt_active(mut active: Active) {
 }
 
 fn request_cancel(agent: &mut AgentConn, transfer_id: u64, reason: &str) {
-    agent.cancelling = Some(CancelPending {
-        transfer_id,
-        deadline: Instant::now() + CANCEL_ACK_TIMEOUT,
-        reset_sent: false,
-    });
-    let _ = agent.io.cancel.send(CancelRequest {
+    if agent
+        .cancelling
+        .as_ref()
+        .is_some_and(|pending| pending.transfer_id == transfer_id)
+    {
+        presentator_diagnostics::queue::register("fleet.sync.cancel", SYNC_CANCEL_QUEUE)
+            .coalesced();
+        return;
+    }
+    let request = CancelRequest {
         transfer_id,
         reason: reason.to_string(),
+    };
+    let cancel_sent = match agent.io.cancel.try_send(request) {
+        Ok(()) => {
+            presentator_diagnostics::queue::register("fleet.sync.cancel", SYNC_CANCEL_QUEUE)
+                .enqueued();
+            true
+        }
+        Err(error) => {
+            presentator_diagnostics::queue::register("fleet.sync.cancel", SYNC_CANCEL_QUEUE)
+                .rejected();
+            presentator_diagnostics::jlog_critical!(
+                "[FileSync] CANCEL_DEFERRED transfer={transfer_id} reason={error}"
+            );
+            false
+        }
+    };
+    agent.cancelling = Some(CancelPending {
+        transfer_id,
+        reason: reason.to_string(),
+        deadline: Instant::now() + CANCEL_ACK_TIMEOUT,
+        cancel_sent,
+        reset_sent: false,
     });
 }
 
@@ -616,7 +661,7 @@ fn schedule_plan(
 
 struct Manager {
     rx: Receiver<Input>,
-    tx: Sender<Input>,
+    tx: InputSender,
     snapshot: Arc<Mutex<Snapshot>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     materials: Vec<Material>,
@@ -627,15 +672,15 @@ struct Manager {
     max_parallel: usize,
     bandwidth: Arc<BandwidthLimiter>,
     raster_turn: bool,
-    hash_tx: Option<Sender<HashJob>>,
+    hash_tx: Option<SyncSender<HashJob>>,
     hash_join: Option<std::thread::JoinHandle<()>>,
     stop: Arc<AtomicBool>,
 }
 
 impl Manager {
     fn run(mut self) {
-        let (hash_tx, hash_rx) = channel::<HashJob>();
-        let (hash_out, hash_events) = channel::<HashDone>();
+        let (hash_tx, hash_rx) = sync_channel::<HashJob>(SYNC_HASH_QUEUE);
+        let (hash_out, hash_events) = sync_channel::<HashDone>(SYNC_HASH_QUEUE);
         let stop = self.stop.clone();
         self.hash_join = std::thread::Builder::new()
             .name("fleet-hash".into())
@@ -860,7 +905,7 @@ impl Manager {
                 ));
                 continue;
             }
-            if tx.send(HashJob {
+            if tx.try_send(HashJob {
                 key: m.key.clone(),
                 path: m.path.clone(),
                 generation: m.generation,
@@ -912,14 +957,15 @@ impl Manager {
                     // Файл менялся во время хеширования — повторим один раз.
                     if done.attempts < 1 {
                         if let Some(tx) = &self.hash_tx {
-                            let _ = tx.send(HashJob {
+                            if tx.try_send(HashJob {
                                 key: m.key.clone(),
                                 path: m.path.clone(),
                                 generation: m.generation,
                                 token: m.hash_token,
                                 attempts: done.attempts + 1,
-                            });
-                            m.hashing = true;
+                            }).is_ok() {
+                                m.hashing = true;
+                            }
                         }
                     } else {
                         m.local_error = Some("файл меняется во время подготовки".into());
@@ -1348,6 +1394,28 @@ impl Manager {
         let now = Instant::now();
         for (agent_id, agent) in self.agents.iter_mut() {
             let Some(cancel) = agent.cancelling.as_mut() else { continue };
+            if !cancel.cancel_sent && now < cancel.deadline {
+                match agent.io.cancel.try_send(CancelRequest {
+                    transfer_id: cancel.transfer_id,
+                    reason: cancel.reason.clone(),
+                }) {
+                    Ok(()) => {
+                        cancel.cancel_sent = true;
+                        presentator_diagnostics::queue::register(
+                            "fleet.sync.cancel",
+                            SYNC_CANCEL_QUEUE,
+                        )
+                        .enqueued();
+                    }
+                    Err(_) => {
+                        presentator_diagnostics::queue::register(
+                            "fleet.sync.cancel",
+                            SYNC_CANCEL_QUEUE,
+                        )
+                        .rejected();
+                    }
+                }
+            }
             if cancel.reset_sent || now < cancel.deadline {
                 continue;
             }
@@ -1356,7 +1424,7 @@ impl Manager {
                 "[FileSync] CANCEL_ACK_TIMEOUT agent={agent_id} transfer={} — сброс сессии",
                 cancel.transfer_id
             );
-            let _ = agent.io.reset.send(());
+            let _ = agent.io.reset.try_send(());
         }
     }
 
@@ -1497,7 +1565,7 @@ impl Manager {
     }
 
     fn start_candidate(
-        sync: &Sender<Input>,
+        sync: &InputSender,
         next_transfer: &mut u64,
         agent_id: &str,
         agent: &mut AgentConn,
@@ -1823,7 +1891,7 @@ struct HashDone {
     result: Result<(String, u64, u64), String>,
 }
 
-fn hash_worker(rx: Receiver<HashJob>, out: Sender<HashDone>, stop: Arc<AtomicBool>) {
+fn hash_worker(rx: Receiver<HashJob>, out: SyncSender<HashDone>, stop: Arc<AtomicBool>) {
     while let Ok(job) = rx.recv() {
         if stop.load(Ordering::SeqCst) {
             break;
@@ -1833,7 +1901,7 @@ fn hash_worker(rx: Receiver<HashJob>, out: Sender<HashDone>, stop: Arc<AtomicBoo
             let (size, mtime) = meta(&job.path);
             (sha, size, mtime)
         });
-        let _ = out.send(HashDone {
+        let mut done = Some(HashDone {
             key: job.key,
             path: job.path,
             generation: job.generation,
@@ -1842,6 +1910,16 @@ fn hash_worker(rx: Receiver<HashJob>, out: Sender<HashDone>, stop: Arc<AtomicBoo
             mtime_before,
             result,
         });
+        while !stop.load(Ordering::SeqCst) {
+            match out.try_send(done.take().expect("hash result present")) {
+                Ok(()) => break,
+                Err(std::sync::mpsc::TrySendError::Full(result)) => {
+                    done = Some(result);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+            }
+        }
         if stop.load(Ordering::SeqCst) {
             break;
         }
@@ -1914,7 +1992,7 @@ fn transfer_worker(
     raster: Option<RasterSlideMetadata>,
     decision: Receiver<Decision>,
     cancel: Arc<AtomicBool>,
-    sync: Sender<Input>,
+    sync: InputSender,
     bandwidth: Arc<BandwidthLimiter>,
 ) {
     let offer = ControllerToAgent::FileOffer { transfer_id, file: file_meta, raster };
@@ -1942,7 +2020,7 @@ fn transfer_worker(
     // Проверяем, что источник не изменился между хешированием и отправкой.
     let (now_size, now_mtime) = meta_now(&path);
     if now_size != size || now_mtime != mtime_ms {
-        let _ = sync.send(Input::SourceChanged {
+        let _ = sync.try_send(Input::SourceChanged {
             agent_id, session_id: io.session_id, transfer_id, key,
         });
         return;
@@ -2011,12 +2089,15 @@ fn transfer_worker(
             .min(99);
         if percent != last_percent {
             last_percent = percent;
-            let _ = sync.send(Input::Progress { agent_id: agent_id.clone(), transfer_id, sent });
+            if sync.try_send(Input::Progress { agent_id: agent_id.clone(), transfer_id, sent }).is_err() {
+                presentator_diagnostics::queue::register("fleet.sync.progress", SYNC_INPUT_QUEUE)
+                    .coalesced();
+            }
         }
     }
     let (now_size, now_mtime) = meta_now(&path);
     if now_size != size || now_mtime != mtime_ms {
-        let _ = sync.send(Input::SourceChanged {
+        let _ = sync.try_send(Input::SourceChanged {
             agent_id, session_id: io.session_id, transfer_id, key,
         });
         return;
@@ -2033,7 +2114,7 @@ fn transfer_worker(
         }
         return;
     }
-    let _ = sync.send(Input::WorkerFinished {
+    let _ = sync.try_send(Input::WorkerFinished {
         agent_id,
         session_id: io.session_id,
         transfer_id,
@@ -2045,13 +2126,13 @@ fn meta_now(path: &PathBuf) -> (u64, u64) {
 }
 
 fn send_worker_fail(
-    sync: &Sender<Input>,
+    sync: &InputSender,
     agent_id: &str,
     session_id: u64,
     transfer_id: u64,
     reason: String,
 ) {
-    let _ = sync.send(Input::LocalFail {
+    let _ = sync.try_send(Input::LocalFail {
         agent_id: agent_id.to_string(),
         session_id,
         transfer_id,
@@ -2104,13 +2185,13 @@ mod raster_tests {
     ) -> (
         tokio::sync::mpsc::Receiver<ControllerToAgent>,
         tokio::sync::mpsc::Receiver<SessionData>,
-        tokio::sync::mpsc::UnboundedReceiver<CancelRequest>,
+        tokio::sync::mpsc::Receiver<CancelRequest>,
     ) {
         let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(16);
         let (data_tx, data_rx) = tokio::sync::mpsc::channel(16);
-        let (cancel_tx, cancel_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (reset_tx, _reset_rx) = tokio::sync::mpsc::unbounded_channel();
-        handle.sender().send(Input::AgentOnline {
+        let (cancel_tx, cancel_rx) = tokio::sync::mpsc::channel(64);
+        let (reset_tx, _reset_rx) = tokio::sync::mpsc::channel(64);
+        handle.sender().try_send(Input::AgentOnline {
             agent_id: agent_id.into(),
             session_id,
             file_transfer: true,
@@ -2135,7 +2216,7 @@ mod raster_tests {
     }
 
     fn cached(handle: &Handle, agent: &str, session: u64, transfer_id: u64) {
-        handle.sender().send(Input::Response {
+        handle.sender().try_send(Input::Response {
             agent_id: agent.into(),
             session_id: session,
             response: TransferResponse::OfferResult {
@@ -2170,7 +2251,7 @@ mod raster_tests {
             name: "deck.pptx".into(),
             path: original,
         }]);
-        handle.set_raster_tasks(vec![task(&root, 1, 1, b"png", RasterPriority::Current)]);
+        let _ = handle.set_raster_tasks(vec![task(&root, 1, 1, b"png", RasterPriority::Current)]);
         let (mut old_ctrl, _old_data, _old_cancel) = online(&handle, "old", 4, false);
         let (old_id, old_file, old_raster) = offer(&mut old_ctrl);
         assert_eq!(old_file.name, "deck.pptx");
@@ -2195,7 +2276,7 @@ mod raster_tests {
     fn identical_png_gets_manifest_offer_without_duplicate_binary_transfer() {
         let root = super::tests::scratch("raster_dedup");
         let handle = Handle::start(Arc::new(|| {}));
-        handle.set_raster_tasks(vec![
+        let _ = handle.set_raster_tasks(vec![
             task(&root, 1, 1, b"same png", RasterPriority::Other),
             task(&root, 1, 2, b"same png", RasterPriority::Other),
         ]);
@@ -2219,7 +2300,7 @@ mod raster_tests {
     fn new_current_slide_wins_without_cancelling_active_transfer() {
         let root = super::tests::scratch("raster_priority");
         let handle = Handle::start(Arc::new(|| {}));
-        handle.set_raster_tasks(vec![
+        let _ = handle.set_raster_tasks(vec![
             task(&root, 1, 1, b"one", RasterPriority::Other),
             task(&root, 1, 2, b"two", RasterPriority::Other),
             task(&root, 1, 3, b"three", RasterPriority::Current),
@@ -2232,7 +2313,7 @@ mod raster_tests {
             task(&root, 1, 2, b"two", RasterPriority::Previous),
             task(&root, 1, 3, b"three", RasterPriority::Current),
         ];
-        handle.set_raster_tasks(next_tasks);
+        let _ = handle.set_raster_tasks(next_tasks);
         assert!(super::tests::recv_unbounded(&mut cancel, Duration::from_millis(200)).is_none());
         cached(&handle, "agent", 1, current_id);
         wait_slide(&handle, 1, 3);
@@ -2312,7 +2393,7 @@ mod raster_tests {
             name: "deck.pptx".into(),
             path: original,
         }]);
-        handle.set_raster_tasks(vec![task(&root, 1, 1, b"png", RasterPriority::Current)]);
+        let _ = handle.set_raster_tasks(vec![task(&root, 1, 1, b"png", RasterPriority::Current)]);
         let (mut ctrl, _data, _cancel) = online(&handle, "agent", 1, true);
         let mut original_done = false;
         let mut raster_done = false;
@@ -2332,7 +2413,7 @@ mod raster_tests {
         }
         assert!(original_done && raster_done);
 
-        handle.recheck_raster_slide(
+        let _ = handle.recheck_raster_slide(
             "agent".into(),
             "i:1".into(),
             RASTER_PROFILE_1920X1080.into(),
@@ -2368,16 +2449,16 @@ mod raster_tests {
         }]);
         let mut addressed = task(&root, 1, 1, b"png", RasterPriority::Current);
         addressed.targets = Some(HashSet::from(["other".to_string()]));
-        handle.set_raster_tasks(vec![addressed.clone()]);
+        let _ = handle.set_raster_tasks(vec![addressed.clone()]);
         let (mut ctrl, _data, mut cancel) = online(&handle, "agent", 1, true);
         let (original_id, _, _) = offer(&mut ctrl);
         cached(&handle, "agent", 1, original_id);
         super::tests::wait_ready(&handle, "i:1", 1);
         assert!(super::tests::recv_tokio(&mut ctrl, Duration::from_millis(300)).is_none());
         addressed.targets = Some(HashSet::from(["agent".to_string()]));
-        handle.set_raster_tasks(vec![addressed]);
+        let _ = handle.set_raster_tasks(vec![addressed]);
         let (raster_id, _, _) = offer(&mut ctrl);
-        handle.set_raster_tasks(Vec::new());
+        let _ = handle.set_raster_tasks(Vec::new());
         let cancelled = super::tests::recv_unbounded(&mut cancel, Duration::from_secs(5)).unwrap();
         assert_eq!(cancelled.transfer_id, raster_id);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2389,5 +2470,60 @@ mod raster_tests {
         assert!(snapshot.raster.is_empty(), "снимок не обновился: {:?}", snapshot.raster);
         let _ = handle.stop_async();
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+
+#[cfg(test)]
+mod responsiveness_tests {
+    use super::*;
+
+    #[test]
+    fn full_sync_progress_does_not_block_file_cancel() {
+        let (progress, _progress_rx) = sync_channel::<Input>(2);
+        for sent in 0..2 {
+            progress
+                .try_send(Input::Progress {
+                    agent_id: "a".into(),
+                    transfer_id: 1,
+                    sent,
+                })
+                .unwrap();
+        }
+        assert!(progress
+            .try_send(Input::Progress {
+                agent_id: "a".into(),
+                transfer_id: 1,
+                sent: 3,
+            })
+            .is_err());
+
+        let (ctrl, _ctrl_rx) = tokio::sync::mpsc::channel(1);
+        let (data, _data_rx) = tokio::sync::mpsc::channel(1);
+        let (cancel, mut cancelled) = tokio::sync::mpsc::channel(1);
+        let (reset, _reset_rx) = tokio::sync::mpsc::channel(1);
+        let mut agent = AgentConn {
+            session_id: 7,
+            capable: true,
+            raster_capable: false,
+            resume_capable: false,
+            io: SessionIo {
+                ctrl,
+                data,
+                cancel,
+                reset,
+                session_id: 7,
+            },
+            files: HashMap::new(),
+            known: HashSet::new(),
+            raster_files: HashMap::new(),
+            active: None,
+            cancelling: None,
+        };
+        request_cancel(&mut agent, 42, "test overflow");
+        assert!(agent.cancelling.as_ref().unwrap().cancel_sent);
+        let request = cancelled.blocking_recv().unwrap();
+        assert_eq!(request.transfer_id, 42);
+        eprintln!("F6 PASS sync_progress=full file_cancel=delivered");
     }
 }

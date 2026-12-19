@@ -176,6 +176,7 @@ struct State {
     outbound: OutboundQueue,
     pending_close: Option<CloseIntent>,
     last_observation: Option<OoxmlPlayerObservation>,
+    pending_open: Option<PlatformEffect>,
     next_player: u64,
     stopped: bool,
 }
@@ -183,6 +184,7 @@ struct State {
 pub struct OoxmlHost {
     handle: Arc<ApplicationHandle>,
     state: Mutex<State>,
+    preparation: super::super::pse_preparation::PreparationWorker,
 }
 
 impl OoxmlHost {
@@ -190,6 +192,7 @@ impl OoxmlHost {
         Arc::new(Self {
             handle,
             state: Mutex::new(State::default()),
+            preparation: super::super::pse_preparation::PreparationWorker::new(),
         })
     }
 
@@ -215,12 +218,16 @@ impl OoxmlHost {
             } => {
                 *kind == MaterialKind::PowerPoint && {
                     let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-                    state.leases.contains_key(generation) || state.retired.contains_key(generation)
+                    state.leases.contains_key(generation)
+                        || state.retired.contains_key(generation)
+                        || state.pending_open.as_ref().is_some_and(|effect| effect.generation() == *generation)
                 }
             }
             PlatformEffect::LocalRebind { generation, .. } => {
                 let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-                state.leases.contains_key(generation) || state.retired.contains_key(generation)
+                state.leases.contains_key(generation)
+                    || state.retired.contains_key(generation)
+                    || state.pending_open.as_ref().is_some_and(|effect| effect.generation() == *generation)
             }
             _ => false,
         }
@@ -230,6 +237,52 @@ impl OoxmlHost {
         if !self.owns(effect) {
             return None;
         }
+        if let PlatformEffect::LocalOpen {
+            id,
+            generation,
+            group_id,
+            material_sha256,
+            source,
+            ..
+        } = effect
+        {
+            {
+                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                if state.stopped {
+                    return Some(Err("OOXML host остановлен".into()));
+                }
+                if !state.leases.is_empty() {
+                    return Some(Err("прежний OOXML resource ещё не освобождён".into()));
+                }
+                if state.pending_open.as_ref().is_some_and(|pending| {
+                    pending.generation() != *generation || pending.id() != *id
+                }) {
+                    return Some(Err("прежняя OOXML preparation ещё не отменена".into()));
+                }
+                state.pending_open = Some(effect.clone());
+            }
+            return match self.preparation.poll(*id, *group_id, *generation, material_sha256, source) {
+                Ok(super::super::pse_preparation::PreparationStatus::Pending) => Some(Ok(())),
+                Ok(super::super::pse_preparation::PreparationStatus::Ready(analysis)) => {
+                    self.apply_prepared(effect, Some(analysis))
+                }
+                Ok(super::super::pse_preparation::PreparationStatus::Failed(error)) | Err(error) => {
+                    let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                    if state.pending_open.as_ref().is_some_and(|pending| pending.id() == *id) {
+                        state.pending_open = None;
+                    }
+                    Some(Err(error))
+                }
+            };
+        }
+        self.apply_prepared(effect, None)
+    }
+
+    fn apply_prepared(
+        &self,
+        effect: &PlatformEffect,
+        metadata: Option<super::super::pse_preparation::SharedInteractiveAnalysis>,
+    ) -> Option<Result<(), String>> {
         let application = self.handle.snapshot();
         let authority_epoch = application.show.playback.authority_epoch;
         let show_id = application
@@ -237,19 +290,48 @@ impl OoxmlHost {
             .active()
             .and_then(|active| active.participants.values().next())
             .map_or(0, |participant| participant.show_id);
-        let mut metadata = match effect {
-            PlatformEffect::LocalOpen {
-                source,
-                material_sha256,
-                ..
-            } => Some(analyze_interactive_metadata(source, material_sha256)),
-            _ => None,
-        };
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.stopped {
             return Some(Err("OOXML host остановлен".into()));
         }
-        if let PlatformEffect::LocalClose { id, generation, .. } = effect {
+        if let PlatformEffect::LocalClose {
+            id,
+            generation,
+            group_id,
+            material_sha256,
+            ..
+        } = effect
+        {
+            if let Some(open) = state
+                .pending_open
+                .as_ref()
+                .filter(|pending| pending.generation() == *generation)
+                .cloned()
+            {
+                if !state.outbound.can_push(2, OutboundPriority::Critical) {
+                    return Some(Err("OOXML Close terminal queue заполнена".into()));
+                }
+                state.pending_open = None;
+                self.preparation.cancel(open.id(), *group_id, *generation, material_sha256);
+                state
+                    .outbound
+                    .extend(
+                        vec![
+                            result_command(
+                                open.id(),
+                                *generation,
+                                EffectStatus::Cancelled,
+                                Some("OOXML preparation отменена закрытием".into()),
+                            ),
+                            result_command(*id, *generation, EffectStatus::Completed, None),
+                        ],
+                        OutboundPriority::Critical,
+                    )
+                    .expect("close capacity checked");
+                drop(state);
+                self.flush();
+                return Some(Ok(()));
+            }
             let result = apply_close(&mut state, *id, *generation);
             for pending in &mut state.operations {
                 if pending.operation.action == OoxmlPlayerAction::Close
@@ -261,6 +343,12 @@ impl OoxmlHost {
             drop(state);
             self.flush();
             return Some(result);
+        }
+        if let PlatformEffect::LocalOpen { id, .. } = effect {
+            if !state.pending_open.as_ref().is_some_and(|pending| pending.id() == *id) {
+                return Some(Err("OOXML Open preparation устарела или отменена".into()));
+            }
+            state.pending_open = None;
         }
         if !state.outbound.can_push(3, OutboundPriority::Normal) {
             return Some(Err("OOXML outbound queue заполнена".into()));
@@ -287,7 +375,7 @@ impl OoxmlHost {
                     return Some(Err("OOXML Open без MaterialId".into()));
                 };
                 let (slides, interactive_regions, interactive_triggers, embedded_media) =
-                    metadata.take().unwrap_or_default();
+                    metadata.as_deref().cloned().unwrap_or_default();
                 let lease = Lease {
                     material_id,
                     material_sha256: material_sha256.to_ascii_lowercase(),
@@ -1045,7 +1133,50 @@ impl OoxmlHost {
         })
     }
 
+    fn poll_pending_open(&self) {
+        let pending = self
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pending_open
+            .clone();
+        let Some(effect) = pending else { return };
+        if effect.expires_at() <= std::time::Instant::now() {
+            let PlatformEffect::LocalOpen {
+                id,
+                generation,
+                group_id,
+                material_sha256,
+                ..
+            } = &effect
+            else {
+                return;
+            };
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if !state.outbound.can_push(1, OutboundPriority::Critical) {
+                return;
+            }
+            state.pending_open = None;
+            self.preparation.cancel(*id, *group_id, *generation, material_sha256);
+            state
+                .outbound
+                .extend(
+                    vec![result_command(
+                        *id,
+                        *generation,
+                        EffectStatus::Cancelled,
+                        Some("OOXML preparation истекла до открытия".into()),
+                    )],
+                    OutboundPriority::Critical,
+                )
+                .expect("expired open capacity checked");
+            return;
+        }
+        let _ = self.apply(&effect);
+    }
+
     pub fn flush(&self) {
+        self.poll_pending_open();
         flush_outbound(&self.state, |command| {
             match self.handle.try_submit_retain(command) {
                 Ok(_) => Ok(()),
@@ -1064,15 +1195,37 @@ impl OoxmlHost {
     }
 
     pub fn stop(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        state.stopped = true;
-        state.players.clear();
-        state.leases.is_empty() && state.operations.is_empty() && state.pending_close.is_none()
+        let pending = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.stopped = true;
+            state.players.clear();
+            state.pending_open.take()
+        };
+        if let Some(PlatformEffect::LocalOpen {
+            id,
+            generation,
+            group_id,
+            material_sha256,
+            ..
+        }) = pending
+        {
+            self.preparation.cancel(id, group_id, generation, &material_sha256);
+        }
+        let worker_stopped = self.preparation.shutdown(std::time::Duration::from_millis(50));
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        worker_stopped
+            && state.leases.is_empty()
+            && state.operations.is_empty()
+            && state.pending_close.is_none()
     }
 
     pub fn diagnostics(&self) -> (usize, usize, usize) {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        (state.leases.len(), state.players.len(), state.operations.len())
+        (
+            state.leases.len(),
+            state.players.len(),
+            state.operations.len() + usize::from(state.pending_open.is_some()),
+        )
     }
 
     pub fn interaction_identity(&self) -> Option<(String, InteractiveRegionId)> {
@@ -1151,6 +1304,12 @@ fn apply_close(state: &mut State, id: u64, generation: u64) -> Result<(), String
         return Err("OOXML Close относится к неизвестному resource".into());
     }
     let lease = state.leases.get(&generation).cloned();
+    let open_never_claimed = state.players.is_empty()
+        && state.operations.iter().any(|pending| {
+            pending.operation.engine_generation.to_u64() == generation
+                && pending.operation.action == OoxmlPlayerAction::Open
+                && pending.claimed_by.is_none()
+        });
     let cancelled: VecDeque<u64> = state
         .operations
         .iter()
@@ -1164,12 +1323,13 @@ fn apply_close(state: &mut State, id: u64, generation: u64) -> Result<(), String
     state.operations.retain(|pending| {
         pending.operation.engine_generation.to_u64() != generation
     });
-    let viewer_closed = state.detached.remove(&generation)
-        && lease.as_ref().is_some_and(|lease| {
-            !state.players.values().any(|player| {
-                player.lease.generation == lease.generation
-            })
-        });
+    let viewer_closed = open_never_claimed
+        || (state.detached.remove(&generation)
+            && lease.as_ref().is_some_and(|lease| {
+                !state.players.values().any(|player| {
+                    player.lease.generation == lease.generation
+                })
+            }));
     let physical_effect_id = if viewer_closed {
         // detach вызывается только после engine.close/destroyViewer. Если Close
         // пришёл позже detach, повторный player для него не требуется.
@@ -1637,7 +1797,7 @@ fn resolve_hyperlink_slide(player: &Player, target: &HyperlinkTarget) -> Option<
 pub(crate) fn analyze_interactive_metadata(
     source: &std::path::Path,
     material_sha256: &str,
-) -> (Vec<SlideIdentity>, Vec<InteractiveRegion>, Vec<InteractiveTrigger>, Vec<EmbeddedMedia>) {
+) -> Result<(Vec<SlideIdentity>, Vec<InteractiveRegion>, Vec<InteractiveTrigger>, Vec<EmbeddedMedia>), String> {
     let started = std::time::Instant::now();
     match presentator_pptx::analyze_pptx(source) {
         Ok(mut analysis) => {
@@ -1658,19 +1818,19 @@ pub(crate) fn analyze_interactive_metadata(
                 analysis.embedded_media.len(),
                 started.elapsed().as_micros()
             );
-            (
+            Ok((
                 analysis.slides,
                 analysis.interactive_regions,
                 analysis.interactive_triggers,
                 analysis.embedded_media,
-            )
+            ))
         }
         Err(error) => {
             presentator_diagnostics::jlog!(
                 "[TauriOoxml] HYPERLINK_ANALYSIS_UNAVAILABLE elapsed_us={} error={error}",
                 started.elapsed().as_micros()
             );
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            Err(format!("PSE interactive analysis: {error}"))
         }
     }
 }
@@ -2270,6 +2430,30 @@ mod tests {
         assert!(state.pending_close.is_none());
         assert_eq!(results(&state), vec![(CLOSE_ID, GENERATION, EffectStatus::Completed)]);
         assert!(state.retired.contains_key(&GENERATION));
+    }
+
+    #[test]
+    fn close_cancels_unclaimed_open_without_frontend_attach() {
+        let mut state = State::default();
+        state.leases.insert(GENERATION, lease());
+        state.operations.push_back(PendingOperation {
+            operation: operation_from_lease(&90, OoxmlPlayerAction::Open, &lease(), None, None, 3),
+            claimed_by: None,
+        });
+
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+
+        assert!(state.leases.is_empty());
+        assert!(state.operations.is_empty());
+        assert!(state.pending_close.is_none());
+        assert!(state.retired.contains_key(&GENERATION));
+        assert_eq!(
+            results(&state),
+            vec![
+                (90, GENERATION, EffectStatus::Cancelled),
+                (CLOSE_ID, GENERATION, EffectStatus::Completed),
+            ]
+        );
     }
 
     #[test]

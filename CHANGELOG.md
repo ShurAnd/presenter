@@ -38,6 +38,13 @@
 - Chairman reconciliation допускает только абсолютную correction и не повторяет один outcome;
   OOXML→Native Restore с неизвестной animation phase сообщает `Unconfirmed`.
 - Native background остаётся под fullscreen PSE до готовности и при Close/Error.
+- Файловый журнал переведён на bounded asynchronous writer с отдельными normal/critical
+  очередями, batching, диагностикой потерь и ограниченным shutdown; Runtime/UI не ждут disk.
+- PSE interactive analysis выделен в generation-aware preparation worker с bounded queue,
+  результатами и кэшем. Reset/Close и Image/PDF не ждут старый PPTX, ошибки анализа явные.
+- Agent/Fleet/Sync/PowerPoint очереди получили bounded semantics; PresentationStatus coalesced,
+  FileCancel не зависит от Cache/Sync progress, terminal overflow не выдаётся за успех.
+- Preview failure отделён от remote Start допуска; добавлены monotonic queue/worker metrics.
 
 ### Fleet, PSE и воспроизведение
 

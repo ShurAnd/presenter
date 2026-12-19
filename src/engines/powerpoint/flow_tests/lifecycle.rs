@@ -78,10 +78,10 @@ fn host_async_stop_returns_completion_and_is_not_repeated() {
 
 #[test]
 fn end_guard_emits_error_for_current_live_presentation() {
-    let (event_tx, event_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::sync_channel(64);
     let host = Host::new(move |sid, ev| { let _ = event_tx.send((sid, ev)); });
-    let (worker_tx, _worker_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
+    let (worker_tx, _worker_rx) = mpsc::sync_channel(64);
+    let (done_tx, done_rx) = mpsc::sync_channel(64);
     *host.worker.lock().unwrap() = Some(Worker { tx: worker_tx.clone(), priority_tx: worker_tx, epoch: 5, done: done_rx });
     host.current.store(93, Ordering::SeqCst);
     let guard = EndGuard {
@@ -102,10 +102,10 @@ fn end_guard_emits_error_for_current_live_presentation() {
 
 #[test]
 fn end_guard_does_not_send_false_alarm_after_show_closed() {
-    let (event_tx, event_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::sync_channel(64);
     let host = Host::new(move |sid, ev| { let _ = event_tx.send((sid, ev)); });
-    let (worker_tx, _worker_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
+    let (worker_tx, _worker_rx) = mpsc::sync_channel(64);
+    let (done_tx, done_rx) = mpsc::sync_channel(64);
     *host.worker.lock().unwrap() = Some(Worker { tx: worker_tx.clone(), priority_tx: worker_tx, epoch: 2, done: done_rx });
     // current = 0: no presentation is active
     let guard = EndGuard {
@@ -123,11 +123,11 @@ fn end_guard_does_not_send_false_alarm_after_show_closed() {
 
 #[test]
 fn current_zero_without_release_does_not_confirm_shutdown() {
-    let (event_tx, _event_rx) = mpsc::channel();
+    let (event_tx, _event_rx) = mpsc::sync_channel(64);
     let host = Host::new(move |sid, ev| { let _ = event_tx.send((sid, ev)); });
-    let (worker_tx, _worker_rx) = mpsc::channel();
-    let (_worker_done_tx, worker_done_rx) = mpsc::channel();
-    let (guard_done_tx, guard_done_rx) = mpsc::channel();
+    let (worker_tx, _worker_rx) = mpsc::sync_channel(64);
+    let (_worker_done_tx, worker_done_rx) = mpsc::sync_channel(64);
+    let (guard_done_tx, guard_done_rx) = mpsc::sync_channel(64);
     *host.worker.lock().unwrap() = Some(Worker { tx: worker_tx.clone(), priority_tx: worker_tx, epoch: 4, done: worker_done_rx });
     host.current.store(0, Ordering::SeqCst); // так делает restart()
     let guard = EndGuard {
@@ -148,11 +148,11 @@ fn current_zero_without_release_does_not_confirm_shutdown() {
 
 #[test]
 fn end_guard_does_not_signal_success_without_confirmed_close() {
-    let (event_tx, _event_rx) = mpsc::channel();
+    let (event_tx, _event_rx) = mpsc::sync_channel(64);
     let host = Host::new(move |sid, ev| { let _ = event_tx.send((sid, ev)); });
-    let (worker_tx, _worker_rx) = mpsc::channel();
-    let (_worker_done_tx, worker_done_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
+    let (worker_tx, _worker_rx) = mpsc::sync_channel(64);
+    let (_worker_done_tx, worker_done_rx) = mpsc::sync_channel(64);
+    let (done_tx, done_rx) = mpsc::sync_channel(64);
     *host.worker.lock().unwrap() = Some(Worker { tx: worker_tx.clone(), priority_tx: worker_tx, epoch: 7, done: worker_done_rx });
     host.current.store(77, Ordering::SeqCst);
     let guard = EndGuard {
@@ -172,11 +172,11 @@ fn end_guard_does_not_signal_success_without_confirmed_close() {
 
 #[test]
 fn end_guard_does_not_accept_release_of_previous_generation_for_new_show() {
-    let (event_tx, _event_rx) = mpsc::channel();
+    let (event_tx, _event_rx) = mpsc::sync_channel(64);
     let host = Host::new(move |sid, ev| { let _ = event_tx.send((sid, ev)); });
-    let (worker_tx, _worker_rx) = mpsc::channel();
-    let (_worker_done_tx, worker_done_rx) = mpsc::channel();
-    let (done_tx, done_rx) = mpsc::channel();
+    let (worker_tx, _worker_rx) = mpsc::sync_channel(64);
+    let (_worker_done_tx, worker_done_rx) = mpsc::sync_channel(64);
+    let (done_tx, done_rx) = mpsc::sync_channel(64);
     *host.worker.lock().unwrap() = Some(Worker { tx: worker_tx.clone(), priority_tx: worker_tx, epoch: 9, done: worker_done_rx });
     host.current.store(78, Ordering::SeqCst);
     let guard = EndGuard {
@@ -193,10 +193,10 @@ fn end_guard_does_not_accept_release_of_previous_generation_for_new_show() {
 
 #[test]
 fn end_guard_ignores_stale_worker_after_restart() {
-    let (event_tx, event_rx) = mpsc::channel();
+    let (event_tx, event_rx) = mpsc::sync_channel(64);
     let host = Host::new(move |sid, ev| { let _ = event_tx.send((sid, ev)); });
-    let (worker_tx, _worker_rx) = mpsc::channel();
-    let (done_tx, _done_rx) = mpsc::channel();
+    let (worker_tx, _worker_rx) = mpsc::sync_channel(64);
+    let (done_tx, _done_rx) = mpsc::sync_channel(64);
     let (new_done_tx, new_done_rx) = mpsc::channel::<()>();
     drop(new_done_tx);
     *host.worker.lock().unwrap() = Some(Worker { tx: worker_tx.clone(), priority_tx: worker_tx, epoch: 3, done: new_done_rx });

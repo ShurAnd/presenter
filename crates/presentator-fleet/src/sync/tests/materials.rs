@@ -19,7 +19,7 @@ use super::*;
             file_transfer: false,
             raster_slides: false,
             resume_transfer: false,
-            io: SessionIo { ctrl: ctrl_tx, data: data_tx, cancel: tokio::sync::mpsc::unbounded_channel().0, reset: tokio::sync::mpsc::unbounded_channel().0, session_id: 9 },
+            io: SessionIo { ctrl: ctrl_tx, data: data_tx, cancel: tokio::sync::mpsc::channel(64).0, reset: tokio::sync::mpsc::channel(64).0, session_id: 9 },
         });
         std::thread::sleep(Duration::from_millis(200));
         let snap = handle.snapshot();

@@ -1,6 +1,6 @@
 # Architecture v3 — аудит отказоустойчивости и технический проект
 
-Статус: аудит исходного состояния и проект дальнейшей миграции; реализация №15.1 отмечена в §2.1.
+Статус: аудит исходного состояния и проект дальнейшей миграции; реализация №15.1 и №15.2 отмечена в §2.1–2.2.
 База аудита: `1c38a369c05c2f346e4a862594095c3406e6579d`, ветка `v3.2`.
 Версии Application API 1, Fleet Protocol 4, `.fleet` 2 и `.presentatorpack` 1 сохраняются.
 
@@ -84,6 +84,23 @@ outcome не запускает действие повторно. OOXML→Nativ
 Временные probes исходного аудита были удалены после выполнения; выводы сохранены в
 `target/test-results/architecture-v3/`, который не входит в Git. Ни один FAIL не используется как
 доказательство первопричины реальных зависаний владельца.
+
+### 2.2. Состояние после реализации №15.2
+
+- Журнал использует отдельный bounded asynchronous writer: normal 1024, critical 128,
+  batching до 64, диагностика потерь/ошибок, контролируемые flush и ограниченный shutdown.
+  Runtime/UI не выполняют файловую запись синхронно и не имеют fallback на неё.
+- PSE interactive analysis вынесен в постоянный generation-aware preparation worker с очередью
+  16, results 32 и кэшем 8. Close/Reset инвалидирует preparation; поздние результаты не меняют
+  новый показ, ошибка анализа не подменяется пустыми интерактивными метаданными.
+- Agent release/rejection/cache, Sync input/hash/cancel и PowerPoint normal/priority ограничены.
+  PresentationStatus остаётся latest-value watch. FileCancel сохраняется и повторяется независимо
+  от CacheJob/Sync progress; terminal overflow даёт Unconfirmed, а не ложный Idle.
+- Preview error не участвует в Start planning. Добавлены monotonic queue/worker metrics и
+  воспроизводимые fault tests F1–F12. `EffectHost::stop` и preparation shutdown ограничены по времени.
+- Глобальный Fleet Controller critical overflow, зависший player/finishing, отдельные
+  PDF/Image/Raster/Video result channels и независимый Emergency Controller остаются открытыми
+  задачами соответствующих пакетов. Player Supervisor, StageHost и process isolation не реализованы.
 
 ## 3. Фактическая архитектура
 

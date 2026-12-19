@@ -25,6 +25,15 @@ PSE остаётся TypeScript-адаптером, а не обязательн
 Внешние сетевые ресурсы не загружаются свободно; действуют CSP, ZIP/XML limits и
 256 МиБ limit для PSE PPTX.
 
+## Асинхронная подготовка
+
+Interactive ZIP/XML analysis исполняется постоянным preparation worker на Controller или Agent,
+а не в Application/Agent Runtime или общем EffectHost. Очередь ограничена 16 запросами,
+poll-results — 32, кэш — 8 материалами с версиями analyzer/schema. Полная identity включает
+operation/show/material/generation; Close и Reset инвалидируют preparation, поздние результаты
+отбрасываются. PSE не считается готовым до обязательного анализа; ошибка имеет явный Failed
+результат и не подменяется пустыми интерактивными метаданными. Новый поток на запрос не создаётся.
+
 ## Навигация и interactive identity
 
 LocalOpen/LocalStep/LocalClose/LocalRebind проходят через Application Runtime и trusted

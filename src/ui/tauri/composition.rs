@@ -48,6 +48,7 @@ mod fleet_setup;
 /// effects are forwarded to the dedicated Windows stage host thread.
 pub struct EffectHost {
     stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<bool>>,
 }
 
@@ -58,6 +59,7 @@ impl EffectHost {
         ooxml: Option<Arc<OoxmlHost>>,
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
         let (tx, rx) = sync_channel::<MaterialJob>(64);
         let material_handle = handle.clone();
         let mut dispatcher = presentator_api::TrustedEffectDispatcher::new(
@@ -66,6 +68,7 @@ impl EffectHost {
             Box::new(TauriMaterialExecutor::new(material_handle.clone(), tx)),
         );
         let thread_stop = stop.clone();
+        let thread_done = done.clone();
         let join = std::thread::Builder::new()
             .name("tauri-effect-host".into())
             .spawn(move || {
@@ -95,14 +98,22 @@ impl EffectHost {
                         confirmed = false;
                     }
                 }
+                thread_done.store(true, Ordering::SeqCst);
                 confirmed
             })
             .map_err(|error| format!("effect host thread: {error}"))?;
-        Ok(Self { stop, join: Some(join) })
+        Ok(Self { stop, done, join: Some(join) })
     }
 
     pub fn stop(&mut self) -> bool {
         self.stop.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !self.done.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !self.done.load(Ordering::SeqCst) {
+            return false;
+        }
         self.join
             .take()
             .is_none_or(|join| join.join().unwrap_or(false))

@@ -11,7 +11,7 @@
 | OPS-001 | P0 | Operator/Runtime | Обеспечить восстановление при зависшем Application/Agent Runtime и WebView: Supervisor, независимый Emergency Controller и heartbeat; текущий Runtime остаётся SPOF | OPEN |
 | OPS-002 | P0 | Engines/Runtime | Устранить блокировку нового материала при зависшем `AgentShow.finishing`; ввести Player Supervisor без выдачи timeout за release и изолировать отказ от остальных Agent | OPEN |
 | PSE-001 | P0 | PSE lifecycle | Продолжить поиск intermittent PSE Open Failed на физических Agent; attach race исправлен, 20 same-host Open/Close не дают terminal failure, но не заменяют приёмку | OPEN |
-| QUEUE-001 | P1 | Runtime/Queues | Устранить unbounded Agent release/rejection/cache, Sync Input и PPT channels; сделать журнал bounded async без `flush()` под глобальным Mutex в caller | OPEN |
+| QUEUE-002 | P2 | Engines/Queues | Ограничить PDF/Image/Raster/Video result channels с сохранением terminal release и latest-frame semantics | OPEN |
 | FLEET-004 | P0 | Fleet Controller | Не останавливать весь Controller при критическом FleetEvent overflow; обеспечить per-Agent terminal buffers/resync и тест paused Runtime | OPEN |
 | STAGE-001 | P0 | StageHost/Recovery | Вынести фон/Z-order/монитор/DPI/cursor из AgentShow в persistent StageHost; подтверждать FirstFrame и фактическую видимость, исключить desktop flash при player crash/reset | OPEN |
 | ARCH-001 | P1 | Architecture v3 | Выполнять поэтапную миграцию по `architecture/ROADMAP_V3.md`; исходники, доказательства и границы отказов — `architecture/ARCHITECTURE_V3.md` | OPEN |

@@ -104,7 +104,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Профиль должен быть разрешён до журнала, конфигурации и выбора режима.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Err(e) = profile::init(&args) {
-        journal::init(
+        let _journal_guard = journal::init(
             journal::path_for(&profile::base_root()),
             Arc::new(presentator_platform_windows::SystemClock),
             env!("CARGO_PKG_VERSION"),
@@ -117,7 +117,7 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
-    journal::init(
+    let _journal_guard = journal::init(
         journal::path_for(&profile::data_dir()),
         Arc::new(presentator_platform_windows::SystemClock),
         env!("CARGO_PKG_VERSION"),

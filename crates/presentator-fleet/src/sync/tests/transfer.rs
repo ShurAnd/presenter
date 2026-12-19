@@ -258,13 +258,13 @@ use super::*;
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(active(&handle), 1, "параллельность 1");
-        handle.set_network_limits(2, 0);
+        let _ = handle.set_network_limits(2, 0);
         let deadline = Instant::now() + Duration::from_secs(3);
         while active(&handle) < 2 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(active(&handle), 2, "повышение лимита применяется без перезапуска");
-        handle.set_network_limits(1, 0);
+        let _ = handle.set_network_limits(1, 0);
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(active(&handle), 2, "понижение не прерывает уже идущие передачи");
         drop(receivers);
@@ -525,7 +525,7 @@ use super::*;
         assert_eq!(second_file.sha256, crate::transfer::hex(&Sha256::digest(&b_data)));
 
         // Повторяем только неудачный A; источник уже доступен.
-        handle.retry();
+        let _ = handle.retry();
         let (retry_id, retry_file) = loop {
             match recv_tokio(&mut ctrl_rx, Duration::from_secs(5)) {
                 Some(ControllerToAgent::FileOffer { transfer_id, file, .. }) if file.sha256 != second_file.sha256 => {

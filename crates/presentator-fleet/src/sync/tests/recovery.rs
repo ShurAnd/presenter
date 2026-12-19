@@ -173,7 +173,7 @@ use super::*;
             assert!(Instant::now() < deadline, "ошибка не появилась: {snap:?}");
             std::thread::sleep(Duration::from_millis(10));
         }
-        handle.retry();
+        let _ = handle.retry();
         let second = recv_tokio(&mut ctrl_rx, Duration::from_secs(5)).expect("повторный FileOffer");
         let second_id = match second {
             ControllerToAgent::FileOffer { transfer_id, .. } => transfer_id,
@@ -191,7 +191,7 @@ use super::*;
         let snap = wait_ready(&handle, "i:1", 1);
         assert_eq!(snap.errors, 0);
         // Повторное нажатие не должно предлагать уже готовый материал.
-        handle.retry();
+        let _ = handle.retry();
         assert!(recv_tokio(&mut ctrl_rx, Duration::from_millis(400)).is_none());
         let _ = handle.stop_async();
         let _ = std::fs::remove_dir_all(&root);
@@ -230,7 +230,7 @@ use super::*;
         };
         assert_ne!(a_sha, b_sha);
         // B ещё активен: повтор A должен встать в ожидание, не отменяя B.
-        handle.retry();
+        let _ = handle.retry();
         assert!(recv_tokio(&mut ctrl_rx, Duration::from_millis(300)).is_none());
         let _ = handle.sender().send(Input::Response {
             agent_id: "agent-test".into(),

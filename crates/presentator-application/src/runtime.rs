@@ -198,7 +198,7 @@ pub struct ApplicationHandle {
     snapshot: Arc<RwLock<Arc<ApplicationSnapshot>>>,
     /// Sender sync worker'а, созданного Application Runtime. GUI получает его
     /// только для передачи в Controller server, не владея lifecycle.
-    sync_port: Arc<Mutex<Option<Sender<presentator_fleet::sync::Input>>>>,
+    sync_port: Arc<Mutex<Option<presentator_fleet::sync::InputSender>>>,
     stop: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     done_rx: Mutex<Receiver<()>>,
@@ -225,8 +225,17 @@ fn send_routed_input(
     let is_emergency = is_emergency_command(&command);
     let tx = if is_emergency { emergency } else { ordinary };
     let result = tx.try_send(RuntimeInput::Command { id, command, reply });
-    if result.is_ok() && is_emergency {
-        let _ = ordinary.try_send(RuntimeInput::Wake);
+    if is_emergency {
+        let metrics = presentator_diagnostics::queue::register(
+            "application.runtime.emergency.queue",
+            EMERGENCY_INPUT_CAPACITY,
+        );
+        if result.is_ok() {
+            metrics.enqueued();
+            let _ = ordinary.try_send(RuntimeInput::Wake);
+        } else {
+            metrics.rejected();
+        }
     }
     result
 }
@@ -555,7 +564,7 @@ impl ApplicationHandle {
     /// Sender существующего sync worker'а для Controller server. `None`, пока
     /// Application Runtime не запустил синхронизацию. GUI не создаёт второй
     /// handle и не владеет его lifecycle.
-    pub fn sync_sender(&self) -> Option<Sender<presentator_fleet::sync::Input>> {
+    pub fn sync_sender(&self) -> Option<presentator_fleet::sync::InputSender> {
         match self.sync_port.lock() {
             Ok(port) => port.clone(),
             Err(error) => error.into_inner().clone(),
@@ -755,10 +764,18 @@ impl super::raster::RasterSyncPort for ApplicationHandle {
         self.sync_snapshot().snapshot.unwrap_or_default()
     }
 
-    fn set_raster_tasks(&self, sources: Vec<presentator_fleet::sync::RasterSource>) {
-        if let Some(sender) = self.sync_sender() {
-            let _ = sender.send(presentator_fleet::sync::Input::SetRasterTasks(sources));
-        }
+    fn set_raster_tasks(&self, sources: Vec<presentator_fleet::sync::RasterSource>) -> Result<(), String> {
+        let Some(sender) = self.sync_sender() else {
+            return Err("Fleet sync worker не запущен".into());
+        };
+        sender
+            .try_send(presentator_fleet::sync::Input::SetRasterTasks(sources))
+            .map_err(|error| {
+                presentator_diagnostics::jlog_critical!(
+                    "[Application] RASTER_SYNC_TASKS_DEFERRED reason={error}"
+                );
+                format!("sync input недоступен: {error}")
+            })
     }
 }
 
@@ -1030,7 +1047,7 @@ fn run_runtime(
     wake: Arc<dyn Fn() + Send + Sync>,
     journal: Arc<Mutex<CommandJournal>>,
     cancelled_effects: super::effects::CancelledEffectSet,
-    sync_port: Arc<Mutex<Option<Sender<presentator_fleet::sync::Input>>>>,
+    sync_port: Arc<Mutex<Option<presentator_fleet::sync::InputSender>>>,
     wake_tx: SyncSender<RuntimeInput>,
     dependencies: ApplicationDependencies,
 ) {
@@ -1099,9 +1116,17 @@ fn run_runtime(
     scheduler.schedule_after(Duration::from_millis(100), ScheduledTask::VinteoTick);
     scheduler.schedule_after(Duration::from_millis(100), ScheduledTask::SceneTick);
     scheduler.schedule_after(MATERIAL_TICK, ScheduledTask::MaterialTick);
-
+    let iteration_metrics = presentator_diagnostics::queue::register(
+        "application.runtime.iteration",
+        MAX_INPUTS_PER_ITERATION,
+    );
+    let emergency_metrics = presentator_diagnostics::queue::register(
+        "application.runtime.emergency.queue",
+        EMERGENCY_INPUT_CAPACITY,
+    );
 
     while !stop.load(Ordering::SeqCst) {
+        let iteration_started = Instant::now();
         runtime.metrics.iterations = runtime.metrics.iterations.saturating_add(1);
         let now = Instant::now();
         let mut immediate = false;
@@ -1116,7 +1141,10 @@ fn run_runtime(
                 Ok(message) => {
                     processed += 1;
                     emergency += 1;
+                    emergency_metrics.dequeued();
+                    let emergency_started = Instant::now();
                     handle_input(message, &mut runtime, &events, &wake, &snapshot_cell, &stop);
+                    emergency_metrics.emergency_dispatched(emergency_started.elapsed());
                 }
                 Err(_) => break,
             }
@@ -1323,6 +1351,7 @@ fn run_runtime(
         // Gap доставляется даже если после переполнения больше нет прикладной
         // активности: ожидание нового события не скрывает потерю последовательности.
         runtime.flush_event_gap(&events, &wake);
+        iteration_metrics.processed(iteration_started.elapsed());
         if immediate {
             continue;
         }
@@ -2529,7 +2558,8 @@ fn duplicate_active_start(runtime: &RuntimeState, material_id: u64) -> Option<(u
     let file = runtime.materials.get(material_id)?.file_meta()?;
     let snapshot = runtime.show.snapshot();
     let active = snapshot.active()?;
-    (active.material.size == file.size
+    (!active.closing
+        && active.material.size == file.size
         && active
             .material
             .sha256
@@ -2675,7 +2705,8 @@ fn handle_show_command(
                 (material, record.kind, record.slide_total())
             };
             if let Some(active) = runtime.show.snapshot().active().filter(|active| {
-                active.material.size == material.0.size
+                !active.closing
+                    && active.material.size == material.0.size
                     && active
                         .material
                         .sha256
@@ -4151,5 +4182,96 @@ mod reset_routing_tests {
             AppCommand::Show(ShowCommand::ForceResetShow),
             reply,
         ).is_err());
+    }
+
+    #[test]
+    fn blocked_journal_for_ten_seconds_does_not_stop_runtime_commands() {
+        use presentator_diagnostics::journal::JournalSink;
+        use std::sync::atomic::AtomicBool;
+
+        struct BlockedSink {
+            release: std::sync::mpsc::Receiver<()>,
+            started: Arc<AtomicBool>,
+            released: Arc<AtomicBool>,
+        }
+        impl JournalSink for BlockedSink {
+            fn write_batch(&mut self, _lines: &[String]) -> std::io::Result<()> {
+                self.started.store(true, Ordering::SeqCst);
+                let result = self.release.recv_timeout(Duration::from_secs(10)).map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, error)
+                });
+                self.released.store(true, Ordering::SeqCst);
+                result?;
+                Ok(())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "presentator-journal-fault-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dependencies = crate::probe::probe_dependencies(&dir);
+        let (release, released) = sync_channel(1);
+        let writer_started = Arc::new(AtomicBool::new(false));
+        let writer_released = Arc::new(AtomicBool::new(false));
+        let guard = presentator_diagnostics::journal::init_with_sink_for_test(
+            dir.join("blocked.log"),
+            dependencies.clock.clone(),
+            "test",
+            Box::new(BlockedSink {
+                release: released,
+                started: writer_started.clone(),
+                released: writer_released.clone(),
+            }),
+        )
+        .expect("test journal initialization");
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let mut runtime = ApplicationHandle::start(
+            AppMode::Controller,
+            None,
+            wake,
+            dependencies,
+        );
+        let wait_started = Instant::now();
+        while !writer_started.load(Ordering::SeqCst) && wait_started.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(writer_started.load(Ordering::SeqCst), "journal writer не заблокирован");
+
+        let commands_started = Instant::now();
+        for _ in 0..16 {
+            let result = runtime.submit(AppCommand::Recovery(
+                crate::commands::RecoveryCommand::CancelPending,
+            ));
+            assert!(!matches!(result, CommandReply::Pending { .. } | CommandReply::Rejected(_)));
+        }
+        let reset_started = Instant::now();
+        let reset = runtime.submit(AppCommand::Show(ShowCommand::ForceResetShow));
+        let emergency_us = reset_started.elapsed().as_micros();
+        assert!(!matches!(reset, CommandReply::Pending { .. } | CommandReply::Rejected(_)));
+        let commands_elapsed = commands_started.elapsed();
+        assert!(commands_elapsed < Duration::from_secs(2));
+        assert!(writer_started.load(Ordering::SeqCst));
+        assert!(!writer_released.load(Ordering::SeqCst), "writer должен оставаться заблокированным");
+
+        std::thread::sleep(Duration::from_secs(10).saturating_sub(commands_started.elapsed()));
+        let _ = release.try_send(());
+        let shutdown = runtime.shutdown_blocking();
+        assert!(shutdown.is_some());
+        drop(guard);
+        let metrics = presentator_diagnostics::journal::diagnostics();
+        assert!(metrics.normal_capacity + metrics.critical_capacity <= 1152);
+        eprintln!(
+            "F1 PASS commands_elapsed_ms={} emergency_us={} writer_block_ms=10000 queue_high_water={}",
+            commands_elapsed.as_millis(),
+            emergency_us,
+            metrics.high_water
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

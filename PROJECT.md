@@ -99,6 +99,10 @@ Active StartSelected mode не перезаписывает next preference. Sco
 Timeout не доказывает закрытие COM или worker. Смена роли ждёт подтверждённого shutdown;
 при Unconfirmed новая роль не создаётся. Фоновые workers входят в ShutdownBarrier.
 
+PSE interactive analysis выполняется в отдельном generation-aware worker с bounded queue,
+results и кэшем; Close/Reset и независимые материалы не ждут ZIP/XML. Файловый журнал
+использует отдельный bounded asynchronous writer с batching и не делает disk I/O в Runtime/UI.
+
 ## Application API и GUI
 
 `presentator-api` отделяет frontend DTO/UserCommand от внутренних AppCommand,

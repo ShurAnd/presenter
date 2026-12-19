@@ -436,7 +436,7 @@ fn scene_status_roundtrip_keeps_controller_responsive() {
     let (operation_id, delivered) = wait_scene_command(&agent);
     assert_eq!(operation_id, 4_242);
     assert_eq!(delivered, scene);
-    agent.publish_scene_status(session, operation_id, true, true, scene.clone(), None);
+    let _ = agent.publish_scene_status(session, operation_id, true, true, scene.clone(), None);
     wait_snapshot(&controller, 5.0, |s| {
         s.scenes
             .get("scene-a")

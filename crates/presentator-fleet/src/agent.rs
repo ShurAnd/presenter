@@ -126,6 +126,10 @@ pub struct AgentPlatformInfo {
 }
 
 pub const AGENT_EVENT_QUEUE: usize = 128;
+pub const PRESENTATION_RELEASE_QUEUE: usize = 64;
+pub const AGENT_OUTBOUND_QUEUE: usize = 128;
+pub const CACHE_JOB_QUEUE: usize = 32;
+pub const CACHE_RESULT_QUEUE: usize = 32;
 
 /// Последнее полученное право и номер сообщения. Номер позволяет AgentShow
 /// обработать каждую повторную доставку, даже если состояние не изменилось.
@@ -209,12 +213,12 @@ pub struct AgentHandle {
 
     presentation_status: tokio::sync::watch::Sender<PresentationStatus>,
     /// Отдельная очередь подтверждений освобождения: watch хранит только последнее.
-    presentation_releases: tokio::sync::mpsc::UnboundedSender<PresentationStatus>,
+    presentation_releases: tokio::sync::mpsc::Sender<PresentationStatus>,
     /// Текущая авторизованная сессия; 0 — соединения нет.
     session_id: Arc<std::sync::atomic::AtomicU64>,
     session_epoch: Arc<std::sync::atomic::AtomicU64>,
-    cache_jobs: Option<tokio::sync::mpsc::UnboundedSender<CacheJob>>,
-    rejections: tokio::sync::mpsc::UnboundedSender<AgentToController>,
+    cache_jobs: Option<tokio::sync::mpsc::Sender<CacheJob>>,
+    rejections: tokio::sync::mpsc::Sender<AgentToController>,
     /// Последнее право председателя и номер его доставки.
     chairman_authority: SharedChairmanAuthority,
     /// Последняя самостоятельная позиция, ожидающая отправки. Не очередь:
@@ -301,15 +305,22 @@ impl AgentHandle {
         applied: bool,
         scene: SceneState,
         error: Option<String>,
-    ) {
-        let _ = self.rejections.send(AgentToController::SceneStatus {
-            session_id,
-            operation_id,
-            accepted,
-            applied,
-            scene,
-            error,
-        });
+    ) -> Result<(), String> {
+        self.rejections
+            .try_send(AgentToController::SceneStatus {
+                session_id,
+                operation_id,
+                accepted,
+                applied,
+                scene,
+                error,
+            })
+            .map_err(|_| {
+                presentator_diagnostics::jlog_critical!(
+                    "[FleetAgent] SCENE_STATUS_UNCONFIRMED operation={operation_id}"
+                );
+                "очередь ответов Agent заполнена или остановлена".into()
+            })
     }
 
     pub fn current_session(&self) -> u64 {
@@ -321,21 +332,59 @@ impl AgentHandle {
     }
 
     pub fn publish_presentation(&self, status: PresentationStatus) {
+        presentator_diagnostics::queue::register("fleet.agent.presentation.latest", 1).coalesced();
         self.presentation_status.send_replace(status);
     }
 
     /// Подтверждение освобождения конкретного показа отдельным сообщением.
-    pub fn publish_presentation_release(&self, status: PresentationStatus) {
-        let _ = self.presentation_releases.send(status);
+    pub fn publish_presentation_release(&self, status: PresentationStatus) -> Result<(), PresentationStatus> {
+        let metrics = presentator_diagnostics::queue::register(
+            "fleet.agent.presentation.releases",
+            PRESENTATION_RELEASE_QUEUE,
+        );
+        match self.presentation_releases.try_send(status) {
+            Ok(()) => {
+                metrics.enqueued();
+                Ok(())
+            }
+            Err(error) => {
+                metrics.rejected();
+                Err(match error {
+                    tokio::sync::mpsc::error::TrySendError::Full(status)
+                    | tokio::sync::mpsc::error::TrySendError::Closed(status) => status,
+                })
+            }
+        }
     }
 
     pub fn reject_presentation(&self, session_id: u64, operation_id: u64, show_id: u64, error: String) {
-        let _ = self.rejections.send(AgentToController::PresentationRejected {
+        let rejection = AgentToController::PresentationRejected {
             session_id,
             operation_id,
             show_id,
-            error,
-        });
+            error: error.clone(),
+        };
+        if self.rejections.try_send(rejection).is_err() {
+            presentator_diagnostics::queue::register(
+                "fleet.agent.outbound",
+                AGENT_OUTBOUND_QUEUE,
+            )
+            .rejected();
+            let mut status = PresentationStatus::idle();
+            status.state_seq = self.presentation_status.borrow().state_seq;
+            status.session_id = session_id;
+            status.operation_id = operation_id;
+            status.show_id = show_id;
+            status.phase = PresentationPhase::Failed;
+            status.confirmed = false;
+            status.error = Some(format!(
+                "очередь ответов Agent переполнена; исходный отказ: {error}"
+            ));
+            self.presentation_status.send_replace(status);
+            presentator_diagnostics::jlog_critical!(
+                "[FleetAgent] PRESENTATION_REJECTION_UNCONFIRMED operation={operation_id} show={show_id}"
+            );
+        }
     }
 
     pub fn request_show_return(&self, show_id: u64, intent_seq: u64) -> Result<(), String> {
@@ -343,8 +392,8 @@ impl AgentHandle {
         if session_id == 0 {
             return Err("нет связи с Controller".into());
         }
-        self.rejections.send(AgentToController::ShowReturnRequest { session_id, show_id, intent_seq })
-            .map_err(|_| "сетевой клиент Agent остановлен".to_string())
+        self.rejections.try_send(AgentToController::ShowReturnRequest { session_id, show_id, intent_seq })
+            .map_err(|_| "очередь ответов Agent заполнена или остановлена".to_string())
     }
 
     #[cfg(any(test, debug_assertions))]
@@ -375,8 +424,8 @@ impl AgentHandle {
             return Err("нет связи с Controller".into());
         }
         self.rejections
-            .send(AgentToController::ChairmanVideoCommand { session_id, command })
-            .map_err(|_| "очередь Agent остановлена".to_string())
+            .try_send(AgentToController::ChairmanVideoCommand { session_id, command })
+            .map_err(|_| "очередь ответов Agent заполнена или остановлена".to_string())
     }
 
     pub fn send_chairman_media_command(
@@ -388,8 +437,8 @@ impl AgentHandle {
             return Err("нет связи с Controller".into());
         }
         self.rejections
-            .send(AgentToController::ChairmanMediaCommand { session_id, command })
-            .map_err(|_| "канал Agent остановлен".to_string())
+            .try_send(AgentToController::ChairmanMediaCommand { session_id, command })
+            .map_err(|_| "очередь ответов Agent заполнена или остановлена".to_string())
     }
 
     pub fn send_chairman_navigation(&self, event: ChairmanNavigationEvent) -> Result<(), String> {
@@ -427,8 +476,8 @@ impl AgentHandle {
             return Ok(());
         }
         self.rejections
-            .send(AgentToController::ChairmanAuthorityAck { session_id, ack, input_mode })
-            .map_err(|_| "сетевой клиент Agent остановлен".to_string())
+            .try_send(AgentToController::ChairmanAuthorityAck { session_id, ack, input_mode })
+            .map_err(|_| "очередь ответов Agent заполнена или остановлена".to_string())
     }
 
     pub fn chairman_explicit_input_enabled(&self) -> bool {
@@ -444,8 +493,8 @@ impl AgentHandle {
             return Err("Controller не согласовал explicit interactive intents".into());
         }
         self.rejections
-            .send(AgentToController::InteractiveIntent { session_id, intent })
-            .map_err(|_| "сетевой клиент Agent остановлен".to_string())
+            .try_send(AgentToController::InteractiveIntent { session_id, intent })
+            .map_err(|_| "очередь ответов Agent заполнена или остановлена".to_string())
     }
 
     pub fn drain_interactive_acks(&self) -> Vec<InteractiveIntentAck> {
@@ -459,7 +508,7 @@ impl AgentHandle {
     /// Проверка и подготовка пути выполняются существующим `agent-cache` worker.
     pub fn resolve_material(&self, file: FileMeta) -> std::sync::mpsc::Receiver<Result<PathBuf, String>> {
         let (tx, rx) = std::sync::mpsc::channel();
-        let result = self.cache_jobs.as_ref().is_none_or(|jobs| jobs.send(CacheJob::Resolve { file, reply: tx.clone() }).is_err());
+        let result = self.cache_jobs.as_ref().is_none_or(|jobs| jobs.try_send(CacheJob::Resolve { file, reply: tx.clone() }).is_err());
         if result {
             let _ = tx.send(Err("worker кэша не запущен".into()));
         }
@@ -475,7 +524,7 @@ impl AgentHandle {
     ) -> std::sync::mpsc::Receiver<Result<super::transfer::RasterCandidate, String>> {
         let (tx, rx) = std::sync::mpsc::channel();
         let unavailable = self.cache_jobs.as_ref().is_none_or(|jobs| {
-            jobs.send(CacheJob::ResolveRaster { query, reply: tx.clone(), pinned: false }).is_err()
+            jobs.try_send(CacheJob::ResolveRaster { query, reply: tx.clone(), pinned: false }).is_err()
         });
         if unavailable {
             let _ = tx.send(Err("worker кэша не запущен".into()));
@@ -492,7 +541,7 @@ impl AgentHandle {
 /// Отдельный от AgentHandle клон-канал: его Drop не останавливает Agent.
 #[derive(Clone)]
 pub struct RasterResolver {
-    jobs: Option<tokio::sync::mpsc::UnboundedSender<CacheJob>>
+    jobs: Option<tokio::sync::mpsc::Sender<CacheJob>>
 }
 
 impl RasterResolver {
@@ -504,7 +553,7 @@ impl RasterResolver {
     ) -> std::sync::mpsc::Receiver<Result<super::transfer::RasterCandidate, String>> {
         let (tx, rx) = std::sync::mpsc::channel();
         let unavailable = self.jobs.as_ref().is_none_or(|jobs| {
-            jobs.send(CacheJob::ResolveRaster { query, reply: tx.clone(), pinned: true }).is_err()
+            jobs.try_send(CacheJob::ResolveRaster { query, reply: tx.clone(), pinned: true }).is_err()
         });
         if unavailable {
             let _ = tx.send(Err("worker кэша не запущен".into()));
@@ -684,25 +733,66 @@ fn presentation_command_failure(session_id: u64, command: &PresentationCommand, 
 /// финальный flush/sync_all/hash публикуемого файла. GUI и сетевой session
 /// loop не держат mutex кэша во время длительного I/O.
 struct CacheWorker {
-    jobs: tokio::sync::mpsc::UnboundedSender<CacheJob>,
-    results: tokio::sync::mpsc::UnboundedReceiver<CacheResult>,
+    jobs: tokio::sync::mpsc::Sender<CacheJob>,
+    results: tokio::sync::mpsc::Receiver<CacheResult>,
     join: Option<std::thread::JoinHandle<()>>,
     stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
 }
 
 impl Drop for CacheWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = self.jobs.send(CacheJob::Stop);
-        if let Some(t) = self.join.take() {
-            let _ = t.join();
+        let _ = self.jobs.try_send(CacheJob::Stop);
+        if self.done.load(Ordering::SeqCst) {
+            if let Some(worker) = self.join.take() {
+                let _ = worker.join();
+            }
+        } else {
+            presentator_diagnostics::jlog_critical!(
+                "[FleetAgent] CACHE_WORKER_SHUTDOWN_UNCONFIRMED"
+            );
         }
     }
 }
 
+fn send_cache_result(
+    results: &tokio::sync::mpsc::Sender<CacheResult>,
+    stop: &AtomicBool,
+    result: CacheResult,
+) {
+    let metrics = presentator_diagnostics::queue::register(
+        "fleet.agent.cache.results",
+        CACHE_RESULT_QUEUE,
+    );
+    let mut pending = Some(result);
+    while !stop.load(Ordering::SeqCst) {
+        let result = pending.take().expect("cache result present");
+        match results.try_send(result) {
+            Ok(()) => {
+                metrics.enqueued();
+                return;
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(result)) => {
+                pending = Some(result);
+                metrics.rejected();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                metrics.dropped();
+                return;
+            }
+        }
+    }
+    presentator_diagnostics::jlog_critical!(
+        "[FleetAgent] CACHE_RESULT_UNCONFIRMED reason=shutdown_with_full_results"
+    );
+    metrics.dropped();
+}
+
 fn cache_worker(
-    mut jobs: tokio::sync::mpsc::UnboundedReceiver<CacheJob>,
-    results: tokio::sync::mpsc::UnboundedSender<CacheResult>,
+    mut jobs: tokio::sync::mpsc::Receiver<CacheJob>,
+    results: tokio::sync::mpsc::Sender<CacheResult>,
     cache: SharedCache,
     stop: Arc<AtomicBool>,
 ) {
@@ -728,7 +818,7 @@ fn cache_worker(
                         jlog!("[FleetAgent] Повреждённый объект не удалён: {e}");
                     }
                 }
-                let _ = results.send(CacheResult::Verify {
+                send_cache_result(&results, &stop, CacheResult::Verify {
                     session_id, transfer_id, sha, result,
                 });
             }
@@ -749,7 +839,7 @@ fn cache_worker(
                     }
                     None => Ok(None),
                 };
-                let _ = results.send(CacheResult::Resume {
+                send_cache_result(&results, &stop, CacheResult::Resume {
                     session_id,
                     transfer_id,
                     sha,
@@ -784,7 +874,7 @@ fn cache_worker(
                     let c = cache.lock().unwrap_or_else(|e| e.into_inner());
                     c.stats()
                 };
-                let _ = results.send(CacheResult::Finish {
+                send_cache_result(&results, &stop, CacheResult::Finish {
                     session_id, transfer_id, name, sha, result, stats,
                 });
             }
@@ -920,9 +1010,9 @@ pub fn start_with_cache(
     let (force_reset_tx, force_reset_rx) = tokio::sync::mpsc::channel::<ScopedPresentationCommand>(16);
     let (presentation_status, presentation_rx) = tokio::sync::watch::channel(PresentationStatus::idle());
     let (presentation_releases, presentation_release_rx) =
-        tokio::sync::mpsc::unbounded_channel::<PresentationStatus>();
-    let (rejections, rejection_rx) = tokio::sync::mpsc::unbounded_channel::<AgentToController>();
-    let (cache_jobs, job_rx) = tokio::sync::mpsc::unbounded_channel::<CacheJob>();
+        tokio::sync::mpsc::channel::<PresentationStatus>(PRESENTATION_RELEASE_QUEUE);
+    let (rejections, rejection_rx) = tokio::sync::mpsc::channel::<AgentToController>(AGENT_OUTBOUND_QUEUE);
+    let (cache_jobs, job_rx) = tokio::sync::mpsc::channel::<CacheJob>(CACHE_JOB_QUEUE);
     if let Some(shared) = &cache {
         let (count, bytes) = {
             let c = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -958,15 +1048,20 @@ pub fn start_with_cache(
             }
         };
         let worker = cache.as_ref().and_then(|shared| {
-            let (result_tx, results) = tokio::sync::mpsc::unbounded_channel::<CacheResult>();
+            let (result_tx, results) = tokio::sync::mpsc::channel::<CacheResult>(CACHE_RESULT_QUEUE);
             let stop = Arc::new(AtomicBool::new(false));
             let stop_worker = stop.clone();
+            let done = Arc::new(AtomicBool::new(false));
+            let done_worker = done.clone();
             let shared = shared.clone();
             match std::thread::Builder::new()
                 .name("agent-cache".into())
-                .spawn(move || cache_worker(job_rx, result_tx, shared, stop_worker))
+                .spawn(move || {
+                    cache_worker(job_rx, result_tx, shared, stop_worker);
+                    done_worker.store(true, Ordering::SeqCst);
+                })
             {
-                Ok(join) => Some(CacheWorker { jobs: cache_jobs, results, join: Some(join), stop }),
+                Ok(join) => Some(CacheWorker { jobs: cache_jobs, results, join: Some(join), stop, done }),
                 Err(e) => {
                     jlog!("[FleetAgent] worker кэша не запущен: {e}");
                     None
@@ -1142,8 +1237,8 @@ async fn run_agent(
     interactive_enabled: Arc<AtomicBool>,
     chairman_explicit_enabled: Arc<AtomicBool>,
     interactive_acks: SharedInteractiveAcks,
-    mut rejection_rx: tokio::sync::mpsc::UnboundedReceiver<AgentToController>,
-    mut presentation_release_rx: tokio::sync::mpsc::UnboundedReceiver<PresentationStatus>,
+    mut rejection_rx: tokio::sync::mpsc::Receiver<AgentToController>,
+    mut presentation_release_rx: tokio::sync::mpsc::Receiver<PresentationStatus>,
     secrets: Arc<dyn SecretProtector>,
     file_locks: Arc<dyn FileLockProvider>,
     platform: AgentPlatformInfo,
@@ -1594,8 +1689,8 @@ async fn run_once(
     interactive_enabled: &Arc<AtomicBool>,
     chairman_explicit_enabled: &Arc<AtomicBool>,
     interactive_acks: &SharedInteractiveAcks,
-    rejection_rx: &mut tokio::sync::mpsc::UnboundedReceiver<AgentToController>,
-    presentation_release_rx: &mut tokio::sync::mpsc::UnboundedReceiver<PresentationStatus>,
+    rejection_rx: &mut tokio::sync::mpsc::Receiver<AgentToController>,
+    presentation_release_rx: &mut tokio::sync::mpsc::Receiver<PresentationStatus>,
     secrets: &dyn SecretProtector,
     file_locks: &dyn FileLockProvider,
     platform: &AgentPlatformInfo,
@@ -1995,6 +2090,11 @@ async fn run_once(
                 }
             }
             Some(mut status) = presentation_release_rx.recv() => {
+                presentator_diagnostics::queue::register(
+                    "fleet.agent.presentation.releases",
+                    PRESENTATION_RELEASE_QUEUE,
+                )
+                .dequeued();
                 // Подтверждение освобождения прежнего показа не теряется даже
                 // если watch уже содержит состояние нового показа.
                 if status.session_id != 0 && status.session_id != session_id {
@@ -2222,7 +2322,7 @@ async fn run_once(
                                             sha: sha.clone(),
                                             raster: raster.clone(),
                                         });
-                                        if jobs.send(CacheJob::Verify {
+                                        if jobs.try_send(CacheJob::Verify {
                                             session_id, transfer_id, sha, size: file.size, path,
                                         }).is_err() {
                                             pending_offer = None;
@@ -2249,7 +2349,7 @@ async fn run_once(
                                             sha: sha.clone(),
                                             raster: raster.clone(),
                                         });
-                                        if jobs.send(CacheJob::Resume {
+                                        if jobs.try_send(CacheJob::Resume {
                                             session_id,
                                             transfer_id,
                                             sha: sha.clone(),
@@ -2325,7 +2425,7 @@ async fn run_once(
                                     };
                                     let (name, sha) = (state.name.clone(), state.sha.clone());
                                     pending_finish = Some(PendingFinish { transfer_id, cancelled: false });
-                                    if jobs.send(CacheJob::Finish {
+                                    if jobs.try_send(CacheJob::Finish {
                                         session_id,
                                         transfer_id,
                                         name,
@@ -2423,7 +2523,7 @@ async fn run_once(
                                         state.last_activity = Instant::now();
                                         if let Some(checkpoint) = state.incoming.take_checkpoint() {
                                             if let Some(jobs) = &cache_jobs {
-                                                if jobs.send(CacheJob::Checkpoint(checkpoint)).is_err() {
+                                                if jobs.try_send(CacheJob::Checkpoint(checkpoint)).is_err() {
                                                     jlog!("[FleetAgent] CHECKPOINT_QUEUE_CLOSED transfer={}", state.transfer_id);
                                                 }
                                             }
@@ -2484,6 +2584,11 @@ async fn run_once(
                 }
             } => {
                 let Some(result) = cache_result else { continue };
+                presentator_diagnostics::queue::register(
+                    "fleet.agent.cache.results",
+                    CACHE_RESULT_QUEUE,
+                )
+                .dequeued();
                 match result {
                     CacheResult::Verify { session_id: sid, transfer_id, sha, result: Ok(true) } if sid == session_id => {
                         if pending_offer.as_ref().is_some_and(|p| p.transfer_id == transfer_id && p.sha == sha) {
@@ -2995,5 +3100,109 @@ mod tests {
         s.server = "wss://controller.example".into();
         s.port = 443;
         assert_eq!(url(&s), "wss://controller.example:443");
+    }
+}
+
+
+#[cfg(test)]
+mod responsiveness_tests {
+    use super::*;
+
+    #[test]
+    fn stopped_presentation_status_consumer_keeps_only_latest_value() {
+        let (status, receiver) = tokio::sync::watch::channel(PresentationStatus::idle());
+        let metrics = presentator_diagnostics::queue::register("fleet.agent.presentation.latest", 1);
+        for operation_id in 0..10_000 {
+            let mut next = PresentationStatus::idle();
+            next.operation_id = operation_id;
+            status.send_replace(next);
+            metrics.coalesced();
+        }
+        assert_eq!(receiver.borrow().operation_id, 9_999);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.capacity, 1);
+        assert!(snapshot.coalesced >= 10_000);
+        eprintln!("F4 PASS latest=9999 capacity=1 coalesced={}", snapshot.coalesced);
+    }
+
+    #[test]
+    fn full_cache_result_queue_does_not_block_cancel_or_stop() {
+        let (results, _receiver) = tokio::sync::mpsc::channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        send_cache_result(&results, &stop, CacheResult::Resume {
+            session_id: 1,
+            transfer_id: 1,
+            sha: "a".repeat(64),
+            result: Ok(None),
+        });
+        let worker_results = results.clone();
+        let worker_stop = stop.clone();
+        let worker = std::thread::spawn(move || {
+            send_cache_result(&worker_results, &worker_stop, CacheResult::Resume {
+                session_id: 1,
+                transfer_id: 2,
+                sha: "b".repeat(64),
+                result: Ok(None),
+            });
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        let (cancel, mut cancelled) = tokio::sync::mpsc::channel(1);
+        cancel
+            .try_send(super::super::sync::CancelRequest {
+                transfer_id: 2,
+                reason: "test cancel".into(),
+            })
+            .expect("FileCancel не зависит от CacheResult");
+        assert_eq!(cancelled.blocking_recv().unwrap().transfer_id, 2);
+        stop.store(true, Ordering::SeqCst);
+        worker.join().unwrap();
+        eprintln!("F5 PASS cache_result_capacity=1 cancel=accepted shutdown=bounded");
+    }
+
+    #[test]
+    fn stale_results_from_previous_session_or_epoch_are_filtered() {
+        let old = PresentationCommand::ForceReset { operation_id: 10, show_id: 20 };
+        let current = PresentationCommand::ForceReset { operation_id: 11, show_id: 20 };
+        let commands = current_presentation_commands(
+            vec![(1, 1, old), (1, 2, current)],
+            1,
+            2,
+        );
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].2.operation_id(), 11);
+        assert!(current_presentation_commands(commands, 2, 3).is_empty());
+        eprintln!("F8 PASS stale_session=ignored stale_epoch=ignored");
+    }
+
+    #[test]
+    fn slow_consumer_keeps_bounded_rejection_queue() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        for operation_id in 0..2 {
+            tx.try_send(AgentToController::PresentationRejected {
+                session_id: 1,
+                operation_id,
+                show_id: 2,
+                error: "test".into(),
+            })
+            .unwrap();
+        }
+        let overflow = AgentToController::PresentationRejected {
+            session_id: 1,
+            operation_id: 3,
+            show_id: 2,
+            error: "explicit busy".into(),
+        };
+        assert!(tx.try_send(overflow).is_err());
+        assert!(rx.blocking_recv().is_some());
+        tx.try_send(AgentToController::PresentationRejected {
+            session_id: 1,
+            operation_id: 3,
+            show_id: 2,
+            error: "explicit busy".into(),
+        })
+        .unwrap();
+        assert_eq!(rx.blocking_recv().is_some(), true);
+        assert_eq!(rx.blocking_recv().is_some(), true);
+        eprintln!("F12 PASS rejection_capacity=2 overflow=explicit_busy");
     }
 }

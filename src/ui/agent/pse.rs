@@ -19,16 +19,6 @@ const MAX_OPERATIONS: usize = 32;
 const MAX_EVENTS: usize = 64;
 const MAX_ACTIVATIONS: usize = 128;
 const MAX_RESOURCE_BYTES: u64 = 256 * 1024 * 1024;
-const PSE_ANALYZER_VERSION: u32 = 1;
-const PSE_ANALYSIS_SCHEMA_VERSION: u32 = 1;
-const MAX_ANALYSIS_CACHE: usize = 8;
-
-type InteractiveAnalysis = (
-    Vec<presentator_core::interactive::SlideIdentity>,
-    Vec<InteractiveRegion>,
-    Vec<InteractiveTrigger>,
-    Vec<EmbeddedMedia>,
-);
 
 #[derive(Clone, Debug)]
 pub struct PseOpen {
@@ -41,6 +31,12 @@ pub struct PseOpen {
     pub target_slide: Option<u32>,
     pub target_step: Option<i32>,
     pub suppress_auto_media: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PseOpenStatus {
+    Preparing,
+    Ready,
 }
 
 #[derive(Clone, Debug)]
@@ -100,7 +96,7 @@ struct State {
     operations: VecDeque<PendingOperation>,
     events: VecDeque<PseEvent>,
     activations: VecDeque<(String, String)>,
-    analysis_cache: BTreeMap<String, InteractiveAnalysis>,
+    preparing: Option<super::super::pse_preparation::PreparationIdentity>,
     next_player: u64,
     stopped: bool,
 }
@@ -109,6 +105,7 @@ pub struct PseBridge {
     instance_id: u64,
     state: Mutex<State>,
     wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    preparation: super::super::pse_preparation::PreparationWorker,
 }
 
 impl PseBridge {
@@ -126,6 +123,20 @@ impl PseBridge {
             instance_id,
             state: Mutex::new(State::default()),
             wake: Mutex::new(None),
+            preparation: super::super::pse_preparation::PreparationWorker::new(),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn new_with_analyzer(
+        instance_id: u64,
+        analyzer: super::super::pse_preparation::Analyzer,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            instance_id,
+            state: Mutex::new(State::default()),
+            wake: Mutex::new(None),
+            preparation: super::super::pse_preparation::PreparationWorker::with_analyzer(analyzer),
         })
     }
 
@@ -155,67 +166,96 @@ impl PseBridge {
         }
     }
 
-    fn analysis(&self, path: &std::path::Path, sha256: &str) -> InteractiveAnalysis {
-        let key = format!(
-            "analyzer={PSE_ANALYZER_VERSION}:schema={PSE_ANALYSIS_SCHEMA_VERSION}:{}",
-            sha256.to_ascii_lowercase()
-        );
-        if let Some(analysis) = self
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .analysis_cache
-            .get(&key)
-            .cloned()
-        {
-            return analysis;
-        }
-        let started = std::time::Instant::now();
-        let analysis = crate::ui::tauri::ooxml::analyze_interactive_metadata(path, sha256);
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.analysis_cache.len() >= MAX_ANALYSIS_CACHE && !state.analysis_cache.contains_key(&key) {
-            if let Some(oldest) = state.analysis_cache.keys().next().cloned() {
-                state.analysis_cache.remove(&oldest);
+    pub fn prepare(&self, operation_id: u64, path: PathBuf, sha256: String) {
+        match self.preparation.poll(operation_id, 0, 0, &sha256, &path) {
+            Ok(super::super::pse_preparation::PreparationStatus::Pending) => {}
+            Ok(super::super::pse_preparation::PreparationStatus::Ready(analysis)) => {
+                presentator_diagnostics::jlog!(
+                    "[AgentPse] PREPARED_METADATA slides={} regions={} triggers={} media={}",
+                    analysis.0.len(),
+                    analysis.1.len(),
+                    analysis.2.len(),
+                    analysis.3.len()
+                );
+            }
+            Ok(super::super::pse_preparation::PreparationStatus::Failed(error)) | Err(error) => {
+                presentator_diagnostics::jlog!("[AgentPse] PREPARE_METADATA_FAILED reason={error}");
             }
         }
-        state.analysis_cache.insert(key, analysis.clone());
-        presentator_diagnostics::jlog!(
-            "[AgentPse] ANALYSIS_CACHED elapsed_ms={} cache_entries={}",
-            started.elapsed().as_millis(),
-            state.analysis_cache.len()
-        );
-        analysis
     }
 
-    pub fn prepare(&self, path: PathBuf, sha256: String) {
-        let analysis = self.analysis(&path, &sha256);
-        presentator_diagnostics::jlog!(
-            "[AgentPse] PREPARED_METADATA slides={} regions={} triggers={} media={}",
-            analysis.0.len(),
-            analysis.1.len(),
-            analysis.2.len(),
-            analysis.3.len()
+    pub fn cancel_preparation(&self, show_id: u64) -> bool {
+        let identity = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let Some(identity) = state.preparing.as_ref().filter(|identity| identity.show_id == show_id).cloned() else {
+                return false;
+            };
+            state.preparing = None;
+            identity
+        };
+        self.preparation.cancel(
+            identity.operation_id,
+            identity.show_id,
+            identity.generation,
+            &identity.material_sha256,
         );
+        presentator_diagnostics::queue::register("agent.pse.preparation", 1).stale();
+        true
     }
 
-    pub fn open(&self, open: PseOpen) -> Result<(), String> {
+    pub fn shutdown_preparation(&self, timeout: std::time::Duration) -> bool {
+        self.preparation.shutdown(timeout)
+    }
+
+    pub fn open(&self, open: PseOpen) -> Result<PseOpenStatus, String> {
+        let identity = super::super::pse_preparation::PreparationIdentity {
+            operation_id: open.operation_id,
+            show_id: open.show_id,
+            generation: open.generation,
+            material_sha256: open.file.sha256.to_ascii_lowercase(),
+        };
         {
-            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if state.stopped {
                 return Err("PSE host остановлен".into());
             }
             if state.lease.is_some() {
                 return Err("прежний PSE resource ещё не освобождён".into());
             }
+            if state.preparing.as_ref().is_some_and(|pending| *pending != identity) {
+                return Err("прежняя PSE preparation ещё не отменена".into());
+            }
+            state.preparing = Some(identity.clone());
         }
         let started = std::time::Instant::now();
-        let (_slides, interactive_regions, interactive_triggers, embedded_media) =
-            self.analysis(&open.path, &open.file.sha256);
+        let prepared = self.preparation.poll(
+            open.operation_id,
+            open.show_id,
+            open.generation,
+            &open.file.sha256,
+            &open.path,
+        );
+        let analysis = match prepared {
+            Ok(super::super::pse_preparation::PreparationStatus::Pending) => {
+                return Ok(PseOpenStatus::Preparing);
+            }
+            Ok(super::super::pse_preparation::PreparationStatus::Ready(analysis)) => analysis,
+            Ok(super::super::pse_preparation::PreparationStatus::Failed(error)) | Err(error) => {
+                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                if state.preparing.as_ref() == Some(&identity) {
+                    state.preparing = None;
+                }
+                return Err(error);
+            }
+        };
         let open_operation = operation(open.operation_id, OoxmlPlayerAction::Open, &open);
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.stopped || state.lease.is_some() {
+        if state.stopped || state.lease.is_some() || state.preparing.as_ref() != Some(&identity) {
             return Err("PSE Open устарел или прежний resource ещё не освобождён".into());
         }
+        state.preparing = None;
+        let (_slides, interactive_regions, interactive_triggers, embedded_media) =
+            analysis.as_ref().clone();
         state.lease = Some(Lease {
             show_id: open.show_id,
             session_id: open.session_id,
@@ -247,7 +287,7 @@ impl PseBridge {
         );
         drop(state);
         self.wake();
-        Ok(())
+        Ok(PseOpenStatus::Ready)
     }
 
     fn enqueue(&self, operation: OoxmlPlayerOperation) -> Result<(), String> {
@@ -1092,27 +1132,44 @@ mod tests {
     use super::*;
 
     fn bridge() -> Arc<PseBridge> {
-        PseBridge::new(42)
+        Arc::new(PseBridge {
+            instance_id: 42,
+            state: Mutex::new(State::default()),
+            wake: Mutex::new(None),
+            preparation: super::super::super::pse_preparation::PreparationWorker::with_analyzer(
+                Arc::new(|_, _| Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()))),
+            ),
+        })
     }
 
-    fn open_with_identity(bridge: &PseBridge, operation_id: u64, generation: u64) -> Result<(), String> {
+    fn open_with_identity(bridge: &PseBridge, operation_id: u64, generation: u64) -> Result<PseOpenStatus, String> {
         let path = std::env::temp_dir().join(format!("pse-bridge-{}.pptx", std::process::id()));
         std::fs::write(&path, b"PK\x03\x04test").unwrap();
-        bridge.open(PseOpen {
-                operation_id,
-                show_id: 2,
-                session_id: 3,
-                generation,
-                file: FileMeta {
-                    name: "deck.pptx".into(),
-                    sha256: "a".repeat(64),
-                    size: 8,
-                },
-                path,
-                target_slide: Some(1),
-                target_step: Some(0),
-                suppress_auto_media: false,
-            })
+        let open = PseOpen {
+            operation_id,
+            show_id: 2,
+            session_id: 3,
+            generation,
+            file: FileMeta {
+                name: "deck.pptx".into(),
+                sha256: "a".repeat(64),
+                size: 8,
+            },
+            path,
+            target_slide: Some(1),
+            target_step: Some(0),
+            suppress_auto_media: false,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match bridge.open(open.clone())? {
+                PseOpenStatus::Ready => return Ok(PseOpenStatus::Ready),
+                PseOpenStatus::Preparing if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                PseOpenStatus::Preparing => return Err("test PSE preparation timeout".into()),
+            }
+        }
     }
 
     fn open(bridge: &PseBridge) {

@@ -42,7 +42,7 @@ use super::*;
     }
 
     pub(crate) fn recv_unbounded<T>(
-        rx: &mut tokio::sync::mpsc::UnboundedReceiver<T>,
+        rx: &mut tokio::sync::mpsc::Receiver<T>,
         timeout: Duration,
     ) -> Option<T> {
         let deadline = Instant::now() + timeout;
@@ -93,12 +93,12 @@ use super::*;
     ) -> (
         tokio::sync::mpsc::Receiver<ControllerToAgent>,
         tokio::sync::mpsc::Receiver<SessionData>,
-        tokio::sync::mpsc::UnboundedReceiver<CancelRequest>,
+        tokio::sync::mpsc::Receiver<CancelRequest>,
     ) {
         let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(8);
         let (data_tx, data_rx) = tokio::sync::mpsc::channel(8);
-        let (cancel_tx, cancel_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (reset_tx, _reset_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = tokio::sync::mpsc::channel(64);
+        let (reset_tx, _reset_rx) = tokio::sync::mpsc::channel(64);
         let _ = handle.sender().send(Input::AgentOnline {
             agent_id: agent_id.into(),
             session_id,
@@ -115,7 +115,7 @@ use super::*;
     ) -> (
         tokio::sync::mpsc::Receiver<ControllerToAgent>,
         tokio::sync::mpsc::Receiver<SessionData>,
-        tokio::sync::mpsc::UnboundedReceiver<CancelRequest>,
+        tokio::sync::mpsc::Receiver<CancelRequest>,
     ) {
         agent_online_named(handle, "agent-test", 7, true, true)
     }
@@ -150,12 +150,12 @@ use super::*;
     ) -> (
         tokio::sync::mpsc::Receiver<ControllerToAgent>,
         tokio::sync::mpsc::Receiver<SessionData>,
-        tokio::sync::mpsc::UnboundedReceiver<CancelRequest>,
+        tokio::sync::mpsc::Receiver<CancelRequest>,
     ) {
         let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(8);
         let (data_tx, data_rx) = tokio::sync::mpsc::channel(8);
-        let (cancel_tx, cancel_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (reset_tx, _reset_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = tokio::sync::mpsc::channel(64);
+        let (reset_tx, _reset_rx) = tokio::sync::mpsc::channel(64);
         let _ = handle.sender().send(Input::AgentOnline {
             agent_id: agent_id.into(),
             session_id,

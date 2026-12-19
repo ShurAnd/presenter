@@ -42,6 +42,9 @@ const VIDEO_POSITION_PUBLISH_INTERVAL: Duration = Duration::from_millis(350);
 const RASTER_GOTO_TIMEOUT: Duration = Duration::from_secs(30);
 const RASTER_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_EXPLICIT_INTENTS: usize = 32;
+const MAX_RELEASE_BACKLOG: usize = 64;
+const AGENT_SHOW_EVENT_QUEUE: usize = 128;
+const AGENT_SHOW_ESC_QUEUE: usize = 4;
 const EXPLICIT_INTENT_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const EXPLICIT_INPUT_PREPARE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -54,7 +57,6 @@ fn keep_background_after_failure(keep_stage: bool, scene: bool, stage_ready: boo
 
 enum AgentShowEvent {
     Ppt(u64, ppt::PptEvent),
-    Esc,
     ChairmanNavigation(ppt::NavAction),
 }
 
@@ -500,7 +502,7 @@ struct PendingVideoCommand {
 pub(crate) struct AgentShow {
     host: ppt::Host,
     pse: std::sync::Arc<super::pse::PseBridge>,
-    pse_preparing: Option<(FileMeta, bool, Receiver<Result<PathBuf, String>>)>,
+    pse_preparing: Option<(u64, FileMeta, bool, Receiver<Result<PathBuf, String>>)>,
     pdf: Option<agent_pdf::PdfRuntime>,
     image: Option<agent_image::ImageRuntime>,
     raster: Option<agent_raster::RasterRuntime>,
@@ -516,6 +518,7 @@ pub(crate) struct AgentShow {
     video_position_published: Option<f64>,
     video_position_published_at: Instant,
     rx: Receiver<AgentShowEvent>,
+    esc_rx: Receiver<()>,
     cache: Option<fleet::transfer::SharedCache>,
     current: Option<AgentPresentation>,
     /// Предыдущий показ, который ещё не подтвердил освобождение ресурсов.
@@ -560,7 +563,7 @@ pub(crate) struct AgentShow {
     bg: Option<crate::engines::image::frame::AgentBackground>,
     native_stage: native_stage::NativeStage,
     bg_shown: bool,
-    bg_tx: Sender<Result<background::Frames, String>>,
+    bg_tx: std::sync::mpsc::SyncSender<Result<background::Frames, String>>,
     bg_rx: Receiver<Result<background::Frames, String>>,
     bg_loading: bool,
     bg_attempted: bool,
@@ -636,6 +639,54 @@ pub(crate) struct AgentShow {
     /// Удалённый Close/сцена оставляют фон; локальный Escape возвращает
     /// управляющее окно Agent.
     keep_stage_after_close: bool,
+}
+
+fn push_bounded_release(releases: &mut Vec<PresentationStatus>, status: PresentationStatus) {
+    if let Some(existing) = releases.iter_mut().find(|existing| {
+        existing.session_id == status.session_id
+            && existing.operation_id == status.operation_id
+            && existing.show_id == status.show_id
+    }) {
+        *existing = status;
+        presentator_diagnostics::queue::register("agent.show.releases", MAX_RELEASE_BACKLOG)
+            .coalesced();
+        return;
+    }
+    let metrics = presentator_diagnostics::queue::register(
+        "agent.show.releases",
+        MAX_RELEASE_BACKLOG,
+    );
+    let mut unconfirmed = 0usize;
+    while releases.len() >= MAX_RELEASE_BACKLOG {
+        let aggregate = releases.first().is_some_and(|status| {
+            status.operation_id == 0
+                && status.show_id == 0
+                && status.error.as_deref().is_some_and(|error| error.starts_with("release backlog unconfirmed"))
+        });
+        if aggregate {
+            releases.remove(1);
+        } else {
+            releases.remove(0);
+            releases.insert(0, PresentationStatus {
+                phase: PresentationPhase::Failed,
+                confirmed: false,
+                error: Some("release backlog unconfirmed".into()),
+                ..PresentationStatus::idle()
+            });
+        }
+        unconfirmed += 1;
+        metrics.dropped();
+    }
+    if unconfirmed > 0 {
+        releases[0].error = Some(format!(
+            "release backlog unconfirmed count={unconfirmed}; требуется reconciliation ресурсов"
+        ));
+        presentator_diagnostics::jlog_critical!(
+            "[AgentShow] RELEASE_BACKLOG_UNCONFIRMED count={unconfirmed}"
+        );
+    }
+    releases.push(status);
+    metrics.enqueued();
 }
 
 impl AgentShow {
@@ -1435,20 +1486,30 @@ impl AgentShow {
         cache: Option<fleet::transfer::SharedCache>,
         pse: std::sync::Arc<super::pse::PseBridge>,
     ) -> Self {
-        let (tx, rx) = channel();
+        let (tx, rx) = std::sync::mpsc::sync_channel(AGENT_SHOW_EVENT_QUEUE);
+        let (esc_tx, esc_rx) = std::sync::mpsc::sync_channel(AGENT_SHOW_ESC_QUEUE);
         let event_tx = tx.clone();
         let host = ppt::Host::new(move |gen, event| {
-            let _ = event_tx.send(AgentShowEvent::Ppt(gen, event));
+            if event_tx.try_send(AgentShowEvent::Ppt(gen, event)).is_err() {
+                presentator_diagnostics::jlog_critical!(
+                    "[AgentShow] EVENT_QUEUE_UNCONFIRMED generation={gen}"
+                );
+            }
         });
-        let esc_tx = tx.clone();
         ppt::install_esc_hook(move || {
-            let _ = esc_tx.send(AgentShowEvent::Esc);
+            if esc_tx.try_send(()).is_err() {
+                presentator_diagnostics::jlog_critical!("[AgentShow] ESC_QUEUE_FULL");
+            }
         });
         let navigation_tx = tx.clone();
         ppt::install_chairman_navigation_hook(move |action| {
-            let _ = navigation_tx.send(AgentShowEvent::ChairmanNavigation(action));
+            if navigation_tx.try_send(AgentShowEvent::ChairmanNavigation(action)).is_err() {
+                presentator_diagnostics::jlog_critical!(
+                    "[AgentShow] CHAIRMAN_EVENT_QUEUE_FULL action={action:?}"
+                );
+            }
         });
-        let (bg_tx, bg_rx) = channel();
+        let (bg_tx, bg_rx) = std::sync::mpsc::sync_channel(1);
         video::set_cursor(false);
         Self {
             host,
@@ -1463,6 +1524,7 @@ impl AgentShow {
             video_position_published: None,
             video_position_published_at: Instant::now(),
             rx,
+            esc_rx,
             cache,
             current: None,
             finishing: None,
@@ -1598,13 +1660,27 @@ impl AgentShow {
     /// Освобождения, которые нужно отправить отдельными сообщениями: watch
     /// хранит только последнее состояние и иначе потерял бы закрытие A при B.
     pub(crate) fn take_released(&mut self) -> Vec<PresentationStatus> {
-        std::mem::take(&mut self.releases)
+        let released = std::mem::take(&mut self.releases);
+        let metrics = presentator_diagnostics::queue::register(
+            "agent.show.releases",
+            MAX_RELEASE_BACKLOG,
+        );
+        for _ in 0..released.len() {
+            metrics.dequeued();
+        }
+        released
     }
 
     /// Вернуть неотправленные подтверждения, если соединения ещё нет.
-    pub(crate) fn restore_released(&mut self, mut released: Vec<PresentationStatus>) {
-        released.append(&mut self.releases);
-        self.releases = released;
+    pub(crate) fn restore_released(&mut self, released: Vec<PresentationStatus>) {
+        let current = std::mem::take(&mut self.releases);
+        for status in released.into_iter().chain(current) {
+            self.push_release_status(status);
+        }
+    }
+
+    fn push_release_status(&mut self, status: PresentationStatus) {
+        push_bounded_release(&mut self.releases, status);
     }
 
     fn push_released(&mut self, operation_id: u64, show_id: u64, file: FileMeta, failure: Option<String>) {
@@ -1617,7 +1693,7 @@ impl AgentShow {
             status.phase = PresentationPhase::Failed;
             status.error = Some(error);
         }
-        self.releases.push(status);
+        self.push_release_status(status);
     }
 
     fn push_released_absent(&mut self, operation_id: u64, show_id: u64) {
@@ -1625,7 +1701,7 @@ impl AgentShow {
         status.session_id = self.last_command_session;
         status.operation_id = operation_id;
         status.show_id = show_id;
-        self.releases.push(status);
+        self.push_release_status(status);
     }
 
     fn push_force_reset_failure(&mut self, operation_id: u64, show_id: u64, error: &str) {
@@ -1635,7 +1711,7 @@ impl AgentShow {
         status.show_id = show_id;
         status.phase = PresentationPhase::Failed;
         status.error = Some(error.into());
-        self.releases.push(status);
+        self.push_release_status(status);
         self.dirty = true;
     }
 
@@ -1675,13 +1751,13 @@ impl AgentShow {
                 self.session_changed_at = None;
                 self.open_mode(operation_id, show_id, file, display_mode, agent);
             }
-            PresentationCommand::PsePrepare { file, .. } => {
-                if let Some((previous, pinned, _)) = self.pse_preparing.take() {
+            PresentationCommand::PsePrepare { operation_id, file, .. } => {
+                if let Some((_, previous, pinned, _)) = self.pse_preparing.take() {
                     self.unpin_file(&previous, pinned);
                 }
                 let pinned = self.pin_file(&file);
                 let resolve = agent.resolve_material(file.clone());
-                self.pse_preparing = Some((file, pinned, resolve));
+                self.pse_preparing = Some((operation_id, file, pinned, resolve));
             }
             PresentationCommand::OpenRaster {
                 operation_id,
@@ -2293,21 +2369,21 @@ impl AgentShow {
 
     fn poll_pse_prepare(&mut self) {
         let result = match self.pse_preparing.as_ref() {
-            Some((_, _, rx)) => rx.try_recv(),
+            Some((_, _, _, rx)) => rx.try_recv(),
             None => return,
         };
         match result {
             Ok(result) => {
-                let Some((file, pinned, _)) = self.pse_preparing.take() else { return };
+                let Some((operation_id, file, pinned, _)) = self.pse_preparing.take() else { return };
                 match result {
-                    Ok(path) => self.pse.prepare(path, file.sha256.clone()),
+                    Ok(path) => self.pse.prepare(operation_id, path, file.sha256.clone()),
                     Err(error) => jlog!("[AgentShow] PSE_PREPARE_FAILED sha={} reason={error}", &file.sha256[..file.sha256.len().min(12)]),
                 }
                 self.unpin_file(&file, pinned);
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                if let Some((file, pinned, _)) = self.pse_preparing.take() {
+                if let Some((_, file, pinned, _)) = self.pse_preparing.take() {
                     self.unpin_file(&file, pinned);
                 }
             }
@@ -3355,6 +3431,7 @@ impl AgentShow {
             return;
         }
         self.reset_goto_for_show(show_id);
+        self.pse.cancel_preparation(show_id);
         self.session_changed_at = None;
         if self
             .chairman_authority
@@ -3462,7 +3539,7 @@ impl AgentShow {
                         "аварийный сброс не подтвердил видимость фона".into()
                     });
                 }
-                self.releases.push(status);
+                self.push_release_status(status);
             }
             if confirmed {
                 jlog!(
@@ -3581,6 +3658,7 @@ impl AgentShow {
     }
 
     fn begin_close(&mut self, operation_id: u64, show_id: u64) {
+        self.pse.cancel_preparation(show_id);
         let Some(current) = self.current.as_mut() else { return };
         self.resolving = None;
         self.last_close_operation = operation_id;
@@ -4186,6 +4264,7 @@ impl AgentShow {
 
     fn fail_current(&mut self, error: String) {
         let Some(mut current) = self.current.take() else { return };
+        self.pse.cancel_preparation(current.show_id);
         self.pending_video_command = None;
         self.pending_video_mute = None;
         self.video_position_published = None;
@@ -4249,10 +4328,12 @@ impl AgentShow {
         self.poll_resolve();
         self.poll_animation_analysis();
         self.poll_media_status();
+        while self.esc_rx.try_recv().is_ok() {
+            self.esc();
+        }
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 AgentShowEvent::Ppt(gen, event) => self.ppt_event(gen, event),
-                AgentShowEvent::Esc => self.esc(),
                 AgentShowEvent::ChairmanNavigation(action) => {
                     self.queue_chairman_explicit_action(action)
                 }
@@ -4346,11 +4427,15 @@ impl AgentShow {
             return;
         };
         match self.pse.open(open) {
-            Ok(()) => {
+            Ok(super::pse::PseOpenStatus::Ready) => {
                 if let Some(current) = self.current.as_mut() {
                     current.open_started = true;
                 }
                 jlog!("[AgentShow] PSE_OPEN_QUEUED show={} generation={com_gen}", self.status.show_id);
+            }
+            Ok(super::pse::PseOpenStatus::Preparing) => {
+                self.status.phase = PresentationPhase::Starting;
+                self.dirty = true;
             }
             Err(error) => self.fail_current(error),
         }
@@ -6390,7 +6475,7 @@ impl AgentShow {
             self.bg_attempted = true;
             let tx = self.bg_tx.clone();
             std::thread::spawn(move || {
-                let _ = tx.send(background::load(8192));
+                let _ = tx.try_send(background::load(8192));
             });
         }
         native_stage::take_painted(&mut self.native_stage);
@@ -6576,7 +6661,7 @@ impl AgentShow {
         if let Some(queued) = self.queued_open.take() {
             self.unpin_file(&queued.file, queued.pinned);
         }
-        if let Some((file, pinned, _)) = self.pse_preparing.take() {
+        if let Some((_, file, pinned, _)) = self.pse_preparing.take() {
             self.unpin_file(&file, pinned);
         }
         if self.current.is_some() {
@@ -6591,6 +6676,11 @@ impl AgentShow {
                 finishing.close_posted = false;
             }
             self.close_finishing();
+        }
+        if !self.pse.shutdown_preparation(Duration::from_millis(50)) {
+            presentator_diagnostics::jlog_critical!(
+                "[AgentShow] PSE_PREPARE_SHUTDOWN_UNCONFIRMED worker=running"
+            );
         }
         self.stage_visible = false;
         self.native_stage.destroy();

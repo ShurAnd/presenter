@@ -12,7 +12,7 @@ use super::show::ShowSnapshot;
 /// RasterPreparation. Выбор desired target остаётся в RasterService.
 pub trait RasterSyncPort {
     fn raster_snapshot(&self) -> SyncSnapshot;
-    fn set_raster_tasks(&self, sources: Vec<RasterSource>);
+    fn set_raster_tasks(&self, sources: Vec<RasterSource>) -> Result<(), String>;
 }
 
 /// Существующий worker как порт для интеграционных сценариев. Production GUI
@@ -22,8 +22,8 @@ impl RasterSyncPort for presentator_fleet::sync::Handle {
         self.snapshot()
     }
 
-    fn set_raster_tasks(&self, sources: Vec<RasterSource>) {
-        self.set_raster_tasks(sources);
+    fn set_raster_tasks(&self, sources: Vec<RasterSource>) -> Result<(), String> {
+        self.set_raster_tasks(sources)
     }
 }
 

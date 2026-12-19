@@ -1726,13 +1726,30 @@ fn run_in(dir: &Path) -> Result<String, String> {
         }),
         " restarted Runtime не остановился",
     )?;
+    let queue_metrics = presentator_diagnostics::queue::snapshots();
+    let iteration = queue_metrics
+        .iter()
+        .find(|metrics| metrics.name == "application.runtime.iteration")
+        .cloned()
+        .unwrap_or_default();
+    let emergency = queue_metrics
+        .iter()
+        .find(|metrics| metrics.name == "application.runtime.emergency.queue")
+        .cloned()
+        .unwrap_or_default();
+    let journal = presentator_diagnostics::journal::diagnostics();
     Ok(format!(
-        "APPLICATION_API_PROBE OK scenarios={} instance={} restart_instance={} json_roundtrip=true start_show=accepted navigation=next_previous event_gaps={} secret_redacted=true shutdown=confirmed startup_failure={}",
+        "APPLICATION_API_PROBE OK scenarios={} instance={} restart_instance={} json_roundtrip=true start_show=accepted navigation=next_previous event_gaps={} secret_redacted=true shutdown=confirmed startup_failure={} runtime_iteration_p95_us={} emergency_p95_us={} emergency_high_water={} journal_dropped={} journal_errors={}",
         checks.len(),
         old_api.runtime_instance_id(),
         restarted.runtime_instance_id(),
         reconnected_snapshot.metrics.event_gaps,
-        if cfg!(debug_assertions) { "checked" } else { "debug_only" }
+        if cfg!(debug_assertions) { "checked" } else { "debug_only" },
+        iteration.processing_p95_us,
+        emergency.emergency_p95_us,
+        emergency.high_water,
+        journal.dropped_normal + journal.dropped_critical,
+        journal.write_errors,
     ))
 }
 

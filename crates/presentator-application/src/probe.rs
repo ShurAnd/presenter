@@ -1505,7 +1505,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             path: deck.clone(),
         };
         let handle = sync::Handle::start_with_limits(Arc::new(|| {}), 1, 0);
-        handle.set_materials_with_generations(
+        let _ = handle.set_materials_with_generations(
             vec![source()],
             [("i:1".to_string(), 1u64)].into_iter().collect(),
         );
@@ -1527,7 +1527,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             .ok_or_else(|| "первый sync SHA отсутствует".to_string())?;
         std::fs::write(&deck, b"generation-two-different-content")
             .map_err(|error| format!("sync deck B: {error}"))?;
-        handle.set_materials_with_generations(
+        let _ = handle.set_materials_with_generations(
             vec![source()],
             [("i:1".to_string(), 2u64)].into_iter().collect(),
         );
@@ -1547,7 +1547,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         // Retry после локальной ошибки источника: файл появляется, worker
         // обязан выполнить новый hash, а не ждать старый результат.
         let late = sync_dir.join("late.bin");
-        handle.set_materials_with_generations(
+        let _ = handle.set_materials_with_generations(
             vec![sync::MaterialSource {
                 key: "i:2".into(),
                 name: "late.bin".into(),
@@ -1576,7 +1576,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
         std::fs::write(&late, b"late-but-present")
             .map_err(|error| format!("sync late: {error}"))?;
-        handle.retry();
+        let _ = handle.retry();
         if !wait_until(Duration::from_secs(5), || {
             handle.snapshot().materials.get("i:2").is_some_and(|status| {
                 status.generation == 7 && status.file.is_some()
@@ -2119,6 +2119,37 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 return Err("Close во время Pending Start не освободил показ".into());
             }
         }
+        #[cfg(debug_assertions)]
+        {
+            let _ = handle
+                .try_submit(AppCommand::DiagnosticHold(Duration::from_millis(300)))
+                .map_err(|error| format!("F10 hold: {error:?}"))?;
+            let queued_start = handle
+                .try_submit(AppCommand::Show(ShowCommand::Start {
+                    group_id: 7778,
+                    material_id,
+                    seeds: seeds.clone(),
+                    modes: modes.clone(),
+                    recovery_hint: None,
+                }))
+                .map_err(|error| format!("F10 queued Start: {error:?}"))?;
+            match handle.submit(AppCommand::Show(ShowCommand::ForceResetShow)) {
+                CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
+                other => return Err(format!("F10 Reset после queued Start: {other:?}")),
+            }
+            if !wait_until(Duration::from_secs(2), || {
+                matches!(handle.command_result(queued_start), Some(CommandReply::Cancelled { .. }))
+            }) {
+                return Err("F10 старый queued Start не отменён Reset".into());
+            }
+            if handle.snapshot().show.active().is_some() {
+                return Err("F10 старый Start самопроизвольно восстановил показ".into());
+            }
+            match handle.submit(AppCommand::Show(ShowCommand::Close { saved: None })) {
+                CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
+                other => return Err(format!("F10 новый explicit lifecycle недоступен: {other:?}")),
+            }
+        }
         // Видео в том же production runtime: durable recovery не должно
         // содержать slide position/single/total.
         let video_seeds = vec![
@@ -2407,6 +2438,17 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
         if handle.snapshot().show.active().is_some() {
             return Err("video ForceFinish не освободил группу".into());
+        }
+        let preview_generation = handle.snapshot().preview.generation;
+        match handle.submit(AppCommand::Preview(crate::preview::PreviewCommand::ReportError {
+            generation: preview_generation,
+            message: "injected preview backend failure".into(),
+        })) {
+            CommandReply::Accepted { .. } => {}
+            other => return Err(format!("F7 preview error injection: {other:?}")),
+        }
+        if handle.snapshot().preview.error.is_none() {
+            return Err("F7 preview error не опубликован".into());
         }
         let (start_dispatch, start_revision) =
             match handle.submit(AppCommand::Show(ShowCommand::Start {
@@ -3850,13 +3892,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
             other => return Err(format!("Close A: {other:?}")),
         }
-        match handle.submit(AppCommand::Show(ShowCommand::ForceFinish { saved: None })) {
-            CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
-            other => return Err(format!("ForceFinish после Close A: {other:?}")),
-        }
-        if handle.snapshot().show.active().is_some() {
-            return Err("ForceFinish после Close A сохранил active lifecycle".into());
-        }
         match handle.submit(AppCommand::Show(ShowCommand::Start {
             group_id: 4302,
             material_id,
@@ -3865,7 +3900,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             recovery_hint: None,
         })) {
             CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
-            other => return Err(format!("Start B: {other:?}")),
+            other => return Err(format!("Start B во время Close A: {other:?}")),
         }
         let sequenced = handle.snapshot();
         if sequenced.show.group_id != 4302 || sequenced.show.closing {
@@ -3878,6 +3913,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         match handle.submit(AppCommand::Show(ShowCommand::ForceFinish { saved: None })) {
             CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
             other => return Err(format!("sequenced ForceFinish: {other:?}")),
+        }
+        if handle.snapshot().show.active().is_some() {
+            return Err("ForceFinish после Close B сохранил active lifecycle".into());
         }
         // Самостоятельный показ без Fleet-группы идёт через тот же
         // PlaybackRuntime.

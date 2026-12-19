@@ -22,9 +22,30 @@ bounded queue и один in-flight; медленный участник не б
 или absolute recovery отменяет неприменимый relative backlog. AnimationCompleted без
 соответствующей цели не создаёт blind Next.
 
-Повторный Start активного материала и того же состава — no-op, включая Preparing.
-StartSelected с другим составом отклоняется или обрабатывается как явно новый intent
+Повторный Start активного не-closing материала и того же состава — no-op, включая Preparing.
+Start во время Close является новым intent и использует retirement прежней группы вместо
+ошибочного duplicate no-op. StartSelected с другим составом отклоняется или обрабатывается как явно новый intent
 по действующему контракту, но не принимается как эквивалентный повтор.
+
+## Неблокирующие workers и bounded queues
+
+| Компонент | Ёмкость и overflow policy |
+|---|---|
+| Application input / emergency / material results | 256 / 16 / 128; emergency идёт первым, Full возвращает Busy |
+| Journal normal / critical | 1024 / 128; отдельный consumer, batch до 64, потери и ошибки считаются |
+| PSE preparation jobs / results / cache | 16 / 32 / 8; generation-aware cancel и stale discard |
+| Agent commands / ForceReset | 16 / 16; последовательные команды сохраняют порядок |
+| Presentation latest / releases / outbound | 1 / 64 / 128; latest coalescing, terminal overflow → Unconfirmed |
+| CacheJob / CacheResult | 32 / 32; backpressure вне управляющих потоков |
+| AgentShow events / Esc | 128 / 4; Esc обрабатывается до telemetry |
+| Sync input / cancel / reset / hash / file data | 256 / 64 / 1 / 32 / 8; cancel сохраняется до отправки |
+| PowerPoint normal / priority | 64 / 32; FIFO, Full даёт ошибку или Unconfirmed |
+
+Journal не выполняет filesystem write или flush в Runtime/UI. PSE analysis не выполняется
+в Application/Agent Runtime или общем EffectHost. `EffectHost::stop` и preparation shutdown
+ограничены по времени и при неподтверждённом worker возвращают Unconfirmed. Preview readiness
+и ошибка Preview не участвуют в допуске remote Start: требуются исходник, Agent cache readiness
+и обязательная подготовка выбранного движка, но успешный Show публикуется только по observations.
 
 ## Open, Close и handoff
 

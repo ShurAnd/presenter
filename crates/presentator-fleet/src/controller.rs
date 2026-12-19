@@ -841,7 +841,7 @@ pub fn start_with_sync(
     security: Arc<SecurityStore>,
     ev: SyncSender<FleetEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
-    sync: Option<std::sync::mpsc::Sender<super::sync::Input>>,
+    sync: Option<super::sync::InputSender>,
 ) -> ControllerHandle {
     reset_critical_overflow();
     let (req_tx, req_rx) = mpsc::channel(128);
@@ -1159,7 +1159,7 @@ async fn run_server(
     manual_policy: Arc<AtomicBool>,
     control_results: SharedControlResults,
     control_ops: SharedControlOps,
-    sync: Option<std::sync::mpsc::Sender<super::sync::Input>>,
+    sync: Option<super::sync::InputSender>,
 ) {
     let tls_config = match identity.server_config() {
         Ok(c) => c,
@@ -1640,7 +1640,7 @@ async fn run_server(
                         }
                         snapshot_remove(&snapshot, &agent_id);
                         if let Some(sync) = &sync {
-                            let _ = sync.send(super::sync::Input::AgentRemoved {
+                            let _ = sync.try_send(super::sync::Input::AgentRemoved {
                                 agent_id: agent_id.clone()
                             });
                         }
@@ -2144,7 +2144,7 @@ async fn handle_conn(
     manual_policy: Arc<AtomicBool>,
     limiter: Arc<Mutex<RateLimiter>>,
     auth_gate: Arc<tokio::sync::Mutex<()>>,
-    sync: Option<std::sync::mpsc::Sender<super::sync::Input>>,
+    sync: Option<super::sync::InputSender>,
 ) -> Result<(), String> {
     let established = tokio::time::timeout(
         Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
@@ -2638,18 +2638,18 @@ async fn session_loop(
     mut lease: SessionLease,
     mut kick_rx: oneshot::Receiver<DisconnectReason>,
     suppress_heartbeat_ack: bool,
-    sync: Option<std::sync::mpsc::Sender<super::sync::Input>>,
+    sync: Option<super::sync::InputSender>,
 ) -> Result<(), String> {
     let (mut sink, mut stream) = ws.split();
     // Данные файлов идут отдельным ограниченным каналом: управляющие
     // сообщения не стоят за многогигабайтной передачей.
     let (data_tx, mut data_rx) = mpsc::channel::<super::sync::SessionData>(8);
-    let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel::<super::sync::CancelRequest>();
-    let (reset_tx, mut reset_rx) = mpsc::unbounded_channel::<()>();
+    let (cancel_tx, mut cancel_rx) = mpsc::channel::<super::sync::CancelRequest>(super::sync::SYNC_CANCEL_QUEUE);
+    let (reset_tx, mut reset_rx) = mpsc::channel::<()>(super::sync::SYNC_RESET_QUEUE);
     let mut cancelled = CancelledTransfers::default();
     let mut retained_commands = VecDeque::new();
     if let Some(sync) = &sync {
-        let _ = sync.send(super::sync::Input::AgentOnline {
+        if let Err(error) = sync.try_send(super::sync::Input::AgentOnline {
             agent_id: hello.agent_id.clone(),
             session_id: session,
             file_transfer: hello.capabilities.file_transfer,
@@ -2662,7 +2662,12 @@ async fn session_loop(
                 reset: reset_tx,
                 session_id: session,
             },
-        });
+        }) {
+            presentator_diagnostics::jlog_critical!(
+                "[FleetController] SYNC_AGENT_ONLINE_DEFERRED agent={} session={session} reason={error}",
+                hello.agent_id,
+            );
+        }
     }
     let mut last_seen = Instant::now();
     let mut last_activity_sent: Option<Instant> = None;
@@ -2886,7 +2891,7 @@ async fn session_loop(
                             }
                             Ok(AgentToController::FileOfferResult { transfer_id, agent_id, result }) if agent_id == hello.agent_id => {
                                 if let Some(sync) = &sync {
-                                    let _ = sync.send(super::sync::Input::Response {
+                                    let _ = sync.try_send(super::sync::Input::Response {
                                         agent_id,
                                         session_id: session,
                                         response: super::sync::TransferResponse::OfferResult { transfer_id, result },
@@ -2895,7 +2900,7 @@ async fn session_loop(
                             }
                             Ok(AgentToController::FileReady { transfer_id, agent_id, sha256 }) if agent_id == hello.agent_id => {
                                 if let Some(sync) = &sync {
-                                    let _ = sync.send(super::sync::Input::Response {
+                                    let _ = sync.try_send(super::sync::Input::Response {
                                         agent_id,
                                         session_id: session,
                                         response: super::sync::TransferResponse::Ready { transfer_id, sha256 },
@@ -2904,7 +2909,7 @@ async fn session_loop(
                             }
                             Ok(AgentToController::FileFailed { transfer_id, agent_id, reason }) if agent_id == hello.agent_id => {
                                 if let Some(sync) = &sync {
-                                    let _ = sync.send(super::sync::Input::Response {
+                                    let _ = sync.try_send(super::sync::Input::Response {
                                         agent_id,
                                         session_id: session,
                                         response: super::sync::TransferResponse::Failed { transfer_id, reason },
@@ -2935,6 +2940,11 @@ async fn session_loop(
                 }
             }
             Some(req) = cancel_rx.recv() => {
+                presentator_diagnostics::queue::register(
+                    "fleet.sync.cancel",
+                    super::sync::SYNC_CANCEL_QUEUE,
+                )
+                .dequeued();
                 cancelled.mark(req.transfer_id);
                 let msg = ControllerToAgent::FileCancel {
                     transfer_id: req.transfer_id,
@@ -2990,7 +3000,7 @@ async fn session_loop(
     drop(data_rx);
     drop(out_rx);
     if let Some(sync) = &sync {
-        let _ = sync.send(super::sync::Input::AgentOffline {
+        let _ = sync.try_send(super::sync::Input::AgentOffline {
             agent_id: hello.agent_id.clone(),
             session_id: session,
         });

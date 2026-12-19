@@ -126,6 +126,11 @@ push/merge/rebase/tag не входят в дорожную карту.
 
 ### 15.2 — Runtime responsiveness, queue semantics и диагностика
 
+**Состояние:** реализовано. Журнал и PSE preparation вынесены в ограниченные workers;
+Agent/Sync/PowerPoint очереди ограничены, добавлены fault tests F1–F12 и monotonic metrics.
+Физическая приёмка остаётся **OWNER PENDING**; глобальный Fleet Controller overflow,
+зависший finishing и отдельные engine result channels остаются в backlog.
+
 - **Цель/границы:** убрать блокирующие вызовы до player и ввести измеримость. Не менять Player API и UI.
 - **Зависимости:** №15.1.
 - **Модули:** `runtime.rs`, `show_runtime.rs`, Tauri EffectHost/OoxmlHost, Agent PseBridge, `journal.rs`,

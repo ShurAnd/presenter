@@ -10,7 +10,7 @@
 //! Fleet Protocol 4 не меняется; поколения — внутренний контракт worker'а.
 
 use std::collections::BTreeMap;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 use presentator_fleet::sync;
@@ -155,7 +155,7 @@ pub struct SyncService {
     /// `None` — свежий worker ещё не привязан к Attach.
     worker_binding: Option<u64>,
     lifecycle: SyncLifecycle,
-    port: Arc<Mutex<Option<Sender<sync::Input>>>>,
+    port: Arc<Mutex<Option<sync::InputSender>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     desired: Vec<MaterialSyncSource>,
     applied_identity: BTreeMap<(String, u64), String>,
@@ -167,12 +167,13 @@ pub struct SyncService {
     /// Ревизия desired set, для которой readiness уже очищена при отсутствии
     /// активного worker'а.
     cleared_readiness_revision: u64,
+    republish_pending: bool,
     dirty: bool,
 }
 
 impl SyncService {
     pub fn new(
-        port: Arc<Mutex<Option<Sender<sync::Input>>>>,
+        port: Arc<Mutex<Option<sync::InputSender>>>,
         wake: Arc<dyn Fn() + Send + Sync>,
         controller_generation: u64,
     ) -> Self {
@@ -192,6 +193,7 @@ impl SyncService {
             snapshot,
             stop_rx: None,
             cleared_readiness_revision: 0,
+            republish_pending: false,
             dirty: true,
         }
     }
@@ -396,12 +398,23 @@ impl SyncService {
             .iter()
             .map(|material| (material.key.clone(), material.generation))
             .collect();
-        handle.set_materials_with_generations(sources, generations);
-        presentator_diagnostics::jlog!(
-            "[SyncService] DESIRED materials={} generation={}",
-            self.desired.len(),
-            self.snapshot.controller_generation
-        );
+        match handle.set_materials_with_generations(sources, generations) {
+            Ok(()) => {
+                self.republish_pending = false;
+                self.snapshot.last_error = None;
+                presentator_diagnostics::jlog!(
+                    "[SyncService] DESIRED materials={} generation={}",
+                    self.desired.len(),
+                    self.snapshot.controller_generation
+                );
+            }
+            Err(error) => {
+                self.republish_pending = true;
+                self.snapshot.last_error = Some(error.clone());
+                self.dirty = true;
+                presentator_diagnostics::jlog!("[SyncService] DESIRED_DEFERRED reason={error}");
+            }
+        }
     }
 
     pub fn handle(&mut self, command: SyncCommand) -> Result<(), String> {
@@ -416,7 +429,7 @@ impl SyncService {
             }
             SyncCommand::Retry => {
                 if let Some(handle) = self.handle.as_ref() {
-                    handle.retry();
+                    handle.retry()?;
                 }
                 self.publish_desired();
                 Ok(())
@@ -426,7 +439,7 @@ impl SyncService {
                 rate_mbit,
             } => {
                 if let Some(handle) = self.handle.as_ref() {
-                    handle.set_network_limits(max_parallel, rate_mbit);
+                    handle.set_network_limits(max_parallel, rate_mbit)?;
                 }
                 Ok(())
             }
@@ -444,7 +457,7 @@ impl SyncService {
                         profile,
                         export_version,
                         slide,
-                    );
+                    )?;
                 }
                 Ok(())
             }
@@ -455,6 +468,9 @@ impl SyncService {
     /// observation-команды; решения о готовности уже проверены по поколению.
     pub fn observe(&mut self) -> Vec<MaterialCommand> {
         self.poll_stop();
+        if self.republish_pending {
+            self.publish_desired();
+        }
         let Some(handle) = self.handle.as_ref() else {
             // Нет активного worker'а: readiness нельзя показывать как
             // актуальную. Очистка выполняется один раз на ревизию desired set.

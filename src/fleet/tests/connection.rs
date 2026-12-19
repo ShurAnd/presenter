@@ -654,7 +654,7 @@ fn stage642_video_fleet_smoke() {
                 agents[index].publish_presentation(shows[index].status().clone());
             }
             for released in shows[index].take_released() {
-                agents[index].publish_presentation_release(released);
+                let _ = agents[index].publish_presentation_release(released);
             }
         }
     };

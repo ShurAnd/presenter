@@ -45,6 +45,13 @@ Controller — единственный источник списка матер
 Pinned objects не заменяются; `FileCancel` не теряется при заполненных каналах.
 Fleet file limit — 10 ГиБ включительно; PSE дополнительно ограничивает PPTX 256 МиБ.
 
+PresentationStatus использует latest-value watch; releases имеют отдельную очередь 64,
+Agent outbound — 128, CacheJob/CacheResult — 32, Sync input — 256, cancel — 64,
+hash jobs/results — 32, файловые блоки — 8. `FileCancel` не зависит от CacheJob или
+Sync progress: при Full запрос сохраняется в `AgentConn.cancelling` и повторяется до
+отправки либо честного session reset по deadline. Переполнение обычных команд возвращает
+Busy/Failed, terminal backlog при потере доставки становится Unconfirmed, а не успешным Idle.
+
 Raster preparation связана с SHA исходника и профилем экспорта. Offline import использует
 тот же SharedCache, но отдельные temporary paths и не смешивается с сетевой докачкой.
 Формат пакета описан в `../design/OFFLINE_PACK.md`.

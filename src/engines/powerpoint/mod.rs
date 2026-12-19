@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -2594,9 +2594,9 @@ struct Ctx {
 }
 
 struct Worker {
-    tx: Sender<Req>,
+    tx: SyncSender<Req>,
     /// Навигация и Close обходят очередь необязательного предпросмотра.
-    priority_tx: Sender<Req>,
+    priority_tx: SyncSender<Req>,
     /// Номер запуска потока — чтобы конец старого потока не путать с новым.
     epoch: u64,
     /// Закрывается, когда поток моста завершился (закрыл показ и, если можно, PowerPoint).
@@ -3411,8 +3411,8 @@ mod placement_tests {
         use std::sync::mpsc::TryRecvError;
         use std::time::Duration;
         let host = Host::new(|_, _| {});
-        let (worker_tx, _worker_rx) = mpsc::channel();
-        let (worker_priority_tx, _worker_priority_rx) = mpsc::channel();
+        let (worker_tx, _worker_rx) = mpsc::sync_channel(64);
+        let (worker_priority_tx, _worker_priority_rx) = mpsc::sync_channel(32);
         let (worker_done_tx, worker_done_rx) = mpsc::channel();
         *host.worker.lock().unwrap() = Some(Worker {
             tx: worker_tx,
@@ -3604,9 +3604,9 @@ impl Host {
         {
             return Err(reason);
         }
-        let (tx, rx) = mpsc::channel();
-        let (priority_tx, priority_rx) = mpsc::channel();
-        let (done_tx, done) = mpsc::channel::<()>();
+        let (tx, rx) = mpsc::sync_channel(64);
+        let (priority_tx, priority_rx) = mpsc::sync_channel(32);
+        let (done_tx, done) = mpsc::sync_channel::<()>(1);
         let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.active_bridge.store(epoch, Ordering::SeqCst);
         let local_show_released = Arc::new(AtomicBool::new(true));
@@ -3652,7 +3652,11 @@ impl Host {
 
     fn post(&self, req: Req) {
         if let Some(w) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            let _ = w.tx.send(req);
+            if w.tx.try_send(req).is_err() {
+                presentator_diagnostics::jlog_critical!(
+                    "[PowerPoint] NORMAL_QUEUE_REJECTED action=post"
+                );
+            }
         }
     }
 
@@ -3662,12 +3666,16 @@ impl Host {
         let Some(w) = g.as_ref() else {
             return Err("мост PowerPoint не запущен".into());
         };
-        w.tx.send(req).map_err(|_| "поток PowerPoint недоступен".to_string())
+        w.tx.try_send(req).map_err(|_| "поток PowerPoint недоступен".to_string())
     }
 
     fn post_priority(&self, req: Req) {
         if let Some(w) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            let _ = w.priority_tx.send(req);
+            if w.priority_tx.try_send(req).is_err() {
+                presentator_diagnostics::jlog_critical!(
+                    "[PowerPoint] PRIORITY_QUEUE_UNCONFIRMED action=post_priority"
+                );
+            }
         }
     }
 
@@ -3677,7 +3685,7 @@ impl Host {
             return Err("мост PowerPoint не запущен".into());
         };
         w.priority_tx
-            .send(req)
+            .try_send(req)
             .map_err(|_| "поток PowerPoint недоступен".to_string())
     }
 
@@ -4297,7 +4305,11 @@ impl Host {
             .unwrap_or_else(|e| e.into_inner())
             .take()
         {
-            let _ = worker.tx.send(Req::Quit);
+            if worker.tx.try_send(Req::Quit).is_err() {
+                presentator_diagnostics::jlog_critical!(
+                    "[PowerPoint] QUIT_QUEUE_UNCONFIRMED"
+                );
+            }
             confirmations.push(worker.done);
         }
         // Старый мост из restart тоже должен быть дождаться, иначе барьер
@@ -4346,7 +4358,7 @@ impl Drop for Host {
 /// Конец потока моста (в том числе при панике): если поток не убирали сами (`restart`,
 /// `shutdown`), а показ шёл — сообщаем об обрыве.
 struct EndGuard {
-    _done: Sender<()>,
+    _done: SyncSender<()>,
     epoch: u64,
     worker: Weak<Mutex<Option<Worker>>>,
     current: Arc<AtomicU64>,
@@ -4365,7 +4377,7 @@ impl Drop for EndGuard {
         let preview_released = self.preview_released.load(Ordering::SeqCst);
         if !std::thread::panicking() && end_guard_release_confirmed(show_released, preview_released)
         {
-            let _ = self._done.send(());
+            let _ = self._done.try_send(());
         }
         let sid = self.current.load(Ordering::SeqCst);
         let Some(worker) = self.worker.upgrade() else { return };
