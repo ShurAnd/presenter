@@ -21,6 +21,9 @@
 - `architecture/FLEET.md` — Controller/Agent, Protocol 4, синхронизация и участие.
 - `architecture/PSE.md` — PSE/Native/Raster, интерактивность и vendored viewer.
 - `architecture/TAURI.md` — production shells, hosts, IPC, resources и probes.
+- `architecture/ARCHITECTURE_V3.md` — аудит HEAD 1c38a36 и целевая Architecture v3;
+  отделяет текущее устройство от проектируемого.
+- `architecture/ROADMAP_V3.md` — поэтапная миграция, риски, откат и измеримые критерии приёмки.
 
 ## Профильные решения и форматы
 
