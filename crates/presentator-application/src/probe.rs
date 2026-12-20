@@ -308,6 +308,17 @@ pub fn probe_dependencies(dir: &std::path::Path) -> super::runtime::ApplicationD
     )
 }
 
+#[cfg(debug_assertions)]
+pub fn hold_runtime_for_probe(handle: &ApplicationHandle, duration: Duration) -> Result<(), String> {
+    let (started, started_rx) = std::sync::mpsc::sync_channel(1);
+    handle
+        .try_submit(AppCommand::DiagnosticHold(duration, Some(started)))
+        .map_err(|error| format!("diagnostic hold submit: {error:?}"))?;
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .map_err(|error| format!("diagnostic hold не начался: {error}"))
+}
+
 pub fn run() -> Result<String, String> {
     let dir = std::env::temp_dir().join(format!(
         "presentator-application-probe-{}",
@@ -2087,9 +2098,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         // затем отправляет авторитетный Close. Поздний Start не открывает показ.
         #[cfg(debug_assertions)]
         {
-            let _ = handle
-                .try_submit(AppCommand::DiagnosticHold(Duration::from_millis(300)))
-                .map_err(|error| format!("pending hold: {error:?}"))?;
+            hold_runtime_for_probe(&handle, Duration::from_millis(300))?;
             let pending = handle
                 .try_submit(AppCommand::Show(ShowCommand::Start {
                     group_id: 7777,
@@ -2125,9 +2134,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
         #[cfg(debug_assertions)]
         {
-            let _ = handle
-                .try_submit(AppCommand::DiagnosticHold(Duration::from_millis(300)))
-                .map_err(|error| format!("F10 hold: {error:?}"))?;
+            hold_runtime_for_probe(&handle, Duration::from_millis(300))?;
             let queued_start = handle
                 .try_submit(AppCommand::Show(ShowCommand::Start {
                     group_id: 7778,
@@ -2144,7 +2151,11 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             if !wait_until(Duration::from_secs(2), || {
                 matches!(handle.command_result(queued_start), Some(CommandReply::Cancelled { .. }))
             }) {
-                return Err("F10 старый queued Start не отменён Reset".into());
+                return Err(format!(
+                    "F10 старый queued Start не отменён Reset: result={:?} active={:?}",
+                    handle.command_result(queued_start),
+                    handle.snapshot().show.active().map(|show| show.group_id),
+                ));
             }
             if handle.snapshot().show.active().is_some() {
                 return Err("F10 старый Start самопроизвольно восстановил показ".into());
@@ -2271,11 +2282,12 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             return Err("video capability agents не попали в registry".into());
         }
         match handle.submit(AppCommand::Recovery(RecoveryCommand::SetEnabled(
-            !initial.recovery.write_disabled,
+            cfg!(debug_assertions),
         ))) {
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("video recovery enable: {other:?}")),
         }
+        let video_recovery_enabled = handle.snapshot().recovery.enabled;
         match handle.submit(AppCommand::Show(ShowCommand::Start {
             group_id: 5555,
             material_id: video_id,
@@ -2419,7 +2431,17 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                             && saved.material.sha256.eq_ignore_ascii_case(&"e".repeat(64))
                     })
             }) {
-                return Err("video recovery не записал выбранный материал".into());
+                let recovery = handle.snapshot().recovery.clone();
+                return Err(format!(
+                    "video recovery не записал выбранный материал: initial_write_disabled={} enabled_after_command={} enabled={} write_disabled={} store_error={:?} last_saved_at={:?} file_exists={}",
+                    initial.recovery.write_disabled,
+                    video_recovery_enabled,
+                    recovery.enabled,
+                    recovery.write_disabled,
+                    recovery.store_error,
+                    recovery.last_saved_at,
+                    state_path.exists(),
+                ));
             }
             let recovery_text = std::fs::read_to_string(&state_path)
                 .map_err(|error| format!("video recovery read: {error}"))?;
@@ -4422,10 +4444,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         {
             // Runtime занят: submit Sync Start обязан вернуть Pending, а
             // фактический результат находится по CommandId.
-            let _hold = handle.try_submit(AppCommand::DiagnosticHold(
-                Duration::from_millis(6_500),
-            ));
-            std::thread::sleep(Duration::from_millis(150));
+            hold_runtime_for_probe(&handle, Duration::from_millis(6_500))?;
             let command = match handle.submit(AppCommand::Sync(
                 crate::sync::SyncCommand::Start {
                     max_parallel: 2,
@@ -4922,7 +4941,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
     #[cfg(debug_assertions)]
     {
         let started = Instant::now();
-        let reply = handle.submit(AppCommand::DiagnosticHold(Duration::from_millis(6_000)));
+        let reply = handle.submit(AppCommand::DiagnosticHold(Duration::from_millis(6_000), None));
         if started.elapsed() < Duration::from_secs(4) {
             return Err("DiagnosticHold не удержал runtime достаточно долго".into());
         }
@@ -4941,7 +4960,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
     // остановить цикл без блокировки GUI; queued-команды получают Cancelled.
     #[cfg(debug_assertions)]
     {
-        let _ = handle.try_submit(AppCommand::DiagnosticHold(Duration::from_millis(500)));
+        hold_runtime_for_probe(&handle, Duration::from_millis(500))?;
         let mut accepted = 0usize;
         let mut busy = 0usize;
         for index in 0..400usize {

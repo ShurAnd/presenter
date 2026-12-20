@@ -333,8 +333,12 @@ pub enum AppCommand {
     Event(EventCommand),
     /// Диагностическая пауза runtime. Компилируется только в debug-сборке,
     /// чтобы probe мог проверить timeout принятой команды без второго runtime.
+    /// Необязательный acknowledgement подтверждает фактический вход в паузу.
     #[cfg(debug_assertions)]
-    DiagnosticHold(std::time::Duration),
+    DiagnosticHold(
+        std::time::Duration,
+        Option<std::sync::mpsc::SyncSender<()>>,
+    ),
     /// Diagnostics/probe: добавить AgentRecord в runtime registry без живого
     /// транспорта. Не является production route.
     #[cfg(debug_assertions)]
@@ -411,7 +415,7 @@ impl AppCommand {
             Self::Material(_) => "material",
             Self::Event(_) => "event",
             #[cfg(debug_assertions)]
-            Self::DiagnosticHold(_) => "diagnostic_hold",
+            Self::DiagnosticHold(..) => "diagnostic_hold",
             #[cfg(debug_assertions)]
             Self::TestAgentUpsert(_) => "test_agent_upsert",
         }

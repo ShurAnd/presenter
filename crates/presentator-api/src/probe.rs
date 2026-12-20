@@ -210,9 +210,7 @@ fn run_in(dir: &Path) -> Result<String, String> {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .len();
-        api.handle
-            .try_submit(AppCommand::DiagnosticHold(Duration::from_millis(900)))
-            .map_err(|error| format!("backpressure hold: {error:?}"))?;
+        presentator_application::probe::hold_runtime_for_probe(&api.handle, Duration::from_millis(900))?;
         presentator_application::probe::set_probe_audio_apply_delay(0);
         let mut accepted = 0usize;
         while accepted < 600 {

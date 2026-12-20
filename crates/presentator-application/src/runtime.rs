@@ -1171,6 +1171,17 @@ fn run_runtime(
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
         while !stop.load(Ordering::SeqCst) && processed < MAX_INPUTS_PER_ITERATION {
+            if emergency < MAX_EMERGENCY_PER_ITERATION {
+                if let Ok(message) = emergency_input.try_recv() {
+                    processed += 1;
+                    emergency += 1;
+                    emergency_metrics.dequeued();
+                    let emergency_started = Instant::now();
+                    handle_input(message, &mut runtime, &events, &wake, &snapshot_cell, &stop);
+                    emergency_metrics.emergency_dispatched(emergency_started.elapsed());
+                    continue;
+                }
+            }
             match input.try_recv() {
                 Ok(message) => {
                     processed += 1;
@@ -3990,9 +4001,12 @@ fn handle_command(
             }
         },
         #[cfg(debug_assertions)]
-        AppCommand::DiagnosticHold(duration) => {
+        AppCommand::DiagnosticHold(duration, started) => {
             // Только диагностика probe: имитирует занятый runtime, чтобы
             // проверить `Pending` и последующее определение результата.
+            if let Some(started) = started {
+                let _ = started.send(());
+            }
             std::thread::sleep(duration);
             CommandReply::Accepted { operation: None }
         }
@@ -4344,6 +4358,47 @@ mod reset_routing_tests {
             })
         ));
         drop(ordinary_rx);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn emergency_arriving_during_normal_command_precedes_queued_close() {
+        let dir = std::env::temp_dir().join(format!(
+            "presentator-emergency-batch-{}-{}",
+            std::process::id(),
+            presentator_recovery::now_unix_ms(),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut runtime = ApplicationHandle::start(
+            AppMode::Controller,
+            None,
+            Arc::new(|| {}),
+            crate::probe::probe_dependencies(&dir),
+        );
+        crate::probe::hold_runtime_for_probe(&runtime, Duration::from_millis(300)).unwrap();
+        let queued = runtime
+            .try_submit(AppCommand::Show(ShowCommand::Close { saved: None }))
+            .unwrap();
+        let reset = runtime
+            .try_submit(AppCommand::Show(ShowCommand::ForceResetShow))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline
+            && (runtime.command_result(queued).is_none()
+                || runtime.command_result(reset).is_none())
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(
+            runtime.command_result(queued),
+            Some(CommandReply::Cancelled { .. })
+        ), "queued result: {:?}", runtime.command_result(queued));
+        assert!(matches!(
+            runtime.command_result(reset),
+            Some(CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. })
+        ), "Reset result: {:?}", runtime.command_result(reset));
+        assert!(runtime.shutdown_blocking().is_some());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
