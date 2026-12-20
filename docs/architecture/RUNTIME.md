@@ -29,6 +29,16 @@ SHA-256 не является identity экземпляра. Повтор акт
 могут завершить только его release и не меняют B. Production сохраняет консервативный запрет
 несовместимого overlap до Player Supervisor; тестовая concurrent policy проверяет A→B→C→D.
 
+AgentShow сохраняет исходную physical identity ресурса до release; reconnect меняет только
+authority для новых команд и не перепривязывает существующий player. `PlayerSlot.queued` является
+единственным владельцем выбора queued Start, а `AgentShow.queued_open` хранит platform-контекст
+строго с совпадающей identity/operation/generation/engine/SHA. Несогласованный контекст завершается
+диагностируемой ошибкой и не продвигается. Каждый принятый pin имеет одного владельца и один unpin;
+ранние `Existing/Conflict/Rejected/Saturated`, ошибка preparation/runtime, отмена и штатный Close
+не оставляют pin отклонённой операции. Timeout и operation results проверяют operation identity,
+а адресный Closed/ResourceReleased допускается для своего physical player независимо от завершения
+старой команды.
+
 ## Identity и ordering
 
 Каждый эффект привязан к применимым session/group/show/material/generation/operation

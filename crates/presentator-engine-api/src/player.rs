@@ -35,8 +35,7 @@ impl PlayerIdentity {
     }
 
     fn same_content(&self, other: &Self) -> bool {
-        self.scope == other.scope
-            && self.material_sha256.eq_ignore_ascii_case(&other.material_sha256)
+        self.material_sha256.eq_ignore_ascii_case(&other.material_sha256)
             && self.engine == other.engine
     }
 
@@ -367,13 +366,13 @@ impl PlayerSlot {
                 }
                 return PlayerStart::new(PlayerStartDecision::Existing);
             }
+            if current.phase == PlayerPhase::Closing && !self.policy.allow_concurrent {
+                return self.queue(identity, false);
+            }
             if current.identity.same_content(&identity)
                 && current.identity.show_id != identity.show_id
             {
                 return PlayerStart::new(PlayerStartDecision::Conflict);
-            }
-            if current.phase == PlayerPhase::Closing && !self.policy.allow_concurrent {
-                return self.queue(identity, false);
             }
             if !self.retired.is_empty() && !self.policy.allow_concurrent {
                 return self.queue(identity, true);
@@ -381,11 +380,7 @@ impl PlayerSlot {
             if self.retired.len() >= self.policy.max_retired {
                 return PlayerStart::new(PlayerStartDecision::Saturated);
             }
-            let mut outcome = self.install(identity);
-            if outcome.decision == PlayerStartDecision::Start {
-                outcome.cancelled_queued = self.queued.take();
-            }
-            return outcome;
+            return self.install(identity);
         }
         if let Some(retired) = self.retired.iter().find(|record| record.identity.same_player(&identity)) {
             if retired.identity.operation_id == identity.operation_id {
@@ -406,6 +401,17 @@ impl PlayerSlot {
 
     pub fn take_queued(&mut self) -> Option<PlayerIdentity> {
         self.queued.take()
+    }
+
+    pub fn update_queued_operation(&mut self, identity: &PlayerIdentity) -> PlayerApply {
+        if identity.operation_id == 0 {
+            return PlayerApply::Rejected;
+        }
+        let Some(queued) = self.queued.as_mut().filter(|queued| queued.same_player(identity)) else {
+            return PlayerApply::Stale;
+        };
+        queued.operation_id = identity.operation_id;
+        PlayerApply::Applied
     }
 
     pub fn promote_queued(&mut self) -> PlayerStart {
@@ -442,6 +448,9 @@ impl PlayerSlot {
         let Some(record) = self.find_mut(identity) else {
             return PlayerApply::Stale;
         };
+        if record.resource == PlayerResource::Released {
+            return PlayerApply::Stale;
+        }
         record.request_close(identity.operation_id, kind);
         PlayerApply::Applied
     }
@@ -489,6 +498,51 @@ impl PlayerSlot {
         let Some(record) = self.find_mut(&event.identity) else {
             return PlayerApply::Stale;
         };
+        if record.resource == PlayerResource::Released
+            && matches!(
+                event.kind,
+                PlayerEventKind::CommandAccepted(_)
+                    | PlayerEventKind::CloseRequested
+                    | PlayerEventKind::CloseFailed
+                    | PlayerEventKind::ResourceNotCreated
+                    | PlayerEventKind::Failed
+                    | PlayerEventKind::Panicked
+                    | PlayerEventKind::Timeout
+                    | PlayerEventKind::WorkerExitedWithoutResult
+            )
+        {
+            return PlayerApply::Stale;
+        }
+        match event.kind {
+            PlayerEventKind::CommandAccepted(PlayerOperationKind::Open | PlayerOperationKind::Prepare) => {
+                if record.evidence.close_requested
+                    || matches!(record.phase, PlayerPhase::Closing | PlayerPhase::Closed | PlayerPhase::Failed)
+                    || (event.identity.operation_id != 0
+                        && event.identity.operation_id != record.identity.operation_id)
+                {
+                    return PlayerApply::Stale;
+                }
+            }
+            PlayerEventKind::CommandAccepted(PlayerOperationKind::Close | PlayerOperationKind::Reset)
+            | PlayerEventKind::CloseFailed => {
+                if !record.evidence.close_requested
+                    || (event.identity.operation_id != 0
+                        && record.operation.id != 0
+                        && event.identity.operation_id != record.operation.id)
+                {
+                    return PlayerApply::Stale;
+                }
+            }
+            PlayerEventKind::ResourceNotCreated
+                if record.evidence.resource_created
+                    || record.evidence.opened
+                    || record.evidence.first_frame
+                    || record.evidence.shown =>
+            {
+                return PlayerApply::Rejected;
+            }
+            _ => {}
+        }
         let duplicate = match event.kind {
             PlayerEventKind::PreparationCompleted => record.evidence.preparation_completed,
             PlayerEventKind::ResourceCreated { .. } => record.evidence.resource_created,
@@ -513,7 +567,11 @@ impl PlayerSlot {
             PlayerEventKind::CommandAccepted(kind) => {
                 record.operation = PlayerOperation {
                     kind,
-                    id: event.identity.operation_id,
+                    id: if event.identity.operation_id == 0 {
+                        record.operation.id
+                    } else {
+                        event.identity.operation_id
+                    },
                     accepted: true,
                     unconfirmed: false,
                 };
@@ -1196,5 +1254,127 @@ mod tests {
             assert_eq!(slot.current().unwrap().evidence().surface, reused_hwnd);
             assert_eq!(slot.current().unwrap().phase(), PlayerPhase::Shown);
         }
+    }
+
+    #[test]
+    fn install_preserves_cancelled_queued_identity() {
+        let mut slot = PlayerSlot::new();
+        let retired = identity(EngineKind::Image, 10, 1, "a");
+        let active = identity(EngineKind::Image, 11, 2, "b");
+        let queued = identity(EngineKind::Image, 12, 3, "c");
+        let replacement = identity(EngineKind::Image, 13, 4, "d");
+        slot.start(retired.clone());
+        created(&mut slot, &retired);
+        slot.start(active.clone());
+        created(&mut slot, &active);
+        let queued_outcome = slot.start(queued.clone());
+        assert_eq!(queued_outcome.decision, PlayerStartDecision::Queue);
+        assert!(queued_outcome.close_current);
+        released(&mut slot, &retired);
+        assert!(slot.current().is_some());
+        assert!(slot.queued().is_some());
+
+        let outcome = slot.start(replacement.clone());
+        assert_eq!(outcome.decision, PlayerStartDecision::Start);
+        assert_eq!(outcome.cancelled_queued, Some(queued));
+    }
+
+    #[test]
+    fn queued_replacement_retains_exact_identity_through_a_b_c_d() {
+        let mut slot = PlayerSlot::new();
+        let a = identity(EngineKind::Image, 10, 1, "a");
+        let b = identity(EngineKind::Image, 11, 2, "b");
+        let c = identity(EngineKind::Image, 12, 3, "c");
+        let d = identity(EngineKind::Image, 13, 4, "d");
+        slot.start(a.clone());
+        shown(&mut slot, &a);
+        slot.close(&a);
+        assert_eq!(slot.start(b.clone()).decision, PlayerStartDecision::Queue);
+        assert_eq!(slot.start(c.clone()).cancelled_queued, Some(b));
+        assert_eq!(slot.start(d.clone()).cancelled_queued, Some(c));
+        released(&mut slot, &a);
+        assert_eq!(slot.promote_queued().decision, PlayerStartDecision::Start);
+        assert_eq!(slot.current().unwrap().identity(), &d);
+        assert!(slot.queued().is_none());
+    }
+
+    #[test]
+    fn resource_not_created_cannot_retract_positive_creation_evidence() {
+        let mut slot = PlayerSlot::new();
+        let a = identity(EngineKind::Image, 10, 1, "a");
+        slot.start(a.clone());
+        created(&mut slot, &a);
+        assert_eq!(apply(&mut slot, &a, PlayerEventKind::ResourceNotCreated), PlayerApply::Rejected);
+        assert_eq!(slot.current().unwrap().resource(), PlayerResource::Created);
+        assert!(slot.current().unwrap().evidence().resource_created);
+    }
+
+    #[test]
+    fn stale_open_acceptance_cannot_replace_close_operation() {
+        let mut slot = PlayerSlot::new();
+        let a = identity(EngineKind::Image, 10, 1, "a");
+        let mut close = a.clone();
+        close.operation_id += 1;
+        slot.start(a.clone());
+        created(&mut slot, &a);
+        slot.close(&close);
+        assert_eq!(
+            apply(&mut slot, &a, PlayerEventKind::CommandAccepted(PlayerOperationKind::Open)),
+            PlayerApply::Stale
+        );
+        assert_eq!(slot.current().unwrap().phase(), PlayerPhase::Closing);
+        assert_eq!(slot.current().unwrap().operation().id, close.operation_id);
+        assert_eq!(slot.current().unwrap().operation().kind, PlayerOperationKind::Close);
+    }
+
+    #[test]
+    fn stale_close_failure_and_timeout_cannot_change_new_close_operation() {
+        let mut slot = PlayerSlot::new();
+        let a = identity(EngineKind::Image, 10, 1, "a");
+        let mut old_close = a.clone();
+        old_close.operation_id += 1;
+        let mut new_close = a.clone();
+        new_close.operation_id += 2;
+        slot.start(a.clone());
+        created(&mut slot, &a);
+        slot.close(&old_close);
+        slot.close(&new_close);
+        assert_eq!(apply(&mut slot, &old_close, PlayerEventKind::CloseFailed), PlayerApply::Stale);
+        assert_eq!(apply(&mut slot, &old_close, PlayerEventKind::Timeout), PlayerApply::Stale);
+        assert_eq!(slot.current().unwrap().phase(), PlayerPhase::Closing);
+        assert_eq!(slot.current().unwrap().operation().id, new_close.operation_id);
+        assert!(!slot.current().unwrap().operation().unconfirmed);
+    }
+
+    #[test]
+    fn physical_release_is_allowed_after_old_operation_timeout() {
+        let mut slot = PlayerSlot::new();
+        let a = identity(EngineKind::Image, 10, 1, "a");
+        let mut close = a.clone();
+        close.operation_id += 1;
+        let mut platform_callback = a.clone();
+        platform_callback.operation_id += 100;
+        slot.start(a.clone());
+        created(&mut slot, &a);
+        slot.close(&close);
+        apply(&mut slot, &close, PlayerEventKind::Timeout);
+        assert_eq!(apply(&mut slot, &platform_callback, PlayerEventKind::Closed), PlayerApply::Applied);
+        assert_eq!(apply(&mut slot, &platform_callback, PlayerEventKind::ResourceReleased), PlayerApply::Applied);
+        slot.reap();
+        assert!(slot.current().is_none());
+    }
+
+    #[test]
+    fn released_player_cannot_be_revived_by_late_operation_results() {
+        let mut slot = PlayerSlot::new();
+        let a = identity(EngineKind::Image, 10, 1, "a");
+        slot.start(a.clone());
+        created(&mut slot, &a);
+        apply(&mut slot, &a, PlayerEventKind::Closed);
+        apply(&mut slot, &a, PlayerEventKind::ResourceReleased);
+        assert_eq!(apply(&mut slot, &a, PlayerEventKind::Panicked), PlayerApply::Stale);
+        assert_eq!(apply(&mut slot, &a, PlayerEventKind::ResourceNotCreated), PlayerApply::Stale);
+        assert_eq!(slot.current().unwrap().phase(), PlayerPhase::Closed);
+        assert_eq!(slot.current().unwrap().resource(), PlayerResource::Released);
     }
 }

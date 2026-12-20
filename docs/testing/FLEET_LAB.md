@@ -44,6 +44,33 @@ powershell -ExecutionPolicy Bypass -File .\scripts\test_fleet_lifecycle.ps1
 Они создают уникальные профили, проверяют регистрацию/AgentId и завершают только свои
 процессы. Для повторного запуска сначала дождитесь освобождения прежнего профиля.
 
+## Reconnect и resource ownership
+
+Diagnostic probe может разорвать и восстановить WSS через Application API `StopFleet`/`StartFleet`,
+сохраняя Agent processes и их players. `PRESENTATOR_PROBE_RECONNECT=1` задаёт один reconnect,
+`2` — два последовательных; `PRESENTATOR_PROBE_RECONNECT_DURING_CLOSE=1` переносит его после
+dispatch Close. Например:
+
+```powershell
+$env:PRESENTATOR_PROBE_RECONNECT = '2'
+powershell -ExecutionPolicy Bypass -File .\scripts\test_multi_agent_navigation.ps1 `
+  -File .\tests\fixtures\ooxml\fixtures\many-slides.pptx `
+  -SecondFile .\tests\fixtures\3.0\image_1920x1080.png `
+  -ThirdFile .\tests\fixtures\3.0\pptx_5_slides.pptx -AgentModes pse,raster
+Remove-Item Env:PRESENTATOR_PROBE_RECONNECT
+```
+
+`PLAYER_RESOURCE_RELEASED` в журнале Agent фиксирует состояние после `PlayerSlot::reap`:
+`current`, `retired`, `queued` и фактический `sha_pins` материала. После терминального Close
+ожидаются `current=0 retired=0 queued=0 sha_pins=Some(0)`; отсутствие GUI Idle само по себе
+доказательством release не считается.
+
+Для отказа при исчерпанном retirement storage в `--lab` предусмотрен fault injection
+`PRESENTATOR_PROBE_AGENT_SATURATED_RETIREMENT=1`: только в этом режиме `max_retired=0`.
+Вместе с `PRESENTATOR_PROBE_SWITCH_BEFORE_CLOSE=1` второй Start отклоняется, первый player
+сохраняется, а Reset подтверждает освобождение. Эти переменные не изменяют production policy
+и не передаются через Application API или Fleet Protocol.
+
 ## Основной ручной сценарий
 
 1. Запустите Controller и два Agent, дождитесь Online на вкладке «Агенты».

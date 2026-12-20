@@ -1,5 +1,184 @@
 use super::*;
 
+    fn mark_current_opened(show: &mut AgentShow, shown: bool) {
+        let identity = show.players.current().unwrap().identity().clone();
+        show.current.as_mut().unwrap().open_started = true;
+        show.status.phase = if shown { PresentationPhase::Shown } else { PresentationPhase::Starting };
+        show.apply_player_event(identity.clone(), PlayerEventKind::CommandAccepted(PlayerOperationKind::Open));
+        show.apply_player_event(identity.clone(), PlayerEventKind::ResourceCreated { surface: None });
+        show.apply_player_event(identity.clone(), PlayerEventKind::Opened);
+        if shown {
+            show.apply_player_event(identity.clone(), PlayerEventKind::FirstFrame);
+            show.apply_player_event(identity, PlayerEventKind::Shown);
+        }
+    }
+
+    #[test]
+    fn reconnect_after_shown_preserves_close_and_release_identity_through_a_b_c() {
+        let mut show = empty_show();
+        show.observe_command_session(7, 11);
+        test_open(&mut show, 1, 10, file("a.pptx", 'a'));
+        let original = show.players.current().unwrap().identity().clone();
+        mark_current_opened(&mut show, true);
+        show.observe_command_session(8, 12);
+        show.observe_command_session(9, 13);
+        show.close(2, 10);
+        assert!(show.players.current().unwrap().evidence().close_requested);
+        assert_eq!(show.players.current().unwrap().identity().scope, original.scope);
+        show.finish_current();
+        assert!(show.current.is_none() && show.finishing.is_none());
+        assert!(show.players.current().is_none());
+        assert_eq!(show.players.retired_len(), 0);
+        assert!(show.players.queued().is_none());
+
+        test_open(&mut show, 3, 20, file("b.pptx", 'b'));
+        mark_current_opened(&mut show, true);
+        show.close(4, 20);
+        show.finish_current();
+        assert!(show.players.current().is_none());
+        test_open(&mut show, 5, 30, file("c.pptx", 'c'));
+        assert_eq!(show.players.current().unwrap().identity().show_id, 30);
+        assert_eq!(show.players.retired_len(), 0);
+        assert!(show.players.queued().is_none());
+    }
+
+    #[test]
+    fn reconnect_during_opening_keeps_resource_addressable() {
+        let mut show = empty_show();
+        show.observe_command_session(7, 11);
+        test_open(&mut show, 1, 10, file("a.pptx", 'a'));
+        mark_current_opened(&mut show, false);
+        show.observe_command_session(8, 12);
+        show.close(2, 10);
+        assert!(show.players.current().unwrap().evidence().close_requested);
+        show.finish_current();
+        assert!(show.players.current().is_none());
+        assert_eq!(show.players.retired_len(), 0);
+    }
+
+    #[test]
+    fn reconnect_during_closing_updates_only_operation_identity() {
+        let mut show = empty_show();
+        show.observe_command_session(7, 11);
+        test_open(&mut show, 1, 10, file("a.pptx", 'a'));
+        let original = show.players.current().unwrap().identity().clone();
+        mark_current_opened(&mut show, true);
+        show.close(2, 10);
+        show.observe_command_session(8, 12);
+        show.close(3, 10);
+        let record = show.players.current().unwrap();
+        assert_eq!(record.identity().scope, original.scope);
+        assert_eq!(record.operation().id, 3);
+        assert_eq!(record.operation().kind, PlayerOperationKind::Close);
+        show.finish_current();
+        assert!(show.players.current().is_none());
+    }
+
+    #[test]
+    fn reconnect_releases_finishing_resource_without_touching_current() {
+        let mut show = empty_show();
+        show.observe_command_session(7, 11);
+        test_open(&mut show, 1, 10, file("a.pptx", 'a'));
+        mark_current_opened(&mut show, true);
+        test_open(&mut show, 2, 20, file("b.pptx", 'b'));
+        assert!(show.finishing.is_some());
+        show.observe_command_session(8, 12);
+        show.release_finishing();
+        assert_eq!(show.players.retired_len(), 0);
+        assert_eq!(show.players.current().unwrap().identity().show_id, 20);
+        assert_eq!(show.current.as_ref().unwrap().show_id, 20);
+    }
+
+    #[test]
+    fn reconnect_cancels_both_sides_of_queued_open() {
+        let mut show = empty_show();
+        show.observe_command_session(7, 11);
+        test_open(&mut show, 1, 10, file("a.pptx", 'a'));
+        mark_current_opened(&mut show, true);
+        show.close(2, 10);
+        test_queue(&mut show, 3, 20, file("b.pptx", 'b'));
+        assert!(show.players.queued().is_some() && show.queued_open.is_some());
+        show.observe_command_session(8, 12);
+        show.close(4, 20);
+        assert!(show.queued_open.is_none());
+        assert!(show.players.queued().is_none());
+        assert!(show.current.as_ref().is_some_and(|current| current.show_id == 10));
+    }
+
+    #[test]
+    fn reconnect_force_reset_addresses_existing_physical_player() {
+        let mut show = empty_show();
+        show.observe_command_session(7, 11);
+        test_open(&mut show, 1, 10, file("a.pptx", 'a'));
+        let original = show.players.current().unwrap().identity().clone();
+        mark_current_opened(&mut show, true);
+        show.observe_command_session(8, 12);
+        show.force_reset(9, 10);
+        let record = show.players.current().unwrap();
+        assert_eq!(record.identity().scope, original.scope);
+        assert_eq!(record.operation().kind, PlayerOperationKind::Reset);
+        assert_eq!(record.operation().id, 9);
+        show.finish_current();
+        assert!(show.players.current().is_none());
+    }
+
+    #[test]
+    fn repeated_open_after_reconnect_preserves_physical_identity() {
+        let (events, _rx) = std::sync::mpsc::sync_channel(8);
+        let agent = fleet::agent::start(
+            fleet::AgentSettings::default(),
+            String::new(),
+            events,
+            Arc::new(|| {}),
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+            Default::default(),
+        );
+        agent.stop();
+        let mut show = empty_show();
+        let material = file("same.pptx", 'a');
+        show.observe_command_session(7, 11);
+        show.open_material_mode(
+            MaterialKind::PowerPoint,
+            1,
+            10,
+            material.clone(),
+            DisplayMode::Native,
+            &agent,
+        );
+        let original = show.players.current().unwrap().identity().clone();
+        show.observe_command_session(8, 12);
+        show.open_material_mode(
+            MaterialKind::PowerPoint,
+            2,
+            10,
+            material,
+            DisplayMode::Native,
+            &agent,
+        );
+        assert_eq!(show.players.current().unwrap().identity(), &original);
+        assert_eq!(show.current.as_ref().unwrap().operation_id, 2);
+        assert_eq!(show.current.as_ref().unwrap().player.as_ref(), Some(&original));
+    }
+
+    #[test]
+    fn same_file_can_start_with_new_identity_after_confirmed_reset() {
+        let mut show = empty_show();
+        let material = file("same.pptx", 'a');
+        show.observe_command_session(7, 11);
+        test_open(&mut show, 1, 10, material.clone());
+        mark_current_opened(&mut show, true);
+        let first = show.players.current().unwrap().identity().clone();
+        show.force_reset(2, 10);
+        show.finish_current();
+        assert!(show.players.current().is_none());
+        test_open(&mut show, 3, 20, material);
+        let second = show.players.current().unwrap().identity();
+        assert_ne!(second.generation, first.generation);
+        assert_eq!(second.show_id, 20);
+        assert_eq!(show.players.retired_len(), 0);
+    }
+
     #[test]
     fn reconnect_session_clears_unconfirmed_sequence_without_replay() {
         let mut show = empty_show();

@@ -57,6 +57,10 @@
   повторный Start сохраняет lease, новый Start во время Closing остаётся queued. Sync worker
   retirement больше не блокирует управляющий поток неограниченным `join`, а Reset boundaries
   сохраняют более новые per-Agent ограничения.
+- Physical PlayerIdentity сохраняется до фактического release после reconnect, а queued Start
+  имеет один владелец решения и согласованный adapter-контекст. Cache pin получил scoped ownership
+  для всех ранних выходов и отмен; `cancelled_queued` сохраняет точную identity. Operation-scoped
+  acceptance/failure/timeout отделены от адресных physical release events.
 
 ### Fleet, PSE и воспроизведение
 

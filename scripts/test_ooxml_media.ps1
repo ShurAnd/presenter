@@ -49,6 +49,8 @@ $controllerLog = Join-Path $profileRoot "$profile\presentator.log"
 $agentProfiles = @("$profile-lab-agent-01", "$profile-lab-agent-02")
 $stdout = Join-Path $OutDir 'controller.out.log'
 $stderr = Join-Path $OutDir 'controller.err.log'
+$nativePlayingGate = Join-Path $OutDir 'native-playing.gate'
+$nativePlayheadGate = Join-Path $OutDir 'native-playhead.gate'
 $controller = $null
 $prepare = $null
 $processes = @()
@@ -228,11 +230,47 @@ function Assert-MediaTelemetry {
     if ($log -notmatch 'EMBEDDED_PLAYER_PROBE OK kind=PowerPoint generation=1 closed=true') { throw 'OOXML Close/resource release was not confirmed' }
     Write-Output "OOXML_MEDIA_TELEMETRY OK records=$($records.Count) autoplay=true onclick_guard=true pause_resume=true close=true"
 }
+function Wait-NativeVideoPlaying([string[]]$profiles) {
+    $nativeProfile = if ((Read-Log (Join-Path $profileRoot "$($profiles[0])\presentator.log")) -match 'COM_OPEN') {
+        $profiles[0]
+    } else {
+        $profiles[1]
+    }
+    $nativeLog = Join-Path $profileRoot "$nativeProfile\presentator.log"
+    Wait-Until {
+        if ((Read-Log $nativeLog) -match 'MEDIA_STATUS slide=Some\(2\) shape=6 state=Some\(Playing\)') {
+            Set-Content -LiteralPath $nativePlayingGate -Value 'confirmed' -Encoding ASCII
+            return $true
+        }
+        return $false
+    } "Native video Playing was not confirmed. Log: $nativeLog"
+    Write-Output "OOXML_NATIVE_PLAYING_CONFIRMED profile=$nativeProfile"
+}
+function Wait-NativeVideoPlayhead([string[]]$profiles) {
+    $nativeProfile = if ((Read-Log (Join-Path $profileRoot "$($profiles[0])\presentator.log")) -match 'COM_OPEN') {
+        $profiles[0]
+    } else {
+        $profiles[1]
+    }
+    $nativeLog = Join-Path $profileRoot "$nativeProfile\presentator.log"
+    Wait-Until {
+        if ((Read-Log $nativeLog) -match 'MEDIA_STATUS slide=Some\(2\) shape=6 state=Some\(Playing\) position=Some\([1-9]') {
+            Set-Content -LiteralPath $nativePlayheadGate -Value 'confirmed' -Encoding ASCII
+            return $true
+        }
+        return $false
+    } "Native video playhead was not confirmed. Log: $nativeLog"
+    Write-Output "OOXML_NATIVE_PLAYHEAD_CONFIRMED profile=$nativeProfile"
+}
 if ($CapturePhases -and $RealAgents) { throw '-CapturePhases requires standalone OOXML without overlapping Native windows' }
 $env:PRESENTATOR_PROBE_FILE = $File
 $env:PRESENTATOR_PROBE_MEDIA = '1'
 $env:PRESENTATOR_PROBE_HOLD_MS = if ($CapturePhases) { '9000' } else { '700' }
-if ($RealAgents) { $env:PRESENTATOR_PROBE_REAL_AGENTS = '1' }
+if ($RealAgents) {
+    $env:PRESENTATOR_PROBE_REAL_AGENTS = '1'
+    $env:PRESENTATOR_PROBE_NATIVE_PLAYING_GATE = $nativePlayingGate
+    $env:PRESENTATOR_PROBE_NATIVE_PLAYHEAD_GATE = $nativePlayheadGate
+}
 try {
     if ($RealAgents) {
         $prepare = Start-Process -FilePath $ExePath -ArgumentList @(
@@ -258,6 +296,8 @@ try {
     if ($CapturePhases) { Capture-VideoPhases }
     Wait-Marker 'OOXML_MEDIA_INPUT_READY stage=click_video'
     Invoke-MediaClick 'click_video' 257
+    Wait-NativeVideoPlaying $agentProfiles
+    Wait-NativeVideoPlayhead $agentProfiles
     Wait-Marker 'OOXML_MEDIA_INPUT_READY stage=click_audio'
     Invoke-MediaClick 'click_audio' 259
     if (-not $controller.WaitForExit($TimeoutSeconds * 1000)) { throw 'OOXML media probe did not close' }
@@ -283,5 +323,7 @@ try {
     Remove-Item Env:PRESENTATOR_PROBE_FILE -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_MEDIA -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_REAL_AGENTS -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_NATIVE_PLAYING_GATE -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_NATIVE_PLAYHEAD_GATE -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_HOLD_MS -ErrorAction SilentlyContinue
 }

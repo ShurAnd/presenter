@@ -15,7 +15,7 @@ use fleet::protocol::{
 use fleet::raster::{RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
 use presentator_engine_api::{
     EngineGeneration, EngineKind, PlayerApply, PlayerEvent, PlayerEventKind, PlayerIdentity,
-    PlayerOperationKind, PlayerScope, PlayerSlot, PlayerStartDecision,
+    PlayerOperationKind, PlayerScope, PlayerSlot, PlayerSlotPolicy, PlayerStartDecision,
 };
 
 /// Space в окне показа не является Toggle: действие выводится из фактической
@@ -304,6 +304,8 @@ struct AgentPresentation {
     /// Ошибка открытия/закрытия. Показ с ошибкой не освобождает файл до
     /// подтверждённого `Closed`.
     failure: Option<String>,
+    /// Identity созданного ресурса не зависит от последующих reconnect.
+    player: Option<PlayerIdentity>,
 }
 
 impl AgentPresentation {
@@ -347,6 +349,7 @@ impl AgentPresentation {
             video_seek_operation: 0,
             native_action_last_operation: 0,
             failure: None,
+            player: None,
         }
     }
 
@@ -367,7 +370,10 @@ struct RasterOpenSpec {
 }
 
 /// Open, ожидающий подтверждённого освобождения предыдущего показа.
+/// `PlayerSlot.queued` выбирает актуальный intent; эта запись только хранит
+/// platform-контекст строго для той же identity.
 struct QueuedOpen {
+    identity: PlayerIdentity,
     com_gen: u64,
     operation_id: u64,
     show_id: u64,
@@ -377,6 +383,39 @@ struct QueuedOpen {
     resolve: Receiver<Result<PathBuf, String>>,
     pinned: bool,
     raster: Option<RasterOpenSpec>,
+}
+
+/// Временный владелец pin до передачи в current/queued. Любой ранний выход
+/// снимает только pin отклонённой операции, не затрагивая действующий player.
+struct OpenPinGuard {
+    cache: Option<fleet::transfer::SharedCache>,
+    sha256: String,
+    pinned: bool,
+    armed: bool,
+}
+
+impl OpenPinGuard {
+    fn new(cache: Option<fleet::transfer::SharedCache>, file: &FileMeta, pinned: bool) -> Self {
+        let armed = pinned && cache.is_some();
+        Self { cache, sha256: file.sha256.clone(), pinned, armed }
+    }
+
+    fn keep(mut self) -> bool {
+        self.armed = false;
+        self.pinned
+    }
+}
+
+impl Drop for OpenPinGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(cache) = &self.cache {
+            let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
+            cache.unpin(&self.sha256);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -867,6 +906,8 @@ impl AgentShow {
             self.close(operation_id, show_id);
         }
         if let Some(queued) = self.queued_open.take() {
+            let identity = Self::queued_identity(&queued, operation_id);
+            self.players.close(&identity);
             self.unpin_file(&queued.file, queued.pinned);
             self.push_released(operation_id, queued.show_id, queued.file, None);
         }
@@ -1725,7 +1766,13 @@ impl AgentShow {
             cache,
             current: None,
             finishing: None,
-            players: PlayerSlot::new(),
+            players: if crate::storage::profile::is_lab()
+                && std::env::var_os("PRESENTATOR_PROBE_AGENT_SATURATED_RETIREMENT").is_some()
+            {
+                PlayerSlot::with_policy(PlayerSlotPolicy { max_retired: 0, allow_concurrent: false })
+            } else {
+                PlayerSlot::new()
+            },
             queued_open: None,
             force_resets: Vec::new(),
             force_reset_floor: 0,
@@ -1845,14 +1892,24 @@ impl AgentShow {
     }
 
     fn player_identity(&self, current: &AgentPresentation, operation_id: u64) -> PlayerIdentity {
-        self.player_identity_parts(
-            operation_id,
-            current.show_id,
-            current.com_gen,
-            current.kind,
-            current.display_mode,
-            &current.file,
-        )
+        let mut identity = current.player.clone().unwrap_or_else(|| {
+            self.player_identity_parts(
+                operation_id,
+                current.show_id,
+                current.com_gen,
+                current.kind,
+                current.display_mode,
+                &current.file,
+            )
+        });
+        identity.operation_id = operation_id;
+        identity
+    }
+
+    fn queued_identity(queued: &QueuedOpen, operation_id: u64) -> PlayerIdentity {
+        let mut identity = queued.identity.clone();
+        identity.operation_id = operation_id;
+        identity
     }
 
     fn apply_player_event(&mut self, identity: PlayerIdentity, kind: PlayerEventKind) -> PlayerApply {
@@ -1872,6 +1929,17 @@ impl AgentShow {
             self.apply_player_event(identity, PlayerEventKind::ResourceNotCreated);
         }
         self.players.reap();
+        let pin_count = self.cache.as_ref().map(|cache| {
+            let cache = cache.lock().unwrap_or_else(|error| error.into_inner());
+            cache.pin_count(&current.file.sha256)
+        });
+        jlog!(
+            "[AgentShow] PLAYER_RESOURCE_RELEASED show={} current={} retired={} queued={} sha_pins={pin_count:?}",
+            current.show_id,
+            usize::from(self.players.current().is_some()),
+            self.players.retired_len(),
+            usize::from(self.players.queued().is_some())
+        );
     }
 
     fn player_worker_lost(&mut self, identity: PlayerIdentity) {
@@ -1889,11 +1957,15 @@ impl AgentShow {
         let open_started = current.open_started;
         let closing = current.closing;
         let failed = current.failure.clone();
+        let hwnd = current.hwnd;
+        if let Some(current) = self.current.as_mut() {
+            current.player.get_or_insert(identity.clone());
+        }
         self.players.start(identity.clone());
         if open_started {
             self.players.apply(PlayerEvent::new(
                 identity.clone(),
-                PlayerEventKind::ResourceCreated { surface: (current.hwnd != 0).then_some(current.hwnd as u64) },
+                PlayerEventKind::ResourceCreated { surface: (hwnd != 0).then_some(hwnd as u64) },
             ));
             self.players.apply(PlayerEvent::new(identity.clone(), PlayerEventKind::Opened));
         }
@@ -1923,6 +1995,74 @@ impl AgentShow {
         if let Some(cache) = &self.cache {
             let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.unpin(&file.sha256);
+        }
+    }
+
+    fn queued_context_consistent(&self) -> bool {
+        match (self.players.queued(), self.queued_open.as_ref()) {
+            (None, None) => true,
+            (Some(expected), Some(actual)) => {
+                expected == &actual.identity && expected.operation_id == actual.operation_id
+            }
+            _ => false,
+        }
+    }
+
+    fn reconcile_queued_open(&mut self) {
+        if self.queued_context_consistent() {
+            return;
+        }
+        let expected = self.players.take_queued();
+        let actual = self.queued_open.take();
+        presentator_diagnostics::jlog_critical!(
+            "[AgentShow] QUEUED_CONTEXT_MISMATCH expected={} actual={}",
+            expected.as_ref().map_or(0, |identity| identity.operation_id),
+            actual.as_ref().map_or(0, |queued| queued.operation_id)
+        );
+        let actual_identity = actual.as_ref().map(|queued| queued.identity.clone());
+        if let Some(queued) = actual {
+            self.unpin_file(&queued.file, queued.pinned);
+            self.push_released(
+                queued.operation_id,
+                queued.show_id,
+                queued.file,
+                Some("queued Start отменён: platform-контекст не совпадает с PlayerSlot".into()),
+            );
+        }
+        if let Some(identity) = expected.filter(|expected| {
+            actual_identity.as_ref() != Some(expected)
+        }) {
+            self.push_force_reset_failure(
+                identity.operation_id,
+                identity.show_id,
+                "queued Start отменён: отсутствует согласованный platform-контекст",
+            );
+        }
+    }
+
+    fn complete_cancelled_queued(&mut self, expected: Option<PlayerIdentity>) {
+        if expected.is_none() && self.queued_open.is_none() {
+            return;
+        }
+        let actual = self.queued_open.take();
+        let actual_identity = actual.as_ref().map(|queued| queued.identity.clone());
+        if let Some(queued) = actual {
+            let matches = expected.as_ref() == actual_identity.as_ref()
+                && expected.as_ref().map_or(0, |identity| identity.operation_id) == queued.operation_id;
+            self.unpin_file(&queued.file, queued.pinned);
+            let failure = (!matches).then(|| {
+                "queued Start отменён: platform-контекст не совпадает с PlayerSlot".to_string()
+            });
+            self.push_released(queued.operation_id, queued.show_id, queued.file, failure);
+        }
+        if let Some(identity) = expected.filter(|expected| {
+            actual_identity.as_ref() != Some(expected)
+        }) {
+            self.push_force_reset_failure(
+                identity.operation_id,
+                identity.show_id,
+                "queued Start отменён: отсутствует согласованный platform-контекст",
+            );
         }
     }
 
@@ -3339,8 +3479,20 @@ impl AgentShow {
                 .as_ref()
                 .is_some_and(|finishing| matches(&finishing.file, finishing.show_id, finishing.display_mode));
 
-        if let Some(queued) = self.queued_open.as_mut().filter(|_| target_queued) {
-            queued.operation_id = operation_id;
+        if target_queued {
+            let identity = self.queued_open.as_ref().map(|queued| {
+                Self::queued_identity(queued, operation_id)
+            });
+            if let Some(identity) = identity {
+                if self.players.update_queued_operation(&identity) == PlayerApply::Applied {
+                    if let Some(queued) = self.queued_open.as_mut() {
+                        queued.operation_id = operation_id;
+                        queued.identity = identity;
+                    }
+                } else {
+                    self.reconcile_queued_open();
+                }
+            }
         } else if let Some(current) = self.current.as_mut().filter(|_| target_current) {
             current.operation_id = operation_id;
         } else if let Some(finishing) = self.finishing.as_mut().filter(|_| target_finishing) {
@@ -3437,6 +3589,8 @@ impl AgentShow {
         resolve: Receiver<Result<PathBuf, String>>,
         pinned: bool,
     ) {
+        let pin = OpenPinGuard::new(self.cache.clone(), &file, pinned);
+        self.reconcile_queued_open();
         self.adopt_current_player();
         self.reset_goto();
         let identity = self.player_identity_parts(
@@ -3447,24 +3601,22 @@ impl AgentShow {
             display_mode,
             &file,
         );
-        let outcome = self.players.start(identity);
+        let outcome = self.players.start(identity.clone());
         match outcome.decision {
             PlayerStartDecision::Existing => {
                 self.ack_existing(operation_id, show_id, file, display_mode);
                 return;
             }
             PlayerStartDecision::Conflict | PlayerStartDecision::Rejected => {
-                self.reject_new(operation_id, show_id, file, "player identity конфликтует с активным показом".into());
+                self.reject_new_mode(operation_id, show_id, file, display_mode, "player identity конфликтует с активным показом".into());
                 return;
             }
             PlayerStartDecision::Saturated => {
-                self.reject_new(operation_id, show_id, file, "player retirement storage исчерпан; Unknown resources сохранены".into());
+                self.reject_new_mode(operation_id, show_id, file, display_mode, "player retirement storage исчерпан; Unknown resources сохранены".into());
                 return;
             }
             PlayerStartDecision::Queue => {
-                if let Some(old) = self.queued_open.take() {
-                    self.unpin_file(&old.file, old.pinned);
-                }
+                self.complete_cancelled_queued(outcome.cancelled_queued);
                 if outcome.close_current {
                     if let Some(current) = self.current.as_ref() {
                         let close_operation = current.close_operation;
@@ -3473,6 +3625,7 @@ impl AgentShow {
                     }
                 }
                 self.queued_open = Some(QueuedOpen {
+                    identity,
                     com_gen,
                     operation_id,
                     show_id,
@@ -3480,7 +3633,7 @@ impl AgentShow {
                     display_mode,
                     file,
                     resolve,
-                    pinned,
+                    pinned: pin.keep(),
                     raster: None,
                 });
                 self.dirty = true;
@@ -3489,17 +3642,16 @@ impl AgentShow {
             }
             PlayerStartDecision::Start => {}
         }
-        if let Some(old) = self.queued_open.take() {
-            self.unpin_file(&old.file, old.pinned);
-        }
+        self.complete_cancelled_queued(outcome.cancelled_queued);
         if self.current.is_none() && self.finishing.is_none() {
             self.last_close_operation = 0;
         }
         if self.current.is_some() {
             self.retire_current();
         }
-        let mut current = AgentPresentation::new(operation_id, show_id, com_gen, kind, file.clone(), pinned);
+        let mut current = AgentPresentation::new(operation_id, show_id, com_gen, kind, file.clone(), pin.keep());
         current.display_mode = display_mode;
+        current.player = Some(identity);
         self.current = Some(current);
         self.resolving = Some((com_gen, resolve));
         self.reset_status_preserving_seq();
@@ -3530,6 +3682,8 @@ impl AgentShow {
         resolve: Receiver<Result<PathBuf, String>>,
         pinned: bool,
     ) {
+        let pin = OpenPinGuard::new(self.cache.clone(), &file, pinned);
+        self.reconcile_queued_open();
         self.adopt_current_player();
         let pending = self
             .desired_goto
@@ -3558,9 +3712,7 @@ impl AgentShow {
                 return;
             }
             PlayerStartDecision::Queue => {
-                if let Some(old) = self.queued_open.take() {
-                    self.unpin_file(&old.file, old.pinned);
-                }
+                self.complete_cancelled_queued(outcome.cancelled_queued);
                 if outcome.close_current {
                     if let Some(current) = self.current.as_ref() {
                         let close_operation = current.close_operation;
@@ -3569,6 +3721,7 @@ impl AgentShow {
                     }
                 }
                 self.queued_open = Some(QueuedOpen {
+                    identity,
                     com_gen,
                     operation_id,
                     show_id,
@@ -3576,7 +3729,7 @@ impl AgentShow {
                     display_mode: DisplayMode::Raster,
                     file,
                     resolve,
-                    pinned,
+                    pinned: pin.keep(),
                     raster: Some(spec),
                 });
                 self.dirty = true;
@@ -3585,9 +3738,7 @@ impl AgentShow {
             }
             PlayerStartDecision::Start => {}
         }
-        if let Some(old) = self.queued_open.take() {
-            self.unpin_file(&old.file, old.pinned);
-        }
+        self.complete_cancelled_queued(outcome.cancelled_queued);
         if self.current.is_none() && self.finishing.is_none() {
             self.last_close_operation = 0;
         }
@@ -3625,7 +3776,7 @@ impl AgentShow {
                 return;
             }
         };
-        self.apply_player_event(identity, PlayerEventKind::ResourceCreated { surface: None });
+        self.apply_player_event(identity.clone(), PlayerEventKind::ResourceCreated { surface: None });
         let total = runtime.total();
         let mut current = AgentPresentation::with_mode(
             operation_id,
@@ -3634,8 +3785,9 @@ impl AgentShow {
             MaterialKind::PowerPoint,
             DisplayMode::Raster,
             file.clone(),
-            pinned,
+            pin.keep(),
         );
+        current.player = Some(identity);
         current.open_started = true;
         current.phase = PptPhase::Shown;
         self.current = Some(current);
@@ -3758,10 +3910,17 @@ impl AgentShow {
         if self.stopping || self.current.is_some() || self.finishing.is_some() {
             return;
         }
+        self.reconcile_queued_open();
         let Some(queued) = self.queued_open.take() else { return };
-        let _ = self.players.take_queued();
+        let expected = self.players.take_queued();
+        if expected.as_ref() != Some(&queued.identity) {
+            self.queued_open = Some(queued);
+            self.reconcile_queued_open();
+            return;
+        }
         if queued.display_mode == DisplayMode::Raster {
             let Some(spec) = queued.raster else {
+                self.unpin_file(&queued.file, queued.pinned);
                 self.reject_new_mode(
                     queued.operation_id,
                     queued.show_id,
@@ -3865,14 +4024,7 @@ impl AgentShow {
         let queued_matches = self.queued_open.as_ref().is_some_and(|queued| queued.show_id == show_id);
         if queued_matches {
             if let Some(queued) = self.queued_open.take() {
-                let identity = self.player_identity_parts(
-                    operation_id,
-                    queued.show_id,
-                    queued.com_gen,
-                    queued.kind,
-                    queued.display_mode,
-                    &queued.file,
-                );
+                let identity = Self::queued_identity(&queued, operation_id);
                 self.players.reset(&identity);
                 self.unpin_file(&queued.file, queued.pinned);
             }
@@ -4005,16 +4157,10 @@ impl AgentShow {
             self.reset_goto();
             self.last_close_operation = operation_id;
             if let Some(queued) = self.queued_open.take() {
-                let identity = self.player_identity_parts(
-                    operation_id,
-                    queued.show_id,
-                    queued.com_gen,
-                    queued.kind,
-                    queued.display_mode,
-                    &queued.file,
-                );
+                let identity = Self::queued_identity(&queued, operation_id);
                 self.players.close(&identity);
                 self.unpin_file(&queued.file, queued.pinned);
+                self.push_released(operation_id, queued.show_id, queued.file, None);
             }
             if let Some(current) = self.current.as_ref() {
                 let show = current.show_id;
@@ -4031,14 +4177,7 @@ impl AgentShow {
             self.reset_goto_for_show(show_id);
             self.last_close_operation = operation_id;
             if let Some(queued) = self.queued_open.take() {
-                let identity = self.player_identity_parts(
-                    operation_id,
-                    queued.show_id,
-                    queued.com_gen,
-                    queued.kind,
-                    queued.display_mode,
-                    &queued.file,
-                );
+                let identity = Self::queued_identity(&queued, operation_id);
                 self.players.close(&identity);
                 self.unpin_file(&queued.file, queued.pinned);
                 // B отменена до COM Open: подтверждение нужно независимо от
@@ -4096,6 +4235,7 @@ impl AgentShow {
         // Локальный Escape — намеренный выход к управляющему окну Agent.
         self.keep_stage_after_close = false;
         if let Some(queued) = self.queued_open.take() {
+            self.players.take_queued();
             self.unpin_file(&queued.file, queued.pinned);
         }
         if let Some(current) = self.current.as_ref() {

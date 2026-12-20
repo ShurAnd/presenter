@@ -174,6 +174,15 @@ Owner pending остаётся обязательным.
 - **Откат:** revert lifecycle adapter; старые engines и Application API остаются прежними.
 - **Приоритет/сложность:** P0, **6/10**.
 
+### 15.3.1 — Player Identity, Resource Ownership и Queued Start Consistency
+
+**Состояние:** реализовано. AgentShow сохраняет исходную physical PlayerIdentity до фактического
+release, не изменяя её при reconnect/session epoch. `PlayerSlot` единолично выбирает актуальный
+queued Start; AgentShow хранит только согласованный platform-контекст и pin. Ранние отказы Open
+освобождают собственный pin через guard, отменённая очередь сохраняет точную identity и terminal
+результат. Operation-scoped acceptance/failure/timeout отделены от physical release evidence.
+Формат dispatch, Player API, Supervisor и StageHost не входят в пакет.
+
 ### 15.4 — Unified Player API и adapters
 
 - **Цель/границы:** PlayerRequest/Event/Capabilities и PlayerSlot adapter registry; Chairman/Fleet/Recovery

@@ -1,5 +1,324 @@
 use super::*;
 
+    fn cache_show(label: &str) -> (AgentShow, fleet::transfer::SharedCache, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "presentator_15_3_1_{label}_{}",
+            crate::network::net::unique_prefix()
+        ));
+        let cache = Arc::new(std::sync::Mutex::new(
+            fleet::transfer::Cache::open(
+                &root,
+                Arc::new(presentator_platform_windows::WindowsFileSafety),
+            )
+            .unwrap(),
+        ));
+        (AgentShow::new(0, Some(cache.clone())), cache, root)
+    }
+
+    fn pinned_open(show: &mut AgentShow, operation_id: u64, show_id: u64, file: FileMeta) {
+        let kind = MaterialKind::from_name(&file.name).unwrap();
+        assert!(show.pin_file(&file));
+        let (_resolve_tx, resolve_rx) = channel();
+        show.begin_open(operation_id, show_id, kind, file, resolve_rx, true);
+    }
+
+    fn pin_count(cache: &fleet::transfer::SharedCache, file: &FileMeta) -> usize {
+        cache.lock().unwrap().pin_count(&file.sha256)
+    }
+
+    #[test]
+    fn one_hundred_rejected_repeated_starts_release_only_their_own_pin() {
+        let (mut show, cache, root) = cache_show("repeat");
+        let material = file("a.png", 'a');
+        pinned_open(&mut show, 1, 10, material.clone());
+        assert_eq!(pin_count(&cache, &material), 1);
+        for operation_id in 2..=101 {
+            assert!(show.pin_file(&material));
+            let (_resolve_tx, resolve_rx) = channel();
+            show.begin_open_with_generation(
+                1,
+                operation_id,
+                10,
+                MaterialKind::Image,
+                DisplayMode::Native,
+                material.clone(),
+                resolve_rx,
+                true,
+            );
+            assert_eq!(pin_count(&cache, &material), 1, "operation={operation_id}");
+        }
+        assert_eq!(pin_count(&cache, &material), 1);
+        assert_eq!(show.current.as_ref().unwrap().com_gen, 1);
+        show.finish_current();
+        assert_eq!(pin_count(&cache, &material), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn conflicting_and_saturated_starts_release_new_pins() {
+        let (mut conflicts, conflict_cache, conflict_root) = cache_show("conflicts");
+        let active = file("a.png", 'a');
+        let rejected = file("b.png", 'b');
+        pinned_open(&mut conflicts, 1, 10, active.clone());
+        for _ in 0..100 {
+            pinned_open(&mut conflicts, 1, 20, rejected.clone());
+        }
+        assert_eq!(pin_count(&conflict_cache, &active), 1);
+        assert_eq!(pin_count(&conflict_cache, &rejected), 0);
+        assert_eq!(conflicts.current.as_ref().unwrap().show_id, 10);
+        let _ = std::fs::remove_dir_all(conflict_root);
+
+        let (mut saturated, saturated_cache, saturated_root) = cache_show("saturated");
+        saturated.players = PlayerSlot::with_policy(presentator_engine_api::PlayerSlotPolicy {
+            max_retired: 1,
+            allow_concurrent: true,
+        });
+        let a = file("a.pptx", 'a');
+        let b = file("b.pptx", 'b');
+        let c = file("c.pptx", 'c');
+        pinned_open(&mut saturated, 1, 10, a.clone());
+        saturated.current.as_mut().unwrap().open_started = true;
+        let identity = saturated.players.current().unwrap().identity().clone();
+        saturated.apply_player_event(identity, PlayerEventKind::ResourceCreated { surface: None });
+        pinned_open(&mut saturated, 2, 20, b.clone());
+        saturated.current.as_mut().unwrap().open_started = true;
+        let identity = saturated.players.current().unwrap().identity().clone();
+        saturated.apply_player_event(identity, PlayerEventKind::ResourceCreated { surface: None });
+        pinned_open(&mut saturated, 3, 30, c.clone());
+        assert_eq!(saturated.current.as_ref().unwrap().show_id, 20);
+        assert_eq!(saturated.players.retired_len(), 1);
+        assert!(saturated.queued_open.is_none());
+        assert_eq!(pin_count(&saturated_cache, &c), 0);
+        let _ = std::fs::remove_dir_all(saturated_root);
+    }
+
+    #[test]
+    fn same_sha_current_and_queued_has_independent_pin_ownership() {
+        let (mut show, cache, root) = cache_show("same_sha_queue");
+        let material = file("a.pptx", 'a');
+        pinned_open(&mut show, 1, 10, material.clone());
+        show.current.as_mut().unwrap().open_started = true;
+        let identity = show.players.current().unwrap().identity().clone();
+        show.apply_player_event(identity, PlayerEventKind::ResourceCreated { surface: None });
+        show.close(2, 10);
+        pinned_open(&mut show, 3, 20, material.clone());
+        assert!(show.queued_open.is_some());
+        assert_eq!(pin_count(&cache, &material), 2);
+        show.close(4, 20);
+        assert_eq!(pin_count(&cache, &material), 1);
+        assert!(show.players.queued().is_none());
+        show.finish_current();
+        assert_eq!(pin_count(&cache, &material), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn queued_replacement_cancellation_reset_and_failed_open_release_pins() {
+        let (mut show, cache, root) = cache_show("queue_replacement");
+        let a = file("a.pptx", 'a');
+        let b = file("b.pptx", 'b');
+        let c = file("c.pptx", 'c');
+        pinned_open(&mut show, 1, 10, a.clone());
+        show.current.as_mut().unwrap().open_started = true;
+        let identity = show.players.current().unwrap().identity().clone();
+        show.apply_player_event(identity, PlayerEventKind::ResourceCreated { surface: None });
+        show.close(2, 10);
+        pinned_open(&mut show, 3, 20, b.clone());
+        pinned_open(&mut show, 4, 30, c.clone());
+        assert_eq!(pin_count(&cache, &b), 0);
+        assert_eq!(pin_count(&cache, &c), 1);
+        assert!(show.take_released().iter().any(|status| {
+            status.operation_id == 3 && status.show_id == 20
+        }));
+        show.close(5, 30);
+        assert_eq!(pin_count(&cache, &c), 0);
+        show.finish_current();
+        assert_eq!(pin_count(&cache, &a), 0);
+
+        let failed = file("failed.png", 'd');
+        assert!(show.pin_file(&failed));
+        let (resolve_tx, resolve_rx) = channel();
+        resolve_tx.send(Err("resolve failed".into())).unwrap();
+        show.begin_open(6, 40, MaterialKind::Image, failed.clone(), resolve_rx, true);
+        show.poll_resolve();
+        assert_eq!(pin_count(&cache, &failed), 0);
+        assert!(show.players.current().is_none());
+
+        let resetting = file("reset.png", 'e');
+        pinned_open(&mut show, 7, 50, resetting.clone());
+        show.force_reset(8, 50);
+        assert_eq!(pin_count(&cache, &resetting), 0);
+        assert!(show.players.current().is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn raster_constructor_failure_releases_new_pin() {
+        let (events, _rx) = std::sync::mpsc::sync_channel(8);
+        let agent = fleet::agent::start(
+            fleet::AgentSettings::default(),
+            String::new(),
+            events,
+            Arc::new(|| {}),
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+            Default::default(),
+        );
+        agent.stop();
+        let (mut show, cache, root) = cache_show("raster_failed");
+        let material = file("deck.pptx", 'a');
+        assert!(show.pin_file(&material));
+        let spec = RasterOpenSpec {
+            profile: "unsupported".into(),
+            export_version: RASTER_EXPORT_VERSION,
+            initial_slide: 1,
+            total: Some(1),
+            resolver: agent.raster_resolver(),
+        };
+        show.begin_raster_open_with_generation(
+            1,
+            1,
+            10,
+            material.clone(),
+            spec,
+            dummy_resolve(),
+            true,
+        );
+        assert_eq!(pin_count(&cache, &material), 0);
+        assert!(show.current.is_none() && show.players.current().is_none());
+        assert_eq!(show.status.phase, PresentationPhase::Failed);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn inconsistent_queued_context_is_failed_and_unpinned_without_promotion() {
+        let (mut show, cache, root) = cache_show("queued_mismatch");
+        let a = file("a.pptx", 'a');
+        let b = file("b.pptx", 'b');
+        pinned_open(&mut show, 1, 10, a);
+        show.current.as_mut().unwrap().open_started = true;
+        let identity = show.players.current().unwrap().identity().clone();
+        show.apply_player_event(identity, PlayerEventKind::ResourceCreated { surface: None });
+        show.close(2, 10);
+        pinned_open(&mut show, 3, 20, b.clone());
+        show.queued_open.as_mut().unwrap().identity.generation = EngineGeneration(999);
+        show.finish_current();
+        show.promote_queued();
+        assert!(show.current.is_none());
+        assert!(show.queued_open.is_none() && show.players.queued().is_none());
+        assert_eq!(pin_count(&cache, &b), 0);
+        assert!(show.take_released().iter().any(|status| {
+            status.operation_id == 3
+                && status.show_id == 20
+                && status.phase == PresentationPhase::Failed
+        }));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn repeated_queued_start_updates_matching_operation_in_both_contexts() {
+        let (mut show, cache, root) = cache_show("queued_repeat");
+        let a = file("a.pptx", 'a');
+        let b = file("b.pptx", 'b');
+        pinned_open(&mut show, 1, 10, a);
+        show.current.as_mut().unwrap().open_started = true;
+        let identity = show.players.current().unwrap().identity().clone();
+        show.apply_player_event(identity, PlayerEventKind::ResourceCreated { surface: None });
+        show.close(2, 10);
+        pinned_open(&mut show, 3, 20, b.clone());
+        show.ack_existing(4, 20, b.clone(), DisplayMode::Native);
+        assert!(show.queued_context_consistent());
+        assert_eq!(show.players.queued().unwrap().operation_id, 4);
+        assert_eq!(show.queued_open.as_ref().unwrap().operation_id, 4);
+        assert_eq!(pin_count(&cache, &b), 1);
+        show.close(5, 20);
+        assert_eq!(pin_count(&cache, &b), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn production_identity_distinguishes_group_engine_and_reconnect() {
+        let mut show = empty_show();
+        show.observe_command_session(7, 11);
+        let material = file("same.pptx", 'a');
+        let a = show.player_identity_parts(
+            1,
+            10,
+            1,
+            MaterialKind::PowerPoint,
+            DisplayMode::Native,
+            &material,
+        );
+        let mut new_group = show.player_identity_parts(
+            2,
+            10,
+            2,
+            MaterialKind::PowerPoint,
+            DisplayMode::Native,
+            &material,
+        );
+        new_group.scope.group_id = 99;
+        assert_eq!(show.players.start(a.clone()).decision, PlayerStartDecision::Start);
+        show.apply_player_event(a, PlayerEventKind::ResourceCreated { surface: None });
+        assert_eq!(show.players.start(new_group.clone()).decision, PlayerStartDecision::Start);
+        assert_eq!(show.players.current().unwrap().identity().scope.group_id, 99);
+        assert_eq!(show.players.retired_len(), 1);
+
+        let mut modes = empty_show();
+        test_open(&mut modes, 1, 10, material.clone());
+        modes.current.as_mut().unwrap().open_started = true;
+        let identity = modes.players.current().unwrap().identity().clone();
+        modes.apply_player_event(identity, PlayerEventKind::ResourceCreated { surface: None });
+        modes.begin_open_mode(
+            2,
+            10,
+            MaterialKind::PowerPoint,
+            DisplayMode::Pse,
+            material.clone(),
+            dummy_resolve(),
+            false,
+        );
+        assert_eq!(modes.current.as_ref().unwrap().display_mode, DisplayMode::Pse);
+        assert_eq!(modes.players.current().unwrap().identity().engine, EngineKind::OoxmlPowerPoint);
+
+        let mut reconnect = empty_show();
+        reconnect.observe_command_session(7, 11);
+        test_open(&mut reconnect, 1, 10, material.clone());
+        reconnect.current.as_mut().unwrap().open_started = true;
+        let identity = reconnect.players.current().unwrap().identity().clone();
+        reconnect.apply_player_event(identity, PlayerEventKind::ResourceCreated { surface: None });
+        reconnect.observe_command_session(8, 12);
+        test_open(&mut reconnect, 2, 20, material);
+        assert_eq!(reconnect.current.as_ref().unwrap().show_id, 10);
+        assert!(reconnect.finishing.is_none());
+        assert!(reconnect.take_released().iter().any(|status| {
+            status.operation_id == 2 && status.phase == PresentationPhase::Failed
+        }));
+    }
+
+    #[test]
+    fn production_identity_same_sha_new_show_conflicts_until_closing() {
+        let mut show = empty_show();
+        show.observe_command_session(7, 11);
+        test_open(&mut show, 1, 10, file("same.pptx", 'a'));
+        show.current.as_mut().unwrap().open_started = true;
+        let identity = show.players.current().unwrap().identity().clone();
+        show.apply_player_event(identity, PlayerEventKind::ResourceCreated { surface: None });
+        test_open(&mut show, 2, 20, file("same.pptx", 'a'));
+        assert_eq!(show.current.as_ref().unwrap().show_id, 10);
+        assert!(show.finishing.is_none());
+        assert!(show.take_released().iter().any(|status| {
+            status.operation_id == 2 && status.phase == PresentationPhase::Failed
+        }));
+        show.close(3, 10);
+        test_open(&mut show, 4, 20, file("same.pptx", 'a'));
+        assert!(show.queued_open.is_some());
+        show.observe_command_session(8, 12);
+        show.finish_current();
+        show.promote_queued();
+        assert_eq!(show.current.as_ref().unwrap().show_id, 20);
+    }
+
     #[test]
     fn failed_launch_keeps_only_already_shown_background() {
         assert!(keep_background_after_failure(false, false, true));
@@ -916,7 +1235,16 @@ use super::*;
     fn cancelled_queued_b_is_confirmed_while_a_is_still_current() {
         let mut show = empty_show();
         show.current = Some(current(1, 10, file("a.pptx", 'a')));
+        let identity = show.player_identity_parts(
+            2,
+            20,
+            2,
+            MaterialKind::PowerPoint,
+            DisplayMode::Native,
+            &file("b.pptx", 'b'),
+        );
         show.queued_open = Some(QueuedOpen {
+            identity,
             com_gen: 2,
             operation_id: 2,
             show_id: 20,

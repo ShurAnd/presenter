@@ -969,6 +969,9 @@ fn embedded_media_probe(
         }, "OOXML on-click video playback")?;
     }
     embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_CLICK video=true same_slide=true");
+    if let Some(gate) = std::env::var_os("PRESENTATOR_PROBE_NATIVE_PLAYING_GATE") {
+        embedded_wait(&api, |_| std::path::Path::new(&gate).is_file(), "Native embedded playing observation")?;
+    }
     std::thread::sleep(std::time::Duration::from_millis(1000));
     embedded_media_action(
         controller,
@@ -986,6 +989,11 @@ fn embedded_media_probe(
         presentator_api::commands::MediaControlDto::Resume,
         "click_video_resume",
     )?;
+    if let Some(gate) = std::env::var_os("PRESENTATOR_PROBE_NATIVE_PLAYHEAD_GATE") {
+        embedded_log("EMBEDDED_PLAYER_PROBE NATIVE_PLAYHEAD_WAIT");
+        embedded_wait(&api, |_| std::path::Path::new(&gate).is_file(), "Native embedded playhead observation")?;
+        embedded_log("EMBEDDED_PLAYER_PROBE NATIVE_PLAYHEAD_CONFIRMED");
+    }
     goto(1, sequence)?;
     embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_STAGE stage=return_auto_video");
     std::thread::sleep(std::time::Duration::from_millis(1100));
@@ -1183,6 +1191,64 @@ fn embedded_simple_navigation_probe(
     }, "simple navigation Previous")?;
     embedded_log("EMBEDDED_PLAYER_PROBE SIMPLE_NAVIGATION next_previous=observed");
     Ok(())
+}
+
+fn embedded_fleet_reconnect(
+    api: &Arc<presentator_api::ApplicationApi>,
+    real_agent_ids: &[String],
+    sequence: &mut u64,
+    cycle: u64,
+    expect_showing: bool,
+) -> Result<(), String> {
+    embedded_submit(api, presentator_api::UserCommand::StopFleet, sequence)?;
+    embedded_wait(api, |snapshot| !snapshot.fleet.server_running, "Fleet reconnect transport stop")?;
+    embedded_submit(
+        api,
+        presentator_api::UserCommand::StartFleet {
+            input: presentator_api::commands::FleetStartInput {
+                sync: presentator_api::commands::SyncLimits {
+                    max_parallel: 2,
+                    rate_mbit: 0,
+                },
+            },
+        },
+        sequence,
+    )?;
+    embedded_wait(api, |snapshot| {
+        snapshot.fleet.server_running
+            && real_agent_ids.iter().all(|agent_id| {
+                snapshot.participation.agents.iter().any(|agent| {
+                    &agent.agent_id == agent_id && agent.connected && agent.authorized
+                })
+            })
+    }, "Fleet reconnect authorization")?;
+    if expect_showing {
+        embedded_wait(api, |snapshot| {
+            real_agent_ids.iter().all(|agent_id| {
+                snapshot.participation.agents.iter().any(|agent| {
+                    &agent.agent_id == agent_id && agent.showing
+                })
+            })
+        }, "Fleet reconnect actual player state")?;
+    }
+    embedded_log(&format!(
+        "EMBEDDED_PLAYER_PROBE FLEET_RECONNECT cycle={cycle} agents={} expect_showing={expect_showing} processes_preserved=true",
+        real_agent_ids.len()
+    ));
+    Ok(())
+}
+
+fn embedded_reconnect_count() -> Result<u64, String> {
+    std::env::var("PRESENTATOR_PROBE_RECONNECT")
+        .ok()
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|count| (1..=3).contains(count))
+                .ok_or_else(|| "PRESENTATOR_PROBE_RECONNECT должен быть в диапазоне 1..=3".to_string())
+        })
+        .unwrap_or(Ok(0))
 }
 
 fn embedded_duplicate_start_probe(
@@ -2649,6 +2715,30 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         embedded_submit(&api, presentator_api::UserCommand::StartShow {
             material_id: second_id.clone(),
         }, &mut sequence)?;
+        if std::env::var_os("PRESENTATOR_PROBE_AGENT_SATURATED_RETIREMENT").is_some() {
+            embedded_wait(&api, |snapshot| {
+                real_agent_ids.iter().all(|agent_id| {
+                    snapshot.participation.agents.iter().any(|agent| {
+                        &agent.agent_id == agent_id
+                            && agent.error.as_deref().is_some_and(|error| {
+                                error.contains("retirement storage")
+                            })
+                    })
+                })
+            }, "saturated retirement rejection")?;
+            embedded_log("EMBEDDED_PLAYER_PROBE SATURATED_RETIREMENT rejected=true active_preserved=true");
+            embedded_submit(&api, presentator_api::UserCommand::ForceResetShow, &mut sequence)?;
+            embedded_wait(&api, |snapshot| {
+                snapshot.active_show.is_none()
+                    && real_agent_ids.iter().all(|agent_id| {
+                        snapshot.participation.agents.iter().any(|agent| {
+                            &agent.agent_id == agent_id && !agent.showing
+                        })
+                    })
+            }, "saturated retirement reset release")?;
+            embedded_log("EMBEDDED_PLAYER_PROBE SATURATED_RETIREMENT reset_released=true");
+            return Ok(format!("EMBEDDED_PLAYER_PROBE OK kind={kind:?} saturated_retirement=true"));
+        }
         embedded_wait(&api, |snapshot| {
             let engine_matches = match second_kind {
                 presentator_core::material::MaterialKind::PowerPoint => snapshot.playback.engine == "ooxml-powerpoint",
@@ -2692,8 +2782,24 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         }, "direct-switch first material reopen")?;
         embedded_log("EMBEDDED_PLAYER_PROBE DIRECT_SWITCH close_second=true reopen_first=true");
     }
+    let reconnect_count = embedded_reconnect_count()?;
+    let reconnect_during_close = std::env::var_os("PRESENTATOR_PROBE_RECONNECT_DURING_CLOSE").is_some();
+    if !reconnect_during_close {
+        for cycle in 1..=reconnect_count {
+            embedded_fleet_reconnect(&api, &real_agent_ids, &mut sequence, cycle, true)?;
+        }
+    }
     let close_started = std::time::Instant::now();
-    embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
+    if reconnect_during_close {
+        embedded_submit_pending(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
+    } else {
+        embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
+    }
+    if reconnect_during_close {
+        for cycle in 1..=reconnect_count {
+            embedded_fleet_reconnect(&api, &real_agent_ids, &mut sequence, cycle, false)?;
+        }
+    }
     if std::env::var_os("PRESENTATOR_PROBE_RESET_DURING_CLOSE").is_some() {
         embedded_submit(&api, presentator_api::UserCommand::ForceResetShow, &mut sequence)?;
         embedded_wait(&api, |snapshot| {
@@ -2711,6 +2817,15 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
     }
     embedded_wait(&api, |snapshot| snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle, "embedded Close")?;
+    if reconnect_count > 0 {
+        embedded_wait(&api, |snapshot| {
+            real_agent_ids.iter().all(|agent_id| {
+                snapshot.participation.agents.iter().any(|agent| {
+                    &agent.agent_id == agent_id && !agent.showing
+                })
+            })
+        }, "embedded Close after Fleet reconnect")?;
+    }
     embedded_log(&format!(
         "EMBEDDED_PLAYER_PROBE CLOSE close_ms={}",
         close_started.elapsed().as_millis()
@@ -3672,6 +3787,34 @@ pub(super) fn embedded_submit(
         .map_err(|error| error.message)?;
     }
     Err(format!("embedded command {request_id}: result timeout"))
+}
+
+fn embedded_submit_pending(
+    api: &Arc<presentator_api::ApplicationApi>,
+    command: presentator_api::UserCommand,
+    sequence: &mut u64,
+) -> Result<(), String> {
+    *sequence += 1;
+    let request_id = format!("embedded-player-{}", *sequence);
+    let receipt = api.submit(presentator_api::CommandRequest {
+        api_version: presentator_api::APPLICATION_API_VERSION,
+        runtime_instance_id: api.runtime_instance_id(),
+        request_id: request_id.clone(),
+        frontend_session_id: Some("embedded-player-probe".into()),
+        client_sequence: Some(presentator_api::JsId::from_u64(*sequence)),
+        command,
+    })
+    .map_err(|error| error.message)?;
+    if matches!(
+        receipt.status,
+        presentator_api::CommandStatus::Accepted
+            | presentator_api::CommandStatus::Queued
+            | presentator_api::CommandStatus::Pending
+    ) {
+        Ok(())
+    } else {
+        Err(format!("embedded command {request_id}: {:?}", receipt.error))
+    }
 }
 
 fn embedded_wait_value<T>(

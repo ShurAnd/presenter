@@ -108,7 +108,9 @@ runtime/session/group/show/generation/player/material identity и огранич
 Image и Video. Opened, FirstFrame, Shown, Closed, ResourceReleased, BackgroundPainted и
 BackgroundVisible являются отдельными evidence; Accepted, timeout и ошибка не подтверждают release.
 Повторный Start сохраняет lease, новый Start во время Closing остаётся queued intent, а Unknown
-resources не удаляются при смене показа.
+resources не удаляются при смене показа. Physical identity сохраняется до release после reconnect;
+PlayerSlot выбирает queued Start, adapter хранит только согласованный platform-контекст и владеет
+одним cache pin на каждый принятый Open, включая отказы и отмены.
 
 AgentShow разделяет заменяемые observations, operation completions и terminal lifecycle:
 обычная очередь не может вытеснить Closed/CloseFailed/Error или результат принятой операции

@@ -1,6 +1,6 @@
 # Architecture v3 — аудит отказоустойчивости и технический проект
 
-Статус: аудит исходного состояния и проект дальнейшей миграции; реализация №15.1–15.3 отмечена в §2.1–2.4.
+Статус: аудит исходного состояния и проект дальнейшей миграции; реализация №15.1–15.3.1 отмечена в §2.1–2.5.
 База аудита: `1c38a369c05c2f346e4a862594095c3406e6579d`, ветка `v3.2`.
 Версии Application API 1, Fleet Protocol 4, `.fleet` 2 и `.presentatorpack` 1 сохраняются.
 
@@ -139,6 +139,24 @@ outcome не запускает действие повторно. OOXML→Nativ
 - Player API №15.4, Supervisor/persistent StageHost №15.5, process isolation, watchdog и принудительное
   завершение зависших Rust threads не реализованы. Консервативная блокировка несовместимого overlap,
   физическая видимость фона и приёмка на устройствах остаются открытыми.
+
+### 2.5. Состояние после реализации №15.3.1
+
+- AgentShow сохраняет исходную physical `PlayerIdentity` в adapter context до фактического release.
+  Reconnect/session epoch меняет authority только для новых команд; старый player не перепривязывается,
+  а Close/Reset и поздний release адресуют его исходную identity. Network stale guards сохранены.
+- `PlayerSlot.queued` единолично выбирает актуальный queued Start. `AgentShow.queued_open` хранит
+  platform-контекст с совпадающей operation/show/generation/engine/SHA identity; mismatch завершается
+  диагностируемым Failed и не продвигается. `cancelled_queued` сохраняет точную identity и outcome.
+- Cache pin имеет scoped ownership: ранние `Existing/Conflict/Rejected/Saturated`, ошибка resolve или
+  Raster runtime, отмена queued, Reset и штатный Close снимают ровно один собственный pin. Действующий
+  player с тем же SHA не теряет своё удержание при отказе новой операции.
+- `ResourceNotCreated` не отменяет positive creation evidence; старый Open Accepted, CloseFailed и
+  Timeout не меняют новую operation. Closed/ResourceReleased остаются адресными physical evidence
+  независимо от operation id; Released player нельзя оживить поздним результатом.
+- Native embedded media production path не изменён. Diagnostic probe ждёт следующее observation
+  после Resume: COM возвращает миллисекунды, а Fleet status хранит целые секунды, поэтому немедленный
+  `Some(0)` не является подтверждённым отсутствием playhead.
 
 ## 3. Фактическая архитектура
 

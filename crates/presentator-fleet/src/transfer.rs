@@ -514,6 +514,10 @@ impl Cache {
         self.pins.contains_key(&sha.to_ascii_lowercase())
     }
 
+    pub fn pin_count(&self, sha: &str) -> usize {
+        self.pins.get(&sha.to_ascii_lowercase()).copied().unwrap_or(0)
+    }
+
     pub fn object_path(&self, sha: &str, ext: &str) -> PathBuf {
         object_path_in(&self.objects, sha, ext)
     }
