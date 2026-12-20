@@ -2,7 +2,7 @@ use presentator_core::material::{DisplayMode, MaterialKind, ShowPosition};
 
 pub type RequestId = u64;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EngineKind {
     #[default]
     None,
@@ -13,18 +13,46 @@ pub enum EngineKind {
     Video,
     Audio,
     Raster,
+    /// Только внутренняя точка расширения Player API; не является MaterialKind.
+    Html,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineResolutionError {
+    pub material: Option<MaterialKind>,
+    pub display_mode: DisplayMode,
+}
+
+impl std::fmt::Display for EngineResolutionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "недопустимое сочетание MaterialKind={:?} и DisplayMode={:?}",
+            self.material, self.display_mode
+        )
+    }
+}
+
+impl std::error::Error for EngineResolutionError {}
+
 impl EngineKind {
-    pub fn from_material(kind: Option<MaterialKind>, mode: DisplayMode) -> Self {
+    pub fn resolve(
+        kind: Option<MaterialKind>,
+        mode: DisplayMode,
+    ) -> Result<Self, EngineResolutionError> {
         match (kind, mode) {
-            (_, DisplayMode::Raster) => Self::Raster,
-            (Some(MaterialKind::PowerPoint), _) => Self::NativePowerPoint,
-            (Some(MaterialKind::Pdf), _) => Self::Pdf,
-            (Some(MaterialKind::Image), _) => Self::Image,
-            (Some(MaterialKind::Video), _) => Self::Video,
-            (Some(MaterialKind::Audio), _) => Self::Audio,
-            (None, _) => Self::None,
+            (Some(MaterialKind::PowerPoint), DisplayMode::Native) => Ok(Self::NativePowerPoint),
+            (Some(MaterialKind::PowerPoint), DisplayMode::Pse) => Ok(Self::OoxmlPowerPoint),
+            (Some(MaterialKind::PowerPoint), DisplayMode::Raster) => Ok(Self::Raster),
+            (Some(MaterialKind::Pdf), DisplayMode::Native) => Ok(Self::Pdf),
+            (Some(MaterialKind::Image), DisplayMode::Native) => Ok(Self::Image),
+            (Some(MaterialKind::Video), DisplayMode::Native) => Ok(Self::Video),
+            (Some(MaterialKind::Audio), DisplayMode::Native) => Ok(Self::Audio),
+            (None, DisplayMode::Native) => Ok(Self::None),
+            _ => Err(EngineResolutionError {
+                material: kind,
+                display_mode: mode,
+            }),
         }
     }
 
@@ -38,71 +66,149 @@ impl EngineKind {
             Self::Video => "video",
             Self::Audio => "audio",
             Self::Raster => "raster",
+            Self::Html => "html",
         }
     }
 
-    pub fn capabilities(self) -> EngineCapabilities {
+    pub fn capabilities(self) -> PlayerCapabilities {
+        let presented = PlayerCapabilities {
+            position_observation: true,
+            first_frame_observation: true,
+            confirmed_release: true,
+            ..PlayerCapabilities::default()
+        };
         match self {
-            Self::None => EngineCapabilities::default(),
-            Self::NativePowerPoint => EngineCapabilities {
+            Self::None | Self::Html => PlayerCapabilities::default(),
+            Self::NativePowerPoint => PlayerCapabilities {
                 navigation: true,
+                absolute_slide: true,
+                sequential_navigation: true,
                 animation_step: true,
-                video_playback: false,
-                seek: false,
-                mute: false,
+                animation_steps: true,
+                absolute_click: true,
+                hyperlinks: false,
+                triggers: true,
                 embedded_media: true,
-                raster: false,
+                video_controls: true,
+                audio_controls: true,
+                mute: true,
+                supported_recovery: RecoveryCapability::AbsolutePosition,
+                ..presented
             },
-            Self::OoxmlPowerPoint => EngineCapabilities {
+            Self::OoxmlPowerPoint => PlayerCapabilities {
                 navigation: true,
+                absolute_slide: true,
+                sequential_navigation: true,
                 animation_step: true,
-                video_playback: false,
-                seek: false,
-                mute: false,
-                embedded_media: false,
-                raster: false,
+                animation_steps: true,
+                hyperlinks: true,
+                triggers: true,
+                embedded_media: true,
+                video_controls: true,
+                audio_controls: true,
+                mute: true,
+                supported_recovery: RecoveryCapability::AbsoluteSemanticPosition,
+                ..presented
             },
-            Self::Pdf | Self::Raster => EngineCapabilities {
+            Self::Pdf => PlayerCapabilities {
                 navigation: true,
-                animation_step: false,
-                video_playback: false,
-                seek: false,
-                mute: false,
-                embedded_media: false,
-                raster: self == Self::Raster,
+                absolute_slide: true,
+                sequential_navigation: true,
+                supported_recovery: RecoveryCapability::AbsolutePosition,
+                ..presented
             },
-            Self::Image => EngineCapabilities::default(),
-            Self::Video => EngineCapabilities {
-                navigation: false,
-                animation_step: false,
+            Self::Raster => PlayerCapabilities {
+                navigation: true,
+                absolute_slide: true,
+                sequential_navigation: true,
+                raster: true,
+                supported_recovery: RecoveryCapability::AbsolutePosition,
+                ..presented
+            },
+            Self::Image => presented,
+            Self::Video => PlayerCapabilities {
                 video_playback: true,
+                video_controls: true,
+                audio_controls: true,
                 seek: true,
                 mute: true,
-                embedded_media: false,
-                raster: false,
+                supported_recovery: RecoveryCapability::AbsolutePosition,
+                ..presented
             },
-            Self::Audio => EngineCapabilities {
-                navigation: false,
-                animation_step: false,
-                video_playback: false,
+            Self::Audio => PlayerCapabilities {
+                audio_controls: true,
                 seek: true,
                 mute: true,
-                embedded_media: false,
-                raster: false,
+                supported_recovery: RecoveryCapability::AbsolutePosition,
+                ..presented
             },
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct EngineCapabilities {
+pub enum RecoveryCapability {
+    #[default]
+    None,
+    AbsolutePosition,
+    AbsoluteSemanticPosition,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlayerCapabilities {
     pub navigation: bool,
+    pub absolute_slide: bool,
+    pub sequential_navigation: bool,
     pub animation_step: bool,
+    pub animation_steps: bool,
+    pub absolute_click: bool,
+    pub hyperlinks: bool,
+    pub triggers: bool,
+    pub embedded_media: bool,
     pub video_playback: bool,
+    pub video_controls: bool,
+    pub audio_controls: bool,
     pub seek: bool,
     pub mute: bool,
-    pub embedded_media: bool,
+    pub position_observation: bool,
+    pub first_frame_observation: bool,
+    pub confirmed_release: bool,
+    pub supported_recovery: RecoveryCapability,
     pub raster: bool,
+}
+
+pub type EngineCapabilities = PlayerCapabilities;
+
+impl PlayerCapabilities {
+    pub fn supports(&self, command: &crate::adapter::PlayerCommand) -> crate::adapter::CapabilitySupport {
+        use crate::adapter::PlayerCommand;
+        let supported = match command {
+            PlayerCommand::Prepare(_) | PlayerCommand::Open(_) | PlayerCommand::Close
+            | PlayerCommand::Cancel { .. } | PlayerCommand::ReleaseObservation
+            | PlayerCommand::Rebind { .. } => true,
+            PlayerCommand::Next | PlayerCommand::Previous => self.sequential_navigation,
+            PlayerCommand::GoToSlide { .. } => self.absolute_slide,
+            PlayerCommand::GoToClick { .. } => self.absolute_click,
+            PlayerCommand::Recover(_) => self.supported_recovery != RecoveryCapability::None,
+            PlayerCommand::LastViewed { .. } => self.hyperlinks,
+            PlayerCommand::Play | PlayerCommand::Pause | PlayerCommand::Resume
+            | PlayerCommand::Stop | PlayerCommand::Restart => self.video_controls,
+            PlayerCommand::Seek { .. } => self.seek,
+            PlayerCommand::Mute(_) => self.mute,
+            PlayerCommand::Hyperlink(_) => self.hyperlinks,
+            PlayerCommand::Trigger(_) => self.triggers,
+            PlayerCommand::EmbeddedMedia { control, .. } => {
+                self.embedded_media
+                    && (!matches!(control, crate::adapter::EmbeddedMediaControl::Mute
+                        | crate::adapter::EmbeddedMediaControl::Unmute) || self.mute)
+            }
+        };
+        if supported {
+            crate::adapter::CapabilitySupport::Supported
+        } else {
+            crate::adapter::CapabilitySupport::Unsupported
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -220,4 +326,38 @@ pub enum ReleaseOutcome {
     AlreadyReleased,
     NeverCreated,
     Unknown,
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn material_display_engine_resolution_is_complete_and_unambiguous() {
+        for material in MaterialKind::ALL {
+            for mode in [DisplayMode::Native, DisplayMode::Pse, DisplayMode::Raster] {
+                let resolved = EngineKind::resolve(Some(material), mode);
+                let expected = match (material, mode) {
+                    (MaterialKind::PowerPoint, DisplayMode::Native) => Some(EngineKind::NativePowerPoint),
+                    (MaterialKind::PowerPoint, DisplayMode::Pse) => Some(EngineKind::OoxmlPowerPoint),
+                    (MaterialKind::PowerPoint, DisplayMode::Raster) => Some(EngineKind::Raster),
+                    (MaterialKind::Pdf, DisplayMode::Native) => Some(EngineKind::Pdf),
+                    (MaterialKind::Image, DisplayMode::Native) => Some(EngineKind::Image),
+                    (MaterialKind::Video, DisplayMode::Native) => Some(EngineKind::Video),
+                    (MaterialKind::Audio, DisplayMode::Native) => Some(EngineKind::Audio),
+                    _ => None,
+                };
+                assert_eq!(resolved.ok(), expected, "{material:?} × {mode:?}");
+            }
+        }
+        assert_eq!(EngineKind::resolve(None, DisplayMode::Native), Ok(EngineKind::None));
+        for mode in [DisplayMode::Pse, DisplayMode::Raster] {
+            assert!(EngineKind::resolve(None, mode).is_err());
+        }
+        assert_ne!(
+            EngineKind::resolve(Some(MaterialKind::PowerPoint), DisplayMode::Pse),
+            Ok(EngineKind::NativePowerPoint)
+        );
+    }
 }

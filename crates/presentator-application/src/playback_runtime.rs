@@ -60,6 +60,24 @@ impl EngineIdentity {
     }
 }
 
+fn controller_engine(identity: &EngineIdentity) -> EngineKind {
+    let ooxml = identity.kind == MaterialKind::PowerPoint
+        && identity
+            .path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "pptx" | "ppsx"));
+    EngineKind::resolve(
+        Some(identity.kind),
+        if ooxml {
+            presentator_core::material::DisplayMode::Pse
+        } else {
+            presentator_core::material::DisplayMode::Native
+        },
+    )
+    .expect("controller engine policy produces a valid material/display combination")
+}
+
 #[derive(Clone, Debug)]
 struct OpenIntent {
     identity: EngineIdentity,
@@ -186,21 +204,7 @@ impl PlaybackRuntime {
         generation: EngineGeneration,
         operation_id: EffectId,
     ) -> PlayerIdentity {
-        let extension = identity
-            .path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .map(str::to_ascii_lowercase);
-        let engine = match identity.kind {
-            MaterialKind::PowerPoint if matches!(extension.as_deref(), Some("pptx" | "ppsx")) => {
-                EngineKind::OoxmlPowerPoint
-            }
-            MaterialKind::PowerPoint => EngineKind::NativePowerPoint,
-            MaterialKind::Pdf => EngineKind::Pdf,
-            MaterialKind::Image => EngineKind::Image,
-            MaterialKind::Video => EngineKind::Video,
-            MaterialKind::Audio => EngineKind::Audio,
-        };
+        let engine = controller_engine(identity);
         PlayerIdentity {
             scope: PlayerScope {
                 runtime_instance: self.runtime_instance,
@@ -1300,10 +1304,7 @@ impl PlaybackRuntime {
                 self.pending_open_since = None;
                 self.apply_player(&intent.identity, generation, effect_id, PlayerEventKind::Failed);
                 self.current = Some(EngineLease {
-                    engine: EngineKind::from_material(
-                        Some(intent.identity.kind),
-                        presentator_core::material::DisplayMode::Native,
-                    ),
+                    engine: controller_engine(&intent.identity),
                     identity: intent.identity,
                     generation,
                     target: intent.target,
@@ -1317,10 +1318,7 @@ impl PlaybackRuntime {
         }
         self.pending_open_since = None;
         self.current = Some(EngineLease {
-            engine: EngineKind::from_material(
-                Some(intent.identity.kind),
-                presentator_core::material::DisplayMode::Native,
-            ),
+            engine: controller_engine(&intent.identity),
             identity: intent.identity,
             generation,
             target: intent.target,

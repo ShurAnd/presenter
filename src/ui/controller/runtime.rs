@@ -2596,14 +2596,16 @@ impl App {
                 (
                     material.group_id,
                     material.file.sha256.to_ascii_lowercase(),
-                    EngineKind::from_material(Some(material.kind), crate::core::material::DisplayMode::Native),
+                    EngineKind::resolve(Some(material.kind), crate::core::material::DisplayMode::Native)
+                        .expect("Native controller material resolution"),
                     position,
                 )
             } else if let Some(closing) = self.operator_runtime.closing.as_ref() {
                 (
                     closing.group_id,
                     closing.material_sha256.to_ascii_lowercase(),
-                    EngineKind::from_material(Some(closing.kind), crate::core::material::DisplayMode::Native),
+                    EngineKind::resolve(Some(closing.kind), crate::core::material::DisplayMode::Native)
+                        .expect("Native controller closing resolution"),
                     None,
                 )
             } else if let Some(previous) = self.operator_runtime.published_engine.as_ref() {

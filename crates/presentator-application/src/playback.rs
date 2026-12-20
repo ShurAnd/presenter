@@ -247,7 +247,8 @@ pub fn release_observation(
         group_id,
         material_sha256: material_sha256.to_ascii_lowercase(),
         generation,
-        kind: EngineKind::from_material(Some(kind), DisplayMode::Native),
+        kind: EngineKind::resolve(Some(kind), DisplayMode::Native)
+            .expect("Native material resolution"),
         phase,
         position: None,
         video: None,

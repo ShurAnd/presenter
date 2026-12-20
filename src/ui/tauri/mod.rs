@@ -8,6 +8,7 @@ pub(crate) mod ipc;
 pub(crate) mod lifecycle;
 pub(crate) mod offline_host;
 pub(crate) mod ooxml;
+pub(crate) mod players;
 pub(crate) mod preview_host;
 pub(crate) mod resources;
 pub(crate) mod role_switch;

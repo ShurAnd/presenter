@@ -40,6 +40,7 @@ use crate::ui::tauri::events::EventRegistry;
 use crate::ui::tauri::offline_host::{OfflineHost, RasterReadyMap};
 use crate::ui::tauri::ooxml::OoxmlHost;
 use crate::ui::tauri::preview_host::PreviewHost;
+use crate::ui::tauri::players;
 use crate::ui::tauri::stage::{StageHost, StageSender, VideoSurfaceUpdate};
 
 mod fleet_setup;
@@ -158,6 +159,31 @@ impl TauriPlatformExecutor {
         )])
     }
 
+    fn player_result(
+        &mut self,
+        id: EffectId,
+        generation: u64,
+        receipt: presentator_engine_api::PlayerSubmission,
+    ) -> presentator_api::TrustedExecution {
+        use presentator_engine_api::PlayerSubmission;
+        match receipt {
+            PlayerSubmission::Accepted | PlayerSubmission::Dispatched => {
+                presentator_api::TrustedExecution::deferred()
+            }
+            PlayerSubmission::Busy(error) | PlayerSubmission::Unconfirmed(error) => {
+                self.result(id, generation, EffectStatus::Unconfirmed, Some(error))
+            }
+            PlayerSubmission::Cancelled(error) => {
+                self.result(id, generation, EffectStatus::Cancelled, Some(error))
+            }
+            PlayerSubmission::Rejected(error)
+            | PlayerSubmission::Failed(error)
+            | PlayerSubmission::Unsupported(error) => {
+                self.result(id, generation, EffectStatus::Failed, Some(error))
+            }
+        }
+    }
+
     fn submit_raster_recheck(&self, agent_id: &str, material_sha256: &str, slide: u32) -> bool {
         let snapshot = self.handle.snapshot();
         let Some(item) = snapshot
@@ -191,35 +217,14 @@ impl presentator_api::PlatformEffectExecutor for TauriPlatformExecutor {
         let generation = effect.generation();
         if let Some(ooxml) = &self.ooxml {
             if ooxml.owns(&effect) {
-                return match ooxml.apply(&effect) {
-                    Some(Ok(())) => presentator_api::TrustedExecution::deferred(),
-                    Some(Err(error)) => {
-                        self.result(id, generation, EffectStatus::Failed, Some(error))
-                    }
-                    None => self.result(
-                        id,
-                        generation,
-                        EffectStatus::Failed,
-                        Some("OOXML effect identity не принята".into()),
-                    ),
-                };
+                let receipt = players::submit_pse(&self.handle, ooxml.clone(), &effect);
+                return self.player_result(id, generation, receipt);
             }
         }
-        if matches!(
-            &effect,
-            PlatformEffect::LocalOpen { .. }
-                | PlatformEffect::LocalClose { .. }
-                | PlatformEffect::LocalStep { .. }
-                | PlatformEffect::LocalMediaControl { .. }
-                | PlatformEffect::LocalRebind { .. }
-                | PlatformEffect::LocalVideoControl { .. }
-                | PlatformEffect::VideoControl { .. }
-                | PlatformEffect::CloseLocalGroup { .. }
-        ) {
+        if players::is_player_effect(&effect) {
             if let Some(stage) = &self.stage {
-                if stage.apply(effect).is_ok() {
-                    return presentator_api::TrustedExecution::deferred();
-                }
+                let receipt = players::submit_stage(&self.handle, stage.clone(), &effect);
+                return self.player_result(id, generation, receipt);
             }
             return self.result(
                 id,

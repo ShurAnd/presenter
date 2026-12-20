@@ -430,7 +430,8 @@ impl StageState {
                     group_id,
                     material_sha256: sha.to_ascii_lowercase(),
                     generation: presentator_engine_api::EngineGeneration(generation),
-                    kind: EngineKind::from_material(Some(kind), DisplayMode::Native),
+                    kind: EngineKind::resolve(Some(kind), DisplayMode::Native)
+                        .expect("Native stage material resolution"),
                     phase,
                     position,
                     video: None,
@@ -453,7 +454,8 @@ impl StageState {
                     group_id,
                     material_sha256: sha.to_ascii_lowercase(),
                     generation: presentator_engine_api::EngineGeneration(generation),
-                    kind: EngineKind::from_material(Some(MaterialKind::Video), DisplayMode::Native),
+                    kind: EngineKind::resolve(Some(MaterialKind::Video), DisplayMode::Native)
+                        .expect("Native video resolution"),
                     phase,
                     position: None,
                     video: Some(video),

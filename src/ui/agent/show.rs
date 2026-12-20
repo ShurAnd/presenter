@@ -1,7 +1,7 @@
 use crate::*;
 use super::native_stage;
-#[path = "players/media.rs"]
-mod player_media;
+#[path = "players/mod.rs"]
+mod players;
 use presentator_core::interactive::{InteractiveTrigger, MediaIdentity, TriggerIdentity};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -16,8 +16,9 @@ use fleet::protocol::{
 };
 use fleet::raster::{RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
 use presentator_engine_api::{
-    EngineGeneration, EngineKind, PlayerApply, PlayerEvent, PlayerEventKind, PlayerIdentity,
-    PlayerOperationKind, PlayerScope, PlayerSlot, PlayerSlotPolicy, PlayerStartDecision,
+    EmbeddedMediaControl, EngineGeneration, EngineKind, PlaybackPosition, PlayerApply, PlayerCommand, PlayerEvent,
+    PlayerEventKind, PlayerIdentity, PlayerOpen, PlayerOperationKind, PlayerRequest, PlayerScope,
+    PlayerSlot, PlayerSlotPolicy, PlayerStartDecision,
 };
 
 /// Space в окне показа не является Toggle: действие выводится из фактической
@@ -1870,13 +1871,8 @@ impl AgentShow {
         display_mode: DisplayMode,
         file: &FileMeta,
     ) -> PlayerIdentity {
-        let engine = if display_mode == DisplayMode::Raster {
-            EngineKind::Raster
-        } else if display_mode == DisplayMode::Pse {
-            EngineKind::OoxmlPowerPoint
-        } else {
-            EngineKind::from_material(Some(kind), DisplayMode::Native)
-        };
+        let engine = EngineKind::resolve(Some(kind), display_mode)
+            .unwrap_or(EngineKind::None);
         PlayerIdentity {
             scope: PlayerScope {
                 runtime_instance: self.pse.instance_id(),
@@ -2272,7 +2268,112 @@ impl AgentShow {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn media_control(
+        &mut self,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        presentation_sha256: &str,
+        slide_number: u32,
+        shape_id: i32,
+        control: MediaControl,
+        media_identity: Option<MediaIdentity>,
+        agent: &AgentHandle,
+    ) {
+        let Some(identity) = self
+            .current
+            .as_ref()
+            .map(|current| self.player_identity(current, operation_id))
+        else {
+            agent.reject_presentation(session_id, operation_id, show_id, "медиа не открыто".into());
+            return;
+        };
+        let control = match control {
+            MediaControl::Play => EmbeddedMediaControl::Play,
+            MediaControl::Pause => EmbeddedMediaControl::Pause,
+            MediaControl::Resume => EmbeddedMediaControl::Resume,
+            MediaControl::Stop => EmbeddedMediaControl::Stop,
+            MediaControl::Restart => EmbeddedMediaControl::Restart,
+            MediaControl::Mute => EmbeddedMediaControl::Mute,
+            MediaControl::Unmute => EmbeddedMediaControl::Unmute,
+        };
+        let mut identity = identity;
+        identity.material_sha256 = presentation_sha256.to_ascii_lowercase();
+        let receipt = players::submit(
+            self,
+            PlayerRequest {
+                identity,
+                command: PlayerCommand::EmbeddedMedia {
+                    slide: slide_number,
+                    shape_id,
+                    media: media_identity,
+                    control,
+                },
+                deadline: None,
+            },
+            None,
+            Some(agent),
+        );
+        if !receipt.is_accepted() {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                format!("player adapter MediaControl отклонён: {receipt:?}"),
+            );
+        }
+    }
+
     fn video_control(
+        &mut self,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        control: crate::fleet::protocol::VideoControl,
+        agent: &AgentHandle
+    ) {
+        let Some(identity) = self
+            .current
+            .as_ref()
+            .filter(|current| current.kind == MaterialKind::Video && current.show_id == show_id && !current.closing)
+            .map(|current| self.player_identity(current, operation_id))
+        else {
+            agent.reject_presentation(session_id, operation_id, show_id, "видео не открыто".into());
+            return;
+        };
+        let command = match control {
+            crate::fleet::protocol::VideoControl::Start => PlayerCommand::Play,
+            crate::fleet::protocol::VideoControl::Pause => PlayerCommand::Pause,
+            crate::fleet::protocol::VideoControl::Resume => PlayerCommand::Resume,
+            crate::fleet::protocol::VideoControl::Stop => PlayerCommand::Stop,
+            crate::fleet::protocol::VideoControl::Restart => PlayerCommand::Restart,
+            crate::fleet::protocol::VideoControl::Seek(seconds) => {
+                PlayerCommand::Seek { seconds, relative: false }
+            }
+            crate::fleet::protocol::VideoControl::SetMuted(muted) => PlayerCommand::Mute(muted),
+        };
+        let receipt = players::submit(
+            self,
+            PlayerRequest {
+                identity,
+                command,
+                deadline: None,
+            },
+            None,
+            Some(agent),
+        );
+        if !receipt.is_accepted() {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                format!("player adapter VideoControl отклонён: {receipt:?}"),
+            );
+        }
+    }
+
+    fn video_control_inner(
         &mut self,
         session_id: u64,
         operation_id: u64,
@@ -2407,25 +2508,63 @@ impl AgentShow {
         slide_number: u32,
         agent: &AgentHandle,
     ) {
-        let target = self
+        let identity = self
             .current
             .as_ref()
             .filter(|current| current.show_id == show_id && !current.closing)
-            .map(|current| (current.kind, current.display_mode))
+            .map(|current| self.player_identity(current, operation_id))
             .or_else(|| {
                 self.queued_open
                     .as_ref()
                     .filter(|queued| queued.show_id == show_id)
-                    .map(|queued| (queued.kind, queued.display_mode))
+                    .map(|queued| Self::queued_identity(queued, operation_id))
             });
-        let Some((kind, display_mode)) = target else {
+        let Some(identity) = identity else {
             agent.reject_presentation(session_id, operation_id, show_id, "команда не относится к активному показу".into());
             return;
         };
-        if display_mode == DisplayMode::Raster {
-            self.go_to_raster(session_id, operation_id, show_id, slide_number, agent);
-            return;
+        let request = PlayerRequest {
+            identity,
+            command: PlayerCommand::GoToSlide {
+                slide: slide_number,
+                semantic_step: None,
+            },
+            deadline: None,
+        };
+        let receipt = players::submit(self, request, None, Some(agent));
+        if !receipt.is_accepted() {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                format!("player adapter GoToSlide отклонён: {receipt:?}"),
+            );
         }
+    }
+
+    fn go_to_slide_inner(
+        &mut self,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        slide_number: u32,
+        agent: &AgentHandle,
+    ) {
+        let target = self
+            .current
+            .as_ref()
+            .filter(|current| current.show_id == show_id && !current.closing)
+            .map(|current| current.kind)
+            .or_else(|| {
+                self.queued_open
+                    .as_ref()
+                    .filter(|queued| queued.show_id == show_id)
+                    .map(|queued| queued.kind)
+            });
+        let Some(kind) = target else {
+            agent.reject_presentation(session_id, operation_id, show_id, "команда не относится к активному показу".into());
+            return;
+        };
         if !kind.supports_navigation() {
             agent.reject_presentation(session_id, operation_id, show_id, "формат не поддерживает навигацию по позициям".into());
             return;
@@ -2565,6 +2704,47 @@ impl AgentShow {
     }
 
     fn pse_go_to(
+        &mut self,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        slide_number: u32,
+        semantic_step: Option<i32>,
+        agent: &AgentHandle,
+    ) {
+        let Some(identity) = self
+            .current
+            .as_ref()
+            .filter(|current| current.show_id == show_id && current.display_mode == DisplayMode::Pse && !current.closing)
+            .map(|current| self.player_identity(current, operation_id))
+        else {
+            agent.reject_presentation(session_id, operation_id, show_id, "PseGoTo не относится к текущему PSE показу".into());
+            return;
+        };
+        let receipt = players::submit(
+            self,
+            PlayerRequest {
+                identity,
+                command: PlayerCommand::GoToSlide {
+                    slide: slide_number,
+                    semantic_step,
+                },
+                deadline: None,
+            },
+            None,
+            Some(agent),
+        );
+        if !receipt.is_accepted() {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                format!("player adapter PseGoTo отклонён: {receipt:?}"),
+            );
+        }
+    }
+
+    fn pse_go_to_inner(
         &mut self,
         session_id: u64,
         operation_id: u64,
@@ -2902,12 +3082,50 @@ impl AgentShow {
         action: crate::fleet::protocol::NativeAction,
         agent: &AgentHandle
     ) {
-        if self.current.as_ref().is_some_and(|current| {
-            current.show_id == show_id && current.display_mode == DisplayMode::Pse
-        }) {
-            self.pse_native_action(session_id, operation_id, show_id, action, agent);
+        let Some(identity) = self
+            .current
+            .as_ref()
+            .filter(|current| current.show_id == show_id && !current.closing)
+            .map(|current| self.player_identity(current, operation_id))
+        else {
+            agent.reject_presentation(session_id, operation_id, show_id, "команда не относится к активному показу".into());
             return;
+        };
+        let command = match action {
+            crate::fleet::protocol::NativeAction::Next => PlayerCommand::Next,
+            crate::fleet::protocol::NativeAction::Previous => PlayerCommand::Previous,
+            crate::fleet::protocol::NativeAction::ActivateTrigger { trigger } => {
+                PlayerCommand::Trigger(trigger)
+            }
+        };
+        let receipt = players::submit(
+            self,
+            PlayerRequest {
+                identity,
+                command,
+                deadline: None,
+            },
+            None,
+            Some(agent),
+        );
+        if !receipt.is_accepted() {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                format!("player adapter NativeAction отклонён: {receipt:?}"),
+            );
         }
+    }
+
+    fn native_action_inner(
+        &mut self,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        action: crate::fleet::protocol::NativeAction,
+        agent: &AgentHandle
+    ) {
         let Some(current) = self
             .current
             .as_ref()
@@ -3120,35 +3338,24 @@ impl AgentShow {
             file.name,
             MaterialKind::from_name(&file.name)
         );
-        match MaterialKind::from_name(&file.name) {
-            Some(MaterialKind::PowerPoint) => self.open_powerpoint(operation_id, show_id, file, display_mode, agent),
-            Some(MaterialKind::Pdf) => self.open_pdf(operation_id, show_id, file, agent),
-            Some(MaterialKind::Image) => self.open_image(operation_id, show_id, file, agent),
-            Some(MaterialKind::Video) => self.open_video(operation_id, show_id, file, agent),
-            Some(kind) => self.reject_new(
+        let Some(kind) = MaterialKind::from_name(&file.name) else {
+            self.reject_new(operation_id, show_id, file, "неизвестный формат материала".into());
+            return;
+        };
+        if let Err(error) = EngineKind::resolve(Some(kind), display_mode) {
+            self.reject_new_mode(operation_id, show_id, file, display_mode, error.to_string());
+            return;
+        }
+        if kind == MaterialKind::Audio {
+            self.reject_new(
                 operation_id,
                 show_id,
                 file,
-                format!("удалённый показ формата «{}» пока не реализован", kind.label()),
-            ),
-            None => self.reject_new(operation_id, show_id, file, "неизвестный формат материала".into()),
+                "удалённый показ аудио не реализован".into(),
+            );
+            return;
         }
-    }
-
-    fn open_powerpoint(&mut self, operation_id: u64, show_id: u64, file: FileMeta, display_mode: DisplayMode, agent: &AgentHandle) {
-        self.open_material_mode(MaterialKind::PowerPoint, operation_id, show_id, file, display_mode, agent);
-    }
-
-    fn open_pdf(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
-        self.open_material(MaterialKind::Pdf, operation_id, show_id, file, agent);
-    }
-
-    fn open_image(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
-        self.open_material(MaterialKind::Image, operation_id, show_id, file, agent);
-    }
-
-    fn open_video(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
-        self.open_material(MaterialKind::Video, operation_id, show_id, file, agent);
+        self.open_material_mode(kind, operation_id, show_id, file, display_mode, agent);
     }
 
     fn open_raster(
@@ -3242,19 +3449,44 @@ impl AgentShow {
         };
         let (_never_tx, never_rx) = channel();
         let com_gen = self.next_com_gen();
-        self.begin_raster_open_with_generation(
-            com_gen,
+        let identity = self.player_identity_parts(
             operation_id,
             show_id,
-            file,
-            spec,
-            never_rx,
-            false,
+            com_gen,
+            MaterialKind::PowerPoint,
+            DisplayMode::Raster,
+            &file,
         );
-    }
-
-    fn open_material(&mut self, kind: MaterialKind, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
-        self.open_material_mode(kind, operation_id, show_id, file, DisplayMode::Native, agent);
+        let request = PlayerRequest {
+            identity,
+            command: PlayerCommand::Open(PlayerOpen {
+                material: MaterialKind::PowerPoint,
+                display_mode: DisplayMode::Raster,
+                target: PlaybackPosition {
+                    slide: Some(slide),
+                    ..PlaybackPosition::default()
+                },
+                total_slides: total,
+                suppress_auto_media: true,
+            }),
+            deadline: None,
+        };
+        let open = players::AgentOpenContext::Raster {
+            file: file.clone(),
+            spec,
+            resolve: never_rx,
+            pinned: false,
+        };
+        let receipt = players::submit(self, request, Some(open), Some(agent));
+        if !receipt.is_accepted() {
+            self.reject_new_mode(
+                operation_id,
+                show_id,
+                file,
+                DisplayMode::Raster,
+                format!("player adapter Raster Open отклонён: {receipt:?}"),
+            );
+        }
     }
 
     fn open_material_mode(&mut self, kind: MaterialKind, operation_id: u64, show_id: u64, file: FileMeta, display_mode: DisplayMode, agent: &AgentHandle) {
@@ -3281,16 +3513,43 @@ impl AgentShow {
         let pinned = self.pin_file(&file);
         let resolve = agent.resolve_material(file.clone());
         let com_gen = self.next_com_gen();
-        self.begin_open_with_generation(
-            com_gen,
+        let identity = self.player_identity_parts(
             operation_id,
             show_id,
+            com_gen,
             kind,
             display_mode,
-            file,
+            &file,
+        );
+        let request = PlayerRequest {
+            identity,
+            command: PlayerCommand::Open(PlayerOpen {
+                material: kind,
+                display_mode,
+                target: PlaybackPosition::from_show(kind.initial_position(), None, None),
+                total_slides: None,
+                suppress_auto_media: false,
+            }),
+            deadline: None,
+        };
+        let open = players::AgentOpenContext::Material {
+            kind,
+            display_mode,
+            file: file.clone(),
             resolve,
             pinned,
-        );
+        };
+        let receipt = players::submit(self, request, Some(open), Some(agent));
+        if !receipt.is_accepted() {
+            self.unpin_file(&file, pinned);
+            self.reject_new_mode(
+                operation_id,
+                show_id,
+                file,
+                display_mode,
+                format!("player adapter Open отклонён: {receipt:?}"),
+            );
+        }
     }
 
     fn is_repeated_open(
@@ -4006,6 +4265,48 @@ impl AgentShow {
     }
 
     fn close(&mut self, operation_id: u64, show_id: u64) {
+        let identity = self
+            .queued_open
+            .as_ref()
+            .filter(|queued| show_id == 0 || queued.show_id == show_id)
+            .map(|queued| Self::queued_identity(queued, operation_id))
+            .or_else(|| {
+                self.current
+                    .as_ref()
+                    .filter(|current| show_id == 0 || current.show_id == show_id)
+                    .map(|current| self.player_identity(current, operation_id))
+            })
+            .or_else(|| {
+                self.finishing
+                    .as_ref()
+                    .filter(|finishing| show_id == 0 || finishing.show_id == show_id)
+                    .map(|finishing| self.player_identity(finishing, operation_id))
+            })
+            .or_else(|| {
+                (show_id != 0)
+                    .then(|| self.current.as_ref().map(|current| self.player_identity(current, operation_id)))
+                    .flatten()
+            });
+        let Some(mut identity) = identity else {
+            self.close_inner(operation_id, show_id);
+            return;
+        };
+        identity.show_id = show_id;
+        let request = PlayerRequest {
+            identity,
+            command: PlayerCommand::Close,
+            deadline: None,
+        };
+        let receipt = players::submit(self, request, None, None);
+        if !receipt.is_accepted() {
+            jlog!(
+                "[AgentShow] PLAYER_CLOSE_ADAPTER_REJECTED operation={operation_id} show={show_id} receipt={receipt:?}"
+            );
+            self.close_inner(operation_id, show_id);
+        }
+    }
+
+    fn close_inner(&mut self, operation_id: u64, show_id: u64) {
         self.dirty = true;
         // Удалённое завершение оставляет Agent на фоне.
         self.keep_stage_after_close = true;
@@ -4172,13 +4473,7 @@ impl AgentShow {
             } else if display_mode == DisplayMode::Raster {
                 self.stop_current_raster();
             } else {
-                match kind {
-                    MaterialKind::PowerPoint => self.host.close(),
-                    MaterialKind::Pdf => self.stop_current_pdf(),
-                    MaterialKind::Image => self.stop_current_image(),
-                    MaterialKind::Video => self.stop_current_video(),
-                    _ => {}
-                }
+                players::close_native_backend(self, kind, false);
             }
         } else if !open_started {
             self.finish_current();
@@ -4220,13 +4515,7 @@ impl AgentShow {
             } else if display_mode == DisplayMode::Raster {
                 self.stop_finishing_raster();
             } else {
-                match kind {
-                    MaterialKind::PowerPoint => self.host.close(),
-                    MaterialKind::Pdf => self.stop_finishing_pdf(),
-                    MaterialKind::Image => self.stop_finishing_image(),
-                    MaterialKind::Video => self.stop_finishing_video(),
-                    _ => {}
-                }
+                players::close_native_backend(self, kind, true);
             }
         } else if release_now {
             self.release_finishing();

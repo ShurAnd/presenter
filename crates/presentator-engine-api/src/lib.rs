@@ -1,3 +1,4 @@
+mod adapter;
 mod contracts;
 mod image;
 mod lifecycle;
@@ -7,10 +8,16 @@ mod player;
 pub mod powerpoint;
 
 pub use media::{AudioCommand, AudioEvent, AudioInfo, AudioState, Deck, TrackInfo};
+pub use adapter::{
+    unsupported, CapabilitySupport, EmbeddedMediaControl, PlayerAdapter, PlayerAdapterFactory,
+    PlayerCommand, PlayerDescriptor, PlayerDiagnostics, PlayerOpen, PlayerRegistrationError,
+    PlayerRegistry, PlayerRequest, PlayerSubmission,
+};
 pub use contracts::{
     EngineCapabilities, EngineGeneration, EngineIdentity, EngineKind, EngineObservation,
-    EngineOperation, EngineRequest, ExecutionOutcome, PlaybackPhase, PlaybackPosition,
-    ReleaseOutcome, RequestId, VideoObservation,
+    EngineOperation, EngineRequest, EngineResolutionError, ExecutionOutcome, PlaybackPhase,
+    PlaybackPosition, PlayerCapabilities, RecoveryCapability, ReleaseOutcome, RequestId,
+    VideoObservation,
 };
 pub use image::{AlphaRepresentation, ImageBuffer, ImageBufferError, PixelFormat};
 pub use lifecycle::{EngineObservationQueue, EngineResourceLedger, EngineResourceState};

@@ -2,7 +2,68 @@ use super::*;
 
 impl AgentShow {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn media_control(
+    pub(crate) fn pse_media_control(
+        &mut self,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        presentation_sha256: &str,
+        slide_number: u32,
+        shape_id: i32,
+        control: MediaControl,
+        media_identity: Option<MediaIdentity>,
+        agent: &AgentHandle,
+    ) {
+        jlog!(
+            "[AgentShow] MEDIA_AGENT_RECEIVED session={session_id} operation={operation_id} show={show_id} slide={slide_number} shape={shape_id} control={control:?} display=pse"
+        );
+        let Some(current) = self.current.as_ref() else {
+            reject_media(agent, session_id, operation_id, show_id, "медиа не открыто");
+            return;
+        };
+        let valid = current.kind == MaterialKind::PowerPoint
+            && current.display_mode == DisplayMode::Pse
+            && current.show_id == show_id
+            && !current.closing
+            && current.file.sha256.eq_ignore_ascii_case(presentation_sha256)
+            && self.status.current_slide == Some(slide_number);
+        let Some(identity) = media_identity.filter(|identity| {
+            identity.is_valid()
+                && identity.slide_number == slide_number
+                && u32::try_from(shape_id).ok() == Some(identity.shape_id)
+                && identity.presentation_sha256.eq_ignore_ascii_case(&current.file.sha256)
+        }) else {
+            reject_media(
+                agent,
+                session_id,
+                operation_id,
+                show_id,
+                "PSE media identity отсутствует или не совпадает",
+            );
+            return;
+        };
+        if !valid {
+            reject_media(
+                agent,
+                session_id,
+                operation_id,
+                show_id,
+                "PSE media command имеет устаревшую identity",
+            );
+            return;
+        }
+        match self.pse.media(operation_id, show_id, identity, control) {
+            Ok(()) => {
+                jlog!(
+                    "[AgentShow] MEDIA_AGENT_ACCEPTED operation={operation_id} show={show_id} slide={slide_number} shape={shape_id} control={control:?} backend=pse result=accepted"
+                );
+            }
+            Err(error) => reject_media(agent, session_id, operation_id, show_id, error),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn native_media_control(
         &mut self,
         session_id: u64,
         operation_id: u64,
@@ -28,53 +89,6 @@ impl AgentShow {
             );
             return;
         };
-        if current.display_mode == DisplayMode::Pse {
-            let valid = current.kind == MaterialKind::PowerPoint
-                && current.show_id == show_id
-                && !current.closing
-                && current.file.sha256.eq_ignore_ascii_case(presentation_sha256)
-                && self.status.current_slide == Some(slide_number);
-            let Some(identity) = media_identity.filter(|identity| {
-                identity.is_valid()
-                    && identity.slide_number == slide_number
-                    && u32::try_from(shape_id).ok() == Some(identity.shape_id)
-                    && identity.presentation_sha256.eq_ignore_ascii_case(&current.file.sha256)
-            }) else {
-                reject_media(
-                    agent,
-                    session_id,
-                    operation_id,
-                    show_id,
-                    "PSE media identity отсутствует или не совпадает",
-                );
-                return;
-            };
-            if !valid {
-                reject_media(
-                    agent,
-                    session_id,
-                    operation_id,
-                    show_id,
-                    "PSE media command имеет устаревшую identity",
-                );
-                return;
-            }
-            match self.pse.media(operation_id, show_id, identity, control) {
-                Ok(()) => {
-                    jlog!(
-                        "[AgentShow] MEDIA_AGENT_ACCEPTED operation={operation_id} show={show_id} slide={slide_number} shape={shape_id} control={control:?} backend=pse result=accepted"
-                    );
-                }
-                Err(error) => reject_media(
-                    agent,
-                    session_id,
-                    operation_id,
-                    show_id,
-                    error,
-                ),
-            }
-            return;
-        }
         if current.kind != MaterialKind::PowerPoint
             || current.display_mode != DisplayMode::Native
             || current.show_id != show_id

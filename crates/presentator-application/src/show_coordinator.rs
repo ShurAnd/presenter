@@ -2141,7 +2141,16 @@ impl ShowCoordinator {
             }
             ControlSource::Operator => PlaybackAuthority::Operator,
         };
-        let engine = EngineKind::from_material(active.kind, DisplayMode::Native);
+        let engine = match EngineKind::resolve(
+            active.kind,
+            if active.local_ooxml { DisplayMode::Pse } else { DisplayMode::Native },
+        ) {
+            Ok(engine) => engine,
+            Err(error) => {
+                jlog!("[ShowCoordinator] ENGINE_RESOLUTION_FAILED reason={error}");
+                EngineKind::None
+            }
+        };
         let desired = PlaybackPosition::from_show(
             active.target_slide,
             active.restore_click.or(active.target_click),

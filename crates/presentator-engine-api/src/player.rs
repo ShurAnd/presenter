@@ -177,6 +177,12 @@ pub enum PlayerEventKind {
     Panicked,
     Timeout,
     WorkerExitedWithoutResult,
+    Dispatched,
+    Completed,
+    Rejected,
+    Busy,
+    Cancelled,
+    Unconfirmed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -693,6 +699,12 @@ impl PlayerSlot {
                 }
                 record.error = event.detail;
             }
+            PlayerEventKind::Dispatched
+            | PlayerEventKind::Completed
+            | PlayerEventKind::Rejected
+            | PlayerEventKind::Busy
+            | PlayerEventKind::Cancelled
+            | PlayerEventKind::Unconfirmed => {}
         }
         PlayerApply::Applied
     }

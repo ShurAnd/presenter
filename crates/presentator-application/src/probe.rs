@@ -6510,7 +6510,8 @@ fn service_playback_effects(
                     group_id: *group_id,
                     material_sha256: material_sha256.clone(),
                     generation: EngineGeneration(*generation),
-                    kind: EngineKind::from_material(Some(*kind), DisplayMode::Native),
+                    kind: EngineKind::resolve(Some(*kind), DisplayMode::Native)
+                        .expect("Native probe material resolution"),
                     phase: PlaybackPhase::Active,
                     position: Some(PlaybackPosition {
                         slide: *target_slide,
