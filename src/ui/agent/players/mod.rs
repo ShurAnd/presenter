@@ -169,3 +169,6 @@ pub fn agent<'a>(context: &AgentAdapterContext<'a>) -> Result<&'a AgentHandle, P
         PlayerSubmission::Rejected("player command не содержит Fleet Agent handle".into())
     })
 }
+
+#[cfg(test)]
+mod tests;
