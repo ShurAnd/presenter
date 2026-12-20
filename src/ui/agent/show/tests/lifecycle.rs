@@ -527,7 +527,7 @@ use super::*;
     #[test]
     fn clock_and_timer_reload_agent_configured_background() {
         let mut show = empty_show();
-        show.bg_attempted = true;
+        let _ = show.stage.ensure_covered();
         show.apply_scene(
             1,
             SceneState {
@@ -537,8 +537,8 @@ use super::*;
             },
         )
         .unwrap();
-        assert!(!show.bg_attempted, "часы заново запрашивают фон Agent");
-        show.bg_attempted = true;
+        assert!(!show.stage.background_attempted(), "часы заново запрашивают фон Agent");
+        let _ = show.stage.ensure_covered();
         let timer = crate::fleet::protocol::SceneTimer {
             countdown: true,
             total: 300,
@@ -555,7 +555,7 @@ use super::*;
             },
         )
         .unwrap();
-        assert!(!show.bg_attempted, "таймер использует тот же фон Agent");
+        assert!(!show.stage.background_attempted(), "таймер использует тот же фон Agent");
         assert!(show.stage_visible);
     }
 
@@ -1531,9 +1531,10 @@ use super::*;
         let mut painted = empty_show();
         painted.observe_command_session(3, 1);
         painted.stage_visible = true;
-        painted.native_stage.test_mark_painted_without_window();
-        assert!(painted.native_stage.is_painted());
-        assert!(!painted.native_stage.has_visibility_evidence());
+        let mut native = native_stage::NativeStage::new();
+        native.test_mark_painted_without_window();
+        assert!(native.is_painted());
+        assert!(!native.has_visibility_evidence());
         painted.force_resets.push(ForceResetWait {
             session_id: 3,
             session_epoch: 1,

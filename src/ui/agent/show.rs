@@ -20,7 +20,7 @@ use presentator_engine_api::{
     PlayerEventKind, PlayerIdentity, PlayerOpen, PlayerOperationKind, PlayerRequest, PlayerScope,
     PlayerSlotPolicy, PlayerStartDecision,
 };
-use super::supervisor::PlayerSupervisorHandle;
+use super::supervisor::{PlayerSupervisorHandle, StageHostHandle};
 
 /// Space в окне показа не является Toggle: действие выводится из фактической
 /// фазы, поэтому при неоднозначном состоянии команда не отправляется.
@@ -714,6 +714,7 @@ pub(crate) struct AgentShow {
     /// Предыдущий показ, который ещё не подтвердил освобождение ресурсов.
     finishing: Option<AgentPresentation>,
     players: PlayerSupervisorHandle,
+    stage: StageHostHandle,
     queued_open: Option<QueuedOpen>,
     force_resets: Vec<ForceResetWait>,
     force_reset_floor: u64,
@@ -751,13 +752,6 @@ pub(crate) struct AgentShow {
     stage_visible: bool,
     stage_sent: bool,
     stage_top: Option<bool>,
-    bg: Option<crate::engines::image::frame::AgentBackground>,
-    native_stage: native_stage::NativeStage,
-    bg_shown: bool,
-    bg_tx: std::sync::mpsc::SyncSender<Result<background::Frames, String>>,
-    bg_rx: Receiver<Result<background::Frames, String>>,
-    bg_loading: bool,
-    bg_attempted: bool,
     main_hwnd: isize,
     main_minimized: bool,
     activate_seq: u64,
@@ -926,7 +920,7 @@ impl AgentShow {
         self.keep_stage_after_close = true;
         self.stage_visible = true;
         self.stage_sent = false;
-        self.bg_attempted = false;
+        self.stage.reload_background();
         self.dirty = true;
         jlog!(
             "[AgentShow] SCENE_APPLY operation={operation_id} kind={:?} revision={}",
@@ -946,7 +940,7 @@ impl AgentShow {
             || self.queued_open.is_some()
             || !self.stage_visible
             || !ppt::stage_window_ready()
-            || !self.native_stage.is_painted()
+            || !self.stage.evidence().background_painted
         {
             return None;
         }
@@ -1745,7 +1739,14 @@ impl AgentShow {
                 );
             }
         });
-        let (bg_tx, bg_rx) = std::sync::mpsc::sync_channel(1);
+        let players = PlayerSupervisorHandle::spawn(if crate::storage::profile::is_lab()
+            && std::env::var_os("PRESENTATOR_PROBE_AGENT_SATURATED_RETIREMENT").is_some()
+        {
+            PlayerSlotPolicy { max_retired: 0, allow_concurrent: false }
+        } else {
+            PlayerSlotPolicy::default()
+        });
+        let stage = players.stage();
         video::set_cursor(false);
         Self {
             host,
@@ -1770,13 +1771,8 @@ impl AgentShow {
             cache,
             current: None,
             finishing: None,
-            players: PlayerSupervisorHandle::spawn(if crate::storage::profile::is_lab()
-                && std::env::var_os("PRESENTATOR_PROBE_AGENT_SATURATED_RETIREMENT").is_some()
-            {
-                PlayerSlotPolicy { max_retired: 0, allow_concurrent: false }
-            } else {
-                PlayerSlotPolicy::default()
-            }),
+            players,
+            stage,
             queued_open: None,
             force_resets: Vec::new(),
             force_reset_floor: 0,
@@ -1800,13 +1796,6 @@ impl AgentShow {
             stage_visible: false,
             stage_sent: false,
             stage_top: None,
-            bg: None,
-            native_stage: native_stage::NativeStage::new(),
-            bg_shown: false,
-            bg_tx,
-            bg_rx,
-            bg_loading: false,
-            bg_attempted: false,
             main_hwnd,
             main_minimized: false,
             activate_seq: 0,
@@ -2081,6 +2070,10 @@ impl AgentShow {
             || self.finishing.is_some()
             || self.queued_open.is_some()
             || self.status.phase.is_active()
+    }
+
+    pub(crate) fn stage_active(&self) -> bool {
+        self.stage_visible
     }
 
     pub(crate) fn take_dirty(&mut self) -> bool {
@@ -3288,6 +3281,42 @@ impl AgentShow {
         );
     }
 
+    fn prepare_stage_for_player(&mut self) -> Result<(), String> {
+        let result = self.stage.ensure_covered().and_then(|evidence| {
+            if evidence.created
+                && evidence.positioned
+                && evidence.background_painted
+                && evidence.background_visible
+            {
+                Ok(())
+            } else {
+                Err(format!(
+                    "StageHost не подтвердил защитное покрытие: created={} positioned={} painted={} visible={}",
+                    evidence.created,
+                    evidence.positioned,
+                    evidence.background_painted,
+                    evidence.background_visible
+                ))
+            }
+        });
+        match result {
+            Ok(()) => {
+                self.stage_visible = true;
+                self.stage_sent = true;
+                self.stage_top = Some(true);
+                Ok(())
+            }
+            Err(error) => {
+                if self.current.as_ref().is_some_and(|current| {
+                    current.display_mode == DisplayMode::Pse && current.phase == PptPhase::Shown
+                }) {
+                    self.stage.hide();
+                }
+                Err(error)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn begin_open_with_generation(
         &mut self,
@@ -3301,6 +3330,10 @@ impl AgentShow {
         pinned: bool,
     ) {
         let pin = OpenPinGuard::new(self.cache.clone(), &file, pinned);
+        if let Err(error) = self.prepare_stage_for_player() {
+            self.reject_new_mode(operation_id, show_id, file, display_mode, error);
+            return;
+        }
         self.reconcile_queued_open();
         self.adopt_current_player();
         self.reset_goto();
@@ -3374,10 +3407,8 @@ impl AgentShow {
         self.status.focus = PresentationFocus::NotApplicable;
         self.status.error = None;
         self.stage_visible = true;
-        self.stage_sent = false;
-        self.stage_top = None;
-        self.bg_shown = false;
-        self.bg_attempted = false;
+        self.stage_sent = true;
+        self.stage_top = Some(true);
         self.dirty = true;
         jlog!("[AgentShow] OPEN_ACCEPTED operation={operation_id} show={show_id} com_gen={com_gen}");
     }
@@ -3394,6 +3425,10 @@ impl AgentShow {
         pinned: bool,
     ) {
         let pin = OpenPinGuard::new(self.cache.clone(), &file, pinned);
+        if let Err(error) = self.prepare_stage_for_player() {
+            self.reject_new_mode(operation_id, show_id, file, DisplayMode::Raster, error);
+            return;
+        }
         self.reconcile_queued_open();
         self.adopt_current_player();
         let pending = self
@@ -3513,10 +3548,8 @@ impl AgentShow {
         self.status.total_slides = total;
         self.status.error = Some(format!("Raster: готовится слайд {initial}"));
         self.stage_visible = true;
-        self.stage_sent = false;
-        self.stage_top = None;
-        self.bg_shown = false;
-        self.bg_attempted = false;
+        self.stage_sent = true;
+        self.stage_top = Some(true);
         let now = Instant::now();
         self.raster_wait_slide = Some(initial);
         self.raster_retry_at = now + RASTER_RETRY_INTERVAL;
@@ -3785,7 +3818,7 @@ impl AgentShow {
                 && self.finishing.is_none()
                 && self.queued_open.is_none()
                 && self.stage_visible
-                && self.native_stage.has_visibility_evidence();
+                && self.stage.evidence().background_visible;
             if background_visible {
                 self.push_released_absent(operation_id, show_id);
                 jlog!("[AgentShow] FORCE_AGENT_RESET_CONFIRMED operation={operation_id} show={show_id} reason=absent_background_visible");
@@ -3823,7 +3856,7 @@ impl AgentShow {
                 || self.queued_open.as_ref().is_some_and(|queued| {
                     wait.generation.is_none() && queued.show_id == wait.show_id
                 });
-            let confirmed = !busy && self.stage_visible && self.native_stage.has_visibility_evidence();
+            let confirmed = !busy && self.stage_visible && self.stage.evidence().background_visible;
             if now < wait.deadline && !confirmed {
                 remaining.push(wait);
                 continue;
@@ -3854,7 +3887,7 @@ impl AgentShow {
                     "[AgentShow] FORCE_SHOW_RESET_UNCONFIRMED operations={} show={} resource_busy={busy} background_painted={}",
                     wait.operation_ids.len(),
                     wait.show_id,
-                    self.native_stage.is_painted()
+                    self.stage.evidence().background_painted
                 );
             }
             self.dirty = true;
@@ -4647,9 +4680,6 @@ impl AgentShow {
         self.stage_visible = false;
         self.stage_sent = false;
         self.stage_top = None;
-        self.bg = None;
-        self.bg_shown = false;
-        self.bg_attempted = false;
         self.esc_at = None;
     }
 
@@ -4927,15 +4957,6 @@ impl AgentShow {
             }) {
                 jlog!("[AgentShow] STALE_SESSION_CLOSE show={show_id}");
                 self.begin_close(operation_id, show_id);
-            }
-        }
-        while let Ok(result) = self.bg_rx.try_recv() {
-            self.bg_loading = false;
-            match result {
-                Ok(frames) => self.bg = Some(crate::engines::image::frame::AgentBackground::new(frames)),
-                Err(error) => {
-                    jlog!("[AgentShow] BACKGROUND_LOAD_FAILED reason={error}");
-                }
             }
         }
         self.poll_pse_prepare();
@@ -5852,11 +5873,13 @@ impl AgentShow {
         let phase = current.phase;
         let hwnd = current.hwnd;
         let target = display::target("");
+        let stage_evidence = self.stage.evidence();
         let background_ready = self.stage_visible
             && self.stage_sent
-            && ppt::stage_window_ready()
-            && (self.bg_shown
-                || (self.bg.is_none() && self.bg_attempted && !self.bg_loading && opened.elapsed() >= Duration::from_millis(900)));
+            && stage_evidence.created
+            && stage_evidence.positioned
+            && stage_evidence.background_painted
+            && stage_evidence.background_visible;
         let minimize_needed = target.as_ref().is_some_and(|m| display::window_on(self.main_hwnd, m.rect));
         let input = LaunchInput {
             now: Instant::now(),
@@ -5952,14 +5975,14 @@ impl AgentShow {
             LaunchStep::Fail(reason) => {
                 if phase == PptPhase::PreparingBackground {
                     jlog!(
-                        "[AgentShow] BACKGROUND_READY_FAILED show={gen} elapsed_ms={} stage_visible={} stage_sent={} window_ready={} bg_shown={} bg_loading={} bg_attempted={}",
+                        "[AgentShow] BACKGROUND_READY_FAILED show={gen} elapsed_ms={} stage_visible={} stage_sent={} created={} positioned={} painted={} visible={}",
                         opened.elapsed().as_millis(),
                         self.stage_visible,
                         self.stage_sent,
-                        ppt::stage_window_ready(),
-                        self.bg_shown,
-                        self.bg_loading,
-                        self.bg_attempted
+                        stage_evidence.created,
+                        stage_evidence.positioned,
+                        stage_evidence.background_painted,
+                        stage_evidence.background_visible
                     );
                 }
                 if matches!(phase, PptPhase::ActivatingFocus { .. }) && hwnd != 0 {
@@ -7208,20 +7231,10 @@ impl AgentShow {
             return;
         }
         if !self.stage_visible {
-            self.native_stage.hide();
+            self.stage.hide();
             return;
         }
-        if self.bg.is_none() && !self.bg_attempted {
-            self.bg_loading = true;
-            self.bg_attempted = true;
-            let tx = self.bg_tx.clone();
-            std::thread::spawn(move || {
-                let _ = tx.try_send(background::load(8192));
-            });
-        }
-        native_stage::take_painted(&mut self.native_stage);
-        let inputs = self.native_stage.pump();
-        native_stage::take_painted(&mut self.native_stage);
+        let inputs = self.stage.take_inputs();
         let video_chair = self.chairman_video_ready();
         let video_phase = self.status.video.as_ref().map(|video| video.state);
         let pdf_nav_state = self.pdf.as_ref().map(|pdf| (pdf.position.desired(), pdf.position.total()));
@@ -7313,25 +7326,18 @@ impl AgentShow {
         } else {
             None
         };
-        let background_frame = if material_visible {
-            None
-        } else {
-            if let Some(background) = self.bg.as_mut() {
-                let _ = background.tick();
-                Some(background.frame().clone())
-            } else {
-                None
-            }
-        };
         let selected = image_view.as_ref().map(|frame| (frame, false)).or_else(|| {
             raster_view.as_ref().map(|(_, frame, _)| (frame, false))
         }).or_else(|| {
             pdf_view.as_ref().map(|(_, frame, _)| (frame, false))
-        }).or_else(|| background_frame.as_ref().map(|frame| (frame, true)));
-        let presented = self.native_stage.present(
-            selected.map(|(frame, _)| frame),
+        });
+        let focus = top && (!sent || previous_top != Some(true));
+        let presented = self.stage.present(
+            selected.map(|(frame, _)| frame.clone()),
             selected.is_some_and(|(_, cover)| cover),
             overlay,
+            top,
+            focus,
         );
         if let Err(error) = presented {
             if self.current.is_some() {
@@ -7342,22 +7348,12 @@ impl AgentShow {
             }
             return;
         }
-        let painted = presented.unwrap_or(false);
+        let painted = presented.map_or(false, |presentation| presentation.painted);
         self.stage_sent = true;
         self.stage_top = Some(top);
-        if top && (!sent || previous_top != Some(true)) {
-            self.native_stage.focus();
+        if focus {
             let gen = self.current.as_ref().map_or(0, |current| current.com_gen);
             jlog!("[AgentShow] STAGE_FOCUS_REQUESTED show={gen} previous_top={previous_top:?}");
-        }
-        if !material_visible && background_frame.is_some() {
-            self.bg_shown |= painted;
-        }
-        if !video_active {
-            ppt::stage_topmost(top);
-        }
-        if let Some(rect) = monitor_rect {
-            display::fit_hwnd(ppt::own_stage_window(), rect, 1);
         }
         if painted {
             if let Some(gen) = image_gen.filter(|_| image_view.is_some()) {
@@ -7432,7 +7428,6 @@ impl AgentShow {
             );
         }
         self.stage_visible = false;
-        self.native_stage.destroy();
         ppt::grab_esc(false);
         ppt::grab_chairman_navigation(false);
         ppt::install_esc_hook(|| {});
@@ -7495,6 +7490,7 @@ impl AgentShow {
 
 impl Drop for AgentShow {
     fn drop(&mut self) {
+        self.stage.shutdown();
         ppt::grab_esc(false);
         ppt::grab_chairman_navigation(false);
         ppt::install_esc_hook(|| {});

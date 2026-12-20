@@ -1,6 +1,10 @@
 mod lifecycle;
+mod stage;
 
 use lifecycle::{LifecycleOwner, LifecycleSnapshot};
+use stage::{StageEvidence, StageHost, StagePresentation};
+use super::native_stage::{NativeStageInput, SceneOverlay};
+use crate::engines::image::frame::AgentFrame;
 use presentator_engine_api::{
     PlayerApply, PlayerEvent, PlayerIdentity, PlayerRecord, PlayerShutdown, PlayerSlotPolicy,
     PlayerStart,
@@ -27,6 +31,18 @@ enum Command {
     UpdateQueued(PlayerIdentity, SyncSender<PlayerApply>),
     Reap(SyncSender<()>),
     Shutdown(SyncSender<PlayerShutdown>),
+    StageEnsure(SyncSender<Result<StageEvidence, String>>),
+    StagePresent {
+        frame: Option<AgentFrame>,
+        cover: bool,
+        overlay: Option<SceneOverlay>,
+        top: bool,
+        focus: bool,
+        reply: SyncSender<Result<StagePresentation, String>>,
+    },
+    StageReload(SyncSender<()>),
+    StageHide(SyncSender<()>),
+    StageShutdown(SyncSender<()>),
 }
 
 #[derive(Debug)]
@@ -37,6 +53,9 @@ enum EmergencyCommand {
 
 struct Shared {
     snapshot: Mutex<LifecycleSnapshot>,
+    stage: Mutex<StageEvidence>,
+    stage_inputs: Mutex<std::collections::VecDeque<NativeStageInput>>,
+    stage_visible: AtomicBool,
     done: AtomicBool,
     normal_processed: AtomicU64,
     emergency_processed: AtomicU64,
@@ -47,6 +66,9 @@ impl Shared {
     fn new() -> Self {
         Self {
             snapshot: Mutex::new(LifecycleSnapshot::default()),
+            stage: Mutex::new(StageEvidence::default()),
+            stage_inputs: Mutex::new(std::collections::VecDeque::new()),
+            stage_visible: AtomicBool::new(false),
             done: AtomicBool::new(false),
             normal_processed: AtomicU64::new(0),
             emergency_processed: AtomicU64::new(0),
@@ -91,6 +113,10 @@ impl PlayerSupervisorHandle {
                 join: Mutex::new(Some(join)),
             }),
         }
+    }
+
+    pub(crate) fn stage(&self) -> StageHostHandle {
+        StageHostHandle { inner: self.inner.clone() }
     }
 
     fn request<T>(&self, make: impl FnOnce(SyncSender<T>) -> Command) -> Result<T, String> {
@@ -219,8 +245,82 @@ impl PlayerSupervisorHandle {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct StageHostHandle {
+    inner: Arc<Inner>,
+}
+
+impl StageHostHandle {
+    fn request<T>(&self, make: impl FnOnce(SyncSender<T>) -> Command) -> Result<T, String> {
+        let (reply, rx) = sync_channel(1);
+        self.inner.tx.try_send(make(reply)).map_err(|error| match error {
+            TrySendError::Full(_) => "очередь StageHost заполнена".to_string(),
+            TrySendError::Disconnected(_) => "StageHost остановлен".to_string(),
+        })?;
+        rx.recv_timeout(REPLY_TIMEOUT)
+            .map_err(|_| "StageHost не подтвердил request".to_string())
+    }
+
+    pub(crate) fn ensure_covered(&self) -> Result<StageEvidence, String> {
+        self.request(Command::StageEnsure)?
+    }
+
+    pub(crate) fn present(
+        &self,
+        frame: Option<AgentFrame>,
+        cover: bool,
+        overlay: Option<SceneOverlay>,
+        top: bool,
+        focus: bool,
+    ) -> Result<StagePresentation, String> {
+        self.request(|reply| Command::StagePresent { frame, cover, overlay, top, focus, reply })?
+    }
+
+    pub(crate) fn reload_background(&self) {
+        if let Err(error) = self.request(Command::StageReload) {
+            presentator_diagnostics::jlog_critical!("[StageHost] RELOAD_UNCONFIRMED reason={error}");
+        }
+    }
+
+    pub(crate) fn hide(&self) {
+        if let Err(error) = self.request(Command::StageHide) {
+            presentator_diagnostics::jlog_critical!("[StageHost] HIDE_UNCONFIRMED reason={error}");
+        }
+    }
+
+    pub(crate) fn shutdown(&self) {
+        if let Err(error) = self.request(Command::StageShutdown) {
+            presentator_diagnostics::jlog_critical!("[StageHost] SHUTDOWN_UNCONFIRMED reason={error}");
+        }
+    }
+
+    pub(crate) fn evidence(&self) -> StageEvidence {
+        self.inner.shared.stage.lock().unwrap_or_else(|error| error.into_inner()).clone()
+    }
+
+    pub(crate) fn background_attempted(&self) -> bool {
+        self.evidence().background_attempted
+    }
+
+    pub(crate) fn take_inputs(&self) -> Vec<NativeStageInput> {
+        let mut inputs = self.inner.shared.stage_inputs.lock().unwrap_or_else(|error| error.into_inner());
+        inputs.drain(..).collect()
+    }
+}
+
 fn publish(shared: &Shared, owner: &LifecycleOwner) {
     *shared.snapshot.lock().unwrap_or_else(|error| error.into_inner()) = owner.snapshot();
+}
+
+fn publish_stage(shared: &Shared, stage: &mut StageHost) {
+    *shared.stage.lock().unwrap_or_else(|error| error.into_inner()) = stage.evidence();
+    let mut queue = shared.stage_inputs.lock().unwrap_or_else(|error| error.into_inner());
+    for input in stage.take_inputs() {
+        if queue.len() >= 64 {
+            queue.pop_front();
+        }
+        queue.push_back(input);
+    }
 }
 
 fn run(
@@ -230,8 +330,10 @@ fn run(
     policy: PlayerSlotPolicy,
 ) {
     let mut owner = LifecycleOwner::new(policy);
+    let mut stage = StageHost::new();
     publish(&shared, &owner);
-    loop {
+    publish_stage(&shared, &mut stage);
+    'run: loop {
         loop {
             match emergency_rx.try_recv() {
                 Ok(EmergencyCommand::Ping(observed)) => {
@@ -239,20 +341,18 @@ fn run(
                     observed.store(value, Ordering::SeqCst);
                     shared.emergency_processed.fetch_add(1, Ordering::SeqCst);
                 }
-                Ok(EmergencyCommand::Stop) => {
-                    shared.done.store(true, Ordering::SeqCst);
-                    return;
-                }
+                Ok(EmergencyCommand::Stop) => break 'run,
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    shared.done.store(true, Ordering::SeqCst);
-                    return;
-                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break 'run,
             }
         }
-        let active = owner.snapshot().current.is_some() || owner.snapshot().queued.is_some() || owner.snapshot().retired != 0;
+        let active = owner.snapshot().current.is_some()
+            || owner.snapshot().queued.is_some()
+            || owner.snapshot().retired != 0
+            || shared.stage_visible.load(Ordering::SeqCst);
         match rx.recv_timeout(if active { ACTIVE_POLL } else { IDLE_POLL }) {
             Ok(command) => {
+                shared.normal_processed.fetch_add(1, Ordering::SeqCst);
                 match command {
                     Command::Start(identity, reply) => {
                         let result = owner.slot().start(identity);
@@ -299,14 +399,74 @@ fn run(
                         publish(&shared, &owner);
                         let _ = reply.send(result);
                     }
+                    Command::StageEnsure(reply) => {
+                        shared.stage_visible.store(true, Ordering::SeqCst);
+                        let result = stage.ensure_covered();
+                        publish_stage(&shared, &mut stage);
+                        let _ = reply.send(result);
+                    }
+                    Command::StagePresent { frame, cover, overlay, top, focus, reply } => {
+                        shared.stage_visible.store(true, Ordering::SeqCst);
+                        let result = stage.present(frame, cover, overlay, top, focus);
+                        publish_stage(&shared, &mut stage);
+                        let _ = reply.send(result);
+                    }
+                    Command::StageReload(reply) => {
+                        stage.reload_background();
+                        publish_stage(&shared, &mut stage);
+                        let _ = reply.send(());
+                    }
+                    Command::StageHide(reply) => {
+                        stage.hide();
+                        shared.stage_visible.store(false, Ordering::SeqCst);
+                        publish_stage(&shared, &mut stage);
+                        let _ = reply.send(());
+                    }
+                    Command::StageShutdown(reply) => {
+                        stage.shutdown();
+                        shared.stage_visible.store(false, Ordering::SeqCst);
+                        publish_stage(&shared, &mut stage);
+                        let _ = reply.send(());
+                    }
                 }
-                shared.normal_processed.fetch_add(1, Ordering::SeqCst);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
+        stage.tick();
+        publish_stage(&shared, &mut stage);
     }
+    stage.shutdown();
+    shared.stage_visible.store(false, Ordering::SeqCst);
+    publish_stage(&shared, &mut stage);
     shared.done.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn stage_host_probe() -> Result<String, String> {
+    let supervisor = PlayerSupervisorHandle::spawn(PlayerSlotPolicy::default());
+    let stage = supervisor.stage();
+    let initial = stage.ensure_covered()?;
+    if !(initial.created && initial.positioned && initial.background_painted && initial.background_visible) {
+        return Err(format!("StageHost coverage evidence incomplete: {initial:?}"));
+    }
+    let frame = AgentFrame::from_rgba([1, 1], vec![255, 0, 0, 255]);
+    let shown = stage.present(Some(frame), false, None, true, false)?;
+    if !shown.painted {
+        return Err("StageHost не подтвердил кадр player".into());
+    }
+    let covered = stage.ensure_covered()?;
+    if covered.window_id != initial.window_id || !covered.background_visible {
+        return Err("StageHost пересоздал окно или не восстановил фон".into());
+    }
+    stage.shutdown();
+    let stopped = supervisor.shutdown_and_wait(Duration::from_secs(1));
+    if !stopped {
+        return Err("StageHost/Supervisor shutdown не подтверждён".into());
+    }
+    Ok(format!(
+        "STAGE_HOST_PROBE OK hwnd={} dpi={:?} persistent=true coverage=confirmed shutdown=confirmed",
+        initial.window_id, initial.dpi
+    ))
 }
 
 #[cfg(test)]
@@ -345,6 +505,35 @@ mod tests {
         assert!(supervisor.emergency_ping().is_ok());
         let after = supervisor.processed();
         assert!(after.1 > before.1);
+        assert!(supervisor.shutdown_and_wait(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn stage_persists_across_materials_and_repeated_cover_requests() {
+        let supervisor = PlayerSupervisorHandle::spawn(PlayerSlotPolicy::default());
+        let stage = supervisor.stage();
+        assert!(!stage.evidence().created);
+        let initial = stage.ensure_covered().unwrap();
+        assert!(initial.created && initial.positioned);
+        assert!(initial.background_painted && initial.background_visible);
+
+        let red = AgentFrame::from_rgba([1, 1], vec![255, 0, 0, 255]);
+        let shown = stage.present(Some(red), false, None, true, false).unwrap();
+        assert!(shown.painted);
+        assert!(!shown.evidence.background_visible);
+        let green = AgentFrame::from_rgba([1, 1], vec![0, 255, 0, 255]);
+        stage.present(Some(green), false, None, true, false).unwrap();
+        let covered = stage.ensure_covered().unwrap();
+        assert_eq!(covered.window_id, initial.window_id);
+        assert!(covered.background_visible);
+
+        stage.hide();
+        assert!(stage.evidence().created);
+        assert!(!stage.evidence().background_visible);
+        let reopened = stage.ensure_covered().unwrap();
+        assert_eq!(reopened.window_id, initial.window_id);
+        stage.shutdown();
+        assert!(!stage.evidence().created);
         assert!(supervisor.shutdown_and_wait(Duration::from_secs(1)));
     }
 }

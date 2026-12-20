@@ -39,9 +39,9 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor, GetClientRect,
         GetWindowRect, IsIconic, IsWindowVisible, PeekMessageW, RegisterClassW, SetCursor,
-        SetForegroundWindow, ShowWindow, TranslateMessage, WindowFromPoint,
+        SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WindowFromPoint,
         CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, MSG, PM_REMOVE, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
-        SW_SHOW, GA_ROOT, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_PAINT, WM_SETCURSOR,
+        SW_SHOW, GA_ROOT, GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_PAINT, WM_SETCURSOR,
         WNDCLASSW,
         WS_EX_TOPMOST, WS_POPUP,
     };
@@ -259,6 +259,34 @@ mod imp {
                     let _ = SetForegroundWindow(self.hwnd);
                 }
             }
+        }
+
+        pub(crate) fn set_topmost(&self, on: bool) {
+            if self.hwnd.0 as isize == 0 {
+                return;
+            }
+            unsafe {
+                let topmost = windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(self.hwnd, GWL_EXSTYLE) & 0x8 != 0;
+                if topmost != on {
+                    let after = HWND((if on { -1isize } else { -2isize }) as *mut _);
+                    let _ = SetWindowPos(self.hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+        }
+
+        pub(crate) fn rect(&self) -> Option<(i32, i32, i32, i32)> {
+            if self.hwnd.0 as isize == 0 {
+                return None;
+            }
+            let mut rect = RECT::default();
+            unsafe { GetWindowRect(self.hwnd, &mut rect) }.ok()?;
+            Some((rect.left, rect.top, rect.right, rect.bottom))
+        }
+
+        pub(crate) fn dpi(&self) -> Option<u32> {
+            (self.hwnd.0 as isize != 0).then(|| unsafe {
+                windows::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd)
+            }).filter(|dpi| *dpi != 0)
         }
 
         pub(crate) fn hide(&mut self) {
@@ -618,6 +646,9 @@ impl NativeStage {
     #[cfg(test)]
     pub(crate) fn test_mark_painted_without_window(&mut self) {}
     pub(crate) fn focus(&self) {}
+    pub(crate) fn set_topmost(&self, _on: bool) {}
+    pub(crate) fn rect(&self) -> Option<(i32, i32, i32, i32)> { None }
+    pub(crate) fn dpi(&self) -> Option<u32> { None }
     pub(crate) fn hide(&mut self) {}
     pub(crate) fn pump(&mut self) -> Vec<NativeStageInput> {
         Vec::new()

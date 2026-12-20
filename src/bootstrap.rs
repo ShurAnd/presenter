@@ -218,7 +218,10 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if args.iter().any(|a| a == "--agent-stage-probe") {
-        match ui::agent::native_stage::native_stage_probe() {
+        match ui::agent::native_stage::native_stage_probe().and_then(|message| {
+            ui::agent::supervisor::stage_host_probe()
+                .map(|stage| format!("{message}\n{stage}"))
+        }) {
             Ok(message) => {
                 jlog!("{message}");
                 println!("{message}");

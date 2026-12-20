@@ -416,6 +416,7 @@ struct Shared {
     stopping: AtomicBool,
     done: AtomicBool,
     executed_commands: AtomicU64,
+    stage_active: AtomicBool,
     probe_pause: AtomicBool,
     probe_paused: AtomicBool,
 }
@@ -467,6 +468,7 @@ impl AgentRuntimeHandle {
                     stopping: AtomicBool::new(false),
                     done: AtomicBool::new(false),
                     executed_commands: AtomicU64::new(0),
+                    stage_active: AtomicBool::new(app.show.stage_active()),
                     probe_pause: AtomicBool::new(false),
                     probe_paused: AtomicBool::new(false),
                 });
@@ -504,6 +506,10 @@ impl AgentRuntimeHandle {
 
     pub fn pse(&self) -> Arc<super::pse::PseBridge> {
         self.shared.pse.clone()
+    }
+
+    pub fn stage_active(&self) -> bool {
+        self.shared.stage_active.load(Ordering::SeqCst)
     }
 
     pub fn submit(&self, request: AgentCommandRequest) -> ApiResult<AgentCommandReceipt> {
@@ -734,6 +740,7 @@ fn publish_snapshot(
     show_release_confirmed: bool,
 ) {
     let current_revision = shared.revision.load(Ordering::SeqCst);
+    shared.stage_active.store(app.show.stage_active(), Ordering::SeqCst);
     let lifecycle = if let Some(shutdown) = shutdown {
         AgentLifecycleDto {
             state: "stopping".into(),
