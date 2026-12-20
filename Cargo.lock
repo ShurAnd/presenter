@@ -4711,6 +4711,7 @@ name = "presentator-visual-lab"
 version = "3.2.0"
 dependencies = [
  "presentator-platform-windows",
+ "presentator-storage",
  "serde",
  "serde_json",
  "windows 0.58.0",

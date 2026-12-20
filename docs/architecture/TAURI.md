@@ -46,7 +46,9 @@ CSP и capabilities ограничивают frontend; секреты и platfor
 - `--role-switch-probe` и `scripts/test_role_switch.ps1`;
 - `--webview2-check`;
 - `--embedded-player-probe` с `PRESENTATOR_PROBE_FILE`;
-  `PRESENTATOR_PROBE_OPEN_CLOSE_CYCLES=20` повторяет реальные Open/Close в одном процессе;
+  `PRESENTATOR_PROBE_OPEN_CLOSE_CYCLES=20` повторяет реальные Open/Close в одном процессе
+  с сохранением фактического engine каждого Agent; `PRESENTATOR_PROBE_REPEAT_GROUP_RESET=1`
+  добавляет второй подтверждённый group Reset и новый Start;
 - `PRESENTATOR_PROBE_IMAGE_RECOVERY=1` проверяет Image Failed → ForceReset → PSE с двумя
   lab Agent; инжекция на Agent разрешена только Debug/`--lab` через
   `PRESENTATOR_PROBE_AGENT_IMAGE_FAILURE=1`;

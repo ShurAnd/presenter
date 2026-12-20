@@ -755,6 +755,9 @@ impl PlaybackRuntime {
     }
 
     pub fn complete_effect(&mut self, result: &PlatformEffectResult) {
+        if result.status == EffectStatus::BackgroundVisible {
+            return;
+        }
         let Some(pending) = self.pending_effects.get(&result.id).cloned() else {
             // Поздний результат уже снятого/отменённого эффекта не меняет
             // текущий lifecycle. Это не ошибка доставки.
@@ -872,6 +875,7 @@ impl PlaybackRuntime {
             EffectStatus::Queued => {
                 self.pending_effects.insert(result.id, pending);
             }
+            EffectStatus::BackgroundVisible => {}
             EffectStatus::Completed => {
                 self.last_effect_status = Some(format!("{}: completed", pending.kind));
                 if pending.kind == "local_close" {

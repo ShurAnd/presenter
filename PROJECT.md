@@ -52,9 +52,11 @@ Fleet Agent в неперекрывающейся раскладке 2×2. Contr
 `DisplayTarget::LabViewport` задаёт физические rect/DPI/session/participant/generation только
 явно запущенным участникам. Persistent StageHost использует viewport без `extra_h`, PSE —
 borderless WebView без fullscreen/TopMost, Native — настоящий windowed slideshow с COM-viewport
-identity, Video — существующий `VCmd::SetRect`. JSON manifest содержит PID/AgentId/HWND/rect и
-фактические состояния, visibility проверяется девятью точками и пересечениями. Обычные Fleet Lab
-и production geometry не изменяются. Повторный Native Close может быть `Unconfirmed` из-за COM.
+identity, Video — существующий `VCmd::SetRect`. Host проверяет manifest/HWND ownership и
+использует асинхронное размещение чужих окон с coalescing и ограниченными коррекциями. JSON
+manifest содержит раздельные readiness, `PASS/RECOVERED/FAIL/UNKNOWN`, rect до/после и bounded
+историю нарушений. Native Close проверяет состояние документа после `View.Exit` и не вызывает
+`Saved/Close` для подтверждённо закрытого документа; реальный зависший COM остаётся Unconfirmed.
 
 ### Classic и Legacy
 

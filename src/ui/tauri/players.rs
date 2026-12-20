@@ -149,6 +149,10 @@ fn receipt_for(command: &PlayerCommand) -> PlayerSubmission {
 }
 
 fn stage_engine(handle: &Arc<ApplicationHandle>, effect: &PlatformEffect) -> EngineKind {
+    stage_engine_with_fallback(effect, handle.snapshot().show.playback.engine)
+}
+
+fn stage_engine_with_fallback(effect: &PlatformEffect, fallback: EngineKind) -> EngineKind {
     match effect {
         PlatformEffect::LocalOpen { kind, source, .. } => {
             if *kind == MaterialKind::PowerPoint && ooxml_extension(source) {
@@ -165,7 +169,8 @@ fn stage_engine(handle: &Arc<ApplicationHandle>, effect: &PlatformEffect) -> Eng
         PlatformEffect::LocalVideoControl { .. } | PlatformEffect::VideoControl { .. } => {
             EngineKind::Video
         }
-        _ => handle.snapshot().show.playback.engine,
+        PlatformEffect::CloseLocalGroup { engine, .. } => *engine,
+        _ => fallback,
     }
 }
 
@@ -352,4 +357,28 @@ fn ooxml_extension(path: &std::path::Path) -> bool {
         .is_some_and(|extension| {
             matches!(extension.to_ascii_lowercase().as_str(), "pptx" | "ppsx")
         })
+}
+
+#[cfg(test)]
+mod close_group_tests {
+    use super::stage_engine_with_fallback;
+    use presentator_application::effects::PlatformEffect;
+    use presentator_engine_api::EngineKind;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn close_group_preserves_engine_after_show_snapshot_is_cleared() {
+        let effect = PlatformEffect::CloseLocalGroup {
+            id: 9,
+            generation: 3,
+            group_id: 7,
+            material_sha256: "a".repeat(64),
+            engine: EngineKind::OoxmlPowerPoint,
+            expires_at: Instant::now() + Duration::from_secs(1),
+        };
+        assert_eq!(
+            stage_engine_with_fallback(&effect, EngineKind::None),
+            EngineKind::OoxmlPowerPoint
+        );
+    }
 }

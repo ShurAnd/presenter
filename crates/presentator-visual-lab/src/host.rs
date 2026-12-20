@@ -1,8 +1,13 @@
 use crate::geometry::{compute_layout, LabLayout, Rect};
 use crate::session::{
-    participant_path, read_participants, write_lab_manifest, write_layout, LabManifest, ParticipantManifest,
+    expected_participant_profiles, participant_path, read_participants, write_lab_manifest, write_layout,
+    LabManifest, LabReadiness, ParticipantManifest,
 };
-use crate::window::{coverage, enumerate_pid_windows, place_native_window, place_window, VisibilityReport};
+use crate::window::{
+    coverage, enumerate_pid_windows, geometry_correction_useful, place_native_window, place_window,
+    validate_window_ownership, window_may_be_shown, VisibilityReport, VisibilityStatus,
+};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -37,6 +42,9 @@ const ID_GRID: usize = 103;
 const ID_EXPAND: usize = 200;
 const TIMER_ID: usize = 1;
 const STOP_GRACE: Duration = Duration::from_secs(18);
+const PLACEMENT_CONFIRM_TIMEOUT: Duration = Duration::from_millis(750);
+const MAX_PLACEMENT_CORRECTIONS: u32 = 3;
+const MAX_VIOLATION_HISTORY: usize = 32;
 
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 static BACKGROUND_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -91,6 +99,36 @@ struct TileControls {
     expand: isize,
 }
 
+#[derive(Clone)]
+struct PendingPlacement {
+    before: VisibilityReport,
+    requested: Instant,
+    planned: bool,
+}
+
+#[derive(Clone)]
+struct PlacementState {
+    generation: u64,
+    rect: Rect,
+    stabilized: bool,
+    attempts: u32,
+    pending: Option<PendingPlacement>,
+    failure_recorded: bool,
+}
+
+impl PlacementState {
+    fn new(generation: u64, rect: Rect) -> Self {
+        Self {
+            generation,
+            rect,
+            stabilized: false,
+            attempts: 0,
+            pending: None,
+            failure_recorded: false,
+        }
+    }
+}
+
 pub struct HostState {
     options: HostOptions,
     run_id: String,
@@ -98,6 +136,10 @@ pub struct HostState {
     profile: String,
     port: u16,
     layout: LabLayout,
+    expected_profiles: HashMap<String, String>,
+    placements: HashMap<String, PlacementState>,
+    violations: VecDeque<VisibilityReport>,
+    readiness: LabReadiness,
     controls: Vec<TileControls>,
     grid_button: isize,
     controller: Option<Child>,
@@ -118,6 +160,13 @@ impl HostState {
     fn new(options: HostOptions, monitor: Rect, dpi: u32) -> Result<Self, String> {
         let run_counter = 0;
         let (run_id, run_dir, profile, port, layout) = Self::new_run(&options, monitor, dpi, run_counter)?;
+        let expected_profiles = expected_participant_profiles(&profile, &layout);
+        let readiness = LabReadiness {
+            layout_generation: layout.generation,
+            expected_participants: layout.participants.len(),
+            expected_visible: layout.participants.iter().filter(|participant| participant.viewport.visible).count(),
+            ..Default::default()
+        };
         Ok(Self {
             options,
             run_id,
@@ -125,6 +174,10 @@ impl HostState {
             profile,
             port,
             layout,
+            expected_profiles,
+            placements: HashMap::new(),
+            violations: VecDeque::new(),
+            readiness,
             controls: Vec::new(),
             grid_button: 0,
             controller: None,
@@ -320,7 +373,7 @@ impl HostState {
         self.ready = false;
         self.stop_started = None;
         self.last_error = None;
-        self.write_manifest(&read_participants(&self.run_dir, &self.layout), &[])?;
+        self.write_manifest(&read_participants(&self.run_dir, &self.layout, &self.expected_profiles), &[])?;
         Ok(())
     }
 
@@ -330,7 +383,7 @@ impl HostState {
                 self.restart_now();
             } else {
                 self.state = "stopped".into();
-                let _ = self.write_manifest(&read_participants(&self.run_dir, &self.layout), &[]);
+                let _ = self.write_manifest(&read_participants(&self.run_dir, &self.layout, &self.expected_profiles), &[]);
                 unsafe {
                     let _ = DestroyWindow(HWND(HOST_HWND.load(Ordering::SeqCst) as *mut _));
                 }
@@ -359,6 +412,15 @@ impl HostState {
                 self.profile = profile;
                 self.port = port;
                 self.layout = layout;
+                self.expected_profiles = expected_participant_profiles(&self.profile, &self.layout);
+                self.placements.clear();
+                self.violations.clear();
+                self.readiness = LabReadiness {
+                    layout_generation: self.layout.generation,
+                    expected_participants: self.layout.participants.len(),
+                    expected_visible: self.layout.participants.iter().filter(|participant| participant.viewport.visible).count(),
+                    ..Default::default()
+                };
                 self.ready = false;
                 self.ready_at_ms = None;
                 self.agents_connected_at_ms = None;
@@ -404,7 +466,7 @@ impl HostState {
         self.state = "failed".into();
         self.ready = false;
         append_log(&self.run_dir, &format!("FAIL {error}"));
-        let _ = self.write_manifest(&read_participants(&self.run_dir, &self.layout), &[]);
+        let _ = self.write_manifest(&read_participants(&self.run_dir, &self.layout, &self.expected_profiles), &[]);
         self.request_stop(false);
     }
 
@@ -448,7 +510,7 @@ impl HostState {
                 self.stop_started = None;
             }
         }
-        let mut participants = read_participants(&self.run_dir, &self.layout);
+        let mut participants = read_participants(&self.run_dir, &self.layout, &self.expected_profiles);
         for participant in &mut participants {
             if participant.process_state != "exited" && !process_alive(participant.pid) {
                 participant.process_state = "exited".into();
@@ -457,23 +519,21 @@ impl HostState {
                 participant.stage_ready = false;
             }
         }
-        self.apply_window_layout(&participants);
-        let visibility = self.check_visibility(&participants);
-        let expected = self.layout.participants.len();
+        let mut visibility = self.check_visibility(&participants);
+        if self.stop_started.is_none() {
+            self.apply_window_layout(&participants, &mut visibility);
+        }
         let connected = participants.iter().filter(|participant| participant.participant_id != "controller" && participant.connected).count();
         if connected == self.options.agents && self.agents_connected_at_ms.is_none() {
             self.agents_connected_at_ms = Some(now_ms());
         }
-        let windows_ready = visibility.iter().filter(|report| report.kind == "primary").count() == expected
-            && visibility.iter().filter(|report| report.kind == "primary").all(|report| report.fully_visible);
-        let participants_ready = participants.len() == expected
-            && participants.iter().all(|participant| {
-                participant.process_state != "exited"
-                    && participant.frontend_ready
-                    && participant.stage_ready
-                    && (participant.participant_id == "controller" || participant.connected)
-            });
-        self.ready = self.controller.is_some() && self.stop_started.is_none() && participants_ready && windows_ready;
+        self.readiness = compute_readiness(&self.layout, self.options.agents, &participants, &visibility);
+        self.ready = self.controller.is_some()
+            && self.stop_started.is_none()
+            && self.readiness.processes
+            && self.readiness.connections
+            && self.readiness.layout
+            && self.readiness.visibility;
         if self.ready {
             if self.ready_at_ms.is_none() {
                 self.ready_at_ms = Some(now_ms());
@@ -486,74 +546,241 @@ impl HostState {
         let _ = self.write_manifest(&participants, &visibility);
     }
 
-    fn apply_window_layout(&self, participants: &[ParticipantManifest]) {
+    fn apply_window_layout(&mut self, participants: &[ParticipantManifest], reports: &mut [VisibilityReport]) {
         for participant in participants {
             let Some(assigned) = self.layout.participant(&participant.participant_id) else { continue };
-            let primary = primary_window(participant).map(|window| (window.kind.clone(), window.hwnd));
-            for window in &participant.windows {
-                if window.hwnd == 0 {
-                    continue;
+            if !participant_state_allows_actions(&participant.process_state, process_alive(participant.pid)) {
+                continue;
+            }
+            if !assigned.viewport.visible {
+                for window in &participant.windows {
+                    let Some(actual) = crate::window::inspect_window(&window.kind, window.hwnd as isize) else { continue };
+                    if actual.visible && validate_window_ownership(participant, window, &actual).is_ok() {
+                        let _ = place_window(window.hwnd as isize, assigned.viewport.rect, false);
+                    }
                 }
-                let Some(actual) = crate::window::inspect_window(&window.kind, window.hwnd as isize) else { continue };
-                let rect = assigned.viewport.rect;
-                let is_primary = primary.as_ref().is_some_and(|primary| primary.1 == window.hwnd);
-                let actual_outside = actual.rect != rect;
-                if !assigned.viewport.visible {
-                    if actual.visible {
-                        let _ = place_window(window.hwnd as isize, rect, false);
-                    }
-                } else if should_reposition(is_primary, actual_outside) {
-                    if assigned.engine.as_deref() == Some("native") {
-                        let _ = place_native_window(window.hwnd as isize, rect, true);
-                    } else {
-                        let _ = place_window(window.hwnd as isize, rect, true);
-                    }
+                continue;
+            }
+            let Some(window) = primary_window(participant) else { continue };
+            let Some(report) = reports.iter_mut().find(|report| {
+                report.participant_id == participant.participant_id && report.kind == "primary"
+            }) else { continue };
+            self.apply_primary_placement(participant, window, assigned.engine.as_deref(), report);
+        }
+    }
+
+    fn apply_primary_placement(
+        &mut self,
+        participant: &ParticipantManifest,
+        window: &crate::session::WindowManifest,
+        engine: Option<&str>,
+        report: &mut VisibilityReport,
+    ) {
+        let id = participant.participant_id.clone();
+        let mut state = self.placements.get(&id).cloned().unwrap_or_else(|| {
+            PlacementState::new(self.layout.generation, report.expected)
+        });
+        if state.generation != self.layout.generation || state.rect != report.expected {
+            state = PlacementState::new(self.layout.generation, report.expected);
+        }
+        if report.fully_visible {
+            let pending = state.pending.take();
+            state.stabilized = true;
+            state.failure_recorded = false;
+            if let Some(pending) = pending {
+                if pending.planned {
+                    report.status = VisibilityStatus::Pass;
+                    report.reason = Some("initial placement confirmed".into());
+                    report.correction_count = 0;
+                } else {
+                    *report = pending.before.correction_update(
+                        report,
+                        VisibilityStatus::Recovered,
+                        state.attempts,
+                        pending.before.reason.clone(),
+                    );
+                    self.record_violation(report.clone());
+                }
+            }
+            state.attempts = 0;
+            self.placements.insert(id, state);
+            return;
+        }
+
+        let mut original = report.clone();
+        let mut planned = !state.stabilized;
+        if let Some(pending) = state.pending.clone() {
+            original = pending.before;
+            planned = pending.planned;
+            if pending.requested.elapsed() < PLACEMENT_CONFIRM_TIMEOUT {
+                *report = original.correction_update(
+                    report,
+                    VisibilityStatus::Unknown,
+                    if planned { 0 } else { state.attempts },
+                    Some("placement confirmation pending".into()),
+                );
+                self.placements.insert(id, state);
+                return;
+            }
+            state.pending = None;
+        }
+
+        let should_reposition = should_reposition(true, report.actual != Some(report.expected));
+        let may_correct = state.attempts < MAX_PLACEMENT_CORRECTIONS
+            && geometry_correction_useful(report)
+            && (should_reposition || !report.window_visible)
+            && window_may_be_shown(participant, window);
+        if !may_correct {
+            report.status = if report.window_present { VisibilityStatus::Fail } else { VisibilityStatus::Unknown };
+            report.reason = Some(if state.attempts >= MAX_PLACEMENT_CORRECTIONS {
+                "placement correction budget exhausted".into()
+            } else if !window_may_be_shown(participant, window) {
+                "closing or inactive player; ShowWindow rejected".into()
+            } else {
+                "geometry is correct; visibility offender requires no Z-order correction".into()
+            });
+            if state.stabilized && !state.failure_recorded {
+                self.record_violation(report.clone());
+                state.failure_recorded = true;
+            }
+            self.placements.insert(id, state);
+            return;
+        }
+
+        let Some(actual) = crate::window::inspect_window(&window.kind, window.hwnd as isize) else {
+            report.status = VisibilityStatus::Unknown;
+            report.reason = Some("window disappeared before placement".into());
+            self.placements.insert(id, state);
+            return;
+        };
+        if let Err(error) = validate_window_ownership(participant, window, &actual) {
+            report.status = VisibilityStatus::Unknown;
+            report.reason = Some(format!("ownership rejected: {error}"));
+            self.placements.insert(id, state);
+            return;
+        }
+        if !process_alive(actual.owner_pid) {
+            report.status = VisibilityStatus::Unknown;
+            report.reason = Some("window owner process exited".into());
+            self.placements.insert(id, state);
+            return;
+        }
+        let placement = if engine == Some("native") {
+            place_native_window(window.hwnd as isize, report.expected, true)
+        } else {
+            place_window(window.hwnd as isize, report.expected, true)
+        };
+        match placement {
+            Ok(()) => {
+                state.attempts = state.attempts.saturating_add(1);
+                *report = original.correction_update(
+                    report,
+                    VisibilityStatus::Unknown,
+                    if planned { 0 } else { state.attempts },
+                    Some(if planned { "initial placement requested" } else { "correction requested" }.into()),
+                );
+                state.pending = Some(PendingPlacement {
+                    before: original,
+                    requested: Instant::now(),
+                    planned,
+                });
+            }
+            Err(error) => {
+                report.status = VisibilityStatus::Fail;
+                report.reason = Some(format!("async placement rejected: {error}"));
+                if state.stabilized && !state.failure_recorded {
+                    self.record_violation(report.clone());
+                    state.failure_recorded = true;
                 }
             }
         }
+        self.placements.insert(id, state);
+    }
+
+    fn record_violation(&mut self, report: VisibilityReport) {
+        append_log(
+            &self.run_dir,
+            &format!(
+                "VISIBILITY {:?} participant={} hwnd={:#x} before={:?} after={:?} corrections={} generation={} reason={:?}",
+                report.status,
+                report.participant_id,
+                report.hwnd,
+                report.actual_before,
+                report.actual_after,
+                report.correction_count,
+                report.layout_generation,
+                report.reason,
+            ),
+        );
+        if self.violations.len() == MAX_VIOLATION_HISTORY {
+            self.violations.pop_front();
+        }
+        self.violations.push_back(report);
     }
 
     fn check_visibility(&self, participants: &[ParticipantManifest]) -> Vec<VisibilityReport> {
         let mut reports = Vec::new();
         for participant in &self.layout.participants {
-            let Some(manifest) = participants.iter().find(|candidate| candidate.participant_id == participant.participant_id) else {
-                reports.push(VisibilityReport::unavailable(
-                    &participant.participant_id,
-                    "primary",
-                    participant.viewport.rect,
-                    "participant manifest unavailable".into(),
-                ));
-                continue;
-            };
             if !participant.viewport.visible {
                 continue;
             }
-            let primary = primary_window(manifest);
-            if let Some(window) = primary {
-                let mut report = coverage(
+            let Some(manifest) = participants.iter().find(|candidate| candidate.participant_id == participant.participant_id) else {
+                let mut report = VisibilityReport::unavailable(
+                    &participant.participant_id,
+                    "primary",
+                    participant.viewport.rect,
+                    "participant manifest unavailable or invalid".into(),
+                );
+                report.layout_generation = self.layout.generation;
+                reports.push(report);
+                continue;
+            };
+            let mut report = if let Some(window) = primary_window(manifest) {
+                let Some(actual) = crate::window::inspect_window(&window.kind, window.hwnd as isize) else {
+                    let mut report = VisibilityReport::unavailable(
+                        &participant.participant_id,
+                        "primary",
+                        participant.viewport.rect,
+                        "primary window unavailable".into(),
+                    );
+                    report.hwnd = window.hwnd;
+                    report.layout_generation = self.layout.generation;
+                    reports.push(report);
+                    continue;
+                };
+                if let Err(error) = validate_window_ownership(manifest, window, &actual) {
+                    let mut report = VisibilityReport::unavailable(
+                        &participant.participant_id,
+                        "primary",
+                        participant.viewport.rect,
+                        format!("ownership rejected: {error}"),
+                    );
+                    report.hwnd = window.hwnd;
+                    report.window_present = true;
+                    report.layout_generation = self.layout.generation;
+                    reports.push(report);
+                    continue;
+                }
+                coverage(
                     &participant.participant_id,
                     "primary",
                     window.hwnd as isize,
                     participant.viewport.rect,
-                );
-                if !report.fully_visible {
-                    if participant.engine.as_deref() == Some("native") {
-                        let _ = place_native_window(window.hwnd as isize, participant.viewport.rect, true);
-                    } else {
-                        let _ = place_window(window.hwnd as isize, participant.viewport.rect, true);
-                    }
-                    report = coverage(
-                        &participant.participant_id,
-                        "primary",
-                        window.hwnd as isize,
-                        participant.viewport.rect,
-                    );
-                }
-                let actual_rect = report.actual.unwrap_or(window.rect);
+                )
+            } else {
+                VisibilityReport::unavailable(
+                    &participant.participant_id,
+                    "primary",
+                    participant.viewport.rect,
+                    "visible primary window unavailable".into(),
+                )
+            };
+            report.layout_generation = self.layout.generation;
+            if let Some(actual_rect) = report.actual {
                 report.overlap = participants.iter().any(|other| {
                     other.participant_id != participant.participant_id
                         && other.windows.iter().any(|other_window| {
-                            other_window.hwnd != window.hwnd
+                            other_window.hwnd as i64 != report.hwnd
                                 && crate::window::inspect_window("overlap", other_window.hwnd as isize)
                                     .is_some_and(|actual| {
                                         actual.visible && actual.rect.intersection(actual_rect).is_some()
@@ -564,15 +791,9 @@ impl HostState {
                 if report.overlap {
                     report.offenders.push("пересечение с поверхностью другого участника".into());
                 }
-                reports.push(report);
-            } else {
-                reports.push(VisibilityReport::unavailable(
-                    &participant.participant_id,
-                    "primary",
-                    participant.viewport.rect,
-                    "visible primary window unavailable".into(),
-                ));
+                report.finish_observation();
             }
+            reports.push(report);
         }
         reports
     }
@@ -615,6 +836,8 @@ impl HostState {
             agents_connected_at_ms: self.agents_connected_at_ms,
             participants: participants.to_vec(),
             visibility: visibility.to_vec(),
+            readiness: self.readiness.clone(),
+            violations: self.violations.iter().cloned().collect(),
             last_error: self.last_error.clone(),
         };
         write_lab_manifest(&self.run_dir, &manifest).map(|_| ())
@@ -781,8 +1004,71 @@ fn select_monitor(device: Option<&str>) -> Result<Rect, String> {
     }
 }
 
+fn participant_state_allows_actions(state: &str, process_alive: bool) -> bool {
+    process_alive && matches!(state, "starting" | "running")
+}
+
+fn compute_readiness(
+    layout: &LabLayout,
+    expected_agents: usize,
+    participants: &[ParticipantManifest],
+    visibility: &[VisibilityReport],
+) -> LabReadiness {
+    let expected = layout.participants.len();
+    let expected_visible = layout.participants.iter().filter(|participant| participant.viewport.visible).count();
+    let processes = participants.len() == expected
+        && participants.iter().all(|participant| {
+            participant.pid != 0
+                && matches!(participant.process_state.as_str(), "starting" | "running")
+                && participant.frontend_ready
+        });
+    let connections = participants.len() == expected
+        && participants.iter().filter(|participant| participant.participant_id != "controller").count()
+            == expected_agents
+        && participants.iter().all(|participant| {
+            participant.participant_id == "controller" || participant.connected
+        });
+    let layout_ready = participants.len() == expected
+        && participants.iter().all(|participant| {
+            participant.stage_ready
+                && layout.participant(&participant.participant_id)
+                    .is_some_and(|assigned| assigned.viewport == participant.viewport)
+        });
+    let visible = visibility.iter().filter(|report| {
+        report.kind == "primary"
+            && report.fully_visible
+            && matches!(report.status, VisibilityStatus::Pass | VisibilityStatus::Recovered)
+            && layout.participant(&report.participant_id)
+                .is_some_and(|participant| participant.viewport.visible)
+    }).count();
+    let visibility_ready = visible == expected_visible
+        && layout.participants.iter().filter(|participant| participant.viewport.visible).all(|participant| {
+            visibility.iter().any(|report| {
+                report.participant_id == participant.participant_id
+                    && report.kind == "primary"
+                    && report.fully_visible
+                    && matches!(report.status, VisibilityStatus::Pass | VisibilityStatus::Recovered)
+            })
+        });
+    LabReadiness {
+        processes,
+        connections,
+        layout: layout_ready,
+        visibility: visibility_ready,
+        layout_generation: layout.generation,
+        expected_participants: expected,
+        expected_visible,
+        visible,
+    }
+}
+
 fn should_reposition(is_primary: bool, actual_outside: bool) -> bool {
     is_primary && actual_outside
+}
+
+fn agent_main_is_actual_surface(window: &crate::session::WindowManifest) -> bool {
+    crate::window::inspect_window("main-observation", window.hwnd as isize)
+        .is_some_and(|actual| actual.visible && !actual.minimized)
 }
 
 fn primary_window(manifest: &ParticipantManifest) -> Option<&crate::session::WindowManifest> {
@@ -791,11 +1077,18 @@ fn primary_window(manifest: &ParticipantManifest) -> Option<&crate::session::Win
     }
     let preferred: &[&str] = match manifest.engine.as_deref() {
         Some("native") => &["native", "video", "stage", "main"],
-        Some("pse") => &["video", "pse", "stage", "main"],
+        Some("pse") => &["video", "pse", "main", "stage"],
         _ => &["video", "stage", "main"],
     };
     for kind in preferred {
-        if let Some(window) = manifest.windows.iter().find(|window| window.kind == *kind) {
+        if let Some(window) = manifest.windows.iter().find(|window| {
+            window.kind == *kind
+                && (window.kind != "main" || agent_main_is_actual_surface(window))
+                && (window.kind != "native"
+                    || (window.player.is_some()
+                        && window.player == manifest.native_player
+                        && window.player.as_ref().is_some_and(|player| !player.closing)))
+        }) {
             return Some(window);
         }
     }
@@ -1028,7 +1321,10 @@ fn wide(value: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::should_reposition;
+    use super::{compute_readiness, participant_state_allows_actions, should_reposition};
+    use crate::geometry::{compute_layout, LabLayout, Rect};
+    use crate::session::ParticipantManifest;
+    use crate::window::{VisibilityReport, VisibilityStatus};
 
     #[test]
     fn minimized_nonprimary_agent_main_is_never_restored_by_host() {
@@ -1040,5 +1336,128 @@ mod tests {
     fn primary_surface_is_repositioned_only_when_rect_differs() {
         assert!(should_reposition(true, true));
         assert!(!should_reposition(true, false));
+    }
+
+    fn layout(generation: u64, expanded: Option<&str>) -> LabLayout {
+        compute_layout(
+            "readiness-test",
+            generation,
+            Rect::new(0, 0, 1920, 1080).unwrap(),
+            96,
+            3,
+            &["pse".into(), "native".into(), "raster".into()],
+            expanded,
+        )
+        .unwrap()
+    }
+
+    fn participants(layout: &LabLayout) -> Vec<ParticipantManifest> {
+        layout
+            .participants
+            .iter()
+            .enumerate()
+            .map(|(index, assigned)| ParticipantManifest {
+                schema: crate::session::MANIFEST_SCHEMA,
+                session_id: layout.session_id.clone(),
+                participant_id: assigned.participant_id.clone(),
+                pid: 100 + index as u32,
+                profile: format!("profile-{index}"),
+                agent_id: (index > 0).then(|| format!("agent-{index}")),
+                engine: assigned.engine.clone(),
+                native_player: None,
+                process_state: "running".into(),
+                connected: index > 0,
+                frontend_ready: true,
+                stage_ready: true,
+                viewport: assigned.viewport.clone(),
+                windows: Vec::new(),
+                updated_at_ms: 1,
+                last_error: None,
+            })
+            .collect()
+    }
+
+    fn visible_reports(layout: &LabLayout) -> Vec<VisibilityReport> {
+        layout
+            .participants
+            .iter()
+            .filter(|participant| participant.viewport.visible)
+            .map(|participant| {
+                let mut report = VisibilityReport::unavailable(
+                    &participant.participant_id,
+                    "primary",
+                    participant.viewport.rect,
+                    "test".into(),
+                );
+                report.window_present = true;
+                report.window_visible = true;
+                report.actual = Some(participant.viewport.rect);
+                report.positioned = true;
+                report.visible_points = 9;
+                report.fully_visible = true;
+                report.status = VisibilityStatus::Pass;
+                report.layout_generation = layout.generation;
+                report
+            })
+            .collect()
+    }
+
+    #[test]
+    fn r05_exited_participant_is_not_actionable_or_ready() {
+        let layout = layout(1, None);
+        let mut participants = participants(&layout);
+        participants[2].process_state = "exited".into();
+        participants[2].connected = false;
+        participants[2].frontend_ready = false;
+        participants[2].stage_ready = false;
+        let readiness = compute_readiness(&layout, 3, &participants, &visible_reports(&layout));
+        assert!(!readiness.processes);
+        assert!(!participant_state_allows_actions("exited", true));
+        assert!(!participant_state_allows_actions("running", false));
+    }
+
+    #[test]
+    fn r06_expand_preserves_readiness_for_visible_layout() {
+        let expanded = layout(2, Some("agent-02"));
+        let readiness = compute_readiness(&expanded, 3, &participants(&expanded), &visible_reports(&expanded));
+        assert_eq!(readiness.expected_participants, 4);
+        assert_eq!(readiness.expected_visible, 1);
+        assert_eq!(readiness.visible, 1);
+        assert!(readiness.processes && readiness.connections && readiness.layout && readiness.visibility);
+    }
+
+    #[test]
+    fn r07_restore_preserves_readiness_for_all_visible_participants() {
+        let restored = layout(3, None);
+        let readiness = compute_readiness(&restored, 3, &participants(&restored), &visible_reports(&restored));
+        assert_eq!(readiness.expected_visible, 4);
+        assert_eq!(readiness.visible, 4);
+        assert!(readiness.processes && readiness.connections && readiness.layout && readiness.visibility);
+    }
+
+    #[test]
+    fn five_expand_restore_cycles_keep_participant_identity_and_readiness() {
+        let mut generation = 1;
+        for selected in ["controller", "agent-01", "agent-02", "agent-03", "controller"] {
+            generation += 1;
+            let expanded = layout(generation, Some(selected));
+            let expanded_readiness = compute_readiness(
+                &expanded,
+                3,
+                &participants(&expanded),
+                &visible_reports(&expanded),
+            );
+            assert!(expanded_readiness.visibility && expanded_readiness.processes && expanded_readiness.connections);
+            generation += 1;
+            let restored = layout(generation, None);
+            let restored_readiness = compute_readiness(
+                &restored,
+                3,
+                &participants(&restored),
+                &visible_reports(&restored),
+            );
+            assert!(restored_readiness.visibility && restored_readiness.layout);
+            assert_eq!(restored.expanded, None);
+        }
     }
 }

@@ -3330,9 +3330,24 @@ impl AgentShow {
         if evidence.background_visible {
             presentator_visual_lab::report_stage_ready(true);
         }
+        let native_player = self
+            .current
+            .as_ref()
+            .filter(|current| current.kind == MaterialKind::PowerPoint && current.display_mode == DisplayMode::Native)
+            .or_else(|| {
+                self.finishing.as_ref().filter(|current| {
+                    current.kind == MaterialKind::PowerPoint && current.display_mode == DisplayMode::Native
+                })
+            })
+            .map(|current| (current.show_id, current.com_gen, current.closing));
+        presentator_visual_lab::report_native_player(native_player);
         presentator_visual_lab::report_window("stage", evidence.window_id);
         match self.current.as_ref() {
-            Some(current) if current.kind == MaterialKind::PowerPoint && current.display_mode == DisplayMode::Native => {
+            Some(current)
+                if current.kind == MaterialKind::PowerPoint
+                    && current.display_mode == DisplayMode::Native
+                    && !current.closing =>
+            {
                 presentator_visual_lab::report_window("native", current.hwnd);
                 presentator_visual_lab::report_window("video", 0);
             }
@@ -4186,6 +4201,9 @@ impl AgentShow {
             video.state = crate::fleet::protocol::VideoPhase::Closing;
         }
         self.dirty = true;
+        if kind == MaterialKind::PowerPoint && display_mode == DisplayMode::Native {
+            self.report_visual_lab();
+        }
         if need_post {
             if display_mode == DisplayMode::Pse {
                 if let Err(error) = self.pse.close(operation_id, net_show) {
@@ -4232,6 +4250,14 @@ impl AgentShow {
         }
         let release_now = !finishing.open_started;
         self.dirty = true;
+        if kind == MaterialKind::PowerPoint && display_mode == DisplayMode::Native {
+            presentator_visual_lab::report_native_player(Some((
+                finishing.show_id,
+                finishing.com_gen,
+                true,
+            )));
+            presentator_visual_lab::report_window("native", 0);
+        }
         if need_post {
             if display_mode == DisplayMode::Pse {
                 let close_result = self.pse.close(finishing.close_operation, finishing.show_id);
@@ -6353,7 +6379,7 @@ impl AgentShow {
                         if let Some(current) = self.current.as_mut() {
                             current.close_posted = true;
                         }
-                        self.host.close();
+                        players::close_native_backend(self, MaterialKind::PowerPoint, false);
                     }
                 } else if finishing_match {
                     if let Some(finishing) = self.finishing.as_mut() {

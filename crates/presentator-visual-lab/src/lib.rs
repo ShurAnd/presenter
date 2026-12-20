@@ -7,8 +7,8 @@ pub mod host;
 
 pub use geometry::{DisplayTarget, LabLayout, LabViewport, Rect};
 pub use session::{
-    is_active, layout, participant_id, run_dir, viewport, viewport_rect, LabManifest,
-    ParticipantManifest, WindowManifest,
+    is_active, layout, participant_id, run_dir, viewport, viewport_rect, LabManifest, LabReadiness,
+    NativePlayerManifest, ParticipantManifest, WindowManifest,
 };
 pub use window::VisibilityReport;
 
@@ -50,6 +50,15 @@ pub fn report_agent_id(agent_id: &str) {
     });
 }
 
+pub fn report_native_player(player: Option<(u64, u64, bool)>) {
+    let _ = session::update_manifest(|manifest| {
+        manifest.native_player = player.map(|(show_id, generation, closing)| {
+            session::NativePlayerManifest { show_id, generation, closing }
+        });
+        Ok(())
+    });
+}
+
 pub fn report_error(error: Option<String>) {
     let _ = session::update_manifest(|manifest| {
         manifest.last_error = error;
@@ -61,7 +70,10 @@ pub fn report_window(kind: &str, hwnd: isize) {
     let inspected = window::inspect_window(kind, hwnd);
     let _ = session::update_manifest(|manifest| {
         manifest.windows.retain(|window| window.kind != kind);
-        if let Some(window) = inspected {
+        if let Some(mut window) = inspected {
+            if kind == "native" {
+                window.player = manifest.native_player.clone();
+            }
             manifest.windows.push(window);
         }
         Ok(())

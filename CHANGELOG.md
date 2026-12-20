@@ -91,6 +91,10 @@
   borderless PSE, windowed Native с COM-viewport identity и JSON manifest с фактической
   9-точечной видимостью. Исправлены циклы minimize/restore и WebView2 ZoomFactor в interactive
   probe. Повторный Native Close сохраняет честное `Unconfirmed` при зависшем COM Invoke.
+- Visual Lab получила асинхронное размещение чужих окон, manifest/HWND ownership guards,
+  раздельные readiness и `PASS/RECOVERED/FAIL/UNKNOWN` с bounded историей коррекций.
+  Native Close использует managed HWND и актуальное состояние документа после `View.Exit`;
+  group Reset сохраняет EngineKind effect и подтверждает локальный фон отдельным наблюдением.
 
 ### Fleet, PSE и воспроизведение
 

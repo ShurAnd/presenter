@@ -1,5 +1,6 @@
 use crate::geometry::{LabLayout, LabViewport, Rect};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -24,14 +25,25 @@ static SESSION: OnceLock<Session> = OnceLock::new();
 static REPORT_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativePlayerManifest {
+    pub show_id: u64,
+    pub generation: u64,
+    pub closing: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowManifest {
     pub kind: String,
     pub hwnd: i64,
     pub owner_pid: u32,
     pub rect: Rect,
     pub visible: bool,
+    #[serde(default)]
+    pub minimized: bool,
     pub topmost: bool,
     pub class: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player: Option<NativePlayerManifest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +55,8 @@ pub struct ParticipantManifest {
     pub profile: String,
     pub agent_id: Option<String>,
     pub engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_player: Option<NativePlayerManifest>,
     pub process_state: String,
     pub connected: bool,
     pub frontend_ready: bool,
@@ -66,6 +80,7 @@ impl ParticipantManifest {
             profile,
             agent_id: None,
             engine: participant.engine,
+            native_player: None,
             process_state: "starting".into(),
             connected: false,
             frontend_ready: false,
@@ -76,6 +91,18 @@ impl ParticipantManifest {
             last_error: None,
         })
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabReadiness {
+    pub processes: bool,
+    pub connections: bool,
+    pub layout: bool,
+    pub visibility: bool,
+    pub layout_generation: u64,
+    pub expected_participants: usize,
+    pub expected_visible: usize,
+    pub visible: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +120,8 @@ pub struct LabManifest {
     pub agents_connected_at_ms: Option<u64>,
     pub participants: Vec<ParticipantManifest>,
     pub visibility: Vec<crate::window::VisibilityReport>,
+    pub readiness: LabReadiness,
+    pub violations: Vec<crate::window::VisibilityReport>,
     pub last_error: Option<String>,
 }
 
@@ -217,14 +246,73 @@ pub fn participant_path(run_dir: &Path, participant_id: &str) -> PathBuf {
     run_dir.join("participants").join(format!("{participant_id}.json"))
 }
 
-pub fn read_participants(run_dir: &Path, layout: &LabLayout) -> Vec<ParticipantManifest> {
+pub fn expected_participant_profiles(controller_profile: &str, layout: &LabLayout) -> HashMap<String, String> {
+    layout
+        .participants
+        .iter()
+        .enumerate()
+        .map(|(index, participant)| {
+            let profile = if index == 0 {
+                controller_profile.to_string()
+            } else {
+                presentator_storage::profile::lab_agent_profile_name(Some(controller_profile), index)
+            };
+            (participant.participant_id.clone(), profile)
+        })
+        .collect()
+}
+
+pub fn validate_participant_manifest(
+    manifest: &ParticipantManifest,
+    layout: &LabLayout,
+    expected_profiles: &HashMap<String, String>,
+) -> Result<(), String> {
+    if manifest.schema != MANIFEST_SCHEMA {
+        return Err(format!("participant schema {} не поддерживается", manifest.schema));
+    }
+    if manifest.session_id != layout.session_id {
+        return Err("participant manifest принадлежит другой session".into());
+    }
+    let assigned = layout
+        .participant(&manifest.participant_id)
+        .ok_or_else(|| "participant отсутствует в текущей layout".to_string())?;
+    if manifest.viewport != assigned.viewport {
+        return Err("participant viewport/layout generation устарели или изменены".into());
+    }
+    if manifest.pid == 0 {
+        return Err("participant PID не задан".into());
+    }
+    if expected_profiles.get(&manifest.participant_id) != Some(&manifest.profile) {
+        return Err("participant profile не соответствует ожидаемому".into());
+    }
+    if manifest.engine != assigned.engine {
+        return Err("participant engine не соответствует layout".into());
+    }
+    if !matches!(manifest.process_state.as_str(), "starting" | "running" | "stopping" | "exited" | "failed") {
+        return Err(format!("неизвестное process_state: {}", manifest.process_state));
+    }
+    if manifest.native_player.as_ref().is_some_and(|player| {
+        manifest.engine.as_deref() != Some("native") || player.show_id == 0 || player.generation == 0
+    }) {
+        return Err("некорректный Native player identity".into());
+    }
+    Ok(())
+}
+
+pub fn read_participants(
+    run_dir: &Path,
+    layout: &LabLayout,
+    expected_profiles: &HashMap<String, String>,
+) -> Vec<ParticipantManifest> {
     layout
         .participants
         .iter()
         .filter_map(|participant| {
             let path = participant_path(run_dir, &participant.participant_id);
             let text = std::fs::read_to_string(path).ok()?;
-            serde_json::from_str(&text).ok()
+            let manifest: ParticipantManifest = serde_json::from_str(&text).ok()?;
+            validate_participant_manifest(&manifest, layout, expected_profiles).ok()?;
+            Some(manifest)
         })
         .collect()
 }
@@ -370,4 +458,52 @@ fn reload_layout() {
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+#[cfg(test)]
+mod reliability_tests {
+    use super::*;
+    use crate::geometry::compute_layout;
+
+    fn layout() -> LabLayout {
+        compute_layout(
+            "reliability",
+            7,
+            Rect::new(0, 0, 1920, 1080).unwrap(),
+            96,
+            1,
+            &["native".to_string()],
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn r01_stale_session_manifest_is_rejected() {
+        let layout = layout();
+        let profile = "lab-visual-reliability";
+        let profiles = expected_participant_profiles(profile, &layout);
+        let mut manifest = ParticipantManifest::new(&layout, "controller", profile.into()).unwrap();
+        manifest.session_id = "previous-session".into();
+        assert!(validate_participant_manifest(&manifest, &layout, &profiles).is_err());
+    }
+
+    #[test]
+    fn r02_wrong_participant_identity_is_rejected() {
+        let layout = layout();
+        let profile = "lab-visual-reliability";
+        let profiles = expected_participant_profiles(profile, &layout);
+        let mut manifest = ParticipantManifest::new(&layout, "controller", profile.into()).unwrap();
+        manifest.participant_id = "agent-99".into();
+        assert!(validate_participant_manifest(&manifest, &layout, &profiles).is_err());
+    }
+
+    #[test]
+    fn current_manifest_with_expected_profile_and_generation_is_accepted() {
+        let layout = layout();
+        let profile = "lab-visual-reliability";
+        let profiles = expected_participant_profiles(profile, &layout);
+        let manifest = ParticipantManifest::new(&layout, "controller", profile.into()).unwrap();
+        assert!(validate_participant_manifest(&manifest, &layout, &profiles).is_ok());
+    }
 }

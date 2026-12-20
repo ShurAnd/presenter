@@ -136,6 +136,10 @@ Close имеет приоритет и bounded lifecycle. Pending effects отм
 retained participants могут получить Unconfirmed. Accepted, network dispatch и timeout
 не означают Closed. Lease/player освобождаются по подтверждённому terminal outcome с
 совпадающей identity. Повторный Close не продлевает deadline бесконечно.
+`CloseLocalGroup` сохраняет EngineKind до очистки активного ShowSnapshot, поэтому adapter
+не отклоняет group Close с пустым engine. Local emergency Reset дополнительно ждёт отдельное
+`BackgroundVisible` наблюдение StageHost или видимого главного Operator HWND; обычный
+`Completed` без этого наблюдения остаётся Unconfirmed.
 
 Persistent Agent StageHost владеет единственным защитным Win32 background, его message pump,
 монитором/DPI, Z-order и cursor policy в Supervisor context. Окно создаётся скрытым при запуске

@@ -215,6 +215,13 @@ impl presentator_api::PlatformEffectExecutor for TauriPlatformExecutor {
     fn execute(&mut self, effect: PlatformEffect) -> presentator_api::TrustedExecution {
         let id = effect.id();
         let generation = effect.generation();
+        if let PlatformEffect::CloseLocalGroup { group_id, .. } = &effect {
+            presentator_diagnostics::jlog!(
+                "[TauriEffects] CLOSE_LOCAL_GROUP_DISPATCH id={id} gen={generation} group={group_id} ooxml_owns={} stage_available={}",
+                self.ooxml.as_ref().is_some_and(|ooxml| ooxml.owns(&effect)),
+                self.stage.is_some(),
+            );
+        }
         if let Some(ooxml) = &self.ooxml {
             if ooxml.owns(&effect) {
                 let receipt = players::submit_pse(&self.handle, ooxml.clone(), &effect);

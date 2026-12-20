@@ -122,7 +122,15 @@ pub fn open(
 
 pub fn close_native_backend(show: &mut AgentShow, kind: MaterialKind, finishing: bool) {
     match (kind, finishing) {
-        (MaterialKind::PowerPoint, _) => show.host.close(),
+        (MaterialKind::PowerPoint, finishing) => {
+            let identity = if finishing { show.finishing.as_ref() } else { show.current.as_ref() }
+                .map(|current| (current.com_gen, current.show_id, current.close_operation));
+            if let Some((generation, show_id, operation_id)) = identity {
+                show.host.close_identified(generation, show_id, operation_id);
+            } else {
+                show.host.close();
+            }
+        }
         (MaterialKind::Pdf, false) => show.stop_current_pdf(),
         (MaterialKind::Pdf, true) => show.stop_finishing_pdf(),
         (MaterialKind::Image, false) => show.stop_current_image(),

@@ -1,5 +1,9 @@
 use crate::engines::image::frame::AgentFrame;
 
+fn stage_z_order_update_needed(current_topmost: bool, requested_topmost: bool, lab_present: bool) -> bool {
+    current_topmost != requested_topmost || (requested_topmost && lab_present)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NativeStageInput {
     Close,
@@ -22,7 +26,7 @@ pub(crate) enum SceneOverlay {
 
 #[cfg(windows)]
 mod imp {
-    use super::{NativeStageInput, SceneOverlay};
+    use super::{stage_z_order_update_needed, NativeStageInput, SceneOverlay};
     use crate::engines::image::frame::AgentFrame;
     use std::collections::{HashMap, VecDeque};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -312,7 +316,11 @@ mod imp {
             }
             unsafe {
                 let topmost = windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(self.hwnd, GWL_EXSTYLE) & 0x8 != 0;
-                if topmost != on {
+                if stage_z_order_update_needed(
+                    topmost,
+                    on,
+                    presentator_visual_lab::is_active(),
+                ) {
                     let after = HWND((if on { -1isize } else { -2isize }) as *mut _);
                     let _ = SetWindowPos(self.hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 }
@@ -760,5 +768,20 @@ pub fn native_stage_probe() -> Result<String, String> {
     #[cfg(not(windows))]
     {
         Err("AGENT_STAGE_PROBE требует Windows".into())
+    }
+}
+
+#[cfg(test)]
+mod visual_lab_zorder_tests {
+    use super::stage_z_order_update_needed;
+
+    #[test]
+    fn lab_cover_raises_persistent_topmost_stage_without_changing_normal_policy() {
+        assert!(!stage_z_order_update_needed(true, true, false));
+        assert!(stage_z_order_update_needed(true, true, true));
+        assert!(stage_z_order_update_needed(true, false, true));
+        assert!(!stage_z_order_update_needed(false, false, true));
+        assert!(stage_z_order_update_needed(false, true, false));
+        assert!(stage_z_order_update_needed(true, false, false));
     }
 }

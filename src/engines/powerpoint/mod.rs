@@ -238,6 +238,19 @@ mod step_plan_tests {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CloseRequest {
+    generation: u64,
+    show_id: u64,
+    operation_id: u64,
+}
+
+impl CloseRequest {
+    fn new(generation: u64) -> Self {
+        Self { generation, show_id: 0, operation_id: 0 }
+    }
+}
+
 /// Запросы к потоку моста.
 enum Req {
     Open {
@@ -326,7 +339,7 @@ enum Req {
     Media(String, i32),
     /// Периодический опрос фактического состояния медиа текущего слайда.
     MediaPoll,
-    Close(u64),
+    Close(CloseRequest),
     /// Низкоприоритетное чтение метаданных анимаций соседнего слайда через
     /// уже открытый управляемый документ. Текущий слайд не меняется.
     AnimationMetadata { gen: u64, request_id: u64, slide: u32 },
@@ -2679,6 +2692,65 @@ enum DocumentState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostExitCloseAction {
+    SkipClosed,
+    CloseAlive,
+    ReconcileUnknown,
+}
+
+fn post_exit_close_action(doc_after: DocumentState) -> PostExitCloseAction {
+    match doc_after {
+        DocumentState::Alive => PostExitCloseAction::CloseAlive,
+        DocumentState::Closed => PostExitCloseAction::SkipClosed,
+        DocumentState::Unknown => PostExitCloseAction::ReconcileUnknown,
+    }
+}
+
+fn preferred_close_hwnd(com_hwnd: isize, managed_hwnd: isize) -> isize {
+    if com_hwnd != 0 { com_hwnd } else { managed_hwnd }
+}
+
+fn slideshow_exit_allowed(state: SlideshowCloseState) -> bool {
+    state != SlideshowCloseState::Reused
+}
+
+#[cfg(test)]
+mod close_after_exit_tests {
+    use super::*;
+
+    #[test]
+    fn r12_document_closed_by_exit_is_not_closed_again() {
+        assert_eq!(post_exit_close_action(DocumentState::Closed), PostExitCloseAction::SkipClosed);
+    }
+
+    #[test]
+    fn r13_document_alive_after_exit_is_closed_explicitly() {
+        assert_eq!(post_exit_close_action(DocumentState::Alive), PostExitCloseAction::CloseAlive);
+    }
+
+    #[test]
+    fn r14_unknown_document_is_reconciled_without_false_release() {
+        assert_eq!(post_exit_close_action(DocumentState::Unknown), PostExitCloseAction::ReconcileUnknown);
+        assert!(!poll_confirms_end(DocumentState::Unknown, ProcessState::Alive));
+    }
+
+    #[test]
+    fn close_prefers_com_hwnd_then_confirmed_managed_hwnd() {
+        assert_eq!(preferred_close_hwnd(0x20, 0x10), 0x20);
+        assert_eq!(preferred_close_hwnd(0, 0x10), 0x10);
+        assert_eq!(preferred_close_hwnd(0, 0), 0);
+    }
+
+    #[test]
+    fn reused_slideshow_hwnd_is_not_sent_exit() {
+        assert!(!slideshow_exit_allowed(SlideshowCloseState::Reused));
+        assert!(slideshow_exit_allowed(SlideshowCloseState::Showing));
+        assert!(slideshow_exit_allowed(SlideshowCloseState::Hidden));
+        assert!(slideshow_exit_allowed(SlideshowCloseState::Gone));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(test)]
 enum DocumentProbeError {
     Missing,
@@ -3710,23 +3782,24 @@ impl Host {
         w.tx.try_send(req).map_err(|_| "поток PowerPoint недоступен".to_string())
     }
 
-    fn post_close(&self, gen: u64) {
+    fn post_close(&self, request: CloseRequest) {
         let result = {
             let worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
             match worker.as_ref() {
                 Some(worker) => worker
                     .priority_tx
-                    .try_send(Req::Close(gen))
+                    .try_send(Req::Close(request))
                     .map_err(|error| error.to_string()),
                 None => Err("мост PowerPoint не запущен".into()),
             }
         };
         if let Err(error) = result {
+            let generation = request.generation;
             presentator_diagnostics::jlog_critical!(
-                "[PowerPoint] CLOSE_REJECTED generation={gen} reason={error}"
+                "[PowerPoint] CLOSE_REJECTED generation={generation} reason={error}"
             );
             (self.on_event)(
-                gen,
+                generation,
                 PptEvent::CloseFailed(format!("PowerPoint Close не принят: {error}")),
             );
         }
@@ -4105,7 +4178,7 @@ impl Host {
         // ресурс уже освобождённым.
         let sid = self.current.load(Ordering::SeqCst);
         if sid != 0 {
-            self.post_close(sid);
+            self.post_close(CloseRequest::new(sid));
         }
     }
 
@@ -4113,7 +4186,13 @@ impl Host {
     /// новый документ, поэтому повтор после CloseFailed адресуется gen.
     pub fn close_generation(&self, gen: u64) {
         if gen != 0 {
-            self.post_close(gen);
+            self.post_close(CloseRequest::new(gen));
+        }
+    }
+
+    pub fn close_identified(&self, gen: u64, show_id: u64, operation_id: u64) {
+        if gen != 0 {
+            self.post_close(CloseRequest { generation: gen, show_id, operation_id });
         }
     }
 
@@ -4840,9 +4919,97 @@ mod bridge {
         Unknown(String),
     }
 
+    trait CloseTraceResult {
+        fn close_trace_result(&self) -> String;
+    }
+
+    impl CloseTraceResult for DocumentState {
+        fn close_trace_result(&self) -> String { format!("{self:?}") }
+    }
+
+    impl CloseTraceResult for SlideshowCloseState {
+        fn close_trace_result(&self) -> String { format!("{self:?}") }
+    }
+
+    impl CloseTraceResult for Option<SlideshowIdentity> {
+        fn close_trace_result(&self) -> String { format!("identity={}", self.is_some()) }
+    }
+
+    impl CloseTraceResult for isize {
+        fn close_trace_result(&self) -> String { format!("hwnd={self:#x}") }
+    }
+
+    impl CloseTraceResult for String {
+        fn close_trace_result(&self) -> String { "ok".into() }
+    }
+
+    impl CloseTraceResult for () {
+        fn close_trace_result(&self) -> String { "ok".into() }
+    }
+
+    impl<T> CloseTraceResult for windows::core::Result<T> {
+        fn close_trace_result(&self) -> String {
+            match self {
+                Ok(_) => "ok".into(),
+                Err(error) => format!("error code={:#x} message={:?}", error.code().0 as u32, error.message()),
+            }
+        }
+    }
+
+    struct CloseTrace {
+        agent: &'static str,
+        show_id: u64,
+        generation: u64,
+        operation_id: u64,
+        pid: u32,
+        worker: u64,
+        document_name: String,
+        document_sha: String,
+    }
+
+    impl CloseTrace {
+        fn new(bridge: &Bridge<'_>, show_id: u64, operation_id: u64) -> Self {
+            Self {
+                agent: crate::storage::profile::name().unwrap_or("unknown"),
+                show_id,
+                generation: bridge.sid,
+                operation_id,
+                pid: bridge.ctx.pid.load(Ordering::SeqCst),
+                worker: bridge.ctx.bridge_token,
+                document_name: bridge.doc_name.clone(),
+                document_sha: bridge.doc_sha256.as_deref().unwrap_or("").chars().take(12).collect(),
+            }
+        }
+
+        fn call<T: CloseTraceResult>(&self, op: &str, hwnd: isize, call: impl FnOnce() -> T) -> T {
+            self.log("BEGIN", op, hwnd, 0, "");
+            let started = Instant::now();
+            let result = call();
+            let elapsed = started.elapsed().as_millis();
+            self.log("END", op, hwnd, elapsed, &result.close_trace_result());
+            result
+        }
+
+        fn log(&self, phase: &str, op: &str, hwnd: isize, duration_ms: u128, result: &str) {
+            crate::jlog!(
+                "[PptRuntime] PPT_CLOSE_TRACE phase={phase} op={op} agent={} show={} generation={} operation={} pid={} hwnd={hwnd:#x} document={:?} document_sha={} worker={} duration_ms={duration_ms} result={result}",
+                self.agent,
+                self.show_id,
+                self.generation,
+                self.operation_id,
+                self.pid,
+                self.document_name,
+                self.document_sha,
+                self.worker,
+            );
+        }
+    }
+
     struct Bridge<'a> {
         ctx: &'a Ctx,
         sid: u64,
+        close_show_id: u64,
+        close_operation_id: u64,
         app: Option<Disp>,
         app_version: String,
         pres: Option<Disp>,
@@ -4911,6 +5078,8 @@ mod bridge {
             let mut b = Bridge {
                 ctx: &ctx,
                 sid: 0,
+                close_show_id: 0,
+                close_operation_id: 0,
                 app: None,
                 app_version: String::new(),
                 pres: None,
@@ -5021,6 +5190,14 @@ mod bridge {
                     }
                 }
             }
+            let worker_shutdown_started = Instant::now();
+            crate::jlog!(
+                "[PptRuntime] PPT_WORKER_SHUTDOWN phase=BEGIN agent={} worker={} generation={} pid={} duration_ms=0",
+                crate::storage::profile::name().unwrap_or("unknown"),
+                ctx.bridge_token,
+                b.sid,
+                ctx.pid.load(Ordering::SeqCst),
+            );
             let mut release_ok = false;
             let mut release_error = None;
             let mut preview_error = None;
@@ -5029,7 +5206,33 @@ mod bridge {
                     Ok(()) => release_ok = true,
                     Err(e) => release_error = Some(e),
                 }
-                if let Err(e) = b.close_preview_confirmed() {
+                crate::jlog!(
+                    "[PptRuntime] PPT_CLOSE_TRACE phase=BEGIN op=preview_close agent={} show={} generation={} operation={} pid={} hwnd=0x0 document={:?} document_sha={} worker={} duration_ms=0 result=",
+                    crate::storage::profile::name().unwrap_or("unknown"),
+                    b.close_show_id,
+                    b.sid,
+                    b.close_operation_id,
+                    ctx.pid.load(Ordering::SeqCst),
+                    b.doc_name,
+                    b.doc_sha256.as_deref().unwrap_or("").chars().take(12).collect::<String>(),
+                    ctx.bridge_token,
+                );
+                let preview_started = Instant::now();
+                let preview_result = b.close_preview_confirmed();
+                crate::jlog!(
+                    "[PptRuntime] PPT_CLOSE_TRACE phase=END op=preview_close agent={} show={} generation={} operation={} pid={} hwnd=0x0 document={:?} document_sha={} worker={} duration_ms={} result={:?}",
+                    crate::storage::profile::name().unwrap_or("unknown"),
+                    b.close_show_id,
+                    b.sid,
+                    b.close_operation_id,
+                    ctx.pid.load(Ordering::SeqCst),
+                    b.doc_name,
+                    b.doc_sha256.as_deref().unwrap_or("").chars().take(12).collect::<String>(),
+                    ctx.bridge_token,
+                    preview_started.elapsed().as_millis(),
+                    preview_result.as_ref().map(|_| ()).map_err(|error| error.as_str()),
+                );
+                if let Err(e) = preview_result {
                     preview_error = Some(e);
                 }
                 // PowerPoint закрываем, только если в нём не открыто ничего
@@ -5058,6 +5261,15 @@ mod bridge {
                     b.emit(PptEvent::PreviewClosed { request_id: 0, result: Err(e) });
                 }
             }
+            let worker_generation = b.sid;
+            drop(b);
+            crate::jlog!(
+                "[PptRuntime] PPT_WORKER_SHUTDOWN phase=END agent={} worker={} generation={worker_generation} pid={} duration_ms={} result=released",
+                crate::storage::profile::name().unwrap_or("unknown"),
+                ctx.bridge_token,
+                ctx.pid.load(Ordering::SeqCst),
+                worker_shutdown_started.elapsed().as_millis(),
+            );
         }
         if inited {
             unsafe { CoUninitialize() };
@@ -6049,7 +6261,10 @@ mod bridge {
                         }
                     }
                 }
-                Req::Close(sid) => {
+                Req::Close(request) => {
+                    let sid = request.generation;
+                    self.close_show_id = request.show_id;
+                    self.close_operation_id = request.operation_id;
                     if self.sid == sid {
                         match self.close_show_confirmed() {
                             Ok(()) => {
@@ -6476,56 +6691,66 @@ mod bridge {
             let win = self.win.clone();
             let mut pres = self.pres.clone();
             let mut errors = Vec::new();
+            let trace = CloseTrace::new(self, self.close_show_id, self.close_operation_id);
+            trace.log("BEGIN", "close_show_confirmed", 0, 0, "");
 
-            let mut doc_before = Self::probe_document(pres.as_ref());
+            let mut doc_before = trace.call("probe_document", 0, || Self::probe_document(pres.as_ref()));
             if doc_before == DocumentState::Unknown {
                 // Старая ссылка могла стать недействительной, хотя документ
                 // уже закрыт или доступен через новый Application. Ищем только
                 // управляемый файл по полному пути.
-                doc_before = self.reconcile_document_state();
+                doc_before = trace.call("reconcile_document_state", 0, || self.reconcile_document_state());
                 pres = self.pres.clone();
-                if doc_before == DocumentState::Closed {
+            }
+            if doc_before == DocumentState::Closed {
+                trace.call("release_borrowed_preview", 0, || self.release_borrowed_preview());
+                trace.call("release_com_references_already_closed", 0, || {
                     self.pres = None;
                     self.win = None;
                     self.doc_path = None;
                     self.doc_sha256 = None;
                     self.doc_name.clear();
-                    self.release_borrowed_preview();
-                    self.set_local_show_released(true);
-                    if self.operator_auxiliary {
-                        let app_pid = self.ctx.pid.load(Ordering::SeqCst);
-                        let owned = self.ctx.pid_owned.load(Ordering::SeqCst);
-                        let _ = super::hide_owned_powerpoint_frames(app_pid, owned, 0);
-                    }
-                    return Ok(());
+                    drop(pres);
+                    drop(win);
+                });
+                self.set_local_show_released(true);
+                if self.operator_auxiliary {
+                    let app_pid = self.ctx.pid.load(Ordering::SeqCst);
+                    let owned = self.ctx.pid_owned.load(Ordering::SeqCst);
+                    let _ = super::hide_owned_powerpoint_frames(app_pid, owned, 0);
                 }
+                trace.log("END", "close_show_confirmed", 0, 0, "ok_already_closed");
+                return Ok(());
             }
             let doc_name = pres
                 .as_ref()
-                .and_then(|p| p.text("Name").ok())
+                .and_then(|p| trace.call("Name", 0, || p.text("Name")).ok())
                 .unwrap_or_else(|| self.doc_name.clone());
-            let mut hwnd = win
+            let com_hwnd = win
                 .as_ref()
-                .and_then(|w| w.int("HWND").ok())
+                .and_then(|w| trace.call("HWND", 0, || w.int("HWND")).ok())
                 .map_or(0, |h| h as isize);
+            let managed_hwnd = self.ctx.managed_hwnd.load(Ordering::SeqCst);
+            let mut hwnd = trace.call("preferred_close_hwnd", com_hwnd, || {
+                super::preferred_close_hwnd(com_hwnd, managed_hwnd)
+            });
             if hwnd == 0 && self.sid != 0 {
-                // COM не всегда отдаёт HWND; ищем окно своего процесса по
-                // имени управляемого документа, не затрагивая чужие окна.
+                // Повторный enumeration нужен только без подтверждённого COM/Ready HWND.
                 let pid = self.ctx.pid.load(Ordering::SeqCst);
-                hwnd = super::discover_slideshow_window_target(
+                hwnd = trace.call("slideshow_window_discovery", 0, || super::discover_slideshow_window_target(
                     pid,
                     &doc_name,
                     &self.pre_run_windows,
                     self.sid,
                     true,
                     presentator_visual_lab::viewport_rect(),
-                );
+                ));
             }
-            let identity = SlideshowIdentity::capture(hwnd);
+            let identity = trace.call("SlideshowIdentity", hwnd, || SlideshowIdentity::capture(hwnd));
             let mut window_state = identity
                 .as_ref()
                 .map_or(SlideshowCloseState::Gone, |identity| {
-                    identity.close_state(&doc_name)
+                    trace.call("visual_close_state_before", hwnd, || identity.close_state(&doc_name))
                 });
             crate::jlog!(
                 "PowerPoint: Close hwnd={hwnd:#x} identity={} state={window_state:?}",
@@ -6534,12 +6759,14 @@ mod bridge {
 
             if let Some(w) = &win {
                 // Если окно уже исчезло, View.Exit не нужен и его ошибка не значима.
-                if hwnd != 0 && unsafe { IsWindow(hwnd) } == 0 {
+                if !super::slideshow_exit_allowed(window_state) {
+                    crate::jlog!("PowerPoint: View.Exit пропущен — HWND принадлежит другому окну");
+                } else if hwnd != 0 && unsafe { IsWindow(hwnd) } == 0 {
                     crate::jlog!("PowerPoint: окно показа уже закрыто до Close");
                 } else {
-                    match w.obj("View") {
+                    match trace.call("View", hwnd, || w.obj("View")) {
                         Ok(v) => {
-                            if let Err(e) = v.call("Exit", &[]).map(|_| ()) {
+                            if let Err(e) = trace.call("View.Exit", hwnd, || v.call("Exit", &[]).map(|_| ())) {
                                 if !com::is_missing_object(&e) {
                                     errors.push(format!("Exit: {}", e.message()));
                                 }
@@ -6554,14 +6781,26 @@ mod bridge {
                 }
             }
 
+            let mut doc_state = trace.call("post_exit_probe", hwnd, || Self::probe_document(pres.as_ref()));
+            if super::post_exit_close_action(doc_state) == super::PostExitCloseAction::ReconcileUnknown {
+                doc_state = trace.call("reconcile_document_state_after_exit", hwnd, || self.reconcile_document_state());
+                if doc_state == DocumentState::Alive {
+                    pres = self.pres.clone();
+                }
+            }
             if let Some(p) = &pres {
                 // View.Exit у показа файла, открытого без окна, часто закрывает
-                // и сам документ. Close вызываем только для ещё живого объекта;
-                // итоговое состояние всё равно проверяется отдельно.
-                if doc_before == DocumentState::Alive {
-                    let _ = p.put("Saved", i(-1));
-                    if let Err(e) = p.call("Close", &[]) {
-                        let after = Self::probe_document(Some(p));
+                // и сам документ. Решение принимается по новому состоянию, а не
+                // по снимку до Exit; подтверждённо закрытый объект не вызывается.
+                if super::post_exit_close_action(doc_state) == super::PostExitCloseAction::CloseAlive {
+                    let saved = trace.call("Saved", hwnd, || p.put("Saved", i(-1)));
+                    if let Err(error) = saved {
+                        crate::jlog!("PowerPoint: Saved при Close не подтверждён: {}", error.message());
+                    }
+                    let close = trace.call("Presentation.Close", hwnd, || p.call("Close", &[]));
+                    let after = trace.call("post_close_probe", hwnd, || Self::probe_document(Some(p)));
+                    doc_state = after;
+                    if let Err(e) = close {
                         if after == DocumentState::Alive {
                             errors.push(format!("Close: {}", e.message()));
                         } else if after == DocumentState::Unknown {
@@ -6575,7 +6814,6 @@ mod bridge {
             // но успехом считаем только конкретную идентичность окна: голый
             // IsWindow(hwnd) мог бы подтвердить уже переиспользованный HWND.
             let deadline = Instant::now() + Duration::from_millis(1500);
-            let mut doc_state = Self::probe_document(self.pres.as_ref());
             while Instant::now() < deadline
                 && (window_state == SlideshowCloseState::Showing
                     || doc_state == DocumentState::Unknown)
@@ -6584,28 +6822,33 @@ mod bridge {
                 window_state = identity
                     .as_ref()
                     .map_or(SlideshowCloseState::Gone, |identity| {
-                        identity.close_state(&doc_name)
+                        trace.call("visual_close_state_after", hwnd, || identity.close_state(&doc_name))
                     });
-                doc_state = Self::probe_document(self.pres.as_ref());
+                if doc_state != DocumentState::Closed {
+                    doc_state = trace.call("post_close_probe", hwnd, || Self::probe_document(self.pres.as_ref()));
+                }
             }
             // Неизвестное состояние после первой попытки не оставляем навсегда:
             // проверяем процесс, заново находим только свой документ по пути и
             // при подтверждённом наличии делаем ещё одну ограниченную попытку.
             if doc_state == DocumentState::Unknown {
-                doc_state = self.reconcile_document_state();
+                doc_state = trace.call("reconcile_document_state_after", hwnd, || self.reconcile_document_state());
             }
             if doc_state == DocumentState::Alive {
                 if let Some(p) = self.pres.clone() {
-                    let _ = p.put("Saved", i(-1));
-                    let second_close = p.call("Close", &[]);
+                    let saved = trace.call("Saved_retry", hwnd, || p.put("Saved", i(-1)));
+                    if let Err(error) = saved {
+                        crate::jlog!("PowerPoint: Saved при повторном Close не подтверждён: {}", error.message());
+                    }
+                    let second_close = trace.call("Presentation.Close_retry", hwnd, || p.call("Close", &[]));
                     let second_deadline = Instant::now() + Duration::from_millis(750);
-                    doc_state = Self::probe_document(Some(&p));
+                    doc_state = trace.call("post_close_probe_retry", hwnd, || Self::probe_document(Some(&p)));
                     while Instant::now() < second_deadline && doc_state == DocumentState::Unknown {
                         std::thread::sleep(Duration::from_millis(25));
-                        doc_state = Self::probe_document(Some(&p));
+                        doc_state = trace.call("post_close_probe_retry", hwnd, || Self::probe_document(Some(&p)));
                     }
                     if doc_state == DocumentState::Unknown {
-                        doc_state = self.reconcile_document_state();
+                        doc_state = trace.call("reconcile_document_state_retry", hwnd, || self.reconcile_document_state());
                     }
                     if let Err(error) = second_close {
                         if doc_state == DocumentState::Alive {
@@ -6634,14 +6877,16 @@ mod bridge {
             if doc_state == DocumentState::Closed {
                 // Предпросмотр одалживал этот Presentation; после закрытия
                 // показа ссылку на него не сохраняем.
-                self.release_borrowed_preview();
+                trace.call("release_borrowed_preview", hwnd, || self.release_borrowed_preview());
             }
             match doc_state {
                 DocumentState::Closed => {
-                    self.pres = None;
-                    self.doc_path = None;
-                    self.doc_sha256 = None;
-                    self.doc_name.clear();
+                    trace.call("release_closed_document_references", hwnd, || {
+                        self.pres = None;
+                        self.doc_path = None;
+                        self.doc_sha256 = None;
+                        self.doc_name.clear();
+                    });
                     if self.operator_auxiliary {
                         let app_pid = self.ctx.pid.load(Ordering::SeqCst);
                         let owned = self.ctx.pid_owned.load(Ordering::SeqCst);
@@ -6658,9 +6903,9 @@ mod bridge {
                 ),
             }
             if window_gone {
-                self.win = None;
+                trace.call("release_closed_window_reference", hwnd, || self.win = None);
             }
-            if errors.is_empty() && window_gone && doc_state == DocumentState::Closed {
+            let result = if errors.is_empty() && window_gone && doc_state == DocumentState::Closed {
                 self.exp = None;
                 self.mslide = -1;
                 self.mlist.clear();
@@ -6669,7 +6914,19 @@ mod bridge {
                 Ok(())
             } else {
                 Err(errors.join("; "))
-            }
+            };
+            trace.call("release_close_local_com_references", hwnd, || {
+                drop(pres);
+                drop(win);
+            });
+            trace.log(
+                "END",
+                "close_show_confirmed",
+                hwnd,
+                0,
+                if result.is_ok() { "ok" } else { "unconfirmed" },
+            );
+            result
         }
 
         fn reset_poll_state(&mut self) {
@@ -8016,7 +8273,8 @@ mod bridge {
                 Req::Open { sid, .. } if ctx.current.load(Ordering::SeqCst) == sid => {
                     (ctx.on_event)(sid, PptEvent::Error("PowerPoint есть только в Windows".into()));
                 }
-                Req::Open { sid, .. } | Req::Close(sid) => (ctx.on_event)(sid, PptEvent::Closed),
+                Req::Open { sid, .. } => (ctx.on_event)(sid, PptEvent::Closed),
+                Req::Close(request) => (ctx.on_event)(request.generation, PptEvent::Closed),
                 Req::GotoChecked { gen, request_id, .. } => {
                     (ctx.on_event)(gen, PptEvent::GotoCompleted {
                         request_id,

@@ -530,6 +530,7 @@ impl ShowRuntime {
             self.build_recovery_snapshot(self.recovery_hint.as_ref(), true, None)
                 .map(Arc::new)
         });
+        let engine = self.service.snapshot().playback.engine;
         let transaction = self.service.begin_transaction();
         let plan = self.service.close_active();
         if let Err(error) = recovery.save_critical(saved.as_deref(), true) {
@@ -544,6 +545,7 @@ impl ShowRuntime {
                 generation: self.generation,
                 group_id,
                 material_sha256: material_sha256.clone(),
+                engine,
                 expires_at: now + EFFECT_CONFIRM_DEADLINE,
             },
             now,
@@ -587,6 +589,7 @@ impl ShowRuntime {
             snapshot.active().is_some_and(|active| !active.participants.is_empty())
                 || !snapshot.retired.is_empty()
         };
+        let engine = self.service.snapshot().playback.engine;
         let transaction = self.service.begin_transaction();
         let plan = self.service.force_finish_active();
         if let Err(error) = recovery.save_critical(saved.as_deref(), recovery_active) {
@@ -601,6 +604,7 @@ impl ShowRuntime {
                 generation: self.generation,
                 group_id,
                 material_sha256: material_sha256.clone(),
+                engine,
                 expires_at: now + EFFECT_CONFIRM_DEADLINE,
             },
             now,
@@ -631,6 +635,7 @@ impl ShowRuntime {
         let snapshot = self.service.snapshot();
         let group_id = snapshot.group_id;
         let material_sha256 = snapshot.material.sha256.clone();
+        let engine = snapshot.playback.engine;
         let mut targets = BTreeMap::new();
         for participant in snapshot.participants.values() {
             targets.insert(
@@ -667,6 +672,7 @@ impl ShowRuntime {
                     generation: self.generation,
                     group_id,
                     material_sha256,
+                    engine,
                     expires_at: now + EFFECT_CONFIRM_DEADLINE,
                 },
                 now,
@@ -1950,9 +1956,11 @@ impl ShowRuntime {
     fn observe_emergency_effect(&mut self, result: &PlatformEffectResult) {
         for reset in self.emergency.values_mut() {
             let Some(local) = reset.local.as_mut().filter(|local| {
-                local.state == "running"
-                    && local.effect_id == result.id
+                local.effect_id == result.id
                     && local.generation == result.generation
+                    && (local.state == "running"
+                        || (result.status == EffectStatus::BackgroundVisible
+                            && local.state == "unconfirmed"))
             }) else {
                 continue;
             };
@@ -1963,6 +1971,16 @@ impl ShowRuntime {
                     local.error = Some(
                         "локальный player освобождён; видимость фона отдельно не подтверждена".into(),
                     );
+                }
+                EffectStatus::BackgroundVisible => {
+                    presentator_diagnostics::jlog!(
+                        "[ShowRuntime] LOCAL_RESET_BACKGROUND_VISIBLE reset={} effect={} generation={}",
+                        reset.id,
+                        result.id,
+                        result.generation,
+                    );
+                    local.state = "confirmed".into();
+                    local.error = None;
                 }
                 EffectStatus::Failed => {
                     local.state = "failed".into();
@@ -1986,6 +2004,10 @@ impl ShowRuntime {
         result: PlatformEffectResult,
     ) {
         self.observe_emergency_effect(&result);
+        if result.status == EffectStatus::BackgroundVisible {
+            self.dirty = true;
+            return;
+        }
         let Some(pending) = self.pending_effects.remove(&result.id) else {
             // Повторный completion не должен повторно менять состояние.
             return;
@@ -2012,7 +2034,7 @@ impl ShowRuntime {
             result.status.label()
         ));
         match result.status {
-            EffectStatus::Completed | EffectStatus::Dispatched => {
+            EffectStatus::Completed | EffectStatus::Dispatched | EffectStatus::BackgroundVisible => {
                 self.last_effect_error = None;
             }
             EffectStatus::Failed => {
@@ -2541,11 +2563,12 @@ fn refresh_emergency(reset: &mut EmergencyReset) {
         _ => "FORCE_SHOW_RESET_PARTIAL",
     };
     presentator_diagnostics::jlog!(
-        "[ShowRuntime] {event} reset={} group={} agent={:?} state={next} elapsed_ms={}",
+        "[ShowRuntime] {event} reset={} group={} agent={:?} state={next} elapsed_ms={} local={:?}",
         reset.id,
         reset.group_id,
         reset.agent_id,
-        reset.started.elapsed().as_millis()
+        reset.started.elapsed().as_millis(),
+        reset.local.as_ref().map(|local| (&local.state, &local.error))
     );
 }
 
@@ -2755,5 +2778,14 @@ mod tests {
         let reset = &runtime.emergency[&1];
         assert_eq!(reset.state, "unconfirmed");
         assert_eq!(reset.local.as_ref().unwrap().state, "unconfirmed");
+        runtime.complete_effect(PlatformEffectResult {
+            id: 500,
+            generation: 7,
+            status: EffectStatus::BackgroundVisible,
+            error: None,
+        });
+        let reset = &runtime.emergency[&1];
+        assert_eq!(reset.state, "confirmed");
+        assert_eq!(reset.local.as_ref().unwrap().state, "confirmed");
     }
 }

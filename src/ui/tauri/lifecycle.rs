@@ -1409,6 +1409,7 @@ fn embedded_force_reset_probe(
         let second_agent = snapshot.participation.agents.iter().find(|agent| agent.agent_id == second);
         snapshot.emergency.iter().any(|reset| {
             reset.agent_id.as_deref() == Some(first.as_str())
+                && reset.state == "confirmed"
                 && reset.targets.iter().all(|target| target.state == "confirmed")
         }) && first_agent.is_some_and(|agent| !agent.showing)
             && second_agent.is_some_and(|agent| agent.showing)
@@ -1456,6 +1457,7 @@ fn embedded_force_reset_probe(
             && snapshot.emergency.iter().any(|reset| {
                 reset.group_id == group_id
                     && reset.agent_id.is_none()
+                    && reset.state == "confirmed"
                     && reset.targets.iter().all(|target| target.state == "confirmed")
             })
     }, "group ForceReset background ACK")?;
@@ -1472,7 +1474,7 @@ fn embedded_force_reset_probe(
     embedded_submit(
         api,
         presentator_api::UserCommand::StartShow {
-            material_id,
+            material_id: material_id.clone(),
         },
         sequence,
     )?;
@@ -1485,6 +1487,40 @@ fn embedded_force_reset_probe(
             })
     }, "new Start after group ForceReset")?;
     embedded_log("EMBEDDED_PLAYER_PROBE FORCE_SHOW_RESET backgrounds_confirmed=true fleet_preserved=true new_start=shown");
+    if std::env::var_os("PRESENTATOR_PROBE_REPEAT_GROUP_RESET").is_some() {
+        let repeated_group = api.snapshot().active_show.as_ref()
+            .ok_or_else(|| "активный показ потерян перед повторным group Reset".to_string())?
+            .group_id.clone();
+        embedded_submit(api, presentator_api::UserCommand::ForceResetShow, sequence)?;
+        embedded_wait(api, |snapshot| {
+            snapshot.active_show.is_none()
+                && snapshot.emergency.iter().any(|reset| {
+                    reset.group_id == repeated_group
+                        && reset.agent_id.is_none()
+                        && reset.state == "confirmed"
+                        && reset.targets.iter().all(|target| target.state == "confirmed")
+                })
+                && real_agent_ids.iter().all(|agent_id| {
+                    snapshot.participation.agents.iter().any(|agent| {
+                        &agent.agent_id == agent_id && agent.connected && !agent.showing
+                    })
+                })
+        }, "repeated group ForceReset background ACK")?;
+        embedded_submit(
+            api,
+            presentator_api::UserCommand::StartShow { material_id },
+            sequence,
+        )?;
+        embedded_wait(api, |snapshot| {
+            snapshot.active_show.as_ref().is_some_and(|show| show.group_id != repeated_group)
+                && real_agent_ids.iter().all(|agent_id| {
+                    snapshot.participation.agents.iter().any(|agent| {
+                        &agent.agent_id == agent_id && agent.showing
+                    })
+                })
+        }, "new Start after repeated group ForceReset")?;
+        embedded_log("EMBEDDED_PLAYER_PROBE REPEATED_GROUP_RESET confirmed=true new_start=shown");
+    }
     Ok(())
 }
 
@@ -2875,6 +2911,23 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             embedded_fleet_reconnect(&api, &real_agent_ids, &mut sequence, cycle, true)?;
         }
     }
+    let repeated_modes = std::env::var_os("PRESENTATOR_PROBE_OPEN_CLOSE_CYCLES")
+        .map(|_| {
+            real_agent_ids
+                .iter()
+                .map(|agent_id| {
+                    api.snapshot()
+                        .participation
+                        .agents
+                        .iter()
+                        .find(|agent| &agent.agent_id == agent_id)
+                        .and_then(|agent| agent.actual_display_mode.clone().or_else(|| agent.display_mode.clone()))
+                        .map(|mode| (agent_id.clone(), mode))
+                        .ok_or_else(|| format!("repeated Open/Close: engine для {agent_id} неизвестен до Close"))
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?;
     let close_started = std::time::Instant::now();
     if reconnect_during_close {
         embedded_submit_pending(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
@@ -3207,12 +3260,13 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             return Err("repeated Open/Close probe требует PPTX".into());
         }
         let mut previous_generation = api.snapshot().playback.engine_generation;
+        let expected_modes = repeated_modes.expect("repeated Open/Close modes captured before Close");
         for cycle in 1..=count {
             match embedded_open_close_cycle(
                 &controller,
                 &api,
                 &material_id,
-                &real_agent_ids,
+                &expected_modes,
                 previous_generation,
                 &mut sequence,
             ) {
@@ -3302,7 +3356,7 @@ fn embedded_open_close_cycle(
     controller: &super::composition::ControllerState,
     api: &Arc<presentator_api::ApplicationApi>,
     material_id: &presentator_api::JsId,
-    real_agent_ids: &[String],
+    expected_modes: &[(String, presentator_api::commands::DisplayModeDto)],
     previous_generation: presentator_api::JsId,
     sequence: &mut u64,
 ) -> Result<presentator_api::JsId, String> {
@@ -3312,23 +3366,23 @@ fn embedded_open_close_cycle(
     embedded_wait(api, |snapshot| {
         snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
             && snapshot.playback.engine_generation != previous_generation
-            && real_agent_ids.iter().all(|agent_id| {
+            && expected_modes.iter().all(|(agent_id, expected_mode)| {
                 snapshot.participation.agents.iter().any(|agent| {
                     &agent.agent_id == agent_id && agent.showing
-                        && agent.actual_display_mode == Some(presentator_api::commands::DisplayModeDto::Pse)
+                        && agent.actual_display_mode.as_ref() == Some(expected_mode)
                 })
             })
-    }, "repeated PSE Open")?;
+    }, "repeated Agent Open")?;
     let generation = api.snapshot().playback.engine_generation;
     embedded_submit(api, presentator_api::UserCommand::CloseShow, sequence)?;
     embedded_wait(api, |snapshot| {
         snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle
             && snapshot.active_show.is_none()
-            && real_agent_ids.iter().all(|agent_id| snapshot.participation.agents.iter()
+            && expected_modes.iter().all(|(agent_id, _)| snapshot.participation.agents.iter()
                 .any(|agent| &agent.agent_id == agent_id && !agent.showing))
-    }, "repeated PSE Close")?;
+    }, "repeated Agent Close")?;
     if controller.ooxml.diagnostics() != (0, 0, 0) {
-        return Err("repeated PSE Close оставил OOXML resource".into());
+        return Err("repeated Agent Close оставил OOXML resource".into());
     }
     Ok(generation)
 }

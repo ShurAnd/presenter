@@ -29,6 +29,13 @@ Production `presentator.exe` работает самостоятельно и н
 - Host позиционирует только primary surface каждого участника. Служебный Agent main
   не восстанавливается из minimized состояния. Полосы управления имеют отдельный
   TopMost region только вне content rect.
+- Перед чтением участника Host проверяет schema/session/participant/PID/profile/engine и
+  layout generation. Перед каждым воздействием на HWND заново проверяются IsWindow,
+  фактический owner PID, published owner PID, class и player identity. Native допускает
+  общий POWERPNT PID, но требует совпадающий show/generation и отклоняет closing player.
+- Чужие окна размещаются через `SetWindowPos(SWP_ASYNCWINDOWPOS)` и `ShowWindowAsync`.
+  Повторные запросы coalesced на 750 мс, после стабилизации допускаются не более трёх
+  коррекций; отправка команды не считается подтверждением геометрии.
 
 ### StageHost и движки
 
@@ -121,10 +128,17 @@ target/test-results/visual-lab/<run-id>/
 
 `manifest.json` содержит PID Test Lab и Controller, PID/AgentId каждого Agent, viewport,
 фактические process/connection/frontend/stage состояния, HWND/owner/rect и timestamps
-`started_at_ms`, `agents_connected_at_ms`, `ready_at_ms`. `visibility` содержит точный rect,
-9-точечную проверку, признак пересечения и offender HWND/PID/class. `ready=true` ставится
-только при фактической готовности всех участников и видимости primary surfaces. Принятая
-команда или Lab mode сама по себе Ready/BackgroundVisible не создаёт.
+`started_at_ms`, `agents_connected_at_ms`, `ready_at_ms`. `readiness` раздельно сообщает
+процессы, подключения, активную layout generation и видимость ожидаемых участников: при
+Expand требуется одна видимая область, при Restore — все области, процессы и Show identity
+сохраняются.
+
+`visibility` содержит 9-точечную проверку, expected/actual rect до и после коррекции,
+offender, причину, число коррекций, время, generation и результат `PASS`, `RECOVERED`,
+`FAIL` или `UNKNOWN`. Первоначальное наблюдение read-only и предшествует решению о
+коррекции; initial placement и плановый resize не считаются нарушением. `violations`
+хранит не более 32 последних спонтанных нарушений. `ready=true` ставится только при
+фактической готовности участников и видимости primary surfaces текущей раскладки.
 
 Скриншот одного общего кадра можно сделать обычным `Graphics.CopyFromScreen` по `monitor`
 из `layout.json`. Скриншоты и ZIP не добавляются в Git.
@@ -135,11 +149,23 @@ target/test-results/visual-lab/<run-id>/
   мониторы, DPI, Wi-Fi и звук. G01–G10 являются детерминированными geometry tests,
   а не физической проверкой DPI 125/150 или отрицательных координат.
 - Windowed Native не является эквивалентом физического fullscreen PowerPoint.
-- Повторный Native Close/Reset может завершиться `Unconfirmed` из-за in-process COM Invoke.
-  Новый Start тогда корректно блокируется до фактического release; результат не подменяется
-  успешным ResourceReleased и движок не подменяется.
+- Повторный Native Close использует подтверждённый managed HWND без повторного enumeration
+  и проверяет документ после `View.Exit`; уже закрытый документ не получает лишние
+  `Saved/Presentation.Close`. `PPT_CLOSE_TRACE` содержит BEGIN/END, duration и identity
+  каждого потенциально блокирующего этапа. Навсегда зависший in-process COM Invoke по-прежнему
+  даёт честный `Unconfirmed`; ресурс не освобождается по одному исчезновению HWND.
 - Постороннее окно может перекрыть область. Manifest сообщает offender вместо ложного PASS.
 - Физические DPI 125/150 и мониторы с отрицательным origin требуют отдельной приёмки.
+
+## Постоянные регрессии
+
+`cargo test --locked -p presentator-visual-lab --lib` покрывает stale/wrong manifests,
+owner PID и reused HWND, exited participant, Expand/Restore readiness, сохранение первого
+наблюдения, `RECOVERED`, запрет Show для closing player и собственное зависшее тестовое окно.
+Native decision tests R12–R14 находятся в `engines::powerpoint::close_after_exit_tests`.
+Диагностический embedded probe принимает `PRESENTATOR_PROBE_REPEAT_GROUP_RESET=1` и
+`PRESENTATOR_PROBE_OPEN_CLOSE_CYCLES=1..50`; повторные циклы сохраняют фактический engine
+каждого участника.
 
 ## Предварительные измерения Release
 

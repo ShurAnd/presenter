@@ -54,6 +54,8 @@ pub enum EffectStatus {
     Queued,
     Dispatched,
     Completed,
+    /// Отдельное наблюдение видимого StageHost после local emergency Close.
+    BackgroundVisible,
     Failed,
     Cancelled,
     Unconfirmed,
@@ -65,6 +67,7 @@ impl EffectStatus {
             EffectStatus::Queued => "queued",
             EffectStatus::Dispatched => "dispatched",
             EffectStatus::Completed => "completed",
+            EffectStatus::BackgroundVisible => "background_visible",
             EffectStatus::Failed => "failed",
             EffectStatus::Cancelled => "cancelled",
             EffectStatus::Unconfirmed => "unconfirmed",
@@ -82,6 +85,7 @@ pub enum PlatformEffect {
         group_id: u64,
         /// Пустая строка допустима только для Close без активного материала.
         material_sha256: String,
+        engine: presentator_engine_api::EngineKind,
         expires_at: Instant,
     },
     /// Локальное управление видео относится к конкретному group/show/material.

@@ -6,7 +6,7 @@ fn host_close_keeps_generation_until_confirmed_closed_event() {
     host.current.store(71, Ordering::SeqCst);
     host.close();
     assert_eq!(host.current_generation(), 71, "до Closed локальный участник не освобождён");
-    assert!(matches!(rx.try_recv().unwrap(), Req::Close(71)));
+    assert!(matches!(rx.try_recv().unwrap(), Req::Close(request) if request.generation == 71));
     (host.on_event)(71, PptEvent::Closed);
     assert_eq!(host.current_generation(), 0);
     assert!(rx.try_recv().is_err(), "без активного показа Close не отправляется");
@@ -27,7 +27,7 @@ fn host_close_generation_addresses_old_show_without_changing_current_b() {
     let (host, rx) = fake_host();
     host.current.store(78, Ordering::SeqCst);
     host.close_generation(77);
-    assert!(matches!(rx.try_recv().unwrap(), Req::Close(77)));
+    assert!(matches!(rx.try_recv().unwrap(), Req::Close(request) if request.generation == 77));
     assert_eq!(host.current_generation(), 78, "Close A не меняет текущий B");
 }
 
@@ -36,11 +36,11 @@ fn host_close_retry_after_failed_keeps_generation_and_posts_again() {
     let (host, rx) = fake_host();
     host.current.store(73, Ordering::SeqCst);
     host.close();
-    assert!(matches!(rx.try_recv().unwrap(), Req::Close(73)));
+    assert!(matches!(rx.try_recv().unwrap(), Req::Close(request) if request.generation == 73));
     (host.on_event)(73, PptEvent::CloseFailed("busy".into()));
     assert_eq!(host.current_generation(), 73, "ошибка не считается освобождением");
     host.close();
-    assert!(matches!(rx.try_recv().unwrap(), Req::Close(73)), "повторный Close отправляется");
+    assert!(matches!(rx.try_recv().unwrap(), Req::Close(request) if request.generation == 73), "повторный Close отправляется");
 }
 
 #[test]

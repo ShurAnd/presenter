@@ -476,6 +476,42 @@ impl StageState {
             )));
     }
 
+    fn background_visible(&self) -> bool {
+        if probe_window_visible() {
+            return true;
+        }
+        #[cfg(windows)]
+        if let Some(raw) = self.operator_parent.filter(|raw| *raw != 0) {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+            };
+            let hwnd = HWND(raw as *mut _);
+            let mut owner = 0;
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut owner));
+                return owner == std::process::id()
+                    && IsWindow(hwnd).as_bool()
+                    && IsWindowVisible(hwnd).as_bool()
+                    && !IsIconic(hwnd).as_bool();
+            }
+        }
+        false
+    }
+
+    fn enqueue_close_completion(&mut self, id: EffectId, generation: u64) {
+        let background_visible = self.background_visible();
+        presentator_diagnostics::jlog!(
+            "[TauriStage] LOCAL_CLOSE_COMPLETED id={id} gen={generation} background_visible={background_visible} operator_parent={:?} stage_visible={}",
+            self.operator_parent,
+            probe_window_visible(),
+        );
+        self.enqueue_result(id, generation, EffectStatus::Completed, None);
+        if background_visible {
+            self.enqueue_result(id, generation, EffectStatus::BackgroundVisible, None);
+        }
+    }
+
     fn flush(&mut self) {
         for _ in 0..128 {
             let Some(command) = self.results.pop_front() else { break };
@@ -1156,7 +1192,7 @@ impl StageState {
         stage_ppt_closing_hwnd().store(0, Ordering::SeqCst);
         let effects: Vec<_> = closing.effects.drain(..).collect();
         for (id, _) in effects {
-            self.enqueue_result(id, generation, EffectStatus::Completed, None);
+            self.enqueue_close_completion(id, generation);
         }
         self.enqueue_observation(
             generation,
@@ -1211,12 +1247,7 @@ impl StageState {
             if let Some(mut closing) = self.closing.take() {
                 let effects: Vec<_> = closing.effects.drain(..).collect();
                 for (id, _) in effects {
-                    self.enqueue_result(
-                        id,
-                        closing.generation,
-                        EffectStatus::Completed,
-                        None,
-                    );
+                    self.enqueue_close_completion(id, closing.generation);
                 }
                 self.enqueue_observation(
                     closing.generation,
@@ -1611,7 +1642,7 @@ impl StageState {
                         );
                     }
                 } else {
-                    self.enqueue_result(id, generation, EffectStatus::Completed, None);
+                    self.enqueue_close_completion(id, generation);
                 }
             }
             PlatformEffect::LocalStep {
