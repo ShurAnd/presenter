@@ -209,6 +209,9 @@ impl EmergencyOwner {
             return Ok(());
         }
         if let Some((_, status)) = self.completed.iter().find(|(completed, _)| completed == &key) {
+            if self.pending.len() >= MAX_HISTORY {
+                return Err("Reset completion backlog заполнен; duplicate отклонён".into());
+            }
             self.pending.push_back(PendingCompletion {
                 key,
                 status: status.clone(),
@@ -278,7 +281,7 @@ impl EmergencyOwner {
             next_start: None,
         };
         timing.stage_requested = Some(Instant::now());
-        let background = stage.ensure_covered();
+        let background = stage.emergency_cover();
         let background_error = match background {
             Ok(evidence) => {
                 if evidence.background_visible {
@@ -429,5 +432,37 @@ impl EmergencyOwner {
             }
         }
         self.pending = remaining;
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use presentator_engine_api::PlayerSlotPolicy;
+    use std::sync::Arc;
+
+    #[test]
+    fn completed_duplicate_cannot_grow_full_terminal_backlog() {
+        let completion: EmergencyResetCompletion = Arc::new(|status| Err(status));
+        let mut emergency = EmergencyOwner::default();
+        let key = ResetKey { session_id: 7, session_epoch: 11, operation_id: 100, show_id: 10 };
+        emergency.completed.push_back((key, PresentationStatus::idle()));
+        for operation_id in 0..MAX_HISTORY {
+            emergency.pending.push_back(PendingCompletion {
+                key: ResetKey { operation_id: operation_id as u64 + 1, ..key },
+                status: PresentationStatus::idle(),
+                completion: completion.clone(),
+                retry_at: Instant::now(),
+            });
+        }
+        let (accepted, _rx) = std::sync::mpsc::sync_channel(1);
+        let request = ResetRequest::new(7, 11, 100, 10, completion, accepted);
+        let mut owner = LifecycleOwner::new(PlayerSlotPolicy::default());
+        let mut stage = StageHost::new();
+        assert!(emergency.accept(request, &mut owner, &mut stage, Instant::now()).is_err());
+        assert_eq!(emergency.pending.len(), MAX_HISTORY);
+        assert!(owner.snapshot().current.is_none());
+        assert!(!stage.evidence().created);
     }
 }

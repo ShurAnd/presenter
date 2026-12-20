@@ -31,13 +31,13 @@ mod imp {
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
         CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
-        SelectObject, SetBkMode, SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        SelectObject, SetBkMode, SetTextColor, StretchDIBits, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
         DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FW_BOLD, HDC, HFONT, PAINTSTRUCT,
         SRCCOPY, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor, GetClientRect,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor, GetClassNameW, GetClientRect,
         GetWindowRect, IsIconic, IsWindowVisible, PeekMessageW, RegisterClassW, SetCursor,
         SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage, WindowFromPoint,
         CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, MSG, PM_REMOVE, SW_HIDE, SW_MINIMIZE, SW_RESTORE,
@@ -209,10 +209,20 @@ mod imp {
             if !self.visible {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_SHOW);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND((-1isize) as *mut _),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
                 }
                 self.visible = true;
                 unsafe {
                     let _ = InvalidateRect(self.hwnd, None, false);
+                    let _ = UpdateWindow(self.hwnd);
                 }
             }
             Ok(self.painted_id == self.frame_id && self.frame_id != 0)
@@ -243,6 +253,30 @@ mod imp {
                 };
                 let hit = WindowFromPoint(center);
                 hit == self.hwnd || GetAncestor(hit, GA_ROOT) == self.hwnd
+            }
+        }
+
+        pub(crate) fn occluded_by_peer_stage(&self) -> bool {
+            if !self.is_painted() || self.hwnd.0 as isize == 0 {
+                return false;
+            }
+            unsafe {
+                let mut rect = RECT::default();
+                if GetWindowRect(self.hwnd, &mut rect).is_err() {
+                    return false;
+                }
+                let center = POINT {
+                    x: rect.left + (rect.right - rect.left) / 2,
+                    y: rect.top + (rect.bottom - rect.top) / 2,
+                };
+                let hit = WindowFromPoint(center);
+                let root = GetAncestor(hit, GA_ROOT);
+                if root == self.hwnd {
+                    return false;
+                }
+                let mut class = [0u16; 64];
+                let length = GetClassNameW(root, &mut class);
+                length > 0 && String::from_utf16_lossy(&class[..length as usize]) == CLASS_NAME
             }
         }
 
@@ -649,6 +683,7 @@ impl NativeStage {
     pub(crate) fn set_topmost(&self, _on: bool) {}
     pub(crate) fn rect(&self) -> Option<(i32, i32, i32, i32)> { None }
     pub(crate) fn dpi(&self) -> Option<u32> { None }
+    pub(crate) fn occluded_by_peer_stage(&self) -> bool { false }
     pub(crate) fn hide(&mut self) {}
     pub(crate) fn pump(&mut self) -> Vec<NativeStageInput> {
         Vec::new()

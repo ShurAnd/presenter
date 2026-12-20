@@ -3327,16 +3327,18 @@ impl AgentShow {
             if evidence.created
                 && evidence.positioned
                 && evidence.background_painted
-                && evidence.background_visible
+                && (evidence.background_visible
+                    || (crate::storage::profile::is_lab() && evidence.occluded_by_peer))
             {
                 Ok(())
             } else {
                 Err(format!(
-                    "StageHost не подтвердил защитное покрытие: created={} positioned={} painted={} visible={}",
+                    "StageHost не подтвердил защитное покрытие: created={} positioned={} painted={} visible={} occluded_by_peer={}",
                     evidence.created,
                     evidence.positioned,
                     evidence.background_painted,
-                    evidence.background_visible
+                    evidence.background_visible,
+                    evidence.occluded_by_peer
                 ))
             }
         });

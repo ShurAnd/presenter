@@ -16,6 +16,7 @@ pub(crate) struct StageEvidence {
     pub(crate) positioned: bool,
     pub(crate) background_painted: bool,
     pub(crate) background_visible: bool,
+    pub(crate) occluded_by_peer: bool,
     pub(crate) frame_id: u64,
     pub(crate) window_id: isize,
     pub(crate) monitor_rect: Option<(i32, i32, i32, i32)>,
@@ -93,7 +94,7 @@ pub(super) struct StageHost {
 
 impl StageHost {
     pub(super) fn new() -> Self {
-        Self {
+        let mut host = Self {
             native: NativeStage::new(),
             evidence: StageEvidence::default(),
             inputs: VecDeque::new(),
@@ -109,7 +110,15 @@ impl StageHost {
             mock: cfg!(test),
             mock_created: false,
             destroyed: false,
+        };
+        if !host.mock {
+            if let Err(error) = host.native.ensure() {
+                host.evidence.last_error = Some(error);
+            }
+            host.refresh_monitor(true);
+            host.refresh_evidence();
         }
+        host
     }
 
     pub(super) fn evidence(&self) -> StageEvidence {
@@ -209,6 +218,7 @@ impl StageHost {
             self.evidence.dpi = Some(96);
             self.evidence.background_painted = self.visible && !self.showing_material && !self.destroyed;
             self.evidence.background_visible = self.evidence.background_painted;
+            self.evidence.occluded_by_peer = false;
             if self.visible && !self.destroyed {
                 self.evidence.frame_id = self.evidence.frame_id.max(1);
             }
@@ -223,6 +233,10 @@ impl StageHost {
         self.evidence.background_visible = self.evidence.background_painted
             && self.evidence.positioned
             && self.native.has_visibility_evidence();
+        self.evidence.occluded_by_peer = self.evidence.background_painted
+            && self.evidence.positioned
+            && !self.evidence.background_visible
+            && self.native.occluded_by_peer_stage();
         self.evidence.frame_id = if self.native.is_painted() { self.evidence.frame_id.max(1) } else { 0 };
     }
 
@@ -236,7 +250,7 @@ impl StageHost {
         self.showing_material = frame.is_some();
         self.top = top;
         self.overlay = overlay.clone();
-        if frame.is_none() {
+        if self.mock && frame.is_none() {
             self.ensure_loader();
         }
         if self.mock {
@@ -260,17 +274,36 @@ impl StageHost {
         };
         let selected = frame.or(background_frame.as_ref());
         let painted = self.native.present(selected, if frame.is_some() { cover } else { true }, overlay)?;
+        self.native.set_topmost(top);
+        if frame.is_none() {
+            self.ensure_loader();
+        }
         native_stage::take_painted(&mut self.native);
         self.refresh_evidence();
         Ok(painted)
     }
 
     pub(super) fn ensure_covered(&mut self) -> Result<StageEvidence, String> {
+        self.ensure_covered_inner(true)
+    }
+
+    pub(super) fn emergency_cover(&mut self) -> Result<StageEvidence, String> {
+        self.ensure_covered_inner(false)
+    }
+
+    fn ensure_covered_inner(&mut self, sync_compositor: bool) -> Result<StageEvidence, String> {
         self.visible = true;
         self.destroyed = false;
         self.mock_created = true;
         let _ = self.present_internal(None, true, None, true)?;
         if !self.mock {
+            #[cfg(windows)]
+            if sync_compositor {
+                unsafe {
+                    windows::Win32::Graphics::Dwm::DwmFlush()
+                        .map_err(|error| format!("DwmFlush(StageHost): {error}"))?;
+                }
+            }
             self.native.focus();
             let deadline = Instant::now() + ENSURE_PAINT_TIMEOUT;
             loop {
@@ -278,7 +311,10 @@ impl StageHost {
                 self.inputs.extend(inputs);
                 native_stage::take_painted(&mut self.native);
                 self.refresh_evidence();
-                if self.evidence.background_painted && self.evidence.background_visible {
+                if self.evidence.background_painted
+                    && (self.evidence.background_visible
+                        || (crate::storage::profile::is_lab() && self.evidence.occluded_by_peer))
+                {
                     break;
                 }
                 if Instant::now() >= deadline {
@@ -344,6 +380,7 @@ impl StageHost {
         }
         self.evidence.background_painted = false;
         self.evidence.background_visible = false;
+        self.evidence.occluded_by_peer = false;
     }
 
     pub(super) fn shutdown(&mut self) {
@@ -360,6 +397,7 @@ impl StageHost {
         self.evidence.positioned = false;
         self.evidence.background_painted = false;
         self.evidence.background_visible = false;
+        self.evidence.occluded_by_peer = false;
         self.evidence.window_id = 0;
     }
 
