@@ -98,16 +98,27 @@ use super::*;
                 result: FileOfferResult::NeedUpload,
             },
         });
-        std::thread::sleep(Duration::from_millis(100));
-        let snap = handle.snapshot();
-        assert_eq!(snap.files["i:1"].known, 0);
-        assert_eq!(snap.files["i:1"].ready, 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = handle.snapshot();
+            if snap.files["i:1"].known == 0 && snap.files["i:1"].ready == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "NeedUpload не очистил наличие: {snap:?}");
+            std::thread::yield_now();
+        }
 
         // Удаление материала из списка Controller очищает историю.
         handle.set_materials(Vec::new());
-        std::thread::sleep(Duration::from_millis(100));
-        let snap = handle.snapshot();
-        assert!(snap.files.is_empty());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = handle.snapshot();
+            if snap.files.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "удалённый материал остался в снимке: {snap:?}");
+            std::thread::yield_now();
+        }
         let _ = handle.stop_async();
         let _ = std::fs::remove_dir_all(&root);
     }

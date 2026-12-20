@@ -49,6 +49,7 @@ const MAX_DEADLINES_PER_ITERATION: usize = 64;
 /// наблюдению или остановке.
 const IDLE_WAIT: Duration = Duration::from_secs(1);
 const SHOW_TICK: Duration = Duration::from_millis(100);
+const MAX_AGENT_RESET_FLOORS: usize = 256;
 const MATERIAL_TICK: Duration = Duration::from_millis(250);
 
 enum RuntimeInput {
@@ -1268,9 +1269,13 @@ fn run_runtime(
                 show,
                 scene,
                 playback,
+                agent_reset_floors,
                 ..
             } = &mut runtime;
             fleet.poll(now, |event, registry| {
+                if let presentator_fleet::FleetEvent::AgentRemoved { agent_id } = event {
+                    agent_reset_floors.remove(agent_id);
+                }
                 if let presentator_fleet::FleetEvent::InteractiveIntent {
                     agent_id,
                     session_id,
@@ -1428,6 +1433,31 @@ fn cancel_pending_commands(input: &Receiver<RuntimeInput>, runtime: &mut Runtime
     cancelled
 }
 
+fn record_agent_reset_floor(
+    floors: &mut BTreeMap<String, u64>,
+    global_floor: &mut u64,
+    agent_id: &str,
+    command_id: u64,
+    known: bool,
+) {
+    if !known {
+        floors.remove(agent_id);
+        return;
+    }
+    if let Some(floor) = floors.get_mut(agent_id) {
+        *floor = (*floor).max(command_id);
+        return;
+    }
+    if floors.len() >= MAX_AGENT_RESET_FLOORS {
+        *global_floor = (*global_floor).max(command_id);
+        presentator_diagnostics::jlog_critical!(
+            "[Application] AGENT_RESET_FLOOR_SATURATED agent={agent_id} boundary=global"
+        );
+        return;
+    }
+    floors.insert(agent_id.to_string(), command_id);
+}
+
 fn record_reset_boundary(id: CommandId, command: &AppCommand, runtime: &mut RuntimeState) {
     match command {
         AppCommand::Show(ShowCommand::ForceResetShow) => {
@@ -1435,44 +1465,143 @@ fn record_reset_boundary(id: CommandId, command: &AppCommand, runtime: &mut Runt
             runtime.agent_reset_floors.clear();
         }
         AppCommand::Show(ShowCommand::ForceResetAgentShow { agent_id }) => {
-            runtime.agent_reset_floors.insert(agent_id.clone(), id.0);
+            let registry = runtime.fleet.snapshot().registry;
+            let show = runtime.show.snapshot();
+            let known = registry.get(agent_id).is_some()
+                || show.participants.contains_key(agent_id)
+                || show
+                    .retired()
+                    .any(|retired| retired.participant.agent_id.as_str() == agent_id)
+                || runtime.show.is_emergency_excluded(agent_id);
+            record_agent_reset_floor(
+                &mut runtime.agent_reset_floors,
+                &mut runtime.reset_command_floor,
+                agent_id,
+                id.0,
+                known,
+            );
         }
         _ => {}
     }
 }
 
-fn cancelled_by_reset(id: CommandId, command: &AppCommand, runtime: &RuntimeState) -> bool {
-    if id.0 != 0 && id.0 < runtime.reset_command_floor {
+fn reset_cancels_show_intent(command: &ShowCommand) -> bool {
+    match command {
+        ShowCommand::StartAuto { .. }
+        | ShowCommand::StartSelected { .. }
+        | ShowCommand::Start { .. }
+        | ShowCommand::Close { .. }
+        | ShowCommand::ForceFinish { .. }
+        | ShowCommand::ForceResetShow
+        | ShowCommand::ForceResetAgentShow { .. }
+        | ShowCommand::Next
+        | ShowCommand::Previous
+        | ShowCommand::GoToSlide(_)
+        | ShowCommand::ActivateHyperlink { .. }
+        | ShowCommand::ActivateTrigger { .. }
+        | ShowCommand::ActivateMedia { .. }
+        | ShowCommand::NativeAction(_)
+        | ShowCommand::LocalOperatorClick { .. }
+        | ShowCommand::Synchronize
+        | ShowCommand::RestoreAll
+        | ShowCommand::RestoreDevice(_)
+        | ShowCommand::SetChairman(_)
+        | ShowCommand::CancelChairman
+        | ShowCommand::CaptureControl
+        | ShowCommand::VideoControl { .. }
+        | ShowCommand::MediaControl { .. }
+        | ShowCommand::SetAgentShowEnabled { .. }
+        | ShowCommand::SetAllAgentsShowEnabled { .. }
+        | ShowCommand::TransitionOpen { .. }
+        | ShowCommand::TransitionClose { .. }
+        | ShowCommand::TransitionFailed { .. }
+        | ShowCommand::RestoreSaved { .. }
+        | ShowCommand::ContinueRecovery { .. }
+        | ShowCommand::SetAnimationExpectations(_)
+        | ShowCommand::SetLocalEngineState { .. }
+        | ShowCommand::RecoveryNoteError { .. }
+        | ShowCommand::RecoveryOpen(_) => true,
+        ShowCommand::SetDisplayMode { active, .. } => *active,
+        ShowCommand::SetForcedDisplayMode { .. }
+        | ShowCommand::SetTargetSelected { .. }
+        | ShowCommand::SelectAll { .. }
+        | ShowCommand::LocalNativeObservation { .. }
+        | ShowCommand::LocalEngine(_)
+        | ShowCommand::LocalNavigationOutcome(_)
+        | ShowCommand::RecoveryCleanup { .. }
+        | ShowCommand::EffectResult(_) => false,
+    }
+}
+
+fn cancelled_by_reset_parts(
+    id: CommandId,
+    command: &AppCommand,
+    reset_floor: u64,
+    agent_floors: &BTreeMap<String, u64>,
+) -> bool {
+    if id.0 == 0 {
+        return false;
+    }
+    if let AppCommand::Show(command) = command {
+        if !reset_cancels_show_intent(command) {
+            return false;
+        }
+        if id.0 < reset_floor {
+            return true;
+        }
+        let agent_id = match command {
+            ShowCommand::ForceResetAgentShow { agent_id }
+            | ShowCommand::RestoreDevice(agent_id)
+            | ShowCommand::SetAgentShowEnabled { agent_id, .. }
+            | ShowCommand::SetDisplayMode { agent_id, .. }
+            | ShowCommand::SetTargetSelected { agent_id, .. }
+            | ShowCommand::TransitionOpen { agent_id }
+            | ShowCommand::TransitionClose { agent_id }
+            | ShowCommand::TransitionFailed { agent_id, .. }
+            | ShowCommand::RecoveryNoteError { agent_id, .. } => Some(agent_id),
+            ShowCommand::VideoControl { agent_id, .. } | ShowCommand::MediaControl { agent_id, .. } => {
+                agent_id.as_ref()
+            }
+            _ => None,
+        };
+        if let Some(agent_id) = agent_id {
+            return agent_floors
+                .get(agent_id)
+                .is_some_and(|floor| id.0 < *floor);
+        }
+        if matches!(
+            command,
+            ShowCommand::StartAuto { .. } | ShowCommand::StartSelected { .. } | ShowCommand::Start { .. }
+        ) {
+            return false;
+        }
+        return agent_floors.values().any(|floor| id.0 < *floor);
+    }
+    if id.0 < reset_floor {
         return matches!(
             command,
-            AppCommand::Show(_) | AppCommand::Navigate(_) | AppCommand::Playback(_) | AppCommand::VideoControl { .. }
+            AppCommand::Navigate(_) | AppCommand::Playback(_) | AppCommand::VideoControl { .. }
         );
     }
-    let AppCommand::Show(command) = command else {
-        return match command {
-            AppCommand::VideoControl { agent_id: Some(agent_id), .. } => runtime
-                .agent_reset_floors
-                .get(agent_id)
-                .is_some_and(|floor| id.0 < *floor),
-            _ => false,
-        };
-    };
-    let agent_id = match command {
-        ShowCommand::RestoreDevice(agent_id)
-        | ShowCommand::SetAgentShowEnabled { agent_id, .. }
-        | ShowCommand::SetDisplayMode { agent_id, .. }
-        | ShowCommand::SetTargetSelected { agent_id, .. } => Some(agent_id),
-        ShowCommand::VideoControl { agent_id, .. } | ShowCommand::MediaControl { agent_id, .. } => {
-            agent_id.as_ref()
-        }
-        _ => None,
-    };
-    agent_id.is_some_and(|agent_id| {
-        runtime
-            .agent_reset_floors
+    match command {
+        AppCommand::Navigate(_) => agent_floors.values().any(|floor| id.0 < *floor),
+        AppCommand::VideoControl { agent_id: Some(agent_id), .. } => agent_floors
             .get(agent_id)
-            .is_some_and(|floor| id.0 < *floor)
-    })
+            .is_some_and(|floor| id.0 < *floor),
+        AppCommand::VideoControl { agent_id: None, .. } => {
+            agent_floors.values().any(|floor| id.0 < *floor)
+        }
+        _ => false,
+    }
+}
+
+fn cancelled_by_reset(id: CommandId, command: &AppCommand, runtime: &RuntimeState) -> bool {
+    cancelled_by_reset_parts(
+        id,
+        command,
+        runtime.reset_command_floor,
+        &runtime.agent_reset_floors,
+    )
 }
 
 fn handle_input(
@@ -3760,6 +3889,9 @@ fn handle_command(
     match command {
         AppCommand::Fleet(command) => match command {
             FleetCommand::Attach { receiver, handle, reset } => {
+                if reset {
+                    runtime.agent_reset_floors.clear();
+                }
                 match runtime.fleet.attach(receiver, handle, reset) {
                     Ok(()) => {
                         runtime.show.set_handle(
@@ -3781,6 +3913,9 @@ fn handle_command(
                 }
             }
             FleetCommand::Detach { clear } => {
+                if clear {
+                    runtime.agent_reset_floors.clear();
+                }
                 runtime.fleet.detach(clear);
                 runtime.show.set_handle(None, runtime.fleet.generation());
                 runtime.scene.set_transport(None);
@@ -3788,6 +3923,7 @@ fn handle_command(
                 CommandReply::Accepted { operation: None }
             }
             FleetCommand::Reset => {
+                runtime.agent_reset_floors.clear();
                 runtime.fleet.detach(true);
                 runtime.show.set_handle(None, runtime.fleet.generation());
                 runtime.scene.set_transport(None);
@@ -3796,6 +3932,7 @@ fn handle_command(
             }
             FleetCommand::ForgetAgent(agent_id) => {
                 runtime.fleet.forget(&agent_id);
+                runtime.agent_reset_floors.remove(&agent_id);
                 CommandReply::Accepted { operation: None }
             }
             FleetCommand::RenameAgent { agent_id, name } => {
@@ -4182,6 +4319,163 @@ mod reset_routing_tests {
             AppCommand::Show(ShowCommand::ForceResetShow),
             reply,
         ).is_err());
+    }
+
+    #[test]
+    fn reset_preserves_execution_results_and_cancels_only_stale_intents() {
+        let floors = BTreeMap::from([("a".to_string(), 10)]);
+        let observation = crate::playback::LocalEngineObservation {
+            group_id: 1,
+            material_sha256: "a".repeat(64),
+            generation: crate::playback::EngineGeneration(7),
+            kind: crate::playback::EngineKind::NativePowerPoint,
+            phase: crate::playback::PlaybackPhase::Idle,
+            position: None,
+            video: None,
+            authority_epoch: 3,
+        };
+        let outcome = crate::playback::LocalNavigationOutcome {
+            effect_id: 9,
+            engine_generation: 7,
+            group_id: 1,
+            material_sha256: "a".repeat(64),
+            authority_epoch: 3,
+            action: crate::playback::PlaybackNavAction::Next,
+            observation: crate::playback::NavigationObservation {
+                outcome: crate::playback::NavigationOutcome::Cancelled,
+                before: Default::default(),
+                after: Default::default(),
+                execution_ms: None,
+            },
+        };
+        let results = [
+            AppCommand::Show(ShowCommand::LocalEngine(observation)),
+            AppCommand::Show(ShowCommand::LocalNavigationOutcome(outcome)),
+            AppCommand::Show(ShowCommand::EffectResult(crate::effects::PlatformEffectResult {
+                id: 9,
+                generation: 7,
+                status: crate::effects::EffectStatus::Completed,
+                error: None,
+            })),
+            AppCommand::Show(ShowCommand::RecoveryCleanup {
+                saved: Arc::new(presentator_recovery::SavedActiveShow::completed(1)),
+            }),
+        ];
+        for command in &results {
+            assert!(!cancelled_by_reset_parts(CommandId(1), command, 20, &floors));
+            assert!(!cancelled_by_reset_parts(CommandId(1), command, 0, &floors));
+        }
+
+        assert!(cancelled_by_reset_parts(
+            CommandId(9),
+            &AppCommand::Show(ShowCommand::Close { saved: None }),
+            0,
+            &floors,
+        ));
+        assert!(cancelled_by_reset_parts(
+            CommandId(9),
+            &AppCommand::Show(ShowCommand::RestoreAll),
+            0,
+            &floors,
+        ));
+        assert!(cancelled_by_reset_parts(
+            CommandId(9),
+            &AppCommand::Show(ShowCommand::SetAgentShowEnabled {
+                agent_id: "a".into(),
+                enabled: true,
+            }),
+            0,
+            &floors,
+        ));
+        assert!(!cancelled_by_reset_parts(
+            CommandId(9),
+            &AppCommand::Show(ShowCommand::SetAgentShowEnabled {
+                agent_id: "b".into(),
+                enabled: true,
+            }),
+            0,
+            &floors,
+        ));
+        assert!(cancelled_by_reset_parts(
+            CommandId(9),
+            &AppCommand::Show(ShowCommand::SetAllAgentsShowEnabled { enabled: true }),
+            0,
+            &floors,
+        ));
+        assert!(cancelled_by_reset_parts(
+            CommandId(9),
+            &AppCommand::Show(ShowCommand::SetDisplayMode {
+                agent_id: "a".into(),
+                mode: presentator_core::material::DisplayMode::Pse,
+                active: true,
+            }),
+            0,
+            &floors,
+        ));
+        assert!(!cancelled_by_reset_parts(
+            CommandId(9),
+            &AppCommand::Show(ShowCommand::SetDisplayMode {
+                agent_id: "a".into(),
+                mode: presentator_core::material::DisplayMode::Pse,
+                active: false,
+            }),
+            0,
+            &floors,
+        ));
+        assert!(cancelled_by_reset_parts(
+            CommandId(9),
+            &AppCommand::Show(ShowCommand::LocalOperatorClick {
+                group_id: 1,
+                material_sha256: "a".repeat(64),
+                engine_generation: 7,
+                authority_epoch: 3,
+                slide: 2,
+                click: 0,
+                click_count: Some(0),
+            }),
+            20,
+            &floors,
+        ));
+        assert!(cancelled_by_reset_parts(
+            CommandId(9),
+            &AppCommand::Navigate(crate::commands::NavigationCommand::Next),
+            0,
+            &floors,
+        ));
+        assert!(cancelled_by_reset_parts(
+            CommandId(9),
+            &AppCommand::Playback(crate::playback::PlaybackCommand::ReopenCurrent),
+            20,
+            &floors,
+        ));
+        assert!(!cancelled_by_reset_parts(
+            CommandId(21),
+            &AppCommand::Show(ShowCommand::StartAuto { material_id: 1 }),
+            20,
+            &BTreeMap::new(),
+        ));
+    }
+
+    #[test]
+    fn agent_reset_floors_are_monotonic_bounded_and_removed_with_device() {
+        let mut floors = BTreeMap::new();
+        let mut global = 0;
+        for index in 0..MAX_AGENT_RESET_FLOORS {
+            record_agent_reset_floor(
+                &mut floors,
+                &mut global,
+                &format!("agent-{index}"),
+                10,
+                true,
+            );
+        }
+        record_agent_reset_floor(&mut floors, &mut global, "agent-0", 5, true);
+        assert_eq!(floors["agent-0"], 10);
+        record_agent_reset_floor(&mut floors, &mut global, "overflow", 11, true);
+        assert_eq!(global, 11);
+        assert_eq!(floors.len(), MAX_AGENT_RESET_FLOORS);
+        record_agent_reset_floor(&mut floors, &mut global, "agent-0", 12, false);
+        assert!(!floors.contains_key("agent-0"));
     }
 
     #[test]

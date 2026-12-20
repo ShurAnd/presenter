@@ -28,7 +28,8 @@
 | PSE-003 | P1 | PSE fidelity | Проверить реальный корпус пользователя, шрифты, image-heavy PPTX, SmartArt/Morph и визуальное соответствие PowerPoint | OWNER PENDING |
 | PSE-004 | P2 | PSE navigation | Расширить сложный Previous, arbitrary WithPrevious/AfterPrevious и pixel/auto-phase sync; UNKNOWN/LIMITED не выдавать за synced | LIMITED |
 | PSE-005 | P2 | PSE resources | Оценить полный prewarm/lazy-load и уменьшение bundle без скрытого fallback и нарушения lifecycle | OPEN |
-| PSE-006 | P2 | PSE input | Подтвердить PSE Chairman keyboard на физических устройствах; typed hyperlink/trigger Chairman остаётся ограниченным | OWNER PENDING |
+| PSE-006 | P2 | PSE input | Подтвердить PSE Chairman keyboard на физических устройствах: same-host Win32 input доходит до HWND, но React key event не наблюдается, production defect не доказан; typed hyperlink/trigger Chairman ограничен | OWNER PENDING |
+| PSE-007 | P1 | PSE preparation | Восстановить навсегда зависший in-process analyzer через owned process в №15.12; deadline/panic/tombstones реализованы, Rust thread принудительно не завершается | OPEN |
 | NATIVE-001 | P1 | Native PowerPoint | Проверить быстрые Next/Previous, automatic phases, Previous с OnClick и Close во время recovery на физических Agent | OWNER PENDING |
 | NATIVE-002 | P1 | Native identity | Разрешить same-host `ambiguous_or_unconfirmed` при двух одинаковых `screenClass` HWND; не назначать HWND только по PID | OPEN |
 | NATIVE-003 | P2 | Native triggers/media | Сложные triggers, произвольная групповая trigger sync и typed Chairman media/trigger input не поддержаны | LIMITED |
@@ -37,6 +38,9 @@
 | FLEET-003 | P2 | Fleet scale | Подтвердить масштабную группу, Selective Sync, Offline/Reconnect, ForceReset недоступного Agent и отсутствие блокировки группы | OWNER PENDING |
 | OFFLINE-001 | P2 | Offline import | Проверить реальный носитель, частичные ошибки, pinned objects, большие пакеты и внешние зависимости PPTX на другом компьютере | OWNER PENDING |
 | VINTEO-001 | P2 | Vinteo | Повторить текущую приёмку на реальном кодеке, включая reconnect, favorites и смену настроек; не выполнять команды активной конференции без разрешения | OWNER PENDING |
+| VINTEO-002 | P1 | Vinteo lifecycle | Разобрать 7 воспроизводимых FAIL остановки worker, freshness, смены адреса/устройства и сохранения настроек; дополнительный intermittent `unresolved_belongs_to_origin_not_login` требует race-диагностики, однократный PASS не закрывает проблему | FAIL |
+| TEST-002 | P2 | Legacy Runtime tests | Установить первопричину 5 baseline FAIL: `fast_a_b_c_d`, `no_agents_with_option`, `stable_local_intent`, `standalone_material_change`, legacy PowerPoint standalone; связь с production пока не доказана | OPEN |
+| TEST-003 | P2 | Test fixtures | Обновить 68 legacy tests к Application Runtime/текущим routes; задать file-transfer/platform capabilities в 7 Fleet fixtures и исправить длину RGBA в 1 image fixture; assertions и production contract не ослаблять | OPEN |
 | INPUT-001 | P2 | Drag & Drop | Проверить реальные Explorer Drop в список/центр/Player, смешанные форматы, дубликаты и отсутствие autoplay | OWNER PENDING |
 | WINDOW-001 | P1 | Fullscreen/Focus | Проверить первоначальный фокус, клавиатуру, Z-order, скрытие курсора и отсутствие мелькания на физических мониторах | OWNER PENDING |
 | RASTER-001 | P2 | Raster/PDF/Image | Подтвердить визуально отсутствие перекрытий; нарисованная текстура не является аппаратной гарантией | OWNER PENDING |

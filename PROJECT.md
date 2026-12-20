@@ -98,10 +98,20 @@ Active StartSelected mode не перезаписывает next preference. Sco
 Все callbacks проверяются по session/group/show/material/generation/operation identity.
 Timeout не доказывает закрытие COM или worker. Смена роли ждёт подтверждённого shutdown;
 при Unconfirmed новая роль не создаётся. Фоновые workers входят в ShutdownBarrier.
+После Reset устаревшие пользовательские намерения отменяются по monotonic scoped boundary,
+а подтверждения исполнения сохраняются и применяются по identity, независимо от CommandId.
+
+AgentShow разделяет заменяемые observations, operation completions и terminal lifecycle:
+обычная очередь не может вытеснить Closed/CloseFailed/Error или результат принятой операции
+без явного Unconfirmed. Sync отделяет terminal transfer/session events от Progress; переполнение
+критического пути завершает затронутую session/transfer и не останавливает остальные Agent.
 
 PSE interactive analysis выполняется в отдельном generation-aware worker с bounded queue,
-results и кэшем; Close/Reset и независимые материалы не ждут ZIP/XML. Файловый журнал
-использует отдельный bounded asynchronous writer с batching и не делает disk I/O в Runtime/UI.
+results и кэшем; Close/Reset и независимые материалы не ждут ZIP/XML. Активный анализ имеет
+120-секундный deadline, panic превращается в явный Failed; результаты и кэш делят один Arc.
+Навсегда зависший in-process analyzer требует процессной изоляции из будущего roadmap.
+Файловый журнал использует отдельный bounded asynchronous writer с batching и не делает
+disk I/O в Runtime/UI.
 
 ## Application API и GUI
 

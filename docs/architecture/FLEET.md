@@ -52,6 +52,14 @@ Sync progress: при Full запрос сохраняется в `AgentConn.can
 отправки либо честного session reset по deadline. Переполнение обычных команд возвращает
 Busy/Failed, terminal backlog при потере доставки становится Unconfirmed, а не успешным Idle.
 
+Sync имеет отдельные bounded ordinary и critical входы по 256. FileOfferResult/FileReady/
+FileFailed, AgentOnline/Offline/Removed, LocalFail, SourceChanged и WorkerFinished не
+конкурируют с Progress. Critical overflow фиксируется ограниченным набором identity, даёт
+затронутой transfer Failed/Unconfirmed и Reset только её session; остальные Agent продолжают
+работу. WSS failure terminal сообщения завершает свою session. При Cancel ACK timeout Reset
+ставится в канал ёмкости 1: Full означает уже поставленный Reset той же session, Closed
+переводит Agent в offline. Ни Progress, ни heartbeat, ни Reset не ждут blocking send.
+
 Raster preparation связана с SHA исходника и профилем экспорта. Offline import использует
 тот же SharedCache, но отдельные temporary paths и не смешивается с сетевой докачкой.
 Формат пакета описан в `../design/OFFLINE_PACK.md`.

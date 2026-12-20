@@ -37,8 +37,9 @@ Start во время Close является новым intent и использ
 | Agent commands / ForceReset | 16 / 16; последовательные команды сохраняют порядок |
 | Presentation latest / releases / outbound | 1 / 64 / 128; latest coalescing, terminal overflow → Unconfirmed |
 | CacheJob / CacheResult | 32 / 32; backpressure вне управляющих потоков |
-| AgentShow events / Esc | 128 / 4; Esc обрабатывается до telemetry |
-| Sync input / cancel / reset / hash / file data | 256 / 64 / 1 / 32 / 8; cancel сохраняется до отправки |
+| AgentShow observations / completions / terminal generations | 128 / 64 / 4; observations latest-wins, completions отдельно, terminal per generation; overflow → Failed/Unconfirmed без ложного release |
+| AgentShow Esc / Chairman | 4 / 32; Esc до telemetry, переполнение Esc сворачивается в один one-bit сигнал без replay |
+| Sync ordinary / critical / cancel / reset / hash / file data | 256 / 256 / 64 / 1 / 32 / 8; Progress не конкурирует с terminal, cancel сохраняется до отправки |
 | PowerPoint normal / priority | 64 / 32; FIFO, Full даёт ошибку или Unconfirmed |
 
 Journal не выполняет filesystem write или flush в Runtime/UI. PSE analysis не выполняется
@@ -73,6 +74,13 @@ Agent использует отдельную bounded priority queue. Подтв
 release и native background; недоступные/частичные результаты публикуются честно.
 Индивидуальный Reset подавляет auto-return только старого ShowId. Явный Restore создаёт
 новый ShowId; следующий материал восстанавливает обычную политику участия.
+
+Reset boundary отменяет только старые пользовательские намерения соответствующего scope.
+`LocalEngine`, `LocalNavigationOutcome`, `EffectResult` и `RecoveryCleanup` не отбрасываются
+по меньшему CommandId: их применимость определяется runtime/session/group/show/generation/
+operation guards. Поздний terminal может завершить старый retirement, но не меняет новый показ.
+Старый Reset не понижает новый floor; per-Agent таблица ограничена 256 записями, очищается при
+удалении/reset устройств, а при переполнении используется консервативный global boundary.
 
 Reconnect/Restore использует актуальный material и absolute target, не replay старых
 relative actions. Неизвестная animation phase остаётся Unknown, Restore завершается `Unconfirmed`

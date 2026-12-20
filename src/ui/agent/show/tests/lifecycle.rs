@@ -41,6 +41,27 @@ use super::*;
     }
 
     #[test]
+    fn saturated_escape_queue_coalesces_without_replaying_relative_action() {
+        let mut show = empty_show();
+        show.scene = Some(SceneState {
+            kind: SceneKind::Background,
+            timer: None,
+            revision: 7,
+        });
+        show.scene_revision = 7;
+        show.stage_visible = true;
+        show.esc_fallback
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        show.poll_event_delivery();
+        assert!(show.stage_visible);
+        let first = show.esc_at;
+        assert!(first.is_some(), "сигнал переполнения обрабатывается один раз");
+        show.poll_event_delivery();
+        assert_eq!(show.esc_at, first, "coalesced Esc не повторяется на следующем poll");
+        assert!(show.scene.is_some());
+    }
+
+    #[test]
     fn active_material_escape_keeps_existing_close_path() {
         let mut show = empty_show();
         let mut active = current(1, 10, file("a.pdf", 'a'));
@@ -1305,4 +1326,233 @@ use super::*;
                 && status.error.as_deref().is_some_and(|error| error.starts_with("release backlog unconfirmed"))
         }));
         eprintln!("F12 PASS release_backlog={} capacity={}", releases.len(), MAX_RELEASE_BACKLOG);
+    }
+
+
+    fn saturate_ppt_observations(show: &AgentShow, gen: u64) {
+        for seq in 0..AGENT_SHOW_EVENT_QUEUE {
+            show.host.test_emit(
+                gen,
+                ppt::PptEvent::Telemetry {
+                    seq: seq as u64,
+                    slide: 1,
+                    total: 3,
+                    click_index: Some(0),
+                    click_count: Some(2),
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn saturated_observations_preserve_closed_and_allow_image_then_pptx() {
+        let mut show = empty_show();
+        let mut native = current(1, 10, file("a.pptx", 'a'));
+        native.open_started = true;
+        native.com_gen = 10;
+        show.current = Some(native);
+        show.status.operation_id = 1;
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Closing;
+        saturate_ppt_observations(&show, 10);
+        show.host.test_emit(10, ppt::PptEvent::Closed);
+        show.poll_event_delivery();
+        assert!(show.current.is_none());
+        assert_eq!(show.status.phase, PresentationPhase::Idle);
+
+        test_open(&mut show, 2, 20, file("photo.jpg", 'b'));
+        assert_eq!(show.current.as_ref().map(|current| current.show_id), Some(20));
+        show.close(3, 20);
+        assert!(show.current.is_none());
+        test_open(&mut show, 4, 30, file("next.pptx", 'c'));
+        assert_eq!(show.current.as_ref().map(|current| current.show_id), Some(30));
+        assert_eq!(show.status.phase, PresentationPhase::Preparing);
+    }
+
+    #[test]
+    fn saturated_observations_preserve_close_failed_and_later_release() {
+        let mut show = empty_show();
+        let mut native = current(1, 10, file("a.pptx", 'a'));
+        native.open_started = true;
+        native.closing = true;
+        native.com_gen = 10;
+        show.current = Some(native);
+        show.status.operation_id = 2;
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Closing;
+        saturate_ppt_observations(&show, 10);
+        show.host.test_emit(10, ppt::PptEvent::CloseFailed("busy".into()));
+        show.poll_event_delivery();
+        assert!(show.current.is_some());
+        assert_eq!(show.status.phase, PresentationPhase::Failed);
+        assert!(show.status.error.as_deref().is_some_and(|error| error.contains("busy")));
+
+        show.host.test_emit(10, ppt::PptEvent::Closed);
+        show.poll_event_delivery();
+        assert!(show.current.is_none());
+        assert_eq!(show.status.phase, PresentationPhase::Idle);
+        test_open(&mut show, 3, 20, file("next.pptx", 'b'));
+        assert_eq!(show.current.as_ref().map(|current| current.show_id), Some(20));
+    }
+
+    #[test]
+    fn saturated_observations_preserve_operation_completions() {
+        let mut show = empty_show();
+        let mut native = current(1, 10, file("a.pptx", 'a'));
+        native.com_gen = 10;
+        native.phase = PptPhase::Shown;
+        show.current = Some(native);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(1);
+        show.status.total_slides = Some(3);
+        show.goto_in_flight = Some(GotoFlight {
+            request: GotoRequest {
+                operation_id: 501,
+                show_id: 10,
+                slide: 2,
+                click: None,
+                absolute: false,
+            },
+            request_id: 51,
+            com_gen: 10,
+            started_click: Some(0),
+            deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
+        });
+        show.native_action_inflight.push_back(AgentNativeActionFlight {
+            request_id: 52,
+            operation_id: 502,
+            show_id: 10,
+            deadline: Instant::now() + NATIVE_ACTION_CONFIRM_TIMEOUT,
+            trigger: None,
+        });
+        saturate_ppt_observations(&show, 10);
+        show.host.test_emit(10, ppt::PptEvent::GotoCompleted {
+            request_id: 51,
+            result: Err("injected goto failure".into()),
+        });
+        show.host.test_emit(10, ppt::PptEvent::NativeActionCompleted {
+            request_id: 52,
+            action: ppt::NavAction::Next,
+            executed: false,
+            result: Err("injected native failure".into()),
+        });
+        show.poll_event_delivery();
+        assert!(show.goto_in_flight.is_none());
+        assert!(show.native_action_inflight.is_empty());
+        assert_eq!(show.status.operation_id, 502);
+        assert!(show.status.error.as_deref().is_some_and(|error| error.contains("injected native failure")));
+    }
+
+    #[test]
+    fn saturated_observations_do_not_apply_stale_closed_to_new_generation() {
+        let mut show = empty_show();
+        let mut native = current(2, 20, file("new.pptx", 'b'));
+        native.com_gen = 20;
+        native.phase = PptPhase::Shown;
+        show.current = Some(native);
+        show.status.show_id = 20;
+        show.status.phase = PresentationPhase::Shown;
+        saturate_ppt_observations(&show, 10);
+        show.host.test_emit(10, ppt::PptEvent::Closed);
+        show.poll_event_delivery();
+        assert_eq!(show.current.as_ref().map(|current| current.com_gen), Some(20));
+        assert_eq!(show.status.phase, PresentationPhase::Shown);
+        assert_eq!(show.status.show_id, 20);
+    }
+
+    #[test]
+    fn completion_queue_overflow_fails_pending_operation_without_replay() {
+        let mut show = empty_show();
+        let mut native = current(1, 10, file("a.pptx", 'a'));
+        native.com_gen = 10;
+        native.phase = PptPhase::Shown;
+        show.current = Some(native);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(1);
+        show.goto_in_flight = Some(GotoFlight {
+            request: GotoRequest {
+                operation_id: 501,
+                show_id: 10,
+                slide: 2,
+                click: None,
+                absolute: false,
+            },
+            request_id: 51,
+            com_gen: 10,
+            started_click: Some(0),
+            deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
+        });
+        for request_id in 1..=AGENT_SHOW_COMPLETION_QUEUE as u64 {
+            show.host.test_emit(10, ppt::PptEvent::ActivateCompleted {
+                request_id,
+                result: Ok(()),
+            });
+        }
+        show.host.test_emit(10, ppt::PptEvent::GotoCompleted {
+            request_id: 51,
+            result: Ok(()),
+        });
+        show.poll_event_delivery();
+        assert!(show.goto_in_flight.is_none());
+        assert_eq!(show.status.operation_id, 501);
+        assert!(show.status.error.as_deref().is_some_and(|error| error.contains("completions")));
+        assert_eq!(show.current.as_ref().map(|current| current.com_gen), Some(10));
+    }
+
+    #[test]
+    fn terminal_mailbox_overflow_is_unconfirmed_not_false_idle() {
+        let mut show = empty_show();
+        let mut native = current(1, 10, file("a.pptx", 'a'));
+        native.open_started = true;
+        native.com_gen = 10;
+        show.current = Some(native);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Closing;
+        for stale in 1..=AGENT_SHOW_TERMINAL_GENERATIONS as u64 {
+            show.host.test_emit(stale, ppt::PptEvent::CloseFailed("stale".into()));
+        }
+        show.host.test_emit(10, ppt::PptEvent::Closed);
+        show.poll_event_delivery();
+        assert_eq!(show.status.phase, PresentationPhase::Failed);
+        assert!(show.current.is_some() || show.finishing.is_some());
+        assert!(show.status.error.as_deref().is_some_and(|error| error.contains("reserved mailbox")));
+    }
+
+
+    #[test]
+    fn queued_position_is_applied_before_matching_goto_completion() {
+        let mut show = empty_show();
+        let mut native = current(1, 10, file("a.pptx", 'a'));
+        native.com_gen = 10;
+        native.phase = PptPhase::Shown;
+        show.current = Some(native);
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(1);
+        show.status.total_slides = Some(3);
+        show.goto_in_flight = Some(GotoFlight {
+            request: GotoRequest {
+                operation_id: 501,
+                show_id: 10,
+                slide: 2,
+                click: None,
+                absolute: true,
+            },
+            request_id: 51,
+            com_gen: 10,
+            started_click: Some(0),
+            deadline: Instant::now() + GOTO_CONFIRM_TIMEOUT,
+        });
+        show.host.test_emit(10, ppt::PptEvent::Pos(2, 3));
+        show.host.test_emit(10, ppt::PptEvent::GotoCompleted {
+            request_id: 51,
+            result: Ok(()),
+        });
+        show.poll_event_delivery();
+        assert_eq!(show.status.current_slide, Some(2));
+        assert_eq!(show.status.operation_id, 501);
+        assert_eq!(show.status.error, None);
+        assert!(show.goto_in_flight.is_none());
     }

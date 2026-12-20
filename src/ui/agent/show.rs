@@ -1,7 +1,7 @@
 use crate::*;
 use super::native_stage;
 use presentator_core::interactive::{InteractiveTrigger, MediaIdentity, TriggerIdentity};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use fleet::AgentHandle;
 use material::{DisplayMode, MaterialKind};
@@ -44,6 +44,9 @@ const RASTER_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_EXPLICIT_INTENTS: usize = 32;
 const MAX_RELEASE_BACKLOG: usize = 64;
 const AGENT_SHOW_EVENT_QUEUE: usize = 128;
+const AGENT_SHOW_COMPLETION_QUEUE: usize = 64;
+const AGENT_SHOW_CHAIRMAN_QUEUE: usize = 32;
+const AGENT_SHOW_TERMINAL_GENERATIONS: usize = 4;
 const AGENT_SHOW_ESC_QUEUE: usize = 4;
 const EXPLICIT_INTENT_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const EXPLICIT_INPUT_PREPARE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -55,9 +58,140 @@ fn keep_background_after_failure(keep_stage: bool, scene: bool, stage_ready: boo
     keep_stage || scene || stage_ready
 }
 
-enum AgentShowEvent {
-    Ppt(u64, ppt::PptEvent),
-    ChairmanNavigation(ppt::NavAction),
+#[derive(Default)]
+struct PptObservationQueue {
+    events: VecDeque<(u64, ppt::PptEvent)>,
+}
+
+impl PptObservationQueue {
+    fn push(&mut self, generation: u64, event: ppt::PptEvent) {
+        let metrics = presentator_diagnostics::queue::register(
+            "agent.show.ppt.observations",
+            AGENT_SHOW_EVENT_QUEUE,
+        );
+        if self.events.len() >= AGENT_SHOW_EVENT_QUEUE {
+            self.events.pop_front();
+            metrics.dequeued();
+            metrics.coalesced();
+        }
+        self.events.push_back((generation, event));
+        metrics.enqueued();
+    }
+
+    fn pop(&mut self) -> Option<(u64, ppt::PptEvent)> {
+        let event = self.events.pop_front();
+        if event.is_some() {
+            presentator_diagnostics::queue::register(
+                "agent.show.ppt.observations",
+                AGENT_SHOW_EVENT_QUEUE,
+            )
+            .dequeued();
+        }
+        event
+    }
+}
+
+#[derive(Default)]
+struct PptEventOverflow {
+    generations: BTreeSet<u64>,
+    all_generations: bool,
+}
+
+impl PptEventOverflow {
+    fn record(&mut self, generation: u64) {
+        if self.all_generations {
+            return;
+        }
+        if self.generations.len() >= AGENT_SHOW_TERMINAL_GENERATIONS
+            && !self.generations.contains(&generation)
+        {
+            self.generations.clear();
+            self.all_generations = true;
+            return;
+        }
+        self.generations.insert(generation);
+    }
+
+    fn applies_to(&self, generation: u64) -> bool {
+        self.all_generations || self.generations.contains(&generation)
+    }
+}
+
+#[derive(Default)]
+struct PptTerminalMailbox {
+    events: BTreeMap<u64, ppt::PptEvent>,
+    overflow: PptEventOverflow,
+}
+
+impl PptTerminalMailbox {
+    fn push(&mut self, generation: u64, event: ppt::PptEvent) {
+        let metrics = presentator_diagnostics::queue::register(
+            "agent.show.ppt.terminal",
+            AGENT_SHOW_TERMINAL_GENERATIONS,
+        );
+        if let Some(previous) = self.events.get_mut(&generation) {
+            if matches!(previous, ppt::PptEvent::Closed) {
+                metrics.coalesced();
+                return;
+            }
+            *previous = event;
+            metrics.coalesced();
+            return;
+        }
+        if self.events.len() >= AGENT_SHOW_TERMINAL_GENERATIONS {
+            self.overflow.record(generation);
+            metrics.dropped();
+            presentator_diagnostics::jlog_critical!(
+                "[AgentShow] TERMINAL_MAILBOX_UNCONFIRMED generation={generation}"
+            );
+            return;
+        }
+        self.events.insert(generation, event);
+        metrics.enqueued();
+    }
+
+    fn drain(&mut self) -> (BTreeMap<u64, ppt::PptEvent>, PptEventOverflow) {
+        let metrics = presentator_diagnostics::queue::register(
+            "agent.show.ppt.terminal",
+            AGENT_SHOW_TERMINAL_GENERATIONS,
+        );
+        for _ in 0..self.events.len() {
+            metrics.dequeued();
+        }
+        (
+            std::mem::take(&mut self.events),
+            std::mem::take(&mut self.overflow),
+        )
+    }
+}
+
+fn ppt_event_is_terminal(event: &ppt::PptEvent) -> bool {
+    matches!(
+        event,
+        ppt::PptEvent::Ended
+            | ppt::PptEvent::Closed
+            | ppt::PptEvent::CloseFailed(_)
+            | ppt::PptEvent::Error(_)
+    )
+}
+
+fn ppt_event_is_completion(event: &ppt::PptEvent) -> bool {
+    matches!(
+        event,
+        ppt::PptEvent::Ready(..)
+            | ppt::PptEvent::WindowChanged { .. }
+            | ppt::PptEvent::MediaCompleted { .. }
+            | ppt::PptEvent::ActivateCompleted { .. }
+            | ppt::PptEvent::VisibilityConfirmed { .. }
+            | ppt::PptEvent::GotoCompleted { .. }
+            | ppt::PptEvent::NextCompleted { .. }
+            | ppt::PptEvent::NativeActionCompleted { .. }
+            | ppt::PptEvent::NativeTriggerCompleted { .. }
+            | ppt::PptEvent::AnimationMetadata { .. }
+            | ppt::PptEvent::PreviewOpened { .. }
+            | ppt::PptEvent::PreviewExported { .. }
+            | ppt::PptEvent::PreviewClosed { .. }
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -517,7 +651,13 @@ pub(crate) struct AgentShow {
     /// ограниченной телеметрии без спама сетью.
     video_position_published: Option<f64>,
     video_position_published_at: Instant,
-    rx: Receiver<AgentShowEvent>,
+    observations: std::sync::Arc<std::sync::Mutex<PptObservationQueue>>,
+    completion_rx: Receiver<(u64, ppt::PptEvent)>,
+    terminal_events: std::sync::Arc<std::sync::Mutex<PptTerminalMailbox>>,
+    completion_overflow: std::sync::Arc<std::sync::Mutex<PptEventOverflow>>,
+    chairman_rx: Receiver<ppt::NavAction>,
+    chairman_input_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    esc_fallback: std::sync::Arc<std::sync::atomic::AtomicBool>,
     esc_rx: Receiver<()>,
     cache: Option<fleet::transfer::SharedCache>,
     current: Option<AgentPresentation>,
@@ -1486,26 +1626,69 @@ impl AgentShow {
         cache: Option<fleet::transfer::SharedCache>,
         pse: std::sync::Arc<super::pse::PseBridge>,
     ) -> Self {
-        let (tx, rx) = std::sync::mpsc::sync_channel(AGENT_SHOW_EVENT_QUEUE);
+        let observations = std::sync::Arc::new(std::sync::Mutex::new(
+            PptObservationQueue::default(),
+        ));
+        let (completion_tx, completion_rx) =
+            std::sync::mpsc::sync_channel(AGENT_SHOW_COMPLETION_QUEUE);
+        let (chairman_tx, chairman_rx) =
+            std::sync::mpsc::sync_channel(AGENT_SHOW_CHAIRMAN_QUEUE);
         let (esc_tx, esc_rx) = std::sync::mpsc::sync_channel(AGENT_SHOW_ESC_QUEUE);
-        let event_tx = tx.clone();
+        let terminal_events = std::sync::Arc::new(std::sync::Mutex::new(
+            PptTerminalMailbox::default(),
+        ));
+        let completion_overflow = std::sync::Arc::new(std::sync::Mutex::new(
+            PptEventOverflow::default(),
+        ));
+        let chairman_input_failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let esc_fallback = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let host_terminal = terminal_events.clone();
+        let host_overflow = completion_overflow.clone();
+        let host_observations = observations.clone();
         let host = ppt::Host::new(move |gen, event| {
-            if event_tx.try_send(AgentShowEvent::Ppt(gen, event)).is_err() {
-                presentator_diagnostics::jlog_critical!(
-                    "[AgentShow] EVENT_QUEUE_UNCONFIRMED generation={gen}"
+            if ppt_event_is_terminal(&event) {
+                host_terminal
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(gen, event);
+            } else if ppt_event_is_completion(&event) {
+                let metrics = presentator_diagnostics::queue::register(
+                    "agent.show.ppt.completions",
+                    AGENT_SHOW_COMPLETION_QUEUE,
                 );
+                match completion_tx.try_send((gen, event)) {
+                    Ok(()) => metrics.enqueued(),
+                    Err(_) => {
+                        host_overflow
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .record(gen);
+                        metrics.dropped();
+                        presentator_diagnostics::jlog_critical!(
+                            "[AgentShow] COMPLETION_QUEUE_UNCONFIRMED generation={gen}"
+                        );
+                    }
+                }
+            } else {
+                host_observations
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(gen, event);
             }
         });
+        let esc_overflow = esc_fallback.clone();
         ppt::install_esc_hook(move || {
             if esc_tx.try_send(()).is_err() {
-                presentator_diagnostics::jlog_critical!("[AgentShow] ESC_QUEUE_FULL");
+                esc_overflow.store(true, std::sync::atomic::Ordering::SeqCst);
+                presentator_diagnostics::jlog_critical!("[AgentShow] ESC_QUEUE_COALESCED");
             }
         });
-        let navigation_tx = tx.clone();
+        let chairman_overflow = chairman_input_failed.clone();
         ppt::install_chairman_navigation_hook(move |action| {
-            if navigation_tx.try_send(AgentShowEvent::ChairmanNavigation(action)).is_err() {
+            if chairman_tx.try_send(action).is_err() {
+                chairman_overflow.store(true, std::sync::atomic::Ordering::SeqCst);
                 presentator_diagnostics::jlog_critical!(
-                    "[AgentShow] CHAIRMAN_EVENT_QUEUE_FULL action={action:?}"
+                    "[AgentShow] CHAIRMAN_EVENT_REJECTED action={action:?}"
                 );
             }
         });
@@ -1523,7 +1706,13 @@ impl AgentShow {
             pending_video_mute: None,
             video_position_published: None,
             video_position_published_at: Instant::now(),
-            rx,
+            observations,
+            completion_rx,
+            terminal_events,
+            completion_overflow,
+            chairman_rx,
+            chairman_input_failed,
+            esc_fallback,
             esc_rx,
             cache,
             current: None,
@@ -4304,6 +4493,205 @@ impl AgentShow {
         self.dirty = true;
     }
 
+    fn fail_ppt_pending_operations(&mut self, gen: u64, reason: &str) {
+        if let Some(flight) = self
+            .goto_in_flight
+            .filter(|flight| flight.com_gen == gen)
+        {
+            self.goto_completed(gen, flight.request_id, Err(reason.to_string()));
+        }
+        let flights: Vec<AgentNativeActionFlight> = self
+            .native_action_inflight
+            .iter()
+            .filter(|flight| {
+                flight.show_id
+                    == self
+                        .current
+                        .as_ref()
+                        .filter(|current| current.com_gen == gen)
+                        .map_or(0, |current| current.show_id)
+            })
+            .cloned()
+            .collect();
+        for flight in flights {
+            let Some(index) = self
+                .native_action_inflight
+                .iter()
+                .position(|pending| pending.request_id == flight.request_id)
+            else {
+                continue;
+            };
+            self.native_action_inflight.remove(index);
+            self.status.operation_id = flight.operation_id;
+            self.status.error = Some(format!("Native-действие: {reason}"));
+            if let Some(trigger) = flight.trigger {
+                self.status.trigger = Some(crate::fleet::protocol::TriggerObservation {
+                    trigger,
+                    visual_change: false,
+                });
+            }
+            self.dirty = true;
+        }
+        if self.current.as_ref().is_some_and(|current| current.com_gen == gen) {
+            self.activation_in_flight = None;
+        }
+    }
+
+    fn ppt_completion_overflow(&mut self, gen: u64) {
+        let reason = "результат PowerPoint операции не подтверждён: очередь completions переполнена";
+        self.fail_ppt_pending_operations(gen, reason);
+        if self.current.as_ref().is_some_and(|current| current.com_gen == gen) {
+            let closing = self.current.as_ref().is_some_and(|current| current.closing);
+            let starting = matches!(
+                self.status.phase,
+                PresentationPhase::Preparing | PresentationPhase::Starting
+            );
+            if closing {
+                if let Some(current) = self.current.as_mut() {
+                    current.close_posted = false;
+                    current.failure = Some(reason.into());
+                }
+                self.status.phase = PresentationPhase::Failed;
+                self.status.error = Some(reason.into());
+                self.dirty = true;
+            } else if starting && self.finishing.is_none() {
+                self.fail_current(reason.into());
+            } else {
+                self.status.focus = PresentationFocus::Unconfirmed;
+                self.status.error = Some(reason.into());
+                self.dirty = true;
+            }
+        }
+        if self
+            .finishing
+            .as_ref()
+            .is_some_and(|finishing| finishing.com_gen == gen)
+        {
+            if let Some(finishing) = self.finishing.as_mut() {
+                finishing.failure = Some(reason.into());
+            }
+            if self.current.is_none() {
+                self.status.phase = PresentationPhase::Failed;
+                self.status.error = Some(reason.into());
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn ppt_terminal_overflow(&mut self, gen: u64) {
+        let reason = "terminal результат PowerPoint не подтверждён: переполнение reserved mailbox";
+        self.fail_ppt_pending_operations(gen, reason);
+        if self.current.as_ref().is_some_and(|current| current.com_gen == gen) {
+            if self.finishing.is_none() {
+                self.fail_current(reason.into());
+            } else {
+                if let Some(current) = self.current.as_mut() {
+                    current.closing = true;
+                    current.close_posted = false;
+                    current.failure = Some(reason.into());
+                }
+                self.status.phase = PresentationPhase::Failed;
+                self.status.focus = PresentationFocus::Unconfirmed;
+                self.status.error = Some(reason.into());
+                self.dirty = true;
+            }
+        }
+        if self
+            .finishing
+            .as_ref()
+            .is_some_and(|finishing| finishing.com_gen == gen)
+        {
+            if let Some(finishing) = self.finishing.as_mut() {
+                finishing.close_posted = false;
+                finishing.failure = Some(reason.into());
+            }
+            if self.current.is_none() {
+                self.status.phase = PresentationPhase::Failed;
+                self.status.focus = PresentationFocus::Unconfirmed;
+                self.status.error = Some(reason.into());
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn poll_event_delivery(&mut self) {
+        while self.esc_rx.try_recv().is_ok() {
+            self.esc();
+        }
+        if self
+            .esc_fallback
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.esc();
+        }
+        // Сначала применяем уже ожидающие observations: GotoCompleted проверяет
+        // фактическую позицию и не должен обгонять Pos из того же COM-перехода.
+        loop {
+            let next = self
+                .observations
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .pop();
+            let Some((gen, event)) = next else { break };
+            self.ppt_event(gen, event);
+        }
+        while let Ok((gen, event)) = self.completion_rx.try_recv() {
+            presentator_diagnostics::queue::register(
+                "agent.show.ppt.completions",
+                AGENT_SHOW_COMPLETION_QUEUE,
+            )
+            .dequeued();
+            self.ppt_event(gen, event);
+        }
+        let (terminal, terminal_overflow) = self
+            .terminal_events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .drain();
+        for (gen, event) in terminal {
+            self.ppt_event(gen, event);
+        }
+        let completion_overflow = std::mem::take(
+            &mut *self
+                .completion_overflow
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+        for gen in [
+            self.current.as_ref().map(|current| current.com_gen),
+            self.finishing.as_ref().map(|finishing| finishing.com_gen),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|gen| completion_overflow.applies_to(*gen))
+        .collect::<BTreeSet<_>>() {
+            self.ppt_completion_overflow(gen);
+        }
+        for gen in [
+            self.current.as_ref().map(|current| current.com_gen),
+            self.finishing.as_ref().map(|finishing| finishing.com_gen),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|gen| terminal_overflow.applies_to(*gen))
+        .collect::<BTreeSet<_>>() {
+            self.ppt_terminal_overflow(gen);
+        }
+        while let Ok(action) = self.chairman_rx.try_recv() {
+            self.queue_chairman_explicit_action(action);
+        }
+        if self
+            .chairman_input_failed
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.status.error = Some(
+                "Ввод Chairman отклонён переполнением; действие не выполнено и не повторяется"
+                    .into(),
+            );
+            self.dirty = true;
+        }
+    }
+
     pub(crate) fn poll(&mut self) {
         if self.session_changed_at.is_some_and(|since| since.elapsed() >= Duration::from_secs(5)) {
             self.session_changed_at = None;
@@ -4328,17 +4716,7 @@ impl AgentShow {
         self.poll_resolve();
         self.poll_animation_analysis();
         self.poll_media_status();
-        while self.esc_rx.try_recv().is_ok() {
-            self.esc();
-        }
-        while let Ok(event) = self.rx.try_recv() {
-            match event {
-                AgentShowEvent::Ppt(gen, event) => self.ppt_event(gen, event),
-                AgentShowEvent::ChairmanNavigation(action) => {
-                    self.queue_chairman_explicit_action(action)
-                }
-            }
-        }
+        self.poll_event_delivery();
         self.poll_pdf();
         self.poll_image();
         self.poll_raster();

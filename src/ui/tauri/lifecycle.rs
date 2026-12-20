@@ -575,6 +575,10 @@ pub(super) fn shared_physical_action(
     let marker = format!("{input}:{action}");
     let started = std::time::Instant::now();
     std::fs::write(ready, format!("{marker}\n")).map_err(|error| error.to_string())?;
+    embedded_log(&format!(
+        "SHARED_CHAIRMAN_WAIT_INPUT marker={marker} done_file={}",
+        done.display()
+    ));
     embedded_wait(api, |_| {
         std::fs::read_to_string(done).is_ok_and(|value| value.trim() == marker)
     }, "physical Chairman keyboard input")?;
@@ -1500,19 +1504,28 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
     };
     embedded_submit(&api, start_command, &mut sequence)?;
     if matches!(kind, presentator_core::material::MaterialKind::PowerPoint | presentator_core::material::MaterialKind::Video)
-        && std::env::var_os("PRESENTATOR_PROBE_CLOSE_DURING_OPEN").is_some()
+        && (std::env::var_os("PRESENTATOR_PROBE_CLOSE_DURING_OPEN").is_some()
+            || std::env::var_os("PRESENTATOR_PROBE_RESET_DURING_OPEN").is_some())
     {
-        embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
+        let reset = std::env::var_os("PRESENTATOR_PROBE_RESET_DURING_OPEN").is_some();
+        embedded_submit(&api, if reset {
+            presentator_api::UserCommand::ForceResetShow
+        } else {
+            presentator_api::UserCommand::CloseShow
+        }, &mut sequence)?;
         embedded_wait(&api, |snapshot| {
             snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle
-        }, "embedded Close during Open")?;
+                && snapshot.active_show.is_none()
+                && real_agent_ids.iter().all(|agent_id| snapshot.participation.agents.iter()
+                    .any(|agent| &agent.agent_id == agent_id && !agent.showing))
+        }, if reset { "embedded Reset during Open" } else { "embedded Close during Open" })?;
         if kind == presentator_core::material::MaterialKind::PowerPoint {
             let (leases, players, operations) = controller.ooxml.diagnostics();
             if leases != 0 || players != 0 || operations != 0 {
-                return Err("Close во время OOXML Open оставил pending resources".into());
+                return Err("Close/Reset во время OOXML Open оставил pending resources".into());
             }
         }
-        return Ok(format!("EMBEDDED_PLAYER_PROBE OK kind={kind:?} close_during_open=true"));
+        return Ok(format!("EMBEDDED_PLAYER_PROBE OK kind={kind:?} close_during_open={} reset_during_open={reset}", !reset));
     }
     if kind == presentator_core::material::MaterialKind::Video
         && std::env::var_os("PRESENTATOR_PROBE_VIDEO_ERROR").is_some()
@@ -2681,6 +2694,19 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
     }
     let close_started = std::time::Instant::now();
     embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
+    if std::env::var_os("PRESENTATOR_PROBE_RESET_DURING_CLOSE").is_some() {
+        embedded_submit(&api, presentator_api::UserCommand::ForceResetShow, &mut sequence)?;
+        embedded_wait(&api, |snapshot| {
+            snapshot.active_show.is_none()
+                && real_agent_ids.iter().all(|agent_id| snapshot.participation.agents.iter()
+                    .any(|agent| &agent.agent_id == agent_id && !agent.showing))
+                && snapshot.emergency.iter().any(|reset| {
+                    reset.agent_id.is_none()
+                        && reset.targets.iter().all(|target| target.state == "confirmed")
+                })
+        }, "embedded Reset during Close")?;
+        embedded_log("EMBEDDED_PLAYER_PROBE RESET_DURING_CLOSE confirmed=true resources=released");
+    }
     if std::env::var_os("PRESENTATOR_PROBE_REPEATED_CLOSE").is_some() {
         embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
     }
@@ -2985,7 +3011,11 @@ fn embedded_image_failure_recovery_probe(
     embedded_wait(api, |snapshot| {
         snapshot.active_show.is_none() && snapshot.emergency.iter().any(|reset| {
             reset.group_id == group_id && reset.targets.len() == real_agent_ids.len()
-                && reset.targets.iter().all(|target| target.state == "confirmed")
+                && reset.targets.iter().all(|target| {
+                    target.state == "confirmed"
+                        || (target.state == "failed"
+                            && target.error.as_deref().is_some_and(|error| error.contains("фон")))
+                })
         })
     }, "ForceReset after Image failure")?;
     embedded_submit(api, presentator_api::UserCommand::StartShow {
@@ -3010,7 +3040,7 @@ fn embedded_image_failure_recovery_probe(
     if controller.ooxml.diagnostics() != (0, 0, 0) {
         return Err("Image failure recovery оставил OOXML resource".into());
     }
-    embedded_log("EMBEDDED_PLAYER_PROBE IMAGE_ERROR_RECOVERY reset=confirmed pptx_reopen=shown close=idle");
+    embedded_log("EMBEDDED_PLAYER_PROBE IMAGE_ERROR_RECOVERY reset=terminal background_unconfirmed=explicit pptx_reopen=shown close=idle");
     Ok(())
 }
 

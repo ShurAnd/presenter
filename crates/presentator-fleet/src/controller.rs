@@ -2648,6 +2648,7 @@ async fn session_loop(
     let (reset_tx, mut reset_rx) = mpsc::channel::<()>(super::sync::SYNC_RESET_QUEUE);
     let mut cancelled = CancelledTransfers::default();
     let mut retained_commands = VecDeque::new();
+    let mut sync_error = None;
     if let Some(sync) = &sync {
         if let Err(error) = sync.try_send(super::sync::Input::AgentOnline {
             agent_id: hello.agent_id.clone(),
@@ -2664,9 +2665,10 @@ async fn session_loop(
             },
         }) {
             presentator_diagnostics::jlog_critical!(
-                "[FleetController] SYNC_AGENT_ONLINE_DEFERRED agent={} session={session} reason={error}",
+                "[FleetController] SYNC_AGENT_ONLINE_REJECTED agent={} session={session} reason={error}",
                 hello.agent_id,
             );
+            sync_error = Some(format!("Sync не принял AgentOnline: {error}"));
         }
     }
     let mut last_seen = Instant::now();
@@ -2676,6 +2678,9 @@ async fn session_loop(
     let mut interval = tokio::time::interval(Duration::from_millis(500));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let result = 'session: loop {
+        if let Some(error) = sync_error {
+            break Err(error);
+        }
         tokio::select! {
             biased;
             _ = &mut kick_rx => {
@@ -2891,29 +2896,41 @@ async fn session_loop(
                             }
                             Ok(AgentToController::FileOfferResult { transfer_id, agent_id, result }) if agent_id == hello.agent_id => {
                                 if let Some(sync) = &sync {
-                                    let _ = sync.try_send(super::sync::Input::Response {
+                                    if let Err(error) = sync.try_send(super::sync::Input::Response {
                                         agent_id,
                                         session_id: session,
                                         response: super::sync::TransferResponse::OfferResult { transfer_id, result },
-                                    });
+                                    }) {
+                                        presentator_diagnostics::jlog_critical!(
+                                            "[FleetController] SYNC_OFFER_RESULT_UNCONFIRMED session={session} transfer={transfer_id} reason={error}"
+                                        );
+                                    }
                                 }
                             }
                             Ok(AgentToController::FileReady { transfer_id, agent_id, sha256 }) if agent_id == hello.agent_id => {
                                 if let Some(sync) = &sync {
-                                    let _ = sync.try_send(super::sync::Input::Response {
+                                    if let Err(error) = sync.try_send(super::sync::Input::Response {
                                         agent_id,
                                         session_id: session,
                                         response: super::sync::TransferResponse::Ready { transfer_id, sha256 },
-                                    });
+                                    }) {
+                                        presentator_diagnostics::jlog_critical!(
+                                            "[FleetController] SYNC_FILE_READY_UNCONFIRMED session={session} transfer={transfer_id} reason={error}"
+                                        );
+                                    }
                                 }
                             }
                             Ok(AgentToController::FileFailed { transfer_id, agent_id, reason }) if agent_id == hello.agent_id => {
                                 if let Some(sync) = &sync {
-                                    let _ = sync.try_send(super::sync::Input::Response {
+                                    if let Err(error) = sync.try_send(super::sync::Input::Response {
                                         agent_id,
                                         session_id: session,
                                         response: super::sync::TransferResponse::Failed { transfer_id, reason },
-                                    });
+                                    }) {
+                                        presentator_diagnostics::jlog_critical!(
+                                            "[FleetController] SYNC_FILE_FAILED_UNCONFIRMED session={session} transfer={transfer_id} reason={error}"
+                                        );
+                                    }
                                 }
                             }
                             Ok(AgentToController::FileOfferResult { .. })

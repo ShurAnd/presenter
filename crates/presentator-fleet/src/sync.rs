@@ -8,7 +8,7 @@
 use super::protocol::{ControllerToAgent, FileMeta, FileOfferResult};
 use super::raster::RasterSlideMetadata;
 use super::transfer::{encode_chunk, sha256_file_cancellable, CHUNK_BYTES, MAX_FILE_BYTES};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
@@ -21,7 +21,100 @@ pub const SYNC_INPUT_QUEUE: usize = 256;
 pub const SYNC_CANCEL_QUEUE: usize = 64;
 pub const SYNC_RESET_QUEUE: usize = 1;
 pub const SYNC_HASH_QUEUE: usize = 32;
-pub type InputSender = SyncSender<Input>;
+pub const SYNC_CRITICAL_QUEUE: usize = 256;
+#[derive(Clone)]
+pub struct InputSender {
+    ordinary: SyncSender<Input>,
+    critical: Arc<Mutex<CriticalInputs>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl InputSender {
+    fn new(ordinary: SyncSender<Input>, stop: Arc<AtomicBool>) -> Self {
+        Self {
+            ordinary,
+            critical: Arc::new(Mutex::new(CriticalInputs::default())),
+            stop,
+        }
+    }
+
+    pub fn try_send(
+        &self,
+        input: Input,
+    ) -> Result<(), std::sync::mpsc::TrySendError<Input>> {
+        let stop_requested = matches!(input, Input::Stop);
+        if self.stop.load(Ordering::SeqCst) && !stop_requested {
+            return Err(std::sync::mpsc::TrySendError::Disconnected(input));
+        }
+        if input.is_critical() {
+            return self
+                .critical
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(input);
+        }
+        self.ordinary.try_send(input)
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn send(&self, input: Input) -> Result<(), std::sync::mpsc::TrySendError<Input>> {
+        self.try_send(input)
+    }
+
+    fn next_critical(&self) -> Option<Input> {
+        self.critical
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .queue
+            .pop_front()
+    }
+
+    fn take_delivery_overflow(&self) -> (BTreeSet<DeliveryOverflow>, bool) {
+        let mut critical = self
+            .critical
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        (
+            std::mem::take(&mut critical.overflow),
+            std::mem::take(&mut critical.overflow_all),
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct DeliveryOverflow {
+    agent_id: String,
+    session_id: u64,
+    transfer_id: Option<u64>,
+}
+
+#[derive(Default)]
+struct CriticalInputs {
+    queue: VecDeque<Input>,
+    overflow: BTreeSet<DeliveryOverflow>,
+    overflow_all: bool,
+}
+
+impl CriticalInputs {
+    fn push(&mut self, input: Input) -> Result<(), std::sync::mpsc::TrySendError<Input>> {
+        if self.queue.len() >= SYNC_CRITICAL_QUEUE {
+            self.record_overflow(&input);
+            return Err(std::sync::mpsc::TrySendError::Full(input));
+        }
+        self.queue.push_back(input);
+        Ok(())
+    }
+
+    fn record_overflow(&mut self, input: &Input) {
+        let Some(identity) = input.delivery_overflow() else { return };
+        if self.overflow.len() >= SYNC_CRITICAL_QUEUE && !self.overflow.contains(&identity) {
+            self.overflow.clear();
+            self.overflow_all = true;
+            return;
+        }
+        self.overflow.insert(identity);
+    }
+}
 /// Тайм-аут ожидания ответа Agent на этапе передачи.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
 /// Ожидание решения по FileOffer: проверка SHA-256 большого кэша на Agent
@@ -354,6 +447,50 @@ pub enum Input {
     Stop,
 }
 
+impl Input {
+    fn is_critical(&self) -> bool {
+        matches!(
+            self,
+            Self::AgentOnline { .. }
+                | Self::AgentOffline { .. }
+                | Self::AgentRemoved { .. }
+                | Self::Response { .. }
+                | Self::LocalFail { .. }
+                | Self::SourceChanged { .. }
+                | Self::WorkerFinished { .. }
+        )
+    }
+
+    fn delivery_overflow(&self) -> Option<DeliveryOverflow> {
+        let (agent_id, session_id, transfer_id) = match self {
+            Self::AgentOnline { agent_id, session_id, .. }
+            | Self::AgentOffline { agent_id, session_id } => {
+                (agent_id, *session_id, None)
+            }
+            Self::AgentRemoved { agent_id } => (agent_id, 0, None),
+            Self::Response { agent_id, session_id, response } => {
+                let transfer_id = match response {
+                    TransferResponse::OfferResult { transfer_id, .. }
+                    | TransferResponse::Ready { transfer_id, .. }
+                    | TransferResponse::Failed { transfer_id, .. } => *transfer_id,
+                };
+                (agent_id, *session_id, Some(transfer_id))
+            }
+            Self::LocalFail { agent_id, session_id, transfer_id, .. }
+            | Self::SourceChanged { agent_id, session_id, transfer_id, .. }
+            | Self::WorkerFinished { agent_id, session_id, transfer_id } => {
+                (agent_id, *session_id, Some(*transfer_id))
+            }
+            _ => return None,
+        };
+        Some(DeliveryOverflow {
+            agent_id: agent_id.clone(),
+            session_id,
+            transfer_id,
+        })
+    }
+}
+
 struct Material {
     key: String,
     name: String,
@@ -465,10 +602,11 @@ impl Handle {
     ) -> Handle {
         let max_parallel = usize::from(max_parallel.clamp(1, MAX_ACTIVE_TRANSFERS as u8));
         let rate_bps = u64::from(rate_mbit).saturating_mul(1_000_000) / 8;
-        let (tx, rx) = sync_channel(SYNC_INPUT_QUEUE);
+        let (ordinary, rx) = sync_channel(SYNC_INPUT_QUEUE);
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
         let done = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
+        let tx = InputSender::new(ordinary, stop.clone());
         let manager = Manager {
             rx,
             tx: tx.clone(),
@@ -691,7 +829,11 @@ impl Manager {
             if self.stop.load(Ordering::SeqCst) {
                 break;
             }
-            match self.rx.recv_timeout(TICK) {
+            let input = match self.tx.next_critical() {
+                Some(input) => Ok(input),
+                None => self.rx.recv_timeout(TICK),
+            };
+            match input {
                 Ok(Input::Stop) => break,
                 Ok(Input::SetMaterialsWithGenerations {
                     materials,
@@ -735,6 +877,7 @@ impl Manager {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
+            self.fail_critical_delivery_overflow();
             while let Ok(done) = hash_events.try_recv() {
                 self.hash_done(done);
             }
@@ -756,6 +899,91 @@ impl Manager {
         }
         self.publish(true);
         presentator_diagnostics::jlog!("[FileSync] STOP");
+    }
+
+    fn fail_critical_delivery_overflow(&mut self) {
+        let (overflow, overflow_all) = self.tx.take_delivery_overflow();
+        if overflow.is_empty() && !overflow_all {
+            return;
+        }
+        let identities = if overflow_all {
+            self.agents
+                .iter()
+                .map(|(agent_id, agent)| DeliveryOverflow {
+                    agent_id: agent_id.clone(),
+                    session_id: agent.session_id,
+                    transfer_id: None,
+                })
+                .collect::<Vec<_>>()
+        } else {
+            overflow.into_iter().collect::<Vec<_>>()
+        };
+        for identity in identities {
+            if identity.session_id == 0 {
+                self.agent_removed(&identity.agent_id);
+                continue;
+            }
+            let Some(agent) = self.agents.get(&identity.agent_id) else { continue };
+            if agent.session_id != identity.session_id {
+                continue;
+            }
+            let active_matches = agent.active.as_ref().is_some_and(|active| {
+                identity
+                    .transfer_id
+                    .is_none_or(|transfer_id| active.transfer_id == transfer_id)
+            });
+            let cancel_matches = agent.cancelling.as_ref().is_some_and(|cancel| {
+                identity
+                    .transfer_id
+                    .is_none_or(|transfer_id| cancel.transfer_id == transfer_id)
+            });
+            if identity.transfer_id.is_some() && !active_matches && !cancel_matches {
+                continue;
+            }
+            presentator_diagnostics::jlog_critical!(
+                "[FileSync] CRITICAL_DELIVERY_UNCONFIRMED agent={} session={} transfer={:?}",
+                identity.agent_id,
+                identity.session_id,
+                identity.transfer_id
+            );
+            if active_matches {
+                if let Some(transfer_id) = identity.transfer_id {
+                    self.local_fail(
+                        &identity.agent_id,
+                        identity.session_id,
+                        transfer_id,
+                        "критический результат Sync не доставлен; исход не подтверждён",
+                    );
+                }
+            }
+            if let Some(agent) = self.agents.get_mut(&identity.agent_id) {
+                if agent.cancelling.as_ref().is_some_and(|cancel| {
+                    identity
+                        .transfer_id
+                        .is_none_or(|transfer_id| cancel.transfer_id == transfer_id)
+                }) {
+                    agent.cancelling = None;
+                }
+                match agent.io.reset.try_send(()) {
+                    Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
+                        presentator_diagnostics::jlog_critical!(
+                            "[FileSync] SESSION_RESET_SCHEDULED agent={} session={}",
+                            identity.agent_id,
+                            identity.session_id
+                        );
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
+                        presentator_diagnostics::jlog_critical!(
+                            "[FileSync] SESSION_ALREADY_DISCONNECTED agent={} session={}",
+                            identity.agent_id,
+                            identity.session_id
+                        );
+                    }
+                }
+            }
+            self.agent_offline(&identity.agent_id, identity.session_id);
+        }
+        self.publish(true);
     }
 
     fn set_materials(
@@ -1391,6 +1619,7 @@ impl Manager {
     }
 
     fn expire_cancels(&mut self) {
+        let mut disconnected = Vec::new();
         let now = Instant::now();
         for (agent_id, agent) in self.agents.iter_mut() {
             let Some(cancel) = agent.cancelling.as_mut() else { continue };
@@ -1419,12 +1648,25 @@ impl Manager {
             if cancel.reset_sent || now < cancel.deadline {
                 continue;
             }
-            cancel.reset_sent = true;
+
             presentator_diagnostics::jlog!(
                 "[FileSync] CANCEL_ACK_TIMEOUT agent={agent_id} transfer={} — сброс сессии",
                 cancel.transfer_id
             );
-            let _ = agent.io.reset.try_send(());
+            match agent.io.reset.try_send(()) {
+                Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
+                    // Канал создан для этой конкретной session и имеет ёмкость 1.
+                    // Уже поставленный Reset выполняет то же идемпотентное закрытие
+                    // session, поэтому Full является доказанным эквивалентом.
+                    cancel.reset_sent = true;
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
+                    disconnected.push((agent_id.clone(), agent.session_id));
+                }
+            }
+        }
+        for (agent_id, session_id) in disconnected {
+            self.agent_offline(&agent_id, session_id);
         }
     }
 

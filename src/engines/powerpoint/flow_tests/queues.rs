@@ -114,3 +114,107 @@ fn host_monotonic_clock_is_nonzero() {
     assert!(first >= 1);
     assert!(second >= first);
 }
+
+
+#[test]
+fn open_is_rejected_before_acceptance_when_priority_queue_is_full() {
+    let (host, _normal, priority) = fake_host_split();
+    for _ in 0..64 {
+        host.post_priority_checked(Req::Next).unwrap();
+    }
+    host.current.store(77, Ordering::SeqCst);
+    let error = host
+        .open(78, Path::new("next.pptx"), false, "", None, 640)
+        .expect_err("Open не должен сообщать Accepted при полной priority queue");
+    assert!(error.contains("не принят"), "{error}");
+    assert_eq!(host.current_generation(), 77);
+    for _ in 0..64 {
+        assert!(matches!(priority.try_recv(), Ok(Req::Next)));
+    }
+    assert!(priority.try_recv().is_err());
+}
+
+#[test]
+fn close_queue_overflow_emits_close_failed_instead_of_losing_result() {
+    let (events, event_rx) = mpsc::sync_channel(4);
+    let host = Host::new(move |gen, event| {
+        let _ = events.send((gen, event));
+    });
+    let (normal_tx, _normal_rx) = mpsc::sync_channel(1);
+    let (priority_tx, priority_rx) = mpsc::sync_channel(1);
+    priority_tx.try_send(Req::Next).unwrap();
+    let (done_tx, done_rx) = mpsc::channel();
+    drop(done_tx);
+    *host.worker.lock().unwrap() = Some(Worker {
+        tx: normal_tx,
+        priority_tx,
+        epoch: 1,
+        done: done_rx,
+    });
+    host.current.store(42, Ordering::SeqCst);
+    host.close();
+    match event_rx.try_recv().unwrap() {
+        (42, PptEvent::CloseFailed(error)) => assert!(error.contains("не принят")),
+        _ => panic!("ожидался адресный CloseFailed"),
+    }
+    assert_eq!(host.current_generation(), 42);
+    assert!(matches!(priority_rx.try_recv(), Ok(Req::Next)));
+}
+
+#[test]
+fn shutdown_uses_priority_quit_when_normal_queue_is_full() {
+    let host = Host::new(|_, _| {});
+    let (normal_tx, normal_rx) = mpsc::sync_channel(1);
+    normal_tx.try_send(Req::Next).unwrap();
+    let (priority_tx, priority_rx) = mpsc::sync_channel(1);
+    let (_done_tx, done_rx) = mpsc::sync_channel(1);
+    *host.worker.lock().unwrap() = Some(Worker {
+        tx: normal_tx,
+        priority_tx,
+        epoch: 1,
+        done: done_rx,
+    });
+    let _done = host.stop_async().expect("есть worker");
+    assert!(matches!(priority_rx.try_recv(), Ok(Req::Quit)));
+    assert!(matches!(normal_rx.try_recv(), Ok(Req::Next)));
+}
+
+#[test]
+fn stop_without_worker_does_not_confirm_live_generation_release() {
+    let host = Host::new(|_, _| {});
+    host.current.store(42, Ordering::SeqCst);
+    let done = host.stop_async().expect("неподтверждённый release должен быть виден");
+    assert!(matches!(
+        done.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+}
+
+
+#[test]
+fn normal_navigation_rejection_emits_error_but_cursor_remains_optional() {
+    let (events, event_rx) = mpsc::sync_channel(4);
+    let host = Host::new(move |gen, event| {
+        let _ = events.send((gen, event));
+    });
+    let (normal_tx, normal_rx) = mpsc::sync_channel(1);
+    normal_tx.try_send(Req::Prev).unwrap();
+    let (priority_tx, _priority_rx) = mpsc::sync_channel(1);
+    let (done_tx, done_rx) = mpsc::channel();
+    drop(done_tx);
+    *host.worker.lock().unwrap() = Some(Worker {
+        tx: normal_tx,
+        priority_tx,
+        epoch: 1,
+        done: done_rx,
+    });
+    host.current.store(42, Ordering::SeqCst);
+    host.next();
+    match event_rx.try_recv().unwrap() {
+        (42, PptEvent::Error(error)) => assert!(error.contains("не принята")),
+        _ => panic!("ожидался адресный Error"),
+    }
+    host.set_cursor(true);
+    assert!(event_rx.try_recv().is_err());
+    assert!(matches!(normal_rx.try_recv(), Ok(Req::Prev)));
+}

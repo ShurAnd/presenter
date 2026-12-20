@@ -144,6 +144,15 @@ Agent/Sync/PowerPoint очереди ограничены, добавлены fa
 - **Откат:** revert пакета; журнал и snapshots остаются совместимы, форматов настроек нет.
 - **Приоритет/сложность:** P0/P1, **6/10**.
 
+### 15.2.1 — Critical Event Delivery и Reset Boundaries
+
+**Состояние:** реализовано. Terminal lifecycle, operation completions и Sync terminal results
+имеют bounded delivery с явным Failed/Unconfirmed при собственном переполнении. Reset boundary
+сохраняет подтверждения старого retirement по identity, а PSE preparation получил deadline,
+panic isolation и ограниченные tombstones. Подтверждены focused suites и same-host Native/PSE
+сценарии на двух Agent; физическая приёмка и PSE keyboard остаются OWNER PENDING. Старые
+Vinteo/legacy-runtime FAIL классифицированы в backlog отдельно от пакета.
+
 ### 15.3 — Unified Player Lifecycle
 
 - **Цель/границы:** единый PlayerSlot state machine для current/opening/shown/closing/failed/unconfirmed
@@ -278,8 +287,11 @@ Agent/Sync/PowerPoint очереди ограничены, добавлены fa
 - **Цель/границы:** PSE Agent WebView2 выполняется в owned child/top-level window; StageHost не зависит от
   WebView crash. Controller embedded preview сохраняет существующий маршрут до отдельного решения.
 - **Зависимости:** №15.11; PSE correctness №15.1 обязателен.
-- **Модули:** PSE player process adapter, Agent React/OOXML IPC client, PseBridge, StageHost, resource cache.
-- **Риски/инварианты:** сохранить CSP, SHA resource, hyperlink confirmation, triggers, LastViewed,
+- **Модули:** PSE player process adapter, Agent React/OOXML IPC client, PseBridge, StageHost, resource cache,
+  owned process для ZIP/XML analyzer с ограниченными IPC и terminal result identity.
+- **Риски/инварианты:** in-process preparation после №15.2.1 имеет deadline и panic isolation, но
+  навсегда зависший Rust thread нельзя безопасно завершить; полное recovery требует owned process
+  и не должно создавать бесконечную серию заменяющих потоков. Сохранить CSP, SHA resource, hyperlink confirmation, triggers, LastViewed,
   embedded media, StrictMode handoff и Chairman; SetParent не использовать. Слабый tablet не получает
   постоянный второй WebView до выбора PSE.
 - **Готовность:** WebView hang/crash→Reset→фон→новый Start; second attach не теряет Open; resource bytes не

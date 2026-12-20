@@ -167,6 +167,392 @@ use super::*;
         (ctrl_rx, data_rx, cancel_rx)
     }
 
+    fn test_manager() -> (Manager, Arc<Mutex<Snapshot>>, Receiver<()>, Arc<AtomicBool>) {
+        let (ordinary, rx) = sync_channel(SYNC_INPUT_QUEUE);
+        let stop = Arc::new(AtomicBool::new(false));
+        let tx = InputSender::new(ordinary, stop.clone());
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let (wake_tx, wake_rx) = channel();
+        let manager = Manager {
+            rx,
+            tx,
+            snapshot: snapshot.clone(),
+            wake: Arc::new(move || {
+                let _ = wake_tx.send(());
+            }),
+            materials: Vec::new(),
+            raster_tasks: Vec::new(),
+            agents: HashMap::new(),
+            offline_known: HashMap::new(),
+            next_transfer: 1,
+            max_parallel: MAX_ACTIVE_TRANSFERS,
+            bandwidth: Arc::new(BandwidthLimiter::new(0)),
+            raster_turn: false,
+            hash_tx: None,
+            hash_join: None,
+            stop: stop.clone(),
+        };
+        (manager, snapshot, wake_rx, stop)
+    }
+
+    fn test_io_with_cancel_capacity(
+        session_id: u64,
+        cancel_capacity: usize,
+    ) -> (
+        SessionIo,
+        tokio::sync::mpsc::Receiver<ControllerToAgent>,
+        tokio::sync::mpsc::Receiver<SessionData>,
+        tokio::sync::mpsc::Receiver<CancelRequest>,
+        tokio::sync::mpsc::Receiver<()>,
+    ) {
+        let (ctrl, ctrl_rx) = tokio::sync::mpsc::channel(8);
+        let (data, data_rx) = tokio::sync::mpsc::channel(8);
+        let (cancel, cancel_rx) = tokio::sync::mpsc::channel(cancel_capacity);
+        let (reset, reset_rx) = tokio::sync::mpsc::channel(SYNC_RESET_QUEUE);
+        (
+            SessionIo { ctrl, data, cancel, reset, session_id },
+            ctrl_rx,
+            data_rx,
+            cancel_rx,
+            reset_rx,
+        )
+    }
+
+    fn test_io(session_id: u64) -> (
+        SessionIo,
+        tokio::sync::mpsc::Receiver<ControllerToAgent>,
+        tokio::sync::mpsc::Receiver<SessionData>,
+        tokio::sync::mpsc::Receiver<CancelRequest>,
+        tokio::sync::mpsc::Receiver<()>,
+    ) {
+        test_io_with_cancel_capacity(session_id, SYNC_CANCEL_QUEUE)
+    }
+
+    fn test_agent_conn(io: SessionIo) -> AgentConn {
+        AgentConn {
+            session_id: io.session_id,
+            capable: true,
+            raster_capable: false,
+            resume_capable: true,
+            io,
+            files: HashMap::new(),
+            known: HashSet::new(),
+            raster_files: HashMap::new(),
+            active: None,
+            cancelling: None,
+        }
+    }
+
+    fn test_active(
+        transfer_id: u64,
+        key: &str,
+        sha: &str,
+        path: PathBuf,
+        size: u64,
+    ) -> (Active, Receiver<Decision>) {
+        let (decision, decision_rx) = channel();
+        (
+            Active {
+                transfer_id,
+                key: key.into(),
+                sha: sha.into(),
+                size,
+                path,
+                raster: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+                decision,
+                deadline: Instant::now() + TRANSFER_TIMEOUT,
+                phase: Phase::AwaitingReady,
+                percent: 99,
+                resume_from: 0,
+                thread: None,
+            },
+            decision_rx,
+        )
+    }
+
+    fn test_material(key: &str, sha: &str, path: PathBuf) -> Material {
+        let (size, mtime_ms) = meta(&path);
+        Material {
+            key: key.into(),
+            name: "deck.pptx".into(),
+            path,
+            generation: 1,
+            hash_token: 1,
+            sha: Some(sha.into()),
+            size,
+            mtime_ms,
+            hashing: false,
+            local_error: None,
+        }
+    }
+
+    fn wait_test_ready(
+        snapshot: &Arc<Mutex<Snapshot>>,
+        wake: &Receiver<()>,
+        key: &str,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let ready = snapshot
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .files
+                .get(key)
+                .is_some_and(|status| status.ready == 1 && !status.active);
+            if ready {
+                return;
+            }
+            assert!(Instant::now() < deadline, "FileReady не применён: {key}");
+            let _ = wake.recv_timeout(Duration::from_millis(100));
+        }
+    }
+
+    fn stop_test_manager(stop: &AtomicBool, tx: &InputSender, join: std::thread::JoinHandle<()>) {
+        stop.store(true, Ordering::SeqCst);
+        let _ = tx.try_send(Input::Stop);
+        join.join().expect("fleet-sync test worker");
+    }
+
+    #[test]
+    fn file_ready_bypasses_saturated_progress_queue() {
+        let root = scratch("critical_ready");
+        let path = root.join("deck.pptx");
+        std::fs::write(&path, b"verified payload").unwrap();
+        let sha = "a".repeat(64);
+        let (mut manager, snapshot, wake, stop) = test_manager();
+        manager.materials.push(test_material("i:ready", &sha, path.clone()));
+        let (io, _ctrl, _data, _cancel, _reset) = test_io(7);
+        let mut agent = test_agent_conn(io);
+        let (active, _decision) = test_active(41, "i:ready", &sha, path, 16);
+        agent.active = Some(active);
+        manager.agents.insert("a".into(), agent);
+        for sent in 0..SYNC_INPUT_QUEUE {
+            manager.tx.try_send(Input::Progress {
+                agent_id: "a".into(),
+                transfer_id: 41,
+                sent: sent as u64,
+            }).unwrap();
+        }
+        assert!(manager.tx.try_send(Input::Progress {
+            agent_id: "a".into(),
+            transfer_id: 41,
+            sent: 999,
+        }).is_err());
+        manager.tx.try_send(Input::Response {
+            agent_id: "a".into(),
+            session_id: 7,
+            response: TransferResponse::Ready {
+                transfer_id: 41,
+                sha256: sha,
+            },
+        }).unwrap();
+        let tx = manager.tx.clone();
+        let join = std::thread::spawn(move || manager.run());
+        wait_test_ready(&snapshot, &wake, "i:ready");
+        stop_test_manager(&stop, &tx, join);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn critical_overflow_fails_only_matching_agent_and_preserves_next_ready() {
+        let root = scratch("critical_overflow");
+        let path_a = root.join("a.pptx");
+        let path_b = root.join("b.pptx");
+        std::fs::write(&path_a, b"a").unwrap();
+        std::fs::write(&path_b, b"b").unwrap();
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let (mut manager, snapshot, wake, stop) = test_manager();
+        manager.materials.push(test_material("i:a", &sha_a, path_a.clone()));
+        manager.materials.push(test_material("i:b", &sha_b, path_b.clone()));
+        let (io_a, _ctrl_a, _data_a, _cancel_a, mut reset_a) = test_io(1);
+        let (io_b, _ctrl_b, _data_b, _cancel_b, _reset_b) = test_io(2);
+        let mut agent_a = test_agent_conn(io_a);
+        let mut agent_b = test_agent_conn(io_b);
+        let (active_a, _decision_a) = test_active(51, "i:a", &sha_a, path_a, 1);
+        let (active_b, _decision_b) = test_active(52, "i:b", &sha_b, path_b, 1);
+        agent_a.active = Some(active_a);
+        agent_b.active = Some(active_b);
+        manager.agents.insert("a".into(), agent_a);
+        manager.agents.insert("b".into(), agent_b);
+        for transfer_id in 1..=SYNC_CRITICAL_QUEUE as u64 {
+            manager.tx.try_send(Input::Response {
+                agent_id: "stale".into(),
+                session_id: 999,
+                response: TransferResponse::Failed {
+                    transfer_id,
+                    reason: "saturation".into(),
+                },
+            }).unwrap();
+        }
+        assert!(manager.tx.try_send(Input::Response {
+            agent_id: "a".into(),
+            session_id: 1,
+            response: TransferResponse::Ready {
+                transfer_id: 51,
+                sha256: sha_a,
+            },
+        }).is_err());
+        let tx = manager.tx.clone();
+        let join = std::thread::spawn(move || manager.run());
+        recv_unbounded(&mut reset_a, Duration::from_secs(2)).expect("Reset только Agent A");
+        tx.try_send(Input::Response {
+            agent_id: "b".into(),
+            session_id: 2,
+            response: TransferResponse::Ready {
+                transfer_id: 52,
+                sha256: sha_b,
+            },
+        }).unwrap();
+        wait_test_ready(&snapshot, &wake, "i:b");
+        stop_test_manager(&stop, &tx, join);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn every_critical_variant_bypasses_saturated_progress_in_order() {
+        let (manager, _snapshot, _wake, _stop) = test_manager();
+        for sent in 0..SYNC_INPUT_QUEUE {
+            assert!(manager.tx.try_send(Input::Progress {
+                agent_id: "a".into(),
+                transfer_id: 41,
+                sent: sent as u64,
+            }).is_ok());
+        }
+        let (io, _ctrl, _data, _cancel, _reset) = test_io(7);
+        let inputs = vec![
+            Input::Response {
+                agent_id: "a".into(), session_id: 7,
+                response: TransferResponse::OfferResult { transfer_id: 41, result: FileOfferResult::Cached },
+            },
+            Input::Response {
+                agent_id: "a".into(), session_id: 7,
+                response: TransferResponse::Ready { transfer_id: 41, sha256: "a".repeat(64) },
+            },
+            Input::Response {
+                agent_id: "a".into(), session_id: 7,
+                response: TransferResponse::Failed { transfer_id: 41, reason: "terminal".into() },
+            },
+            Input::AgentOnline {
+                agent_id: "a".into(), session_id: 7, file_transfer: true,
+                raster_slides: false, resume_transfer: true, io,
+            },
+            Input::AgentOffline { agent_id: "a".into(), session_id: 7 },
+            Input::AgentRemoved { agent_id: "a".into() },
+            Input::WorkerFinished { agent_id: "a".into(), session_id: 7, transfer_id: 41 },
+            Input::SourceChanged {
+                agent_id: "a".into(), session_id: 7, transfer_id: 41, key: "i:1".into(),
+            },
+            Input::LocalFail {
+                agent_id: "a".into(), session_id: 7, transfer_id: 41, reason: "local".into(),
+            },
+        ];
+        for (index, input) in inputs.into_iter().enumerate() {
+            let name = format!("critical[{index}]");
+            let kind = std::mem::discriminant(&input);
+            assert!(manager.tx.try_send(input).is_ok(), "{name} не принят при полном Progress");
+            let delivered = manager.tx.next_critical().expect(&name);
+            assert_eq!(std::mem::discriminant(&delivered), kind, "{name} вытеснен или переупорядочен");
+        }
+        assert!(manager.tx.next_critical().is_none());
+        assert!(matches!(manager.rx.try_recv(), Ok(Input::Progress { sent: 0, .. })));
+    }
+
+    #[test]
+    fn reset_full_is_equivalent_and_disconnected_finishes_agent() {
+        let (mut manager, _snapshot, _wake, _stop) = test_manager();
+        let (io, _ctrl, _data, _cancel, mut reset) = test_io(1);
+        io.reset.try_send(()).unwrap();
+        let mut agent = test_agent_conn(io);
+        agent.cancelling = Some(CancelPending {
+            transfer_id: 61,
+            reason: "test".into(),
+            deadline: Instant::now() - Duration::from_millis(1),
+            cancel_sent: true,
+            reset_sent: false,
+        });
+        manager.agents.insert("a".into(), agent);
+        manager.expire_cancels();
+        manager.expire_cancels();
+        assert!(manager.agents["a"].cancelling.as_ref().unwrap().reset_sent);
+        assert_eq!(reset.try_recv(), Ok(()));
+        assert!(reset.try_recv().is_err());
+
+        let (io, _ctrl, _data, _cancel, reset) = test_io(2);
+        drop(reset);
+        let mut agent = test_agent_conn(io);
+        agent.cancelling = Some(CancelPending {
+            transfer_id: 62,
+            reason: "test".into(),
+            deadline: Instant::now() - Duration::from_millis(1),
+            cancel_sent: true,
+            reset_sent: false,
+        });
+        manager.agents.insert("b".into(), agent);
+        manager.expire_cancels();
+        assert!(!manager.agents.contains_key("b"));
+        assert!(manager.agents.contains_key("a"));
+    }
+
+    #[test]
+    fn cancel_retries_after_capacity_then_late_ack_and_repeat_are_coalesced() {
+        let (mut manager, _snapshot, _wake, _stop) = test_manager();
+        let (io, _ctrl, _data, mut cancel_rx, mut reset_rx) =
+            test_io_with_cancel_capacity(1, 1);
+        io.cancel.try_send(CancelRequest {
+            transfer_id: 99,
+            reason: "occupant".into(),
+        }).unwrap();
+        let mut agent = test_agent_conn(io);
+        request_cancel(&mut agent, 71, "test");
+        assert!(!agent.cancelling.as_ref().unwrap().cancel_sent);
+        manager.agents.insert("a".into(), agent);
+        manager.expire_cancels();
+        assert!(!manager.agents["a"].cancelling.as_ref().unwrap().cancel_sent);
+        assert_eq!(cancel_rx.try_recv().unwrap().transfer_id, 99);
+        manager.expire_cancels();
+        assert!(manager.agents["a"].cancelling.as_ref().unwrap().cancel_sent);
+        assert_eq!(cancel_rx.try_recv().unwrap().transfer_id, 71);
+        request_cancel(manager.agents.get_mut("a").unwrap(), 71, "repeat");
+        assert!(cancel_rx.try_recv().is_err());
+
+        manager.agents.get_mut("a").unwrap().cancelling.as_mut().unwrap().deadline =
+            Instant::now() - Duration::from_millis(1);
+        manager.expire_cancels();
+        assert!(manager.agents["a"].cancelling.as_ref().unwrap().reset_sent);
+        assert_eq!(reset_rx.try_recv(), Ok(()));
+        manager.response("a", 1, TransferResponse::Failed {
+            transfer_id: 71,
+            reason: "late cancel ack".into(),
+        });
+        assert!(manager.agents["a"].cancelling.is_none());
+    }
+
+    #[test]
+    fn late_cancel_ack_from_previous_session_is_ignored() {
+        let (mut manager, _snapshot, _wake, _stop) = test_manager();
+        let (old_io, _ctrl, _data, _cancel, _reset) = test_io(1);
+        let mut old_agent = test_agent_conn(old_io);
+        old_agent.cancelling = Some(CancelPending {
+            transfer_id: 81,
+            reason: "old".into(),
+            deadline: Instant::now() + CANCEL_ACK_TIMEOUT,
+            cancel_sent: true,
+            reset_sent: true,
+        });
+        manager.agents.insert("a".into(), old_agent);
+        let (new_io, _ctrl, _data, _cancel, mut new_reset) = test_io(2);
+        manager.agent_online("a".into(), 2, true, false, true, new_io);
+        manager.response("a", 1, TransferResponse::Failed {
+            transfer_id: 81,
+            reason: "late old ack".into(),
+        });
+        assert_eq!(manager.agents["a"].session_id, 2);
+        assert!(manager.agents["a"].cancelling.is_none());
+        assert!(new_reset.try_recv().is_err());
+    }
+
     mod materials;
     mod recovery;
     mod transfer;

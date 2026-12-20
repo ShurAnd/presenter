@@ -1,6 +1,6 @@
 # Architecture v3 — аудит отказоустойчивости и технический проект
 
-Статус: аудит исходного состояния и проект дальнейшей миграции; реализация №15.1 и №15.2 отмечена в §2.1–2.2.
+Статус: аудит исходного состояния и проект дальнейшей миграции; реализация №15.1, №15.2 и №15.2.1 отмечена в §2.1–2.3.
 База аудита: `1c38a369c05c2f346e4a862594095c3406e6579d`, ветка `v3.2`.
 Версии Application API 1, Fleet Protocol 4, `.fleet` 2 и `.presentatorpack` 1 сохраняются.
 
@@ -101,6 +101,25 @@ outcome не запускает действие повторно. OOXML→Nativ
 - Глобальный Fleet Controller critical overflow, зависший player/finishing, отдельные
   PDF/Image/Raster/Video result channels и независимый Emergency Controller остаются открытыми
   задачами соответствующих пакетов. Player Supervisor, StageHost и process isolation не реализованы.
+
+### 2.3. Состояние после реализации №15.2.1
+
+- AgentShow получил latest-wins observations (128), отдельные operation completions (64) и
+  terminal mailbox для четырёх generation. Overflow завершает операцию Failed/Unconfirmed,
+  сохраняет generation/operation/player guards и не выдаёт ложный Idle/Shown или release.
+- PowerPoint Open отклоняется до принятия при недоступной очереди; Close/Quit имеют bounded
+  priority path и адресный failure. Sequential navigation получает terminal ошибку, Esc
+  coalesces без повторного действия.
+- Sync отделяет Progress от terminal/session events. Critical overflow ограничен identity
+  records, завершает затронутую session/transfer и не останавливает остальные Agent. Reset
+  после Cancel ACK timeout отправляется фактически либо эквивалентен уже ожидающему Reset;
+  Disconnected завершает состояние.
+- Reset отменяет устаревшие намерения, но сохраняет execution results для старого retirement.
+  Применимость определяется identity guards, не меньшим CommandId. Per-Agent floors монотонны,
+  ограничены и очищаются при смене устройств.
+- PSE analyzer имеет 120-секундный deadline, panic isolation, bounded tombstones и общий Arc
+  для completed/cache. Полное восстановление после навсегда зависшего in-process вызова требует
+  owned process host и остаётся в №15.12.
 
 ## 3. Фактическая архитектура
 

@@ -45,6 +45,12 @@
 - Agent/Fleet/Sync/PowerPoint очереди получили bounded semantics; PresentationStatus coalesced,
   FileCancel не зависит от Cache/Sync progress, terminal overflow не выдаётся за успех.
 - Preview failure отделён от remote Start допуска; добавлены monotonic queue/worker metrics.
+- AgentShow и Sync получили зарезервированные bounded маршруты для terminal/completion событий;
+  заполнение Progress/observations больше не приводит к молчаливой потере принятого результата.
+- Reset отменяет устаревшие намерения по scoped monotonic boundary, сохраняя подтверждения
+  старого retirement по identity. PowerPoint Close/Quit имеют явный bounded failure path.
+- PSE preparation получил deadline, явную диагностику panic/зависшего worker, bounded tombstones
+  и общий Arc для completed/cache; процессное recovery зависшего analyzer остаётся в roadmap.
 
 ### Fleet, PSE и воспроизведение
 

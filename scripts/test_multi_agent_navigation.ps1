@@ -212,11 +212,18 @@ try {
         $previousMode = $env:PRESENTATOR_LAB_AGENT_DISPLAY_MODE
         if ($AgentModes) { $env:PRESENTATOR_LAB_AGENT_DISPLAY_MODE = $modeList[$index] }
         Write-Output "LAB_AGENT_LAUNCH index=$($index + 1) profile=$profile mode=$($modeList[$index])"
+        if ($env:PRESENTATOR_PROBE_IMAGE_RECOVERY) {
+            if ($index -eq 0) { $env:PRESENTATOR_PROBE_AGENT_IMAGE_FAILURE = '1' }
+            else { Remove-Item Env:PRESENTATOR_PROBE_AGENT_IMAGE_FAILURE -ErrorAction SilentlyContinue }
+        }
         $agent = Start-Process -FilePath $ExePath -ArgumentList @(
             '--mode', 'agent', '--profile', $profile, '--auto-connect', '--lab'
         ) -PassThru
         $env:PRESENTATOR_LAB_AGENT_DISPLAY_MODE = $previousMode
         $processes += $agent
+        if ($env:PRESENTATOR_PROBE_IMAGE_RECOVERY) {
+            Remove-Item Env:PRESENTATOR_PROBE_AGENT_IMAGE_FAILURE -ErrorAction SilentlyContinue
+        }
     }
     if ($Hyperlink) {
         Wait-Until { (Read-Log $controllerLog) -match 'OOXML_HYPERLINK_INPUT_READY' } $TimeoutSeconds 'OOXML hyperlink input was not ready'
@@ -315,8 +322,16 @@ try {
             if (Test-Path -LiteralPath $chairmanReady -PathType Leaf) {
                 $marker = (Get-Content -LiteralPath $chairmanReady -Raw -Encoding ASCII).Trim()
                 if ($marker -match '^\d+:(next|previous)$' -and -not $handled.ContainsKey($marker)) {
-                    $agentIndex = [array]::IndexOf($modeList, 'pse')
-                    if ($agentIndex -lt 0) { throw 'Chairman PSE input requires a PSE Agent' }
+                    $agentIndex = -1
+                    for ($index = 0; $index -lt $agentProfiles.Count; $index += 1) {
+                        $agentLog = Read-Log (Join-Path $profileRoot "$($agentProfiles[$index])\presentator.log")
+                        if ($modeList[$index] -eq 'pse' -and $agentLog -match 'CHAIRMAN_RECEIPT[^\r\n]*present=true') {
+                            $agentIndex = $index
+                            break
+                        }
+                    }
+                    if ($agentIndex -lt 0) { throw 'Chairman PSE Agent was not identified by CHAIRMAN_RECEIPT' }
+                    Write-Output "PSE_CHAIRMAN_TARGET index=$agentIndex profile=$($agentProfiles[$agentIndex])"
                     $agentProcess = $processes[$agentIndex]
                     $agentProcess.Refresh()
                     $hwnd = $agentProcess.MainWindowHandle
@@ -344,6 +359,8 @@ try {
                     Start-Sleep -Milliseconds 60
                     [HyperlinkGroupInput]::keybd_event($key, 0, 2, [UIntPtr]::Zero)
                     Set-Content -LiteralPath $chairmanDone -Value $marker -Encoding ASCII
+                    $writtenMarker = if (Test-Path -LiteralPath $chairmanDone) { (Get-Content -LiteralPath $chairmanDone -Raw -Encoding ASCII).Trim() } else { '<missing>' }
+                    Write-Output "PSE_CHAIRMAN_DONE_FILE path=$chairmanDone marker=$writtenMarker expected=$marker"
                     $handled[$marker] = $true
                     Write-Output "PSE_CHAIRMAN_INPUT marker=$marker hwnd=$hwnd foreground=true"
                 }
@@ -400,7 +417,7 @@ try {
     $expectedModes = @(if ($ForcedMode -and $ForcedMode -ne 'auto') { for ($index = 0; $index -lt $modeList.Count; $index += 1) { $ForcedMode.ToLowerInvariant() } } else { $modeList })
     $actualKey = @($actualModes | Sort-Object) -join ','
     $expectedKey = @($expectedModes | Sort-Object) -join ','
-    if ($isPowerPointProbe -and -not $CloseDuringOpen -and $actualKey -ne $expectedKey) {
+    if ($isPowerPointProbe -and -not $CloseDuringOpen -and -not $env:PRESENTATOR_PROBE_RESET_DURING_OPEN -and $actualKey -ne $expectedKey) {
         throw "Actual Agent engines differ from requested: actual=$actualKey expected=$expectedKey"
     }
     if ($ReturnAuto) {
@@ -422,16 +439,16 @@ try {
         }
     }
     $progress = ([regex]::Matches($log, 'AGENT_PROGRESS')).Count
-    if (-not $CloseDuringOpen -and $progress -ne $agentProfiles.Count) { throw "Expected $($agentProfiles.Count) per-Agent progress traces, got $progress" }
+    if (-not $CloseDuringOpen -and -not $env:PRESENTATOR_PROBE_RESET_DURING_OPEN -and $progress -ne $agentProfiles.Count) { throw "Expected $($agentProfiles.Count) per-Agent progress traces, got $progress" }
     $agentLogs = @($agentProfiles | ForEach-Object {
         Read-Log (Join-Path $profileRoot "$_\presentator.log")
     })
     $nativeLog = ($agentLogs | Where-Object { $_ -match 'COM_OPEN' } | Select-Object -First 1)
     $combined = $agentLogs -join "`n"
-    if ($isPowerPointProbe -and -not $Hyperlink -and -not $Scenes -and -not $Media -and -not $SecondFile -and -not $Chairman -and -not $ForcedMode -and -not $env:PRESENTATOR_PROBE_SIMPLE_NAVIGATION -and ($modeList -contains 'native') -and $combined -notmatch 'NATIVE_NAV_ACTION_DISPATCHED') {
+    if ($isPowerPointProbe -and -not $CloseDuringOpen -and -not $env:PRESENTATOR_PROBE_RESET_DURING_OPEN -and -not $Hyperlink -and -not $Scenes -and -not $Media -and -not $SecondFile -and -not $Chairman -and -not $ForcedMode -and -not $env:PRESENTATOR_PROBE_SIMPLE_NAVIGATION -and ($modeList -contains 'native') -and $combined -notmatch 'NATIVE_NAV_ACTION_DISPATCHED') {
         throw 'No real NativeAction execution trace was found'
     }
-    if (-not $Hyperlink -and -not $CloseDuringOpen -and -not $Scenes -and -not $SecondFile -and ($modeList -contains 'pse') -and $combined -notmatch 'PSE_(ACTION|GOTO)_QUEUED') {
+    if (-not $Hyperlink -and -not $CloseDuringOpen -and -not $env:PRESENTATOR_PROBE_RESET_DURING_OPEN -and -not $Scenes -and -not $SecondFile -and ($modeList -contains 'pse') -and $combined -notmatch 'PSE_(ACTION|GOTO)_QUEUED') {
         throw 'No real PSE semantic action trace was found'
     }
     if ($Chairman) {
@@ -440,7 +457,7 @@ try {
         }
         if ($log -notmatch 'SHARED_CHAIRMAN ASSIGN' -or $log -notmatch 'SHARED_CHAIRMAN REVOKE') { throw 'Chairman assignment/revoke evidence is missing' }
     }
-    if ($SecondFile -and ($modeList -contains 'pse') -and $log -notmatch 'MATERIAL_RETURN .* actual=Some\(Pse\)') {
+    if ($SecondFile -and ($modeList -contains 'pse') -and -not $env:PRESENTATOR_PROBE_IMAGE_RECOVERY -and $log -notmatch 'MATERIAL_RETURN .* actual=Some\(Pse\)') {
         throw 'PSE Agent did not resume PSE after material lifecycle switch'
     }
     if ($Media -and ($modeList -contains 'pse')) {

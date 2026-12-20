@@ -33,6 +33,13 @@ poll-results — 32, кэш — 8 материалами с версиями ana
 operation/show/material/generation; Close и Reset инвалидируют preparation, поздние результаты
 отбрасываются. PSE не считается готовым до обязательного анализа; ошибка имеет явный Failed
 результат и не подменяется пустыми интерактивными метаданными. Новый поток на запрос не создаётся.
+Активный анализ ограничен 120 секундами; panic перехватывается и получает terminal Failed с
+диагностикой worker. Ограниченные cancelled/discarded tombstones исключают повторный анализ
+вытесненной отменённой identity. Completed record и кэш ссылаются на один
+`Arc<InteractiveAnalysis>`, без глубокого клонирования результата; state mutex не удерживается
+во время ZIP/XML analysis. Навсегда зависший Rust thread принудительно не завершается и не
+заменяется бесконечной серией новых потоков: полное восстановление такого analyzer относится
+к owned process isolation в `ROADMAP_V3.md` №15.12.
 
 ## Навигация и interactive identity
 

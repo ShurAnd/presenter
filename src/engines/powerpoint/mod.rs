@@ -3651,11 +3651,29 @@ impl Host {
     }
 
     fn post(&self, req: Req) {
-        if let Some(w) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            if w.tx.try_send(req).is_err() {
-                presentator_diagnostics::jlog_critical!(
-                    "[PowerPoint] NORMAL_QUEUE_REJECTED action=post"
-                );
+        let generation = self.current.load(Ordering::SeqCst);
+        let failure = match &req {
+            Req::Cursor(_) | Req::MediaPoll => None,
+            Req::Zoom(_, _, _) => Some(PptEvent::ZoomFailed(
+                "очередь команд PowerPoint заполнена или остановлена".into(),
+            )),
+            _ => Some(PptEvent::Error(
+                "команда PowerPoint не принята: очередь заполнена или остановлена".into(),
+            )),
+        };
+        let result = {
+            let worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            match worker.as_ref() {
+                Some(worker) => worker.tx.try_send(req).map_err(|error| error.to_string()),
+                None => Err("мост PowerPoint не запущен".into()),
+            }
+        };
+        if let Err(error) = result {
+            presentator_diagnostics::jlog_critical!(
+                "[PowerPoint] NORMAL_QUEUE_REJECTED generation={generation} reason={error}"
+            );
+            if let Some(event) = failure {
+                (self.on_event)(generation, event);
             }
         }
     }
@@ -3669,13 +3687,25 @@ impl Host {
         w.tx.try_send(req).map_err(|_| "поток PowerPoint недоступен".to_string())
     }
 
-    fn post_priority(&self, req: Req) {
-        if let Some(w) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            if w.priority_tx.try_send(req).is_err() {
-                presentator_diagnostics::jlog_critical!(
-                    "[PowerPoint] PRIORITY_QUEUE_UNCONFIRMED action=post_priority"
-                );
+    fn post_close(&self, gen: u64) {
+        let result = {
+            let worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            match worker.as_ref() {
+                Some(worker) => worker
+                    .priority_tx
+                    .try_send(Req::Close(gen))
+                    .map_err(|error| error.to_string()),
+                None => Err("мост PowerPoint не запущен".into()),
             }
+        };
+        if let Err(error) = result {
+            presentator_diagnostics::jlog_critical!(
+                "[PowerPoint] CLOSE_REJECTED generation={gen} reason={error}"
+            );
+            (self.on_event)(
+                gen,
+                PptEvent::CloseFailed(format!("PowerPoint Close не принят: {error}")),
+            );
         }
     }
 
@@ -3702,13 +3732,13 @@ impl Host {
     pub fn open_identified(&self, sid: u64, src: &Path, windowed: bool, monitor: &str, slides: Option<&Path>, width: u32, sha256: &str) -> Result<(), String> {
         self.ensure()?;
         self.operator_mode.store(false, Ordering::SeqCst);
-        self.current.store(sid, Ordering::SeqCst);
+        let previous = self.current.swap(sid, Ordering::SeqCst);
         // Мост мог перезапуститься — режим указателя напоминаем перед каждым показом.
         self.post(Req::Cursor(cursor_pointer_type(
             self.operator_mode.load(Ordering::SeqCst),
             self.cursor.load(Ordering::SeqCst),
         )));
-        self.post_priority(Req::Open {
+        if let Err(error) = self.post_priority_checked(Req::Open {
             sid,
             path: src.to_path_buf(),
             windowed,
@@ -3718,7 +3748,15 @@ impl Host {
             operator_auxiliary: false,
             operator_cursor: false,
             sha256: sha256.to_string(),
-        });
+        }) {
+            let _ = self.current.compare_exchange(
+                sid,
+                previous,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            return Err(format!("PowerPoint Open не принят: {error}"));
+        }
         Ok(())
     }
 
@@ -3736,9 +3774,9 @@ impl Host {
     ) -> Result<(), String> {
         self.ensure()?;
         self.operator_mode.store(true, Ordering::SeqCst);
-        self.current.store(sid, Ordering::SeqCst);
+        let previous = self.current.swap(sid, Ordering::SeqCst);
         self.post(Req::Cursor(4));
-        self.post_priority(Req::Open {
+        if let Err(error) = self.post_priority_checked(Req::Open {
             sid,
             path: src.to_path_buf(),
             windowed,
@@ -3748,7 +3786,15 @@ impl Host {
             operator_auxiliary: true,
             operator_cursor: true,
             sha256: sha256.to_string(),
-        });
+        }) {
+            let _ = self.current.compare_exchange(
+                sid,
+                previous,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            return Err(format!("PowerPoint Open не принят: {error}"));
+        }
         Ok(())
     }
 
@@ -3774,6 +3820,11 @@ impl Host {
     #[cfg(test)]
     pub(crate) fn test_set_current_generation(&self, gen: u64) {
         self.current.store(gen, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_emit(&self, gen: u64, event: PptEvent) {
+        (self.on_event)(gen, event);
     }
 
     #[cfg(test)]
@@ -4031,7 +4082,7 @@ impl Host {
         // ресурс уже освобождённым.
         let sid = self.current.load(Ordering::SeqCst);
         if sid != 0 {
-            self.post_priority(Req::Close(sid));
+            self.post_close(sid);
         }
     }
 
@@ -4039,7 +4090,7 @@ impl Host {
     /// новый документ, поэтому повтор после CloseFailed адресуется gen.
     pub fn close_generation(&self, gen: u64) {
         if gen != 0 {
-            self.post_priority(Req::Close(gen));
+            self.post_close(gen);
         }
     }
 
@@ -4305,10 +4356,15 @@ impl Host {
             .unwrap_or_else(|e| e.into_inner())
             .take()
         {
-            if worker.tx.try_send(Req::Quit).is_err() {
+            if let Err(priority_error) = worker.priority_tx.try_send(Req::Quit) {
                 presentator_diagnostics::jlog_critical!(
-                    "[PowerPoint] QUIT_QUEUE_UNCONFIRMED"
+                    "[PowerPoint] QUIT_PRIORITY_REJECTED reason={priority_error}"
                 );
+                if let Err(normal_error) = worker.tx.try_send(Req::Quit) {
+                    presentator_diagnostics::jlog_critical!(
+                        "[PowerPoint] QUIT_UNCONFIRMED reason={normal_error}"
+                    );
+                }
             }
             confirmations.push(worker.done);
         }
@@ -4323,6 +4379,13 @@ impl Host {
             confirmations.push(done);
         }
         match confirmations.len() {
+            0 if self.current.load(Ordering::SeqCst) != 0
+                || !self.preview_released.load(Ordering::SeqCst) =>
+            {
+                let (done, unconfirmed) = mpsc::sync_channel(1);
+                drop(done);
+                Some(unconfirmed)
+            }
             0 => None,
             1 => confirmations.pop(),
             _ => Some(combine_confirmations(confirmations)),

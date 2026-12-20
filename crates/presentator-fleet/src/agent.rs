@@ -381,6 +381,10 @@ impl AgentHandle {
                 "очередь ответов Agent переполнена; исходный отказ: {error}"
             ));
             self.presentation_status.send_replace(status);
+            // Watch может объединить два отказа. Разрыв только этой WSS-сессии
+            // даёт Controller ограниченный Offline/Unconfirmed для всех pending,
+            // а reconnect формирует новую session boundary.
+            self.simulate_drop();
             presentator_diagnostics::jlog_critical!(
                 "[FleetAgent] PRESENTATION_REJECTION_UNCONFIRMED operation={operation_id} show={show_id}"
             );
@@ -2127,10 +2131,12 @@ async fn run_once(
                                 emit_agent_event(snapshot, ev, wake, AgentEvent::Activity);
                                 (wake)();
                                 if seen.contains(&command_id) {
-                                    let _ = send_split(&mut sink, &AgentToController::CommandResult {
+                                    if send_split(&mut sink, &AgentToController::CommandResult {
                                         command_id, agent_id: settings.agent_id.clone(),
                                         status: CommandOutcome::Rejected, message: "повторная команда".into(),
-                                    }).await;
+                                    }).await.is_err() {
+                                        return session_outcome(Failure::Network("не удалось подтвердить повторную команду".into()), true);
+                                    }
                                     continue;
                                 }
                                 seen.push_back(command_id);
@@ -2142,9 +2148,11 @@ async fn run_once(
                                     continue;
                                 }
                                 let (status, message) = execute(settings, ev, &command, wake, snapshot, platform);
-                                let _ = send_split(&mut sink, &AgentToController::CommandResult {
+                                if send_split(&mut sink, &AgentToController::CommandResult {
                                     command_id, agent_id: settings.agent_id.clone(), status, message,
-                                }).await;
+                                }).await.is_err() {
+                                    return session_outcome(Failure::Network("не удалось отправить результат команды".into()), true);
+                                }
                             }
                             Ok(ControllerToAgent::ShowReturnState { session_id: state_session, state }) => {
                                 if state_session == session_id && controller_show_return {
@@ -2417,10 +2425,12 @@ async fn run_once(
                                 };
                                 if let Some(state) = taken {
                                     let Some(jobs) = &cache_jobs else {
-                                        let _ = send_split(&mut sink, &AgentToController::FileFailed {
+                                        if send_split(&mut sink, &AgentToController::FileFailed {
                                             transfer_id, agent_id: settings.agent_id.clone(),
                                             reason: "worker кэша не запущен".into(),
-                                        }).await;
+                                        }).await.is_err() {
+                                            return session_outcome(Failure::Network("не удалось отправить FileFailed".into()), true);
+                                        }
                                         continue;
                                     };
                                     let (name, sha) = (state.name.clone(), state.sha.clone());
@@ -2434,19 +2444,23 @@ async fn run_once(
                                         incoming: state.incoming,
                                     }).is_err() {
                                         pending_finish = None;
-                                        let _ = send_split(&mut sink, &AgentToController::FileFailed {
+                                        if send_split(&mut sink, &AgentToController::FileFailed {
                                             transfer_id, agent_id: settings.agent_id.clone(),
                                             reason: "worker кэша остановлен".into(),
-                                        }).await;
+                                        }).await.is_err() {
+                                            return session_outcome(Failure::Network("не удалось отправить FileFailed".into()), true);
+                                        }
                                     }
                                 } else {
                                     // Завершение без активного предложения (устаревший
                                     // transfer_id): Controller не должен ждать тайм-аут.
-                                    let _ = send_split(&mut sink, &AgentToController::FileFailed {
+                                    if send_split(&mut sink, &AgentToController::FileFailed {
                                         transfer_id,
                                         agent_id: settings.agent_id.clone(),
                                         reason: "нет активной передачи".into(),
-                                    }).await;
+                                    }).await.is_err() {
+                                        return session_outcome(Failure::Network("не удалось отправить FileFailed".into()), true);
+                                    }
                                 }
                             }
                             Ok(ControllerToAgent::FileCancel { transfer_id, .. }) => {
@@ -2548,9 +2562,11 @@ async fn run_once(
                                     Err(reason) => {
                                         jlog!("[FleetAgent] FILE_CHUNK_REJECT transfer={} reason={reason}", state.transfer_id);
                                         state.incoming.discard();
-                                        let _ = send_split(&mut sink, &AgentToController::FileFailed {
+                                        if send_split(&mut sink, &AgentToController::FileFailed {
                                             transfer_id: state.transfer_id, agent_id: settings.agent_id.clone(), reason: reason.clone(),
-                                        }).await;
+                                        }).await.is_err() {
+                                            return session_outcome(Failure::Network("не удалось отправить FileFailed".into()), true);
+                                        }
                                         emit_agent_event(snapshot, ev, wake, AgentEvent::TransferFailed { reason });
                                         (wake)();
                                     }
@@ -2561,9 +2577,11 @@ async fn run_once(
                             Err(reason) => {
                                 jlog!("[FleetAgent] FILE_CHUNK_INVALID transfer={} reason={reason}", state.transfer_id);
                                 state.incoming.discard();
-                                let _ = send_split(&mut sink, &AgentToController::FileFailed {
+                                if send_split(&mut sink, &AgentToController::FileFailed {
                                     transfer_id: state.transfer_id, agent_id: settings.agent_id.clone(), reason: reason.clone(),
-                                }).await;
+                                }).await.is_err() {
+                                    return session_outcome(Failure::Network("не удалось отправить FileFailed".into()), true);
+                                }
                                 emit_agent_event(snapshot, ev, wake, AgentEvent::TransferFailed { reason });
                                 (wake)();
                             }
@@ -2743,18 +2761,22 @@ async fn run_once(
                         } else {
                             match result {
                                 Ok(()) => {
-                                    let _ = send_split(&mut sink, &AgentToController::FileReady {
+                                    if send_split(&mut sink, &AgentToController::FileReady {
                                         transfer_id, agent_id: settings.agent_id.clone(), sha256: sha,
-                                    }).await;
+                                    }).await.is_err() {
+                                        return session_outcome(Failure::Network("не удалось отправить FileReady".into()), true);
+                                    }
                                     emit_agent_event(snapshot, ev, wake, AgentEvent::TransferDone { name });
                                     emit_agent_event(snapshot, ev, wake, AgentEvent::CacheStats { count: stats.0, bytes: stats.1 });
                                     jlog!("[FleetAgent] FILE_READY transfer={transfer_id}");
                                 }
                                 Err(reason) => {
                                     jlog!("[FleetAgent] FILE_FAILED transfer={transfer_id} reason={reason}");
-                                    let _ = send_split(&mut sink, &AgentToController::FileFailed {
+                                    if send_split(&mut sink, &AgentToController::FileFailed {
                                         transfer_id, agent_id: settings.agent_id.clone(), reason: reason.clone(),
-                                    }).await;
+                                    }).await.is_err() {
+                                        return session_outcome(Failure::Network("не удалось отправить FileFailed".into()), true);
+                                    }
                                     emit_agent_event(snapshot, ev, wake, AgentEvent::TransferFailed { reason });
                                 }
                             }
@@ -2772,9 +2794,11 @@ async fn run_once(
                     if let Some(state) = file_incoming.take() {
                         jlog!("[FleetAgent] FILE_TIMEOUT transfer={} idle={}s", state.transfer_id, state.last_activity.elapsed().as_secs());
                         let reason = "тайм-аут приёма файла".to_string();
-                        let _ = send_split(&mut sink, &AgentToController::FileFailed {
+                        if send_split(&mut sink, &AgentToController::FileFailed {
                             transfer_id: state.transfer_id, agent_id: settings.agent_id.clone(), reason: reason.clone(),
-                        }).await;
+                        }).await.is_err() {
+                            return session_outcome(Failure::Network("не удалось отправить FileFailed".into()), true);
+                        }
                         emit_agent_event(snapshot, ev, wake, AgentEvent::TransferFailed { reason });
                         (wake)();
                     }
@@ -3172,6 +3196,37 @@ mod responsiveness_tests {
         assert_eq!(commands[0].2.operation_id(), 11);
         assert!(current_presentation_commands(commands, 2, 3).is_empty());
         eprintln!("F8 PASS stale_session=ignored stale_epoch=ignored");
+    }
+
+    #[test]
+    fn rejection_overflow_publishes_failure_and_drops_only_this_session() {
+        let (events, _events_rx) = std::sync::mpsc::sync_channel(8);
+        let mut agent = start(
+            AgentSettings::default(),
+            String::new(),
+            events,
+            Arc::new(|| {}),
+            Arc::new(presentator_platform_windows::DpapiSecretProtector),
+            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+            Default::default(),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(AgentToController::PresentationRejected {
+            session_id: 1,
+            operation_id: 99,
+            show_id: 2,
+            error: "occupant".into(),
+        }).unwrap();
+        agent.rejections = tx;
+        agent.reject_presentation(1, 3, 2, "busy".into());
+        let status = agent.presentation_status.borrow().clone();
+        assert_eq!(status.session_id, 1);
+        assert_eq!(status.operation_id, 3);
+        assert_eq!(status.show_id, 2);
+        assert_eq!(status.phase, PresentationPhase::Failed);
+        assert!(!status.confirmed);
+        assert!(agent.drop_requested.load(Ordering::SeqCst));
+        agent.stop();
     }
 
     #[test]
