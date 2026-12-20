@@ -71,8 +71,9 @@ action/relationship и text-run fragment. Координаты служат то
 HTTP/HTTPS требуют явного подтверждения; local/network/unsupported routes блокируются.
 
 Trigger identity дополнительно включает sequence/group. Поддерживаются проверенные
-shape-click reveal/hide и bounded scoped сценарии с hidden/covered guards. Произвольная
-групповая trigger sync не заявляется.
+shape-click reveal/hide и bounded scoped сценарии с hidden/covered guards. TriggerStarted
+остаётся отдельным действием по identity даже при неизменном semantic step и не заменяется
+absolute recovery. Произвольная групповая trigger sync не заявляется.
 
 Embedded video/audio имеют MediaIdentity и поддерживают Auto/Click, Play/Pause/Resume/
 Stop/Restart и cleanup. Внутренний viewer autoplay не запускает click-only объект: adapter

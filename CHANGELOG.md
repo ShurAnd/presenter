@@ -97,8 +97,9 @@
 - PSE получил внутренние hyperlinks/action buttons с Material/Slide/Shape/action
   identity, hit-test по актуальной геометрии и security classification внешних ссылок.
 - Добавлены scoped shape-click triggers с visibility/foreground guards и typed Fleet
-  capability. Native executor ограничен доказанными initial Appear groups; typed
-  Chairman trigger input не рекламируется.
+  capability. Trigger без semantic step delta сохраняет отдельный Native dispatch и не
+  подменяется absolute recovery. Native executor ограничен доказанными initial Appear
+  groups; typed Chairman trigger input не рекламируется.
 - Embedded PPTX video/audio получили MediaIdentity, Auto/Click, Play/Pause/Resume/
   Stop/Restart, cleanup и group/per-device mute с readback. Windows endpoint не глушится.
 - Protocol 4 получил capability-gated explicit interactive intents для навигации,

@@ -96,6 +96,27 @@ fn trigger_started_dispatches_specific_native_action_once_and_observes_visual_ch
 }
 
 #[test]
+fn trigger_without_semantic_step_delta_still_dispatches_native_action() {
+    let mut c = coordinator(false);
+    let now = Instant::now();
+    prepare(&mut c, now, true);
+    enable_animation(&mut c, &["a"]);
+    c.update_absolute_click_capability("a", true);
+    let mut id = 150;
+    let mut next = || { id += 1; id };
+    c.begin_operator_trigger(55, "activation-no-delta".into(), trigger(), 7, 1, 10, 0, 1, now, &mut next).unwrap();
+    let mut outcome = outcome(55, NavigationOutcome::TriggerStarted);
+    outcome.observation.before.step_count = Some(1);
+    outcome.observation.after.step_count = Some(1);
+    let plan = c.complete_local_navigation(outcome, now, &mut next).unwrap();
+    assert_eq!(plan.native_actions.len(), 1);
+    assert_eq!(
+        plan.native_actions[0].action,
+        presentator_fleet::protocol::NativeAction::ActivateTrigger { trigger: trigger() }
+    );
+}
+
+#[test]
 fn trigger_requires_executor_capability_current_source_and_real_observation() {
     let mut c = coordinator(false);
     let now = Instant::now();

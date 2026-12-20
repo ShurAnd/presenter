@@ -7717,6 +7717,7 @@ impl ShowCoordinator {
         }
         let semantic_targets: BTreeMap<String, i32> = if navigation_intent_id.is_some()
             && active.local_ooxml
+            && !matches!(action, presentator_fleet::protocol::NativeAction::ActivateTrigger { .. })
         {
             active
                 .participants
