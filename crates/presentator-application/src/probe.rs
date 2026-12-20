@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(debug_assertions)]
 use presentator_recovery::SavedActiveShow;
 use presentator_core::AppMode;
 use presentator_core::material::{DisplayMode, MaterialKind};
@@ -415,7 +416,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }
         other => return Err(format!("Discard при отключённом recovery: неожиданный ответ {other:?}")),
     }
-    match handle.submit(AppCommand::Recovery(RecoveryCommand::SetEnabled(true))) {
+    match handle.submit(AppCommand::Recovery(RecoveryCommand::SetEnabled(
+        !initial.recovery.write_disabled,
+    ))) {
         CommandReply::Accepted { .. } => {}
         other => return Err(format!("SetEnabled: неожиданный ответ {other:?}")),
     }
@@ -423,6 +426,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         saved: None,
         active: false,
     })) {
+        CommandReply::Saved(Ok(())) => {}
         CommandReply::Saved(Err(error)) if initial.recovery.write_disabled => {
             if error.is_empty() {
                 return Err("disabled recovery Flush не сообщил причину".into());
@@ -2266,7 +2270,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }) {
             return Err("video capability agents не попали в registry".into());
         }
-        match handle.submit(AppCommand::Recovery(RecoveryCommand::SetEnabled(true))) {
+        match handle.submit(AppCommand::Recovery(RecoveryCommand::SetEnabled(
+            !initial.recovery.write_disabled,
+        ))) {
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("video recovery enable: {other:?}")),
         }
@@ -2400,37 +2406,59 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         if seek_view.is_none_or(|view| (view.target - 11.005).abs() > 1e-6) {
             return Err("групповой Seek не опубликовал целевую позицию".into());
         }
-        if !wait_until(Duration::from_secs(2), || {
-            std::fs::read_to_string(&state_path)
-                .ok()
-                .and_then(|text| serde_json::from_str::<SavedActiveShow>(&text).ok())
-                .is_some_and(|saved| {
-                    saved.material.kind == MaterialKind::Video
-                        && saved.material.sha256.eq_ignore_ascii_case(&"e".repeat(64))
-                })
-        }) {
-            return Err("video recovery не записал выбранный материал".into());
-        }
-        let recovery_text = std::fs::read_to_string(&state_path)
-            .map_err(|error| format!("video recovery read: {error}"))?;
-        let recovery: SavedActiveShow = serde_json::from_str(&recovery_text)
-            .map_err(|error| format!("video recovery JSON: {error}"))?;
-        if recovery.material.kind != MaterialKind::Video
-            || recovery.show_position() != presentator_core::material::ShowPosition::NotApplicable
-            || recovery.single
-            || recovery.total.is_some()
-            || recovery.position.is_some()
-            || recovery.click_index.is_some()
-            || recovery.click_count.is_some()
+        // Debug подменяет disabled store и проверяет durable-контракт. Release
+        // проверяет, что удалённое восстановление не создаёт state file.
+        #[cfg(debug_assertions)]
         {
-            return Err(format!(
-                "video recovery сохранил slide semantics: position={:?} single={} total={:?} click={:?}/{:?}",
-                recovery.position,
-                recovery.single,
-                recovery.total,
-                recovery.click_index,
-                recovery.click_count
-            ));
+            if !wait_until(Duration::from_secs(2), || {
+                std::fs::read_to_string(&state_path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<SavedActiveShow>(&text).ok())
+                    .is_some_and(|saved| {
+                        saved.material.kind == MaterialKind::Video
+                            && saved.material.sha256.eq_ignore_ascii_case(&"e".repeat(64))
+                    })
+            }) {
+                return Err("video recovery не записал выбранный материал".into());
+            }
+            let recovery_text = std::fs::read_to_string(&state_path)
+                .map_err(|error| format!("video recovery read: {error}"))?;
+            let recovery: SavedActiveShow = serde_json::from_str(&recovery_text)
+                .map_err(|error| format!("video recovery JSON: {error}"))?;
+            if recovery.material.kind != MaterialKind::Video
+                || recovery.show_position() != presentator_core::material::ShowPosition::NotApplicable
+                || recovery.single
+                || recovery.total.is_some()
+                || recovery.position.is_some()
+                || recovery.click_index.is_some()
+                || recovery.click_count.is_some()
+            {
+                return Err(format!(
+                    "video recovery сохранил slide semantics: position={:?} single={} total={:?} click={:?}/{:?}",
+                    recovery.position,
+                    recovery.single,
+                    recovery.total,
+                    recovery.click_index,
+                    recovery.click_count
+                ));
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let recovery = handle.snapshot().recovery.clone();
+            if !recovery.write_disabled
+                || recovery.enabled
+                || recovery.store_error.as_deref().is_none_or(str::is_empty)
+                || state_path.exists()
+            {
+                return Err(format!(
+                    "Release создал/включил recovery: write_disabled={} enabled={} error={:?} file={}",
+                    recovery.write_disabled,
+                    recovery.enabled,
+                    recovery.store_error,
+                    state_path.exists()
+                ));
+            }
         }
         match handle.submit(AppCommand::Show(ShowCommand::ForceFinish { saved: None })) {
             CommandReply::ShowAccepted { .. } | CommandReply::Accepted { .. } => {}
