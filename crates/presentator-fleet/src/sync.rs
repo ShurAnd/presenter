@@ -9,6 +9,7 @@ use super::protocol::{ControllerToAgent, FileMeta, FileOfferResult};
 use super::raster::RasterSlideMetadata;
 use super::transfer::{encode_chunk, sha256_file_cancellable, CHUNK_BYTES, MAX_FILE_BYTES};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::io::{Read, Seek};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
@@ -320,8 +321,12 @@ pub struct Snapshot {
     pub online_agents: usize,
     /// Все известные capability-совместимые Agent, включая offline.
     pub known_agents: usize,
-    /// Сколько файловых передач реально выполняется сейчас.
+    /// Сколько файловых workers ещё не завершено, включая retiring.
     pub active_transfers: usize,
+    /// Отменённые Controller workers, фактическое завершение которых ещё не подтверждено.
+    pub retiring_workers: usize,
+    /// Все разрешённые worker slots заняты; новые передачи временно не запускаются.
+    pub worker_budget_exhausted: bool,
     pub raster_capable_agents: usize,
     pub unsupported_agents: usize,
 }
@@ -587,6 +592,7 @@ pub struct Handle {
     join: Option<std::thread::JoinHandle<()>>,
     done: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    workers: SharedWorkerRetirement,
 }
 
 impl Handle {
@@ -607,6 +613,7 @@ impl Handle {
         let done = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let tx = InputSender::new(ordinary, stop.clone());
+        let workers = Arc::new(Mutex::new(WorkerRetirement::default()));
         let manager = Manager {
             rx,
             tx: tx.clone(),
@@ -623,12 +630,14 @@ impl Handle {
             hash_tx: None,
             hash_join: None,
             stop: stop.clone(),
+            workers: workers.clone(),
+            worker_saturated: false,
         };
         let join = std::thread::Builder::new()
             .name("fleet-sync".into())
             .spawn(move || manager.run())
             .ok();
-        Handle { tx, snapshot, join, done, stop }
+        Handle { tx, snapshot, join, done, stop, workers }
     }
 
     /// Канал для сервера Controller и публикации списка материалов.
@@ -708,8 +717,31 @@ impl Handle {
             return None;
         };
         let (tx, rx) = channel();
+        let workers = self.workers.clone();
         let _ = std::thread::Builder::new().name("fleet-sync-stop".into()).spawn(move || {
             let _ = join.join();
+            loop {
+                let worker = workers
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .transfers
+                    .pop_front();
+                let Some(worker) = worker else { break };
+                if worker.thread.join().is_err() {
+                    presentator_diagnostics::jlog_critical!(
+                        "[FileSync] WORKER_PANIC transfer={}",
+                        worker.transfer_id
+                    );
+                }
+            }
+            let hash = workers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .hash
+                .take();
+            if let Some(hash) = hash {
+                let _ = hash.join();
+            }
             done.store(true, Ordering::SeqCst);
             let _ = tx.send(());
         });
@@ -728,11 +760,32 @@ impl Drop for Handle {
     }
 }
 
-fn halt_active(mut active: Active) {
+struct RetiringWorker {
+    transfer_id: u64,
+    thread: std::thread::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct WorkerRetirement {
+    transfers: VecDeque<RetiringWorker>,
+    hash: Option<std::thread::JoinHandle<()>>,
+}
+
+type SharedWorkerRetirement = Arc<Mutex<WorkerRetirement>>;
+
+fn halt_active(workers: &SharedWorkerRetirement, mut active: Active) {
     active.cancel.store(true, Ordering::SeqCst);
     let _ = active.decision.send(Decision::Cancel);
-    if let Some(t) = active.thread.take() {
-        let _ = t.join();
+    if let Some(thread) = active.thread.take() {
+        let transfer_id = active.transfer_id;
+        workers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .transfers
+            .push_back(RetiringWorker { transfer_id, thread });
+        presentator_diagnostics::jlog!(
+            "[FileSync] WORKER_RETIRING transfer={transfer_id}"
+        );
     }
 }
 
@@ -813,6 +866,8 @@ struct Manager {
     hash_tx: Option<SyncSender<HashJob>>,
     hash_join: Option<std::thread::JoinHandle<()>>,
     stop: Arc<AtomicBool>,
+    workers: SharedWorkerRetirement,
+    worker_saturated: bool,
 }
 
 impl Manager {
@@ -890,12 +945,15 @@ impl Manager {
         for agent in self.agents.values_mut() {
             if let Some(active) = agent.active.take() {
                 request_cancel(agent, active.transfer_id, "синхронизация остановлена");
-                halt_active(active);
+                halt_active(&self.workers, active);
             }
         }
         drop(self.hash_tx.take());
-        if let Some(t) = self.hash_join.take() {
-            let _ = t.join();
+        if let Some(hash) = self.hash_join.take() {
+            self.workers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .hash = Some(hash);
         }
         self.publish(true);
         presentator_diagnostics::jlog!("[FileSync] STOP");
@@ -1110,7 +1168,7 @@ impl Manager {
             if stale_active {
                 let active = agent.active.take().expect("active checked");
                 request_cancel(agent, active.transfer_id, "Raster-задание устарело");
-                halt_active(active);
+                halt_active(&self.workers, active);
             }
         }
         for key in removed {
@@ -1235,7 +1293,7 @@ impl Manager {
         if let Some(old) = self.agents.remove(&agent_id) {
             known.extend(old.known);
             if let Some(active) = old.active {
-                halt_active(active);
+                halt_active(&self.workers, active);
             }
         }
         if let Some(previous) = self.offline_known.remove(&agent_id) {
@@ -1261,12 +1319,8 @@ impl Manager {
         if agent.session_id != session_id {
             return;
         }
-        if let Some(mut active) = agent.active.take() {
-            active.cancel.store(true, Ordering::SeqCst);
-            let _ = active.decision.send(Decision::Cancel);
-            if let Some(t) = active.thread.take() {
-                let _ = t.join();
-            }
+        if let Some(active) = agent.active.take() {
+            halt_active(&self.workers, active);
         }
         let agent = self.agents.remove(agent_id).expect("agent checked");
         if agent.capable || agent.raster_capable {
@@ -1286,7 +1340,7 @@ impl Manager {
         self.offline_known.remove(agent_id);
         if let Some(agent) = self.agents.remove(agent_id) {
             if let Some(active) = agent.active {
-                halt_active(active);
+                halt_active(&self.workers, active);
             }
         }
         self.publish(true);
@@ -1339,7 +1393,7 @@ impl Manager {
         match response {
             TransferResponse::OfferResult { transfer_id, result } if transfer_id == tid => match result {
                 FileOfferResult::Cached => {
-                    halt_active(active);
+                    halt_active(&self.workers, active);
                     if source_current() {
                         agent.known.insert(sha.clone());
                         record_active_result(agent, key, sha.clone(), raster, FileState::Ready);
@@ -1362,7 +1416,7 @@ impl Manager {
                 FileOfferResult::Resume { offset } => {
                     let valid = agent.resume_capable && offset > 0 && offset <= active.size;
                     if !valid {
-                        halt_active(active);
+                        halt_active(&self.workers, active);
                         record_active_result(
                             agent,
                             key,
@@ -1386,12 +1440,12 @@ impl Manager {
                     }
                 }
                 FileOfferResult::Rejected(reason) => {
-                    halt_active(active);
+                    halt_active(&self.workers, active);
                     record_active_result(agent, key, sha, raster, FileState::Failed(reason));
                 }
             },
             TransferResponse::Ready { transfer_id, sha256 } if transfer_id == tid => {
-                halt_active(active);
+                halt_active(&self.workers, active);
                 if !source_current() {
                     stale = Some((key.clone(), sha.clone(), raster.clone()));
                 } else if sha256.eq_ignore_ascii_case(&sha) {
@@ -1409,7 +1463,7 @@ impl Manager {
                 }
             }
             TransferResponse::Failed { transfer_id, reason } if transfer_id == tid => {
-                halt_active(active);
+                halt_active(&self.workers, active);
                 record_active_result(agent, key, sha.clone(), raster, FileState::Failed(reason.clone()));
                 presentator_diagnostics::jlog!("[FileSync] FAILED agent={agent_id} sha={} reason={reason}", &sha[..sha.len().min(12)]);
             }
@@ -1469,7 +1523,7 @@ impl Manager {
         let sha = active.sha.clone();
         let raster = active.raster.clone();
         request_cancel(agent, transfer_id, "ошибка Controller при передаче");
-        halt_active(active);
+        halt_active(&self.workers, active);
         record_active_result(agent, key, sha, raster, FileState::Failed(reason.into()));
         presentator_diagnostics::jlog!("[FileSync] LOCAL_FAIL agent={agent_id} reason={reason}");
         self.publish(true);
@@ -1485,7 +1539,7 @@ impl Manager {
             let old_sha = active.sha.clone();
             let raster = active.raster.clone();
             request_cancel(agent, transfer_id, "исходный файл изменился");
-            halt_active(active);
+            halt_active(&self.workers, active);
             if let Some(metadata) = raster.clone() {
                 record_active_result(
                     agent,
@@ -1682,7 +1736,7 @@ impl Manager {
             let sha = active.sha.clone();
             let raster = active.raster.clone();
             request_cancel(agent, active.transfer_id, "тайм-аут передачи");
-            halt_active(active);
+            halt_active(&self.workers, active);
             record_active_result(
                 agent,
                 key,
@@ -1701,12 +1755,63 @@ impl Manager {
                 continue;
             }
             request_cancel(agent, active.transfer_id, reason);
-            halt_active(active);
+            halt_active(&self.workers, active);
+        }
+    }
+
+    fn reap_workers(&mut self) {
+        let mut finished = Vec::new();
+        {
+            let mut workers = self
+                .workers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for _ in 0..workers.transfers.len() {
+                let worker = workers.transfers.pop_front().expect("length checked");
+                if worker.thread.is_finished() {
+                    finished.push(worker);
+                } else {
+                    workers.transfers.push_back(worker);
+                }
+            }
+        }
+        for worker in finished {
+            if worker.thread.join().is_err() {
+                presentator_diagnostics::jlog_critical!(
+                    "[FileSync] WORKER_PANIC transfer={}",
+                    worker.transfer_id
+                );
+            } else {
+                presentator_diagnostics::jlog!(
+                    "[FileSync] WORKER_RETIRED transfer={}",
+                    worker.transfer_id
+                );
+            }
         }
     }
 
     fn schedule(&mut self) {
-        let mut active_count = self.agents.values().filter(|a| a.active.is_some()).count();
+        self.reap_workers();
+        let retiring = self
+            .workers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .transfers
+            .len();
+        let occupied = self.agents.values().filter(|agent| agent.active.is_some()).count()
+            + retiring;
+        if retiring > 0 && occupied >= self.max_parallel {
+            if !self.worker_saturated {
+                presentator_diagnostics::jlog_critical!(
+                    "[FileSync] WORKER_BUDGET_EXHAUSTED occupied={occupied} retiring={retiring} limit={}",
+                    self.max_parallel
+                );
+            }
+            self.worker_saturated = true;
+        } else {
+            self.worker_saturated = false;
+        }
+        let mut active_count = occupied;
         let mut agent_ids: Vec<String> = self.agents.keys().cloned().collect();
         agent_ids.sort();
         // Обычные материалы не занимают последний слот, если есть Raster-задачи:
@@ -1851,6 +1956,19 @@ impl Manager {
                 )
             })
             .ok();
+        if thread.is_none() {
+            presentator_diagnostics::jlog_critical!(
+                "[FileSync] WORKER_UNAVAILABLE agent={agent_id} transfer={transfer_id}"
+            );
+            record_active_result(
+                agent,
+                candidate.key,
+                candidate.sha,
+                candidate.raster,
+                FileState::Failed("файловый worker недоступен".into()),
+            );
+            return;
+        }
         if let Some(metadata) = &raster {
             agent.raster_files.insert(
                 candidate.key.clone(),
@@ -2066,6 +2184,14 @@ impl Manager {
                 agent_status.slides.insert(task.metadata.slide, RasterSlideTransferState::Pending);
             }
         }
+        let retiring_workers = self
+            .workers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .transfers
+            .len();
+        let active_workers = self.agents.values().filter(|agent| agent.active.is_some()).count()
+            + retiring_workers;
         let next = Snapshot {
             files,
             materials,
@@ -2075,7 +2201,9 @@ impl Manager {
             capable_agents: total,
             online_agents: online_total,
             known_agents: total,
-            active_transfers: self.agents.values().filter(|agent| agent.active.is_some()).count(),
+            active_transfers: active_workers,
+            retiring_workers,
+            worker_budget_exhausted: self.worker_saturated,
             raster_capable_agents,
             unsupported_agents: unsupported,
         };
@@ -2092,6 +2220,33 @@ impl Manager {
             (self.wake)();
         }
     }
+}
+
+trait TransferSource: Read + Seek + Send {}
+impl<T: Read + Seek + Send> TransferSource for T {}
+
+#[cfg(test)]
+type TestTransferSourceFactory =
+    dyn Fn() -> std::io::Result<Box<dyn TransferSource>> + Send + Sync + 'static;
+#[cfg(test)]
+static TEST_TRANSFER_SOURCE: Mutex<Option<(PathBuf, Arc<TestTransferSourceFactory>)>> =
+    Mutex::new(None);
+
+fn open_transfer_source(path: &PathBuf) -> std::io::Result<Box<dyn TransferSource>> {
+    #[cfg(test)]
+    {
+        let factory = TEST_TRANSFER_SOURCE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .and_then(|(blocked_path, factory)| {
+                (blocked_path == path).then(|| Arc::clone(factory))
+            });
+        if let Some(factory) = factory {
+            return factory();
+        }
+    }
+    Ok(Box::new(std::fs::File::open(path)?))
 }
 
 struct TransferCandidate {
@@ -2267,7 +2422,7 @@ fn transfer_worker(
         });
         return;
     }
-    let mut file = match std::fs::File::open(&path) {
+    let mut file = match open_transfer_source(&path) {
         Ok(f) => f,
         Err(e) => {
             send_worker_fail(&sync, &agent_id, io.session_id, transfer_id, format!("источник не открывается: {e}"));

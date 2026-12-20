@@ -191,6 +191,8 @@ use super::*;
             hash_tx: None,
             hash_join: None,
             stop: stop.clone(),
+            workers: Arc::new(Mutex::new(WorkerRetirement::default())),
+            worker_saturated: false,
         };
         (manager, snapshot, wake_rx, stop)
     }
@@ -551,6 +553,305 @@ use super::*;
         assert_eq!(manager.agents["a"].session_id, 2);
         assert!(manager.agents["a"].cancelling.is_none());
         assert!(new_reset.try_recv().is_err());
+    }
+
+    #[test]
+    fn blocked_reader_retires_without_stopping_other_agents() {
+        struct BlockingReader {
+            started: Arc<AtomicBool>,
+            release: Arc<Mutex<Receiver<()>>>,
+        }
+        impl Read for BlockingReader {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.started.store(true, Ordering::SeqCst);
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .recv();
+                Ok(0)
+            }
+        }
+        impl Seek for BlockingReader {
+            fn seek(&mut self, _position: std::io::SeekFrom) -> std::io::Result<u64> {
+                Ok(0)
+            }
+        }
+
+        let root = scratch("blocked_reader_retirement");
+        let path = root.join("deck.pptx");
+        std::fs::write(&path, b"payload").unwrap();
+        let sha = "a".repeat(64);
+        let started = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        *TEST_TRANSFER_SOURCE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some((
+            path.clone(),
+            Arc::new({
+                let started = started.clone();
+                let release_rx = release_rx.clone();
+                move || {
+                    Ok(Box::new(BlockingReader {
+                        started: started.clone(),
+                        release: release_rx.clone(),
+                    }))
+                }
+            }),
+        ));
+
+        let (mut manager, snapshot, wake, stop) = test_manager();
+        manager.materials.push(test_material("i:b", &sha, path.clone()));
+        let (io_a, _ctrl_a, _data_a, _cancel_a, _reset_a) = test_io(1);
+        let mut agent_a = test_agent_conn(io_a.clone());
+        let (mut active, decision_rx) = test_active(41, "i:b", &sha, path.clone(), 7);
+        active.phase = Phase::Uploading;
+        active.decision.send(Decision::Upload).unwrap();
+        let worker_cancel = active.cancel.clone();
+        let worker_sync = manager.tx.clone();
+        let worker_io = io_a.clone();
+        let mtime_ms = meta(&path).1;
+        active.thread = Some(std::thread::spawn(move || {
+            transfer_worker(
+                41,
+                "a".into(),
+                "i:b".into(),
+                worker_io,
+                FileMeta { sha256: sha.clone(), size: 7, name: "deck.pptx".into() },
+                path,
+                7,
+                mtime_ms,
+                None,
+                decision_rx,
+                worker_cancel,
+                worker_sync,
+                Arc::new(BandwidthLimiter::new(0)),
+            );
+        }));
+        agent_a.active = Some(active);
+        manager.agents.insert("a".into(), agent_a);
+        let tx = manager.tx.clone();
+        let join = std::thread::spawn(move || manager.run());
+        let wait_started = Instant::now();
+        while !started.load(Ordering::SeqCst) && wait_started.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        tx.try_send(Input::AgentOffline { agent_id: "a".into(), session_id: 1 }).unwrap();
+        let (io_b, mut ctrl_b, _data_b, _cancel_b, _reset_b) = test_io(2);
+        tx.try_send(Input::AgentOnline {
+            agent_id: "b".into(),
+            session_id: 2,
+            file_transfer: true,
+            raster_slides: false,
+            resume_transfer: true,
+            io: io_b,
+        }).unwrap();
+        let offer = recv_tokio(&mut ctrl_b, Duration::from_millis(300));
+        let transfer_id = match offer {
+            Some(ControllerToAgent::FileOffer { transfer_id, .. }) => Some(transfer_id),
+            _ => None,
+        };
+        if let Some(transfer_id) = transfer_id {
+            tx.try_send(Input::Response {
+                agent_id: "b".into(),
+                session_id: 2,
+                response: TransferResponse::OfferResult {
+                    transfer_id,
+                    result: FileOfferResult::Cached,
+                },
+            }).unwrap();
+        }
+        let ready_before_release = transfer_id.is_some() && {
+            let deadline = Instant::now() + Duration::from_millis(300);
+            loop {
+                let ready = snapshot
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .files
+                    .get("i:b")
+                    .is_some_and(|status| status.ready == 1 && !status.active);
+                if ready || Instant::now() >= deadline {
+                    break ready;
+                }
+                let _ = wake.recv_timeout(Duration::from_millis(10));
+            }
+        };
+
+        let retained_before_release = {
+            let snapshot = snapshot.lock().unwrap_or_else(|error| error.into_inner());
+            snapshot.retiring_workers > 0 && snapshot.active_transfers > 0
+        };
+        let _ = release_tx.send(());
+        if transfer_id.is_none() {
+            if let Some(ControllerToAgent::FileOffer { transfer_id, .. }) =
+                recv_tokio(&mut ctrl_b, Duration::from_secs(2))
+            {
+                tx.try_send(Input::Response {
+                    agent_id: "b".into(),
+                    session_id: 2,
+                    response: TransferResponse::OfferResult {
+                        transfer_id,
+                        result: FileOfferResult::Cached,
+                    },
+                }).unwrap();
+            }
+        }
+        stop_test_manager(&stop, &tx, join);
+        *TEST_TRANSFER_SOURCE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+        let _ = std::fs::remove_dir_all(root);
+
+        assert!(started.load(Ordering::SeqCst), "blocking reader не запущен");
+        assert!(transfer_id.is_some(), "Agent B не получил FileOffer до освобождения reader A");
+        assert!(ready_before_release, "Agent B не подтвердил кэш независимо от worker A");
+        assert!(retained_before_release, "retiring worker потерян или выдан за освобождённый");
+    }
+
+    #[test]
+    fn retired_worker_exhausts_budget_without_orphaning_replacement() {
+        let root = scratch("retirement_budget");
+        let path = root.join("deck.pptx");
+        std::fs::write(&path, b"payload").unwrap();
+        let sha = "b".repeat(64);
+        let (mut manager, _snapshot, _wake, stop) = test_manager();
+        manager.max_parallel = 1;
+        manager.materials.push(test_material("i:b", &sha, path.clone()));
+        let (io_a, _ctrl_a, _data_a, _cancel_a, _reset_a) = test_io(1);
+        let mut agent_a = test_agent_conn(io_a);
+        let (mut active, _decision) = test_active(71, "i:b", &sha, path, 7);
+        let started = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = channel();
+        active.thread = Some(std::thread::spawn({
+            let started = started.clone();
+            move || {
+                started.store(true, Ordering::SeqCst);
+                let _ = release_rx.recv();
+            }
+        }));
+        agent_a.active = Some(active);
+        manager.agents.insert("a".into(), agent_a);
+        let tx = manager.tx.clone();
+        let join = std::thread::spawn(move || manager.run());
+        while !started.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        tx.try_send(Input::AgentOffline { agent_id: "a".into(), session_id: 1 }).unwrap();
+        let (io_b, mut ctrl_b, _data_b, _cancel_b, _reset_b) = test_io(2);
+        tx.try_send(Input::AgentOnline {
+            agent_id: "b".into(),
+            session_id: 2,
+            file_transfer: true,
+            raster_slides: false,
+            resume_transfer: true,
+            io: io_b,
+        }).unwrap();
+        let premature_offer = recv_tokio(&mut ctrl_b, Duration::from_millis(250));
+        let _ = release_tx.send(());
+        let offer = recv_tokio(&mut ctrl_b, Duration::from_secs(2));
+        let offered = offer.is_some();
+        if let Some(ControllerToAgent::FileOffer { transfer_id, .. }) = offer {
+            tx.try_send(Input::Response {
+                agent_id: "b".into(),
+                session_id: 2,
+                response: TransferResponse::OfferResult {
+                    transfer_id,
+                    result: FileOfferResult::Cached,
+                },
+            }).unwrap();
+        }
+        stop_test_manager(&stop, &tx, join);
+        let _ = std::fs::remove_dir_all(root);
+
+        assert!(premature_offer.is_none(), "новый worker превысил ограниченный retirement budget");
+        assert!(offered, "освобождённый budget не позволил продолжить синхронизацию");
+    }
+
+    #[test]
+    fn stop_confirmation_waits_for_blocked_transfer_worker() {
+        struct BlockingReader {
+            started: Arc<AtomicBool>,
+            release: Arc<Mutex<Receiver<()>>>,
+        }
+        impl Read for BlockingReader {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.started.store(true, Ordering::SeqCst);
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .recv();
+                Ok(0)
+            }
+        }
+        impl Seek for BlockingReader {
+            fn seek(&mut self, _position: std::io::SeekFrom) -> std::io::Result<u64> {
+                Ok(0)
+            }
+        }
+
+        let root = scratch("retirement_shutdown");
+        let path = root.join("deck.pptx");
+        std::fs::write(&path, b"payload").unwrap();
+        let started = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        *TEST_TRANSFER_SOURCE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some((
+            path.clone(),
+            Arc::new({
+                let started = started.clone();
+                let release_rx = release_rx.clone();
+                move || {
+                    Ok(Box::new(BlockingReader {
+                        started: started.clone(),
+                        release: release_rx.clone(),
+                    }))
+                }
+            }),
+        ));
+        let handle = Handle::start(Arc::new(|| {}));
+        handle.set_materials(vec![MaterialSource {
+            key: "i:a".into(),
+            name: "deck.pptx".into(),
+            path: path.clone(),
+        }]);
+        let (mut ctrl, _data, _cancel) = agent_online_as(&handle, "a", 1);
+        let transfer_id = match recv_tokio(&mut ctrl, Duration::from_secs(2)) {
+            Some(ControllerToAgent::FileOffer { transfer_id, .. }) => transfer_id,
+            other => panic!("ожидался FileOffer: {other:?}"),
+        };
+        handle.sender().try_send(Input::Response {
+            agent_id: "a".into(),
+            session_id: 1,
+            response: TransferResponse::OfferResult {
+                transfer_id,
+                result: FileOfferResult::NeedUpload,
+            },
+        }).unwrap();
+        while !started.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        handle.sender().try_send(Input::AgentOffline {
+            agent_id: "a".into(),
+            session_id: 1,
+        }).unwrap();
+        let stopped = handle.stop_async().expect("stop receiver");
+        std::thread::sleep(Duration::from_millis(100));
+        let premature = stopped.try_recv().is_ok();
+        let _ = release_tx.send(());
+        let confirmed = stopped.recv_timeout(Duration::from_secs(2)).is_ok();
+        *TEST_TRANSFER_SOURCE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+        let _ = std::fs::remove_dir_all(root);
+
+        assert!(!premature, "shutdown подтверждён до завершения blocked worker");
+        assert!(confirmed, "shutdown не завершился после освобождения worker");
     }
 
     mod materials;

@@ -1458,11 +1458,52 @@ fn record_agent_reset_floor(
     floors.insert(agent_id.to_string(), command_id);
 }
 
+fn reset_boundary_is_stale(
+    id: CommandId,
+    command: &AppCommand,
+    reset_floor: u64,
+    agent_floors: &BTreeMap<String, u64>,
+) -> bool {
+    if id.0 == 0 {
+        return false;
+    }
+    match command {
+        AppCommand::Show(ShowCommand::ForceResetShow) => id.0 < reset_floor,
+        AppCommand::Show(ShowCommand::ForceResetAgentShow { agent_id }) => {
+            id.0 < reset_floor
+                || agent_floors
+                    .get(agent_id)
+                    .is_some_and(|floor| id.0 < *floor)
+        }
+        _ => false,
+    }
+}
+
+fn record_group_reset_boundary(
+    id: CommandId,
+    reset_floor: &mut u64,
+    agent_floors: &mut BTreeMap<String, u64>,
+) {
+    *reset_floor = (*reset_floor).max(id.0);
+    agent_floors.retain(|_, floor| *floor > *reset_floor);
+}
+
 fn record_reset_boundary(id: CommandId, command: &AppCommand, runtime: &mut RuntimeState) {
+    if reset_boundary_is_stale(
+        id,
+        command,
+        runtime.reset_command_floor,
+        &runtime.agent_reset_floors,
+    ) {
+        return;
+    }
     match command {
         AppCommand::Show(ShowCommand::ForceResetShow) => {
-            runtime.reset_command_floor = runtime.reset_command_floor.max(id.0);
-            runtime.agent_reset_floors.clear();
+            record_group_reset_boundary(
+                id,
+                &mut runtime.reset_command_floor,
+                &mut runtime.agent_reset_floors,
+            );
         }
         AppCommand::Show(ShowCommand::ForceResetAgentShow { agent_id }) => {
             let registry = runtime.fleet.snapshot().registry;
@@ -1541,6 +1582,13 @@ fn cancelled_by_reset_parts(
 ) -> bool {
     if id.0 == 0 {
         return false;
+    }
+    if matches!(
+        command,
+        AppCommand::Show(ShowCommand::ForceResetShow)
+            | AppCommand::Show(ShowCommand::ForceResetAgentShow { .. })
+    ) {
+        return reset_boundary_is_stale(id, command, reset_floor, agent_floors);
     }
     if let AppCommand::Show(command) = command {
         if !reset_cancels_show_intent(command) {
@@ -4454,6 +4502,92 @@ mod reset_routing_tests {
             20,
             &BTreeMap::new(),
         ));
+    }
+
+    #[test]
+    fn older_group_reset_preserves_newer_agent_boundary() {
+        let mut floors = BTreeMap::new();
+        let mut global = 0;
+        record_agent_reset_floor(&mut floors, &mut global, "a", 110, true);
+        record_group_reset_boundary(CommandId(100), &mut global, &mut floors);
+
+        assert_eq!(global, 100);
+        assert_eq!(floors.get("a"), Some(&110));
+        assert!(!cancelled_by_reset_parts(
+            CommandId(105),
+            &AppCommand::Show(ShowCommand::StartAuto { material_id: 1 }),
+            global,
+            &floors,
+        ));
+        assert!(105 < floors["a"]);
+        assert!(!floors.contains_key("b"));
+    }
+
+    #[test]
+    fn reset_boundaries_are_order_independent_and_ignore_stale_producers() {
+        fn apply(
+            global: &mut u64,
+            floors: &mut BTreeMap<String, u64>,
+            id: u64,
+            command: &AppCommand,
+        ) -> bool {
+            if cancelled_by_reset_parts(CommandId(id), command, *global, floors) {
+                return false;
+            }
+            match command {
+                AppCommand::Show(ShowCommand::ForceResetShow) => {
+                    record_group_reset_boundary(CommandId(id), global, floors);
+                }
+                AppCommand::Show(ShowCommand::ForceResetAgentShow { agent_id }) => {
+                    record_agent_reset_floor(floors, global, agent_id, id, true);
+                }
+                _ => {}
+            }
+            true
+        }
+
+        let group = AppCommand::Show(ShowCommand::ForceResetShow);
+        let agent = |id: &str| {
+            AppCommand::Show(ShowCommand::ForceResetAgentShow { agent_id: id.into() })
+        };
+        for reverse in [false, true] {
+            let mut global = 0;
+            let mut floors = BTreeMap::new();
+            let first = if reverse { 100 } else { 110 };
+            let second = if reverse { 110 } else { 100 };
+            let agent_a = agent("a");
+            let first_command = if reverse { &group } else { &agent_a };
+            let second_command = if reverse { &agent_a } else { &group };
+            assert!(apply(&mut global, &mut floors, first, first_command));
+            assert!(apply(&mut global, &mut floors, second, second_command));
+            assert_eq!((global, floors.get("a")), (100, Some(&110)));
+
+            assert!(apply(&mut global, &mut floors, 100, &group));
+            assert_eq!(floors.get("a"), Some(&110));
+            assert!(!apply(&mut global, &mut floors, 90, &agent("a")));
+            assert!(!apply(&mut global, &mut floors, 99, &group));
+            assert_eq!((global, floors.get("a")), (100, Some(&110)));
+
+            let start = AppCommand::Show(ShowCommand::StartAuto { material_id: 1 });
+            assert!(!cancelled_by_reset_parts(CommandId(105), &start, global, &floors));
+            assert!(105 < floors["a"]);
+            assert!(!floors.contains_key("b"));
+
+            assert!(apply(&mut global, &mut floors, 150, &group));
+            assert_eq!(global, 150);
+            assert!(floors.is_empty());
+            assert!(!apply(&mut global, &mut floors, 140, &agent("a")));
+            assert!(!cancelled_by_reset_parts(CommandId(151), &start, global, &floors));
+        }
+
+        let mut global = 0;
+        let mut floors = BTreeMap::new();
+        assert!(apply(&mut global, &mut floors, 120, &agent("a")));
+        assert!(apply(&mut global, &mut floors, 130, &agent("b")));
+        assert!(apply(&mut global, &mut floors, 125, &group));
+        assert_eq!(global, 125);
+        assert!(!floors.contains_key("a"));
+        assert_eq!(floors.get("b"), Some(&130));
     }
 
     #[test]
