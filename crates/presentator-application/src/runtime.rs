@@ -1079,9 +1079,10 @@ fn run_runtime(
         fleet,
         show: ShowRuntime::new(effects),
         participation: super::participation::ParticipationService::default(),
-        playback: super::playback_runtime::PlaybackRuntime::new(
+        playback: super::playback_runtime::PlaybackRuntime::new_with_instance(
             playback_effects,
             cancelled_effects,
+            instance_id,
         ),
         pending_local_start: None,
         reset_command_floor: 0,

@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 
 use presentator_fleet::protocol::FileMeta;
 use presentator_core::material::MaterialKind;
+use presentator_engine_api::{
+    PlayerEvent, PlayerEventKind, PlayerIdentity, PlayerOperationKind, PlayerPhase,
+    PlayerScope, PlayerSlot, PlayerStartDecision,
+};
 
 use super::effects::{
     mark_effect_cancelled, next_effect_id, CancelledEffectSet, EffectId, EffectStatus,
@@ -69,7 +73,6 @@ struct EngineLease {
     identity: EngineIdentity,
     generation: EngineGeneration,
     engine: EngineKind,
-    phase: PlaybackPhase,
     target: PlaybackPosition,
     video: Option<VideoObservation>,
 }
@@ -79,8 +82,8 @@ struct ClosingLease {
     identity: EngineIdentity,
     generation: EngineGeneration,
     engine: EngineKind,
+    operation_id: EffectId,
     deadline: Instant,
-    unconfirmed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +113,8 @@ struct PendingPlaybackEffect {
 pub struct PlaybackRuntime {
     effects: SyncSender<PlatformEffect>,
     cancelled_effects: CancelledEffectSet,
+    players: PlayerSlot,
+    runtime_instance: u64,
     current: Option<EngineLease>,
     pending_open: Option<OpenIntent>,
     closing: Option<ClosingLease>,
@@ -140,9 +145,19 @@ impl PlaybackRuntime {
         effects: SyncSender<PlatformEffect>,
         cancelled_effects: CancelledEffectSet,
     ) -> Self {
+        Self::new_with_instance(effects, cancelled_effects, 1)
+    }
+
+    pub fn new_with_instance(
+        effects: SyncSender<PlatformEffect>,
+        cancelled_effects: CancelledEffectSet,
+        runtime_instance: u64,
+    ) -> Self {
         Self {
             effects,
             cancelled_effects,
+            players: PlayerSlot::new(),
+            runtime_instance,
             current: None,
             pending_open: None,
             closing: None,
@@ -165,12 +180,98 @@ impl PlaybackRuntime {
         std::mem::take(&mut self.dirty)
     }
 
+    fn player_identity(
+        &self,
+        identity: &EngineIdentity,
+        generation: EngineGeneration,
+        operation_id: EffectId,
+    ) -> PlayerIdentity {
+        let extension = identity
+            .path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        let engine = match identity.kind {
+            MaterialKind::PowerPoint if matches!(extension.as_deref(), Some("pptx" | "ppsx")) => {
+                EngineKind::OoxmlPowerPoint
+            }
+            MaterialKind::PowerPoint => EngineKind::NativePowerPoint,
+            MaterialKind::Pdf => EngineKind::Pdf,
+            MaterialKind::Image => EngineKind::Image,
+            MaterialKind::Video => EngineKind::Video,
+            MaterialKind::Audio => EngineKind::Audio,
+        };
+        PlayerIdentity {
+            scope: PlayerScope {
+                runtime_instance: self.runtime_instance,
+                session_id: 0,
+                session_epoch: 0,
+                group_id: identity.group_id,
+            },
+            show_id: identity.group_id,
+            generation,
+            player: generation.0,
+            operation_id,
+            material_sha256: identity.file.sha256.to_ascii_lowercase(),
+            engine,
+        }
+    }
+
+    fn apply_player(
+        &mut self,
+        identity: &EngineIdentity,
+        generation: EngineGeneration,
+        operation_id: EffectId,
+        kind: PlayerEventKind,
+    ) {
+        let identity = self.player_identity(identity, generation, operation_id);
+        self.players.apply(PlayerEvent::new(identity, kind));
+        self.dirty = true;
+    }
+
+    fn player_phase(&self, generation: EngineGeneration) -> Option<PlaybackPhase> {
+        let record = self.players.current().or_else(|| {
+            self.players.retired().find(|record| record.identity().generation == generation)
+        })?;
+        Some(match record.phase() {
+            PlayerPhase::Preparing => PlaybackPhase::Preparing,
+            PlayerPhase::Opening | PlayerPhase::AwaitingFirstFrame => PlaybackPhase::Opening,
+            PlayerPhase::FirstFrame | PlayerPhase::Shown => PlaybackPhase::Active,
+            PlayerPhase::Closing => PlaybackPhase::Closing,
+            PlayerPhase::Closed => PlaybackPhase::Idle,
+            PlayerPhase::Failed if record.operation().unconfirmed => PlaybackPhase::Unconfirmed,
+            PlayerPhase::Failed => PlaybackPhase::Failed,
+        })
+    }
+
+    fn player_unconfirmed(&self, generation: EngineGeneration) -> bool {
+        self.players
+            .current()
+            .filter(|record| record.identity().generation == generation)
+            .is_some_and(|record| record.operation().unconfirmed)
+    }
+
+    fn player_released(
+        &mut self,
+        identity: &EngineIdentity,
+        generation: EngineGeneration,
+        created: bool,
+    ) {
+        if created {
+            self.apply_player(identity, generation, 0, PlayerEventKind::Closed);
+            self.apply_player(identity, generation, 0, PlayerEventKind::ResourceReleased);
+        } else {
+            self.apply_player(identity, generation, 0, PlayerEventKind::ResourceNotCreated);
+        }
+        self.players.reap();
+    }
+
     pub fn snapshot(&self) -> PlaybackLifecycleSnapshot {
         let (generation, phase, group_id, sha, kind, standalone, position, video, material_id) =
             if let Some(closing) = self.closing.as_ref() {
                 (
                     closing.generation,
-                    if closing.unconfirmed {
+                    if self.player_unconfirmed(closing.generation) {
                         PlaybackPhase::Unconfirmed
                     } else {
                         PlaybackPhase::Closing
@@ -186,7 +287,7 @@ impl PlaybackRuntime {
             } else if let Some(current) = self.current.as_ref() {
                 (
                     current.generation,
-                    current.phase,
+                    self.player_phase(current.generation).unwrap_or(PlaybackPhase::Failed),
                     current.identity.group_id,
                     current.identity.file.sha256.clone(),
                     Some(current.identity.kind),
@@ -488,16 +589,19 @@ impl PlaybackRuntime {
             }
             return;
         }
-        if let Some(closing) = self.closing.as_mut() {
-            if !closing.unconfirmed && now >= closing.deadline {
-                closing.unconfirmed = true;
-                self.last_error = Some(format!(
-                    "закрытие локального движка generation={} не подтверждено; ресурс остаётся retired",
-                    closing.generation.0
-                ));
-                self.last_effect_status = Some("close: unconfirmed".into());
-                self.dirty = true;
-            }
+        let close_timeout = self.closing.as_ref().and_then(|closing| {
+            (!self.player_unconfirmed(closing.generation) && now >= closing.deadline).then(|| {
+                (closing.identity.clone(), closing.generation, closing.operation_id)
+            })
+        });
+        if let Some((identity, generation, operation_id)) = close_timeout {
+            self.apply_player(&identity, generation, operation_id, PlayerEventKind::Timeout);
+            self.last_error = Some(format!(
+                "закрытие локального движка generation={} не подтверждено; ресурс остаётся retired",
+                generation.0
+            ));
+            self.last_effect_status = Some("close: unconfirmed".into());
+            self.dirty = true;
         }
         if let Some(active) = show.active() {
             if active.closing {
@@ -565,8 +669,10 @@ impl PlaybackRuntime {
         let generation = observation.generation;
         if let Some(closing) = self.closing.as_ref() {
             if closing.generation == generation {
+                let identity = closing.identity.clone();
                 match observation.phase {
                     PlaybackPhase::Idle => {
+                        self.player_released(&identity, generation, true);
                         self.retired = self.retired.saturating_add(1);
                         self.closing = None;
                         self.close_deferred_since = None;
@@ -580,6 +686,7 @@ impl PlaybackRuntime {
                     }
                     PlaybackPhase::Closing => {}
                     PlaybackPhase::Failed => {
+                        self.apply_player(&identity, generation, 0, PlayerEventKind::CloseFailed);
                         self.last_error = Some("локальный движок не подтвердил освобождение".into());
                         self.dirty = true;
                     }
@@ -588,39 +695,57 @@ impl PlaybackRuntime {
                 return;
             }
         }
-        let Some(current) = self.current.as_mut() else {
+        let Some((identity, current_generation)) = self.current.as_ref().map(|current| {
+            (current.identity.clone(), current.generation)
+        }) else {
             return;
         };
-        if current.generation != generation {
+        if current_generation != generation {
             return;
         }
-        current.engine = observation.kind;
-        if observation.video.is_some() {
-            current.video = observation.video;
+        if let Some(current) = self.current.as_mut() {
+            current.engine = observation.kind;
+            if observation.video.is_some() {
+                current.video = observation.video;
+            }
         }
         match observation.phase {
-            PlaybackPhase::Opening => current.phase = PlaybackPhase::Opening,
+            PlaybackPhase::Opening => {
+                self.apply_player(&identity, generation, 0, PlayerEventKind::CommandAccepted(PlayerOperationKind::Open));
+            }
             PlaybackPhase::Active => {
-                current.phase = PlaybackPhase::Active;
-                current.target = observation.position.unwrap_or(current.target);
+                self.apply_player(&identity, generation, 0, PlayerEventKind::ResourceCreated { surface: None });
+                self.apply_player(&identity, generation, 0, PlayerEventKind::Opened);
+                self.apply_player(&identity, generation, 0, PlayerEventKind::FirstFrame);
+                self.apply_player(&identity, generation, 0, PlayerEventKind::Shown);
+                if let Some(current) = self.current.as_mut() {
+                    current.target = observation.position.unwrap_or(current.target);
+                }
                 self.pending_effects.retain(|_, pending| {
                     pending.generation != generation || pending.kind != "local_open"
                 });
                 self.last_effect_status = Some("local_open: completed".into());
             }
-            PlaybackPhase::Closing => current.phase = PlaybackPhase::Closing,
+            PlaybackPhase::Closing => {
+                self.apply_player(&identity, generation, 0, PlayerEventKind::CloseRequested);
+            }
             PlaybackPhase::Idle => {
+                self.player_released(&identity, generation, true);
                 self.current = None;
                 self.pending_effects.retain(|_, pending| {
                     pending.generation != generation || pending.kind != "local_open"
                 });
                 self.last_effect_status = Some("local_engine: idle".into());
             }
-            PlaybackPhase::Failed | PlaybackPhase::Unconfirmed => {
-                current.phase = observation.phase;
+            PlaybackPhase::Failed => {
+                self.apply_player(&identity, generation, 0, PlayerEventKind::Failed);
                 self.last_error = Some("локальный движок сообщил об ошибке".into());
             }
-            PlaybackPhase::Preparing => current.phase = PlaybackPhase::Preparing,
+            PlaybackPhase::Unconfirmed => {
+                self.apply_player(&identity, generation, 0, PlayerEventKind::Timeout);
+                self.last_error = Some("локальный движок сообщил об ошибке".into());
+            }
+            PlaybackPhase::Preparing => {}
         }
         self.dirty = true;
     }
@@ -647,10 +772,21 @@ impl PlaybackRuntime {
                 .take_if(|(id, _)| *id == result.id)
                 .map(|(_, group_id)| group_id);
             if result.status == EffectStatus::Completed {
+                let player = self.current.as_ref().map(|current| {
+                    self.player_identity(&current.identity, current.generation, result.id)
+                });
                 if let (Some(group_id), Some(current)) = (target, self.current.as_mut()) {
                     if current.generation == pending.generation {
                         current.identity.group_id = group_id;
                         current.identity.standalone = false;
+                        if let Some(player) = player {
+                            self.players.rebind(&player, PlayerScope {
+                                runtime_instance: self.runtime_instance,
+                                session_id: 0,
+                                session_epoch: 0,
+                                group_id,
+                            });
+                        }
                         self.last_error = None;
                         self.last_effect_status = Some("local_rebind: completed".into());
                     }
@@ -678,6 +814,8 @@ impl PlaybackRuntime {
                             .as_ref()
                             .is_some_and(|current| current.generation == pending.generation)
                         {
+                            let identity = self.current.as_ref().unwrap().identity.clone();
+                            self.player_released(&identity, pending.generation, false);
                             self.current = None;
                         }
                         self.last_effect_status = Some("local_open: cancelled (not created)".into());
@@ -685,27 +823,37 @@ impl PlaybackRuntime {
                         self.try_open_pending(Instant::now());
                     }
                     "local_open" => {
-                        if self
-                            .current
-                            .as_ref()
-                            .is_some_and(|current| current.generation == pending.generation)
-                        {
-                            self.current.as_mut().expect("checked").phase =
+                        if let Some(identity) = self.current.as_ref().and_then(|current| {
+                            (current.generation == pending.generation).then(|| current.identity.clone())
+                        }) {
+                            self.apply_player(
+                                &identity,
+                                pending.generation,
+                                result.id,
                                 if result.status == EffectStatus::Unconfirmed {
-                                    PlaybackPhase::Unconfirmed
+                                    PlayerEventKind::Timeout
                                 } else {
-                                    PlaybackPhase::Failed
-                                };
+                                    PlayerEventKind::Failed
+                                },
+                            );
                         }
                     }
                     "local_close" => {
                         // Освобождение не подтверждено. Не выдаём отправку
                         // Close за освобождение и не открываем B поверх
                         // возможно существующего ресурса.
-                        if let Some(closing) = self.closing.as_mut() {
-                            if closing.generation == pending.generation {
-                                closing.unconfirmed = true;
-                            }
+                        let close_failure = self.closing.as_ref().and_then(|closing| {
+                            (closing.generation == pending.generation).then(|| {
+                                (closing.identity.clone(), closing.operation_id)
+                            })
+                        });
+                        if let Some((identity, operation_id)) = close_failure {
+                            self.apply_player(
+                                &identity,
+                                pending.generation,
+                                operation_id,
+                                PlayerEventKind::CloseFailed,
+                            );
                         }
                     }
                     _ => {}
@@ -727,6 +875,8 @@ impl PlaybackRuntime {
                     // создан, либо уже освобождён. Это адресный terminal.
                     if let Some(closing) = self.closing.as_ref() {
                         if closing.generation == pending.generation {
+                            let identity = closing.identity.clone();
+                            self.player_released(&identity, pending.generation, true);
                             self.retired = self.retired.saturating_add(1);
                             self.closing = None;
                             self.last_error = None;
@@ -742,6 +892,7 @@ impl PlaybackRuntime {
     }
 
     pub fn shutdown(&mut self) -> crate::playback::PlaybackShutdownReport {
+        let lifecycle = self.players.shutdown();
         let pending_open_cancelled = self.clear_pending_open().is_some();
         self.pending_rebind = None;
         self.standalone = None;
@@ -763,9 +914,7 @@ impl PlaybackRuntime {
             .values()
             .filter(|pending| pending.kind != "local_open")
             .count();
-        let unconfirmed_retired = usize::from(had_current)
-            + usize::from(had_closing)
-            + unknown_sent_operations;
+        let unconfirmed_retired = lifecycle.retained + unknown_sent_operations;
         if had_current || had_closing || unknown_sent_operations > 0 {
             // Adapter освобождает ресурс в своём ShutdownBarrier. Отправка
             // Close не считается подтверждённым освобождением, а lease,
@@ -834,7 +983,7 @@ impl PlaybackRuntime {
             return;
         }
         let Some(current) = self.current.as_ref() else { return };
-        if current.phase != PlaybackPhase::Active
+        if self.player_phase(current.generation) != Some(PlaybackPhase::Active)
             || current.identity.kind != MaterialKind::Pdf
             || current.identity.group_id != active.group_id
             || !current.identity.file.sha256.eq_ignore_ascii_case(&active.material.sha256)
@@ -940,7 +1089,7 @@ impl PlaybackRuntime {
         let Some(current) = self.current.as_ref() else {
             return Err("локальный движок не открыт".into());
         };
-        if current.phase != PlaybackPhase::Active {
+        if self.player_phase(current.generation) != Some(PlaybackPhase::Active) {
             return Err("локальный движок ещё не активен".into());
         }
         if expected.is_some_and(|expected| current.identity.kind != expected) {
@@ -1044,8 +1193,8 @@ impl PlaybackRuntime {
                 // Ошибку открытия не скрываем: повторный запуск выполняется
                 // явной ReopenCurrent после освобождения refusing движка.
                 if !matches!(
-                    current.phase,
-                    PlaybackPhase::Failed | PlaybackPhase::Unconfirmed
+                    self.player_phase(current.generation),
+                    Some(PlaybackPhase::Failed | PlaybackPhase::Unconfirmed)
                 ) {
                     self.last_error = None;
                 }
@@ -1104,12 +1253,39 @@ impl PlaybackRuntime {
             target_click: intent.target.click,
             expires_at: now + OPEN_DEADLINE,
         };
+        let outcome = self.players.start(self.player_identity(
+            &intent.identity,
+            generation,
+            effect_id,
+        ));
+        if outcome.decision != PlayerStartDecision::Start {
+            self.pending_open = Some(OpenIntent {
+                identity: intent.identity,
+                target: intent.target,
+                generation: Some(generation),
+            });
+            self.last_error = Some(format!(
+                "локальный player не принят: {:?}; ресурсы прежнего показа сохранены",
+                outcome.decision
+            ));
+            self.dirty = true;
+            return;
+        }
         match self.effects.try_send(effect) {
-            Ok(()) => {}
+            Ok(()) => {
+                self.apply_player(
+                    &intent.identity,
+                    generation,
+                    effect_id,
+                    PlayerEventKind::CommandAccepted(PlayerOperationKind::Open),
+                );
+            }
             Err(TrySendError::Full(_)) => {
                 // Эффект не доставлен: возвращаем намерение в pending и
                 // повторим отправку при освобождении очереди. Собственный
                 // предел ожидания не продлевается этим повтором.
+                self.apply_player(&intent.identity, generation, effect_id, PlayerEventKind::Failed);
+                self.player_released(&intent.identity, generation, false);
                 self.pending_open = Some(OpenIntent {
                     identity: intent.identity,
                     target: intent.target,
@@ -1122,6 +1298,7 @@ impl PlaybackRuntime {
             }
             Err(TrySendError::Disconnected(_)) => {
                 self.pending_open_since = None;
+                self.apply_player(&intent.identity, generation, effect_id, PlayerEventKind::Failed);
                 self.current = Some(EngineLease {
                     engine: EngineKind::from_material(
                         Some(intent.identity.kind),
@@ -1129,7 +1306,6 @@ impl PlaybackRuntime {
                     ),
                     identity: intent.identity,
                     generation,
-                    phase: PlaybackPhase::Failed,
                     target: intent.target,
                     video: None,
                 });
@@ -1147,7 +1323,6 @@ impl PlaybackRuntime {
             ),
             identity: intent.identity,
             generation,
-            phase: PlaybackPhase::Opening,
             target: intent.target,
             video: None,
         });
@@ -1186,7 +1361,7 @@ impl PlaybackRuntime {
         let Some(closing) = self.closing.as_ref() else {
             return;
         };
-        if !closing.unconfirmed {
+        if !self.player_unconfirmed(closing.generation) {
             return;
         }
         if self.pending_effects.len() >= MAX_PENDING_EFFECTS {
@@ -1208,9 +1383,11 @@ impl PlaybackRuntime {
         };
         match self.effects.try_send(effect) {
             Ok(()) => {
+                let player = self.player_identity(&identity, generation, effect_id);
+                self.players.close(&player);
                 if let Some(closing) = self.closing.as_mut() {
                     closing.deadline = now + CLOSE_DEADLINE;
-                    closing.unconfirmed = false;
+                    closing.operation_id = effect_id;
                 }
                 self.pending_effects.insert(
                     effect_id,
@@ -1266,7 +1443,10 @@ impl PlaybackRuntime {
             expires_at: now + CLOSE_DEADLINE,
         };
         match self.effects.try_send(effect) {
-            Ok(()) => {}
+            Ok(()) => {
+                let player = self.player_identity(&current.identity, current.generation, effect_id);
+                self.players.close(&player);
+            }
             Err(TrySendError::Full(_)) => {
                 self.last_error = Some("очередь platform effects заполнена при close".into());
                 self.current = Some(current);
@@ -1275,8 +1455,12 @@ impl PlaybackRuntime {
                 return;
             }
             Err(TrySendError::Disconnected(_)) => {
-                let mut current = current;
-                current.phase = PlaybackPhase::Unconfirmed;
+                self.apply_player(
+                    &current.identity,
+                    current.generation,
+                    effect_id,
+                    PlayerEventKind::CloseFailed,
+                );
                 self.current = Some(current);
                 self.close_deferred_since = None;
                 self.last_error =
@@ -1290,8 +1474,8 @@ impl PlaybackRuntime {
             engine: current.engine,
             identity: current.identity,
             generation: current.generation,
+            operation_id: effect_id,
             deadline: now + CLOSE_DEADLINE,
-            unconfirmed: false,
         });
         self.pending_effects.insert(
             effect_id,
@@ -1326,8 +1510,11 @@ impl PlaybackRuntime {
         if let Some(since) = self.close_deferred_since {
             if now.saturating_duration_since(since) >= CLOSE_DEADLINE {
                 self.close_deferred_since = None;
-                if let Some(current) = self.current.as_mut() {
-                    current.phase = PlaybackPhase::Unconfirmed;
+                let close_failure = self.current.as_ref().map(|current| {
+                    (current.identity.clone(), current.generation)
+                });
+                if let Some((identity, generation)) = close_failure {
+                    self.apply_player(&identity, generation, 0, PlayerEventKind::CloseFailed);
                 }
                 // Не держим pending B вечно: его ожидание относилось к Close,
                 // который так и не был доставлен.
@@ -1354,18 +1541,22 @@ impl PlaybackRuntime {
             self.pending_effects.remove(&id);
             match pending.kind {
                 "local_open" => {
-                    if let Some(current) = self.current.as_mut() {
-                        if current.generation == pending.generation {
-                            current.phase = PlaybackPhase::Unconfirmed;
-                        }
+                    let open_timeout = self.current.as_ref().and_then(|current| {
+                        (current.generation == pending.generation).then(|| current.identity.clone())
+                    });
+                    if let Some(identity) = open_timeout {
+                        self.apply_player(&identity, pending.generation, id, PlayerEventKind::Timeout);
                     }
                     self.last_error = Some("открытие локального движка не подтверждено".into());
                 }
                 "local_close" => {
-                    if let Some(closing) = self.closing.as_mut() {
-                        if closing.generation == pending.generation {
-                            closing.unconfirmed = true;
-                        }
+                    let close_timeout = self.closing.as_ref().and_then(|closing| {
+                        (closing.generation == pending.generation).then(|| {
+                            (closing.identity.clone(), closing.operation_id)
+                        })
+                    });
+                    if let Some((identity, operation_id)) = close_timeout {
+                        self.apply_player(&identity, pending.generation, operation_id, PlayerEventKind::Timeout);
                     }
                     self.last_error =
                         Some("закрытие локального движка не подтверждено".into());
@@ -1426,16 +1617,20 @@ mod tests {
             identity: identity("a", 11),
             generation: EngineGeneration(21),
             engine: EngineKind::Pdf,
+            operation_id: 41,
             deadline: now,
-            unconfirmed: false,
         });
+        let player = runtime.player_identity(&identity("a", 11), EngineGeneration(21), 41);
+        runtime.players.start(player.clone());
+        runtime.players.apply(PlayerEvent::new(player.clone(), PlayerEventKind::ResourceCreated { surface: None }));
+        runtime.players.close(&player);
         let show = ShowSnapshot::default();
         let materials = MaterialSnapshot::default();
         runtime.command(PlaybackCommand::CloseCurrent { reason: "repeat".into() }, &show, &materials)
             .unwrap();
         assert!(rx.try_recv().is_err(), "ordinary Closing duplicated");
 
-        runtime.closing.as_mut().unwrap().unconfirmed = true;
+        runtime.apply_player(&identity("a", 11), EngineGeneration(21), 41, PlayerEventKind::CloseFailed);
         runtime.command(PlaybackCommand::CloseCurrent { reason: "retry".into() }, &show, &materials)
             .unwrap();
         let first = match rx.recv().unwrap() {
@@ -1445,14 +1640,14 @@ mod tests {
             }
             _ => panic!("expected retried LocalClose"),
         };
-        assert!(!runtime.closing.as_ref().unwrap().unconfirmed);
+        assert!(!runtime.player_unconfirmed(EngineGeneration(21)));
         runtime.complete_effect(&PlatformEffectResult {
             id: first,
             generation: 21,
             status: EffectStatus::Unconfirmed,
             error: Some("probe".into()),
         });
-        assert!(runtime.closing.as_ref().unwrap().unconfirmed);
+        assert!(runtime.player_unconfirmed(EngineGeneration(21)));
 
         runtime.command(PlaybackCommand::CloseCurrent { reason: "retry-again".into() }, &show, &materials)
             .unwrap();
@@ -1488,10 +1683,10 @@ mod tests {
             identity: identity.clone(),
             generation: EngineGeneration(21),
             engine: EngineKind::Pdf,
-            phase: PlaybackPhase::Opening,
             target: PlaybackPosition { slide: Some(1), click: None, click_count: None },
             video: None,
         });
+        runtime.players.start(runtime.player_identity(&identity, EngineGeneration(21), 21));
         let mut show = ShowSnapshot::default();
         show.group_id = 11;
         show.kind = Some(MaterialKind::Pdf);
@@ -1501,7 +1696,16 @@ mod tests {
         runtime.sync_pdf_target(&show);
         assert!(rx.try_recv().is_err());
 
-        runtime.current.as_mut().unwrap().phase = PlaybackPhase::Active;
+        runtime.observe_local_engine(&LocalEngineObservation {
+            group_id: 11,
+            material_sha256: "pdf-a".into(),
+            generation: EngineGeneration(21),
+            kind: EngineKind::Pdf,
+            phase: PlaybackPhase::Active,
+            position: Some(PlaybackPosition { slide: Some(1), click: None, click_count: None }),
+            video: None,
+            authority_epoch: 0,
+        });
         runtime.sync_pdf_target(&show);
         let first = match rx.recv().unwrap() {
             PlatformEffect::LocalStep { id, generation, action: PlaybackNavAction::GoTo(2), .. } => {

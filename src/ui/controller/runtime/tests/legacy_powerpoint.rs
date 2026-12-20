@@ -241,6 +241,7 @@ use super::*;
         let item = image_item(&mut app, 901);
         assert!(app.show.active().is_none());
         assert!(app.operator_runtime_open_standalone(item));
+        app.application_pump();
         assert!(app.show.active().is_none(), "фиктивная группа не создана");
         assert!(app.operator_runtime.standalone);
         let material = app.operator_runtime.material.as_ref().unwrap();

@@ -53,29 +53,68 @@ use super::*;
         }
     }
 
-    fn image_item(app: &mut App, id: u64) -> u64 {
-        let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/3.0/image_1920x1080.png");
+    fn seed_application_material(app: &mut App, mut item: Item) -> u64 {
+        use crate::application::commands::{AppCommand, CommandReply};
+        use crate::application::material_runtime::MaterialCommand;
+        use crate::application::materials::NewMaterial;
+
+        let src = item.src.clone();
         let sha = crate::fleet::transfer::sha256_file_cancellable(
             &src,
             &std::sync::atomic::AtomicBool::new(false),
         )
         .unwrap();
         let size = std::fs::metadata(&src).unwrap().len();
-        app.session.items.push(Item {
-            id,
+        let slides_root = src.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf();
+        let added = app.application.submit(AppCommand::Material(MaterialCommand::AddMaterials {
+            materials: vec![NewMaterial { path: src.clone(), name: Some(item.name.clone()) }],
+            slides_root,
+        }));
+        assert!(matches!(added, CommandReply::Accepted { .. }), "AddMaterials: {added:?}");
+        let snapshot = app.application.snapshot();
+        let material = snapshot
+            .materials
+            .materials
+            .iter()
+            .find(|material| material.src == src)
+            .expect("материал добавлен в Application Runtime");
+        let id = material.id;
+        let generation = material.hash_generation;
+        for command in [
+            MaterialCommand::PreparationFinished {
+                id,
+                generation,
+                result: Ok((item.pdf.clone(), item.pages)),
+                linked: item.linked.clone(),
+            },
+            MaterialCommand::IdentityReady { id, generation, sha256: sha.clone(), size },
+        ] {
+            let result = app.application.submit(AppCommand::Material(command));
+            assert!(matches!(result, CommandReply::Accepted { .. }), "material preparation: {result:?}");
+        }
+        item.id = id;
+        app.session.next_id = app.session.next_id.max(id.saturating_add(1));
+        app.material_identity.seed(id, &src, &sha, size);
+        app.session.items.push(item);
+        app.application_pump();
+        id
+    }
+
+    fn image_item(app: &mut App, _id: u64) -> u64 {
+        let src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/3.0/image_1920x1080.png");
+        seed_application_material(app, Item {
+            id: 0,
             name: "standalone.png".into(),
             kind: KIND_IMAGE.into(),
-            src: src.clone(),
+            src,
             pdf: None,
             pages: 1,
             status: Status::Ready,
             slides: None,
             repeat: false,
             linked: Vec::new(),
-        });
-        app.material_identity.seed(id, &src, &sha, size);
-        id
+        })
     }
 
     fn set_animation_steps(app: &mut App, slide: u32, steps: u32, total: u32) {

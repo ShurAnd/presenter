@@ -206,24 +206,47 @@ use super::*;
         use crate::application::show_coordinator::ParticipantSeed;
         let mut app = crate::test_support::test_app();
         app.cfg.operator_show_material = true;
-        let file = FileMeta {
-            sha256: "a".repeat(64),
-            size: 1,
+        let path = std::env::temp_dir().join(format!(
+            "presentator_stable_intent_{}.pptx",
+            crate::network::net::unique_prefix()
+        ));
+        std::fs::write(&path, b"stub").unwrap();
+        let material_id = seed_application_material(&mut app, Item {
+            id: 0,
             name: "deck.pptx".into(),
-        };
-        app.show.transitional_mut().start(
-            7,
-            file.clone(),
-            vec![ParticipantSeed {
-                agent_id: "agent-a".into(),
-                session_id: 1,
-                show_id: 10,
-                slide_sync: true,
-                chairman_control: false,
-                raster_show: false,
-                chairman_ack: false,
-            }],
-        );
+            kind: "PPTX".into(),
+            src: path.clone(),
+            pdf: None,
+            pages: 10,
+            status: Status::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new(),
+        });
+        let file = app.application.snapshot().materials.get(material_id).and_then(|material| material.file_meta()).unwrap();
+        let started = app.application.submit(crate::application::commands::AppCommand::Show(
+            crate::application::commands::ShowCommand::Start {
+                group_id: 7,
+                material_id,
+                seeds: vec![ParticipantSeed {
+                    agent_id: "agent-a".into(),
+                    session_id: 1,
+                    show_id: 10,
+                    slide_sync: true,
+                    chairman_control: false,
+                    raster_show: false,
+                    chairman_ack: false,
+                }],
+                modes: Default::default(),
+                recovery_hint: None,
+            },
+        ));
+        assert!(matches!(
+            started,
+            crate::application::commands::CommandReply::ShowAccepted { .. }
+                | crate::application::commands::CommandReply::Accepted { .. }
+        ), "stable Start: {started:?}");
+        app.application_pump();
         let now = Instant::now();
         let mut flow = ppt_flow(2, 0, Some(2));
         flow.gen = 50;
@@ -237,7 +260,7 @@ use super::*;
             standalone: false,
             kind: MaterialKind::PowerPoint,
             file,
-            path: PathBuf::from("C:\\deck.pptx"),
+            path: path.clone(),
             total_hint: Some(10),
         });
         app.operator_runtime.ppt = Some(flow);
@@ -254,6 +277,7 @@ use super::*;
             Some(2),
             "истечение стабильности без нового Pos распространяет намерение"
         );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -346,12 +370,8 @@ use super::*;
             };
             items.push(item);
         }
-        app.session.items = items;
-        for index in 0..4 {
-            let item = &app.session.items[index];
-            let sha = format!("{:064x}", index + 1);
-            app.material_identity
-                .seed(item.id, &item.src, &sha, png.len() as u64);
+        for item in items {
+            seed_application_material(&mut app, item);
         }
         for index in 0..4 {
             let item = &app.session.items[index];
@@ -361,19 +381,44 @@ use super::*;
                 name: item.name.clone(),
             };
             app.recovery_set_material_hint(None, Some(item.id));
-            app.show.transitional_mut().start(
-                (index + 1) as u64,
-                file,
-                vec![ParticipantSeed {
-                    agent_id: format!("agent-{index}"),
-                    session_id: 1,
-                    show_id: (index + 1) as u64,
-                    slide_sync: true,
-                    chairman_control: false,
-                    raster_show: true,
-                    chairman_ack: false,
-                }],
-            );
+            if index > 0 {
+                let closed = app.application.submit(crate::application::commands::AppCommand::Show(
+                    crate::application::commands::ShowCommand::Close { saved: None },
+                ));
+                assert!(matches!(
+                    closed,
+                    crate::application::commands::CommandReply::ShowAccepted { .. }
+                        | crate::application::commands::CommandReply::Accepted { .. }
+                ), "Close перед {}: {closed:?}", file.name);
+                app.application_pump();
+            }
+            let agent_id = format!("agent-{index}");
+            let started = app.application.submit(crate::application::commands::AppCommand::Show(
+                crate::application::commands::ShowCommand::Start {
+                    group_id: (index + 1) as u64,
+                    material_id: app.session.items[index].id,
+                    seeds: vec![ParticipantSeed {
+                        agent_id: agent_id.clone(),
+                        session_id: 1,
+                        show_id: (index + 1) as u64,
+                        slide_sync: true,
+                        chairman_control: false,
+                        raster_show: true,
+                        chairman_ack: false,
+                    }],
+                    modes: std::collections::BTreeMap::from([(
+                        agent_id,
+                        crate::core::material::DisplayMode::Raster,
+                    )]),
+                    recovery_hint: None,
+                },
+            ));
+            assert!(matches!(
+                started,
+                crate::application::commands::CommandReply::ShowAccepted { .. }
+                    | crate::application::commands::CommandReply::Accepted { .. }
+            ), "Start {}: {started:?}", file.name);
+            app.application_pump();
             app.operator_runtime_open_current(false);
         }
         // Пока A ещё Closing, B и C не должны открыться; ожидает только D.
@@ -418,6 +463,7 @@ use super::*;
         app.cfg.operator_show_material = true;
         let item = image_item(&mut app, 903);
         app.fleet_start_presentation(item);
+        app.application_pump();
         assert!(app.show.active().is_none());
         assert!(app.operator_runtime.standalone);
         assert_eq!(
@@ -711,7 +757,28 @@ use super::*;
 
     #[test]
     fn standalone_material_change_preserves_hidden_policy() {
-        let mut app = standalone_ppt_app(1, 0, Some(2), 10);
+        let mut app = crate::test_support::test_app();
+        app.cfg.operator_show_material = true;
+        let first_path = std::env::temp_dir().join(format!(
+            "presentator_hidden_initial_{}.pptx",
+            crate::network::net::unique_prefix()
+        ));
+        std::fs::write(&first_path, b"initial").unwrap();
+        let first_id = seed_application_material(&mut app, Item {
+            id: 0,
+            name: "standalone.pptx".into(),
+            kind: "PPTX".into(),
+            src: first_path.clone(),
+            pdf: None,
+            pages: 2,
+            status: Status::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new(),
+        });
+        assert!(app.operator_runtime_open_standalone(first_id));
+        app.application_pump();
+        assert!(app.operator_runtime.material.is_some());
         app.operator_runtime.visible = false;
         app.operator_runtime.visibility_policy_hidden = true;
         app.operator_runtime.state = OperatorRuntimeState::Hidden;
@@ -720,10 +787,8 @@ use super::*;
             crate::network::net::unique_prefix()
         ));
         std::fs::write(&path, b"stub").unwrap();
-        let id = app.session.next_id;
-        app.session.next_id += 1;
-        app.session.items.push(Item {
-            id,
+        let id = seed_application_material(&mut app, Item {
+            id: 0,
             name: "next.pptx".into(),
             kind: "PPTX".into(),
             src: path.clone(),
@@ -734,21 +799,43 @@ use super::*;
             repeat: false,
             linked: Vec::new(),
         });
-        let sha = crate::fleet::transfer::sha256_file_cancellable(
-            &path,
-            &std::sync::atomic::AtomicBool::new(false),
-        )
-        .unwrap();
-        app.material_identity.seed(id, &path, &sha, 4);
         assert!(app.operator_runtime_open_standalone(id));
-        let pending = app
-            .operator_runtime
-            .pending_open
-            .as_ref()
-            .expect("смена материала ждёт освобождения прежнего runtime");
-        assert!(!pending.visible, "Hidden сохраняется при смене материала");
-        assert!(!pending.foreground, "скрытый материал не забирает фокус");
+        app.application_pump();
+        let playback = app.application.snapshot().show.playback_lifecycle.clone();
+        assert!(playback.pending_open, "смена материала ждёт освобождения прежнего runtime");
+        assert!(playback.closing);
+        assert!(app.operator_runtime_on_ppt_event(playback.generation.0, &ppt::PptEvent::Closed));
+        let released = app.application.submit(crate::application::commands::AppCommand::Show(
+            crate::application::commands::ShowCommand::LocalEngine(
+                crate::application::playback::LocalEngineObservation {
+                    group_id: playback.group_id,
+                    material_sha256: playback.material_sha256.clone(),
+                    generation: playback.generation,
+                    kind: crate::application::playback::EngineKind::NativePowerPoint,
+                    phase: crate::application::playback::PlaybackPhase::Idle,
+                    position: None,
+                    video: None,
+                    authority_epoch: 0,
+                },
+            ),
+        ));
+        assert!(matches!(released, crate::application::commands::CommandReply::Accepted { .. }));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.operator_runtime.material.as_ref().is_none_or(|material| material.file.name != "next.pptx")
+            && Instant::now() < deadline
+        {
+            app.operator_runtime_tick(Instant::now());
+            app.application_pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            app.operator_runtime.material.as_ref().map(|material| material.file.name.as_str()),
+            Some("next.pptx")
+        );
+        assert!(!app.operator_runtime.visible, "Hidden сохраняется при смене материала");
+        assert!(app.operator_runtime.visibility_policy_hidden, "скрытый материал не забирает фокус");
         let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(first_path);
     }
 
     #[test]

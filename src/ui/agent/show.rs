@@ -13,6 +13,10 @@ use fleet::protocol::{
     SceneState,
 };
 use fleet::raster::{RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
+use presentator_engine_api::{
+    EngineGeneration, EngineKind, PlayerApply, PlayerEvent, PlayerEventKind, PlayerIdentity,
+    PlayerOperationKind, PlayerScope, PlayerSlot, PlayerStartDecision,
+};
 
 /// Space в окне показа не является Toggle: действие выводится из фактической
 /// фазы, поэтому при неоднозначном состоянии команда не отправляется.
@@ -364,6 +368,7 @@ struct RasterOpenSpec {
 
 /// Open, ожидающий подтверждённого освобождения предыдущего показа.
 struct QueuedOpen {
+    com_gen: u64,
     operation_id: u64,
     show_id: u64,
     kind: MaterialKind,
@@ -521,6 +526,7 @@ fn open_decision(
     )
 }
 
+#[cfg(test)]
 fn open_decision_mode(
     current: Option<&AgentPresentation>,
     finishing: Option<&AgentPresentation>,
@@ -663,6 +669,7 @@ pub(crate) struct AgentShow {
     current: Option<AgentPresentation>,
     /// Предыдущий показ, который ещё не подтвердил освобождение ресурсов.
     finishing: Option<AgentPresentation>,
+    players: PlayerSlot,
     queued_open: Option<QueuedOpen>,
     force_resets: Vec<ForceResetWait>,
     force_reset_floor: u64,
@@ -1717,6 +1724,7 @@ impl AgentShow {
             cache,
             current: None,
             finishing: None,
+            players: PlayerSlot::new(),
             queued_open: None,
             force_resets: Vec::new(),
             force_reset_floor: 0,
@@ -1801,6 +1809,103 @@ impl AgentShow {
     fn next_com_gen(&mut self) -> u64 {
         self.com_seq = self.com_seq.wrapping_add(1).max(1);
         self.com_seq
+    }
+
+    fn player_identity_parts(
+        &self,
+        operation_id: u64,
+        show_id: u64,
+        com_gen: u64,
+        kind: MaterialKind,
+        display_mode: DisplayMode,
+        file: &FileMeta,
+    ) -> PlayerIdentity {
+        let engine = if display_mode == DisplayMode::Raster {
+            EngineKind::Raster
+        } else if display_mode == DisplayMode::Pse {
+            EngineKind::OoxmlPowerPoint
+        } else {
+            EngineKind::from_material(Some(kind), DisplayMode::Native)
+        };
+        PlayerIdentity {
+            scope: PlayerScope {
+                runtime_instance: self.pse.instance_id(),
+                session_id: self.last_command_session,
+                session_epoch: self.last_command_epoch,
+                group_id: show_id,
+            },
+            show_id,
+            generation: EngineGeneration(com_gen),
+            player: com_gen,
+            operation_id,
+            material_sha256: file.sha256.to_ascii_lowercase(),
+            engine,
+        }
+    }
+
+    fn player_identity(&self, current: &AgentPresentation, operation_id: u64) -> PlayerIdentity {
+        self.player_identity_parts(
+            operation_id,
+            current.show_id,
+            current.com_gen,
+            current.kind,
+            current.display_mode,
+            &current.file,
+        )
+    }
+
+    fn apply_player_event(&mut self, identity: PlayerIdentity, kind: PlayerEventKind) -> PlayerApply {
+        let applied = self.players.apply(PlayerEvent::new(identity, kind));
+        if applied != PlayerApply::Stale {
+            self.dirty = true;
+        }
+        applied
+    }
+
+    fn player_released(&mut self, current: &AgentPresentation) {
+        let identity = self.player_identity(current, current.operation_id);
+        if current.open_started {
+            self.apply_player_event(identity.clone(), PlayerEventKind::Closed);
+            self.apply_player_event(identity, PlayerEventKind::ResourceReleased);
+        } else {
+            self.apply_player_event(identity, PlayerEventKind::ResourceNotCreated);
+        }
+        self.players.reap();
+    }
+
+    fn player_worker_lost(&mut self, identity: PlayerIdentity) {
+        self.apply_player_event(identity, PlayerEventKind::WorkerExitedWithoutResult);
+    }
+
+    fn adopt_current_player(&mut self) {
+        if self.players.current().is_some() {
+            return;
+        }
+        let Some(current) = self.current.as_ref() else { return };
+        let identity = self.player_identity(current, current.operation_id);
+        let close_identity = self.player_identity(current, current.close_operation);
+        let shown = self.status.phase == PresentationPhase::Shown;
+        let open_started = current.open_started;
+        let closing = current.closing;
+        let failed = current.failure.clone();
+        self.players.start(identity.clone());
+        if open_started {
+            self.players.apply(PlayerEvent::new(
+                identity.clone(),
+                PlayerEventKind::ResourceCreated { surface: (current.hwnd != 0).then_some(current.hwnd as u64) },
+            ));
+            self.players.apply(PlayerEvent::new(identity.clone(), PlayerEventKind::Opened));
+        }
+        if shown {
+            self.players.apply(PlayerEvent::new(identity.clone(), PlayerEventKind::FirstFrame));
+            self.players.apply(PlayerEvent::new(identity.clone(), PlayerEventKind::Shown));
+        }
+        if closing {
+            self.players.close(&close_identity);
+        }
+        if let Some(error) = failed {
+            self.players.apply(PlayerEvent::with_detail(identity, PlayerEventKind::Failed, error));
+        }
     }
 
     fn pin_file(&self, file: &FileMeta) -> bool {
@@ -2589,6 +2694,12 @@ impl AgentShow {
                 && current.close_requested_at.is_some_and(|since| since.elapsed() >= Duration::from_secs(10))
         });
         let error = "PSE Closed не подтверждён за 10 с; ресурс не освобождён";
+        if close_timed_out {
+            if let Some(current) = self.current.as_ref() {
+                let identity = self.player_identity(current, current.close_operation);
+                self.apply_player_event(identity, PlayerEventKind::Timeout);
+            }
+        }
         if close_timed_out
             && (self.status.phase != PresentationPhase::Failed
                 || self.status.error.as_deref() != Some(error))
@@ -2598,6 +2709,10 @@ impl AgentShow {
             self.dirty = true;
         }
         if finishing_timed_out {
+            if let Some(finishing) = self.finishing.as_ref() {
+                let identity = self.player_identity(finishing, finishing.close_operation);
+                self.apply_player_event(identity, PlayerEventKind::Timeout);
+            }
             if let Some(finishing) = self.finishing.as_mut() {
                 if finishing.failure.as_deref() != Some(error) {
                     finishing.failure = Some(error.into());
@@ -2633,6 +2748,20 @@ impl AgentShow {
                     });
                     if !current_match && !finishing_match {
                         continue;
+                    }
+                    if observation.phase == presentator_api::OoxmlPlayerPhase::Failed {
+                        let identity = if current_match {
+                            self.current.as_ref().map(|current| self.player_identity(current, current.operation_id))
+                        } else {
+                            self.finishing.as_ref().map(|current| self.player_identity(current, current.operation_id))
+                        };
+                        if let Some(identity) = identity {
+                            self.players.apply(PlayerEvent::with_detail(
+                                identity,
+                                PlayerEventKind::Failed,
+                                observation.error.clone().unwrap_or_else(|| "PSE viewer сообщил ошибку".into()),
+                            ));
+                        }
                     }
                     if observation.phase == presentator_api::OoxmlPlayerPhase::Closed {
                         if current_match {
@@ -2689,11 +2818,20 @@ impl AgentShow {
                     match observation.phase {
                         presentator_api::OoxmlPlayerPhase::Ready | presentator_api::OoxmlPlayerPhase::Playing => {
                             let closing = self.current.as_ref().is_some_and(|current| current.closing);
+                            let identity = self.current.as_ref().map(|current| {
+                                self.player_identity(current, current.operation_id)
+                            });
                             if let Some(current) = self.current.as_mut() {
                                 current.open_started = true;
                                 if !closing {
                                     current.phase = PptPhase::Shown;
                                 }
+                            }
+                            if let Some(identity) = identity {
+                                self.apply_player_event(identity.clone(), PlayerEventKind::ResourceCreated { surface: None });
+                                self.apply_player_event(identity.clone(), PlayerEventKind::Opened);
+                                self.apply_player_event(identity.clone(), PlayerEventKind::FirstFrame);
+                                self.apply_player_event(identity, PlayerEventKind::Shown);
                             }
                             if !closing {
                                 self.status.phase = PresentationPhase::Shown;
@@ -3047,42 +3185,15 @@ impl AgentShow {
             );
             return;
         }
-        let decision = open_decision_mode(
-            self.current.as_ref(),
-            self.finishing.as_ref(),
-            self.queued_open.as_ref(),
-            operation_id,
-            show_id,
-            DisplayMode::Raster,
-            &file,
-            self.stopping,
-        );
-        match decision {
-            OpenDecision::Existing => {
-                self.ack_existing(operation_id, show_id, file, DisplayMode::Raster);
-                return;
-            }
-            OpenDecision::Conflict => {
-                self.reject_new_mode(
-                    operation_id,
-                    show_id,
-                    file,
-                    DisplayMode::Raster,
-                    "operation_id уже использован с другим материалом или способом показа".into(),
-                );
-                return;
-            }
-            OpenDecision::Rejected => {
-                self.reject_new_mode(
-                    operation_id,
-                    show_id,
-                    file,
-                    DisplayMode::Raster,
-                    "показная подсистема Agent останавливается".into(),
-                );
-                return;
-            }
-            OpenDecision::Start | OpenDecision::Queue => {}
+        if self.stopping {
+            self.reject_new_mode(
+                operation_id,
+                show_id,
+                file,
+                DisplayMode::Raster,
+                "показная подсистема Agent останавливается".into(),
+            );
+            return;
         }
         if show_id == 0 || operation_id == 0 {
             self.reject_new_mode(
@@ -3114,6 +3225,10 @@ impl AgentShow {
             );
             return;
         }
+        if self.is_repeated_open(operation_id, show_id, &file, DisplayMode::Raster) {
+            self.ack_existing(operation_id, show_id, file, DisplayMode::Raster);
+            return;
+        }
         let manifest_total = self.cache.as_ref().and_then(|cache| {
             let cache = cache.lock().unwrap_or_else(|error| error.into_inner());
             cache
@@ -3129,13 +3244,16 @@ impl AgentShow {
             resolver: agent.raster_resolver(),
         };
         let (_never_tx, never_rx) = channel();
-        match decision {
-            OpenDecision::Start => {
-                self.begin_raster_open(operation_id, show_id, file, spec)
-            }
-            OpenDecision::Queue => self.queue_raster_open(operation_id, show_id, file, spec, never_rx),
-            _ => unreachable!(),
-        }
+        let com_gen = self.next_com_gen();
+        self.begin_raster_open_with_generation(
+            com_gen,
+            operation_id,
+            show_id,
+            file,
+            spec,
+            never_rx,
+            false,
+        );
     }
 
     fn open_material(&mut self, kind: MaterialKind, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
@@ -3143,43 +3261,21 @@ impl AgentShow {
     }
 
     fn open_material_mode(&mut self, kind: MaterialKind, operation_id: u64, show_id: u64, file: FileMeta, display_mode: DisplayMode, agent: &AgentHandle) {
-        let decision = open_decision_mode(
-            self.current.as_ref(),
-            self.finishing.as_ref(),
-            self.queued_open.as_ref(),
-            operation_id,
-            show_id,
-            display_mode,
-            &file,
-            self.stopping,
-        );
-        match decision {
-            OpenDecision::Existing => {
-                self.ack_existing(operation_id, show_id, file, display_mode);
-                return;
-            }
-            OpenDecision::Conflict => {
-                self.reject_new(
-                    operation_id,
-                    show_id,
-                    file,
-                    "operation_id уже использован с другим материалом".into(),
-                );
-                return;
-            }
-            OpenDecision::Rejected => {
-                self.reject_new(
-                    operation_id,
-                    show_id,
-                    file,
-                    "показная подсистема Agent останавливается".into(),
-                );
-                return;
-            }
-            OpenDecision::Start | OpenDecision::Queue => {}
+        if self.stopping {
+            self.reject_new(
+                operation_id,
+                show_id,
+                file,
+                "показная подсистема Agent останавливается".into(),
+            );
+            return;
         }
         if show_id == 0 || operation_id == 0 {
             self.reject_new(operation_id, show_id, file, "нулевой идентификатор операции показа".into());
+            return;
+        }
+        if self.is_repeated_open(operation_id, show_id, &file, display_mode) {
+            self.ack_existing(operation_id, show_id, file, display_mode);
             return;
         }
         // Файл удерживается с момента принятия команды, а не только после
@@ -3187,11 +3283,38 @@ impl AgentShow {
         // проверкой SHA-256 и фактическим открытием.
         let pinned = self.pin_file(&file);
         let resolve = agent.resolve_material(file.clone());
-        match decision {
-            OpenDecision::Start => self.begin_open_mode(operation_id, show_id, kind, display_mode, file, resolve, pinned),
-            OpenDecision::Queue => self.queue_open_mode(operation_id, show_id, kind, display_mode, file, resolve, pinned, None),
-            _ => unreachable!(),
-        }
+        let com_gen = self.next_com_gen();
+        self.begin_open_with_generation(
+            com_gen,
+            operation_id,
+            show_id,
+            kind,
+            display_mode,
+            file,
+            resolve,
+            pinned,
+        );
+    }
+
+    fn is_repeated_open(
+        &self,
+        operation_id: u64,
+        show_id: u64,
+        file: &FileMeta,
+        display_mode: DisplayMode,
+    ) -> bool {
+        let matches = |candidate: &FileMeta, candidate_show: u64, candidate_mode: DisplayMode| {
+            candidate_show == show_id && candidate_mode == display_mode && same_material(candidate, file)
+        };
+        self.current.as_ref().is_some_and(|current| {
+            matches(&current.file, current.show_id, current.display_mode)
+                && (!current.closing || current.operation_id == operation_id)
+        }) || self.queued_open.as_ref().is_some_and(|queued| {
+            matches(&queued.file, queued.show_id, queued.display_mode)
+        }) || self.finishing.as_ref().is_some_and(|finishing| {
+            matches(&finishing.file, finishing.show_id, finishing.display_mode)
+                && finishing.operation_id == operation_id
+        })
     }
 
     fn ack_existing(&mut self, operation_id: u64, show_id: u64, file: FileMeta, display_mode: DisplayMode) {
@@ -3288,14 +3411,92 @@ impl AgentShow {
         resolve: Receiver<Result<PathBuf, String>>,
         pinned: bool,
     ) {
+        let com_gen = self.next_com_gen();
+        self.begin_open_with_generation(
+            com_gen,
+            operation_id,
+            show_id,
+            kind,
+            display_mode,
+            file,
+            resolve,
+            pinned,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_open_with_generation(
+        &mut self,
+        com_gen: u64,
+        operation_id: u64,
+        show_id: u64,
+        kind: MaterialKind,
+        display_mode: DisplayMode,
+        file: FileMeta,
+        resolve: Receiver<Result<PathBuf, String>>,
+        pinned: bool,
+    ) {
+        self.adopt_current_player();
         self.reset_goto();
+        let identity = self.player_identity_parts(
+            operation_id,
+            show_id,
+            com_gen,
+            kind,
+            display_mode,
+            &file,
+        );
+        let outcome = self.players.start(identity);
+        match outcome.decision {
+            PlayerStartDecision::Existing => {
+                self.ack_existing(operation_id, show_id, file, display_mode);
+                return;
+            }
+            PlayerStartDecision::Conflict | PlayerStartDecision::Rejected => {
+                self.reject_new(operation_id, show_id, file, "player identity конфликтует с активным показом".into());
+                return;
+            }
+            PlayerStartDecision::Saturated => {
+                self.reject_new(operation_id, show_id, file, "player retirement storage исчерпан; Unknown resources сохранены".into());
+                return;
+            }
+            PlayerStartDecision::Queue => {
+                if let Some(old) = self.queued_open.take() {
+                    self.unpin_file(&old.file, old.pinned);
+                }
+                if outcome.close_current {
+                    if let Some(current) = self.current.as_ref() {
+                        let close_operation = current.close_operation;
+                        let current_show = current.show_id;
+                        self.begin_close(close_operation, current_show);
+                    }
+                }
+                self.queued_open = Some(QueuedOpen {
+                    com_gen,
+                    operation_id,
+                    show_id,
+                    kind,
+                    display_mode,
+                    file,
+                    resolve,
+                    pinned,
+                    raster: None,
+                });
+                self.dirty = true;
+                jlog!("[AgentShow] OPEN_QUEUED operation={operation_id} show={show_id} mode={display_mode:?} com_gen={com_gen}");
+                return;
+            }
+            PlayerStartDecision::Start => {}
+        }
+        if let Some(old) = self.queued_open.take() {
+            self.unpin_file(&old.file, old.pinned);
+        }
         if self.current.is_none() && self.finishing.is_none() {
             self.last_close_operation = 0;
         }
         if self.current.is_some() {
             self.retire_current();
         }
-        let com_gen = self.next_com_gen();
         let mut current = AgentPresentation::new(operation_id, show_id, com_gen, kind, file.clone(), pinned);
         current.display_mode = display_mode;
         self.current = Some(current);
@@ -3317,24 +3518,81 @@ impl AgentShow {
         jlog!("[AgentShow] OPEN_ACCEPTED operation={operation_id} show={show_id} com_gen={com_gen}");
     }
 
-    fn begin_raster_open(
+    #[allow(clippy::too_many_arguments)]
+    fn begin_raster_open_with_generation(
         &mut self,
+        com_gen: u64,
         operation_id: u64,
         show_id: u64,
         file: FileMeta,
         spec: RasterOpenSpec,
+        resolve: Receiver<Result<PathBuf, String>>,
+        pinned: bool,
     ) {
+        self.adopt_current_player();
         let pending = self
             .desired_goto
             .take()
             .filter(|request| request.show_id == show_id);
+        let identity = self.player_identity_parts(
+            operation_id,
+            show_id,
+            com_gen,
+            MaterialKind::PowerPoint,
+            DisplayMode::Raster,
+            &file,
+        );
+        let outcome = self.players.start(identity.clone());
+        match outcome.decision {
+            PlayerStartDecision::Existing => {
+                self.ack_existing(operation_id, show_id, file, DisplayMode::Raster);
+                return;
+            }
+            PlayerStartDecision::Conflict | PlayerStartDecision::Rejected => {
+                self.reject_new_mode(operation_id, show_id, file, DisplayMode::Raster, "player identity конфликтует с активным показом".into());
+                return;
+            }
+            PlayerStartDecision::Saturated => {
+                self.reject_new_mode(operation_id, show_id, file, DisplayMode::Raster, "player retirement storage исчерпан; Unknown resources сохранены".into());
+                return;
+            }
+            PlayerStartDecision::Queue => {
+                if let Some(old) = self.queued_open.take() {
+                    self.unpin_file(&old.file, old.pinned);
+                }
+                if outcome.close_current {
+                    if let Some(current) = self.current.as_ref() {
+                        let close_operation = current.close_operation;
+                        let current_show = current.show_id;
+                        self.begin_close(close_operation, current_show);
+                    }
+                }
+                self.queued_open = Some(QueuedOpen {
+                    com_gen,
+                    operation_id,
+                    show_id,
+                    kind: MaterialKind::PowerPoint,
+                    display_mode: DisplayMode::Raster,
+                    file,
+                    resolve,
+                    pinned,
+                    raster: Some(spec),
+                });
+                self.dirty = true;
+                jlog!("[AgentShow] OPEN_QUEUED operation={operation_id} show={show_id} mode=Raster com_gen={com_gen}");
+                return;
+            }
+            PlayerStartDecision::Start => {}
+        }
+        if let Some(old) = self.queued_open.take() {
+            self.unpin_file(&old.file, old.pinned);
+        }
         if self.current.is_none() && self.finishing.is_none() {
             self.last_close_operation = 0;
         }
         if self.current.is_some() {
             self.retire_current();
         }
-        let com_gen = self.next_com_gen();
         let initial = pending.map_or(spec.initial_slide, |request| request.slide);
         let runtime = agent_raster::RasterRuntime::new(
             com_gen,
@@ -3349,6 +3607,9 @@ impl AgentShow {
         let runtime = match runtime {
             Ok(runtime) => runtime,
             Err(error) => {
+                self.apply_player_event(identity.clone(), PlayerEventKind::Failed);
+                self.apply_player_event(identity, PlayerEventKind::ResourceNotCreated);
+                self.players.reap();
                 self.clear_stage();
                 self.reset_status_preserving_seq();
                 self.status.operation_id = pending.map_or(operation_id, |request| request.operation_id);
@@ -3363,6 +3624,7 @@ impl AgentShow {
                 return;
             }
         };
+        self.apply_player_event(identity, PlayerEventKind::ResourceCreated { surface: None });
         let total = runtime.total();
         let mut current = AgentPresentation::with_mode(
             operation_id,
@@ -3371,7 +3633,7 @@ impl AgentShow {
             MaterialKind::PowerPoint,
             DisplayMode::Raster,
             file.clone(),
-            false,
+            pinned,
         );
         current.open_started = true;
         current.phase = PptPhase::Shown;
@@ -3428,6 +3690,7 @@ impl AgentShow {
             }
         } else {
             self.unpin_file(&old.file, old.pinned);
+            self.player_released(&old);
         }
     }
 
@@ -3464,53 +3727,29 @@ impl AgentShow {
         pinned: bool,
         raster: Option<RasterOpenSpec>,
     ) {
-        if let Some(old) = self.queued_open.take() {
-            self.unpin_file(&old.file, old.pinned);
+        let com_gen = self.next_com_gen();
+        if let Some(spec) = raster {
+            self.begin_raster_open_with_generation(
+                com_gen,
+                operation_id,
+                show_id,
+                file,
+                spec,
+                resolve,
+                pinned,
+            );
+        } else {
+            self.begin_open_with_generation(
+                com_gen,
+                operation_id,
+                show_id,
+                kind,
+                display_mode,
+                file,
+                resolve,
+                pinned,
+            );
         }
-        if self.current.is_none() && self.finishing.is_none() {
-            if display_mode == DisplayMode::Raster {
-                if let Some(spec) = raster {
-                    self.begin_raster_open(operation_id, show_id, file, spec);
-                } else {
-                    self.reject_new_mode(operation_id, show_id, file, display_mode, "Raster-контекст потерян".into());
-                }
-            } else {
-                self.begin_open_mode(operation_id, show_id, kind, display_mode, file, resolve, pinned);
-            }
-            return;
-        }
-        self.queued_open = Some(QueuedOpen {
-            operation_id,
-            show_id,
-            kind,
-            display_mode,
-            file,
-            resolve,
-            pinned,
-            raster,
-        });
-        self.dirty = true;
-        jlog!("[AgentShow] OPEN_QUEUED operation={operation_id} show={show_id} mode={display_mode:?}");
-    }
-
-    fn queue_raster_open(
-        &mut self,
-        operation_id: u64,
-        show_id: u64,
-        file: FileMeta,
-        spec: RasterOpenSpec,
-        resolve: Receiver<Result<PathBuf, String>>,
-    ) {
-        self.queue_open_mode(
-            operation_id,
-            show_id,
-            MaterialKind::PowerPoint,
-            DisplayMode::Raster,
-            file,
-            resolve,
-            false,
-            Some(spec),
-        );
     }
 
     /// Начать отложенный Open только после подтверждённого освобождения.
@@ -3519,6 +3758,7 @@ impl AgentShow {
             return;
         }
         let Some(queued) = self.queued_open.take() else { return };
+        let _ = self.players.take_queued();
         if queued.display_mode == DisplayMode::Raster {
             let Some(spec) = queued.raster else {
                 self.reject_new_mode(
@@ -3530,42 +3770,32 @@ impl AgentShow {
                 );
                 return;
             };
-            self.begin_raster_open(queued.operation_id, queued.show_id, queued.file, spec);
+            self.begin_raster_open_with_generation(
+                queued.com_gen,
+                queued.operation_id,
+                queued.show_id,
+                queued.file,
+                spec,
+                queued.resolve,
+                queued.pinned,
+            );
             return;
         }
-        self.last_close_operation = 0;
-        self.reset_goto();
-        let com_gen = self.next_com_gen();
-        let mut current = AgentPresentation::new(
+        self.begin_open_with_generation(
+            queued.com_gen,
             queued.operation_id,
             queued.show_id,
-            com_gen,
             queued.kind,
-            queued.file.clone(),
+            queued.display_mode,
+            queued.file,
+            queued.resolve,
             queued.pinned,
         );
-        current.display_mode = queued.display_mode;
-        current.opened = Instant::now();
-        self.current = Some(current);
-        self.resolving = Some((com_gen, queued.resolve));
-        self.reset_status_preserving_seq();
-        self.status.operation_id = queued.operation_id;
-        self.status.show_id = queued.show_id;
-        self.status.file = Some(queued.file);
-        self.status.phase = PresentationPhase::Preparing;
-        self.status.display_mode = queued.display_mode;
-        self.status.focus = PresentationFocus::NotApplicable;
-        self.status.error = None;
-        self.stage_visible = true;
-        self.stage_sent = false;
-        self.stage_top = None;
-        self.bg_shown = false;
-        self.bg_attempted = false;
-        self.dirty = true;
         jlog!(
-            "[AgentShow] OPEN_PROMOTED operation={} show={} com_gen={com_gen}",
-            self.status.operation_id,
-            self.status.show_id
+            "[AgentShow] OPEN_PROMOTED operation={} show={} com_gen={}",
+            queued.operation_id,
+            queued.show_id,
+            queued.com_gen
         );
     }
 
@@ -3634,6 +3864,15 @@ impl AgentShow {
         let queued_matches = self.queued_open.as_ref().is_some_and(|queued| queued.show_id == show_id);
         if queued_matches {
             if let Some(queued) = self.queued_open.take() {
+                let identity = self.player_identity_parts(
+                    operation_id,
+                    queued.show_id,
+                    queued.com_gen,
+                    queued.kind,
+                    queued.display_mode,
+                    &queued.file,
+                );
+                self.players.reset(&identity);
                 self.unpin_file(&queued.file, queued.pinned);
             }
         }
@@ -3649,6 +3888,10 @@ impl AgentShow {
             } else {
                 self.finish_current();
             }
+            if let Some(current) = self.current.as_ref() {
+                let identity = self.player_identity(current, operation_id);
+                self.players.reset(&identity);
+            }
             if pse {
                 self.pse.mark_reset(show_id);
             }
@@ -3663,6 +3906,10 @@ impl AgentShow {
                 finishing.close_posted = false;
             }
             self.close_finishing();
+            if let Some(finishing) = self.finishing.as_ref() {
+                let identity = self.player_identity(finishing, operation_id);
+                self.players.reset(&identity);
+            }
             if self.finishing.as_ref().is_some_and(|finishing| finishing.display_mode == DisplayMode::Pse) {
                 self.pse.mark_reset(show_id);
             }
@@ -3757,6 +4004,15 @@ impl AgentShow {
             self.reset_goto();
             self.last_close_operation = operation_id;
             if let Some(queued) = self.queued_open.take() {
+                let identity = self.player_identity_parts(
+                    operation_id,
+                    queued.show_id,
+                    queued.com_gen,
+                    queued.kind,
+                    queued.display_mode,
+                    &queued.file,
+                );
+                self.players.close(&identity);
                 self.unpin_file(&queued.file, queued.pinned);
             }
             if let Some(current) = self.current.as_ref() {
@@ -3774,6 +4030,15 @@ impl AgentShow {
             self.reset_goto_for_show(show_id);
             self.last_close_operation = operation_id;
             if let Some(queued) = self.queued_open.take() {
+                let identity = self.player_identity_parts(
+                    operation_id,
+                    queued.show_id,
+                    queued.com_gen,
+                    queued.kind,
+                    queued.display_mode,
+                    &queued.file,
+                );
+                self.players.close(&identity);
                 self.unpin_file(&queued.file, queued.pinned);
                 // B отменена до COM Open: подтверждение нужно независимо от
                 // того, что A ещё освобождается и останется в finishing.
@@ -3848,6 +4113,10 @@ impl AgentShow {
 
     fn begin_close(&mut self, operation_id: u64, show_id: u64) {
         self.pse.cancel_preparation(show_id);
+        if let Some(current) = self.current.as_ref() {
+            let identity = self.player_identity(current, operation_id);
+            self.players.close(&identity);
+        }
         let Some(current) = self.current.as_mut() else { return };
         self.resolving = None;
         self.last_close_operation = operation_id;
@@ -3921,6 +4190,10 @@ impl AgentShow {
     }
 
     fn close_finishing(&mut self) {
+        if let Some(finishing) = self.finishing.as_ref() {
+            let identity = self.player_identity(finishing, finishing.close_operation);
+            self.players.close(&identity);
+        }
         let Some(finishing) = self.finishing.as_mut() else { return };
         let need_post = finishing.open_started && !finishing.close_posted;
         finishing.close_requested_at.get_or_insert_with(Instant::now);
@@ -4061,6 +4334,12 @@ impl AgentShow {
         match current_done {
             Some(true) => self.finish_current(),
             Some(false) => {
+                let identity = self.current.as_ref().map(|current| {
+                    self.player_identity(current, current.close_operation)
+                });
+                if let Some(identity) = identity {
+                    self.player_worker_lost(identity);
+                }
                 self.status.phase = PresentationPhase::Failed;
                 self.status.error = self.current.as_ref().and_then(|current| current.failure.clone());
                 self.dirty = true;
@@ -4082,7 +4361,15 @@ impl AgentShow {
         });
         match finishing_done {
             Some(true) => self.release_finishing(),
-            Some(false) => self.dirty = true,
+            Some(false) => {
+                let identity = self.finishing.as_ref().map(|finishing| {
+                    self.player_identity(finishing, finishing.close_operation)
+                });
+                if let Some(identity) = identity {
+                    self.player_worker_lost(identity);
+                }
+                self.dirty = true;
+            }
             None => {}
         }
     }
@@ -4104,6 +4391,12 @@ impl AgentShow {
         match current_done {
             Some(true) => self.finish_current(),
             Some(false) => {
+                let identity = self.current.as_ref().map(|current| {
+                    self.player_identity(current, current.close_operation)
+                });
+                if let Some(identity) = identity {
+                    self.player_worker_lost(identity);
+                }
                 self.status.phase = PresentationPhase::Failed;
                 self.status.error = self.current.as_ref().and_then(|current| current.failure.clone());
                 self.dirty = true;
@@ -4125,7 +4418,15 @@ impl AgentShow {
         });
         match finishing_done {
             Some(true) => self.release_finishing(),
-            Some(false) => self.dirty = true,
+            Some(false) => {
+                let identity = self.finishing.as_ref().map(|finishing| {
+                    self.player_identity(finishing, finishing.close_operation)
+                });
+                if let Some(identity) = identity {
+                    self.player_worker_lost(identity);
+                }
+                self.dirty = true;
+            }
             None => {}
         }
     }
@@ -4149,6 +4450,12 @@ impl AgentShow {
         match current_done {
             Some(true) => self.finish_current(),
             Some(false) => {
+                let identity = self.current.as_ref().map(|current| {
+                    self.player_identity(current, current.close_operation)
+                });
+                if let Some(identity) = identity {
+                    self.player_worker_lost(identity);
+                }
                 self.status.phase = PresentationPhase::Failed;
                 self.status.error = self.current.as_ref().and_then(|current| current.failure.clone());
                 self.dirty = true;
@@ -4171,7 +4478,15 @@ impl AgentShow {
         });
         match finishing_done {
             Some(true) => self.release_finishing(),
-            Some(false) => self.dirty = true,
+            Some(false) => {
+                let identity = self.finishing.as_ref().map(|finishing| {
+                    self.player_identity(finishing, finishing.close_operation)
+                });
+                if let Some(identity) = identity {
+                    self.player_worker_lost(identity);
+                }
+                self.dirty = true;
+            }
             None => {}
         }
     }
@@ -4195,6 +4510,12 @@ impl AgentShow {
         match current_done {
             Some(true) => self.finish_current(),
             Some(false) => {
+                let identity = self.current.as_ref().map(|current| {
+                    self.player_identity(current, current.close_operation)
+                });
+                if let Some(identity) = identity {
+                    self.player_worker_lost(identity);
+                }
                 self.status.phase = PresentationPhase::Failed;
                 self.status.error = self.current.as_ref().and_then(|current| current.failure.clone());
                 self.dirty = true;
@@ -4217,7 +4538,15 @@ impl AgentShow {
         });
         match finishing_done {
             Some(true) => self.release_finishing(),
-            Some(false) => self.dirty = true,
+            Some(false) => {
+                let identity = self.finishing.as_ref().map(|finishing| {
+                    self.player_identity(finishing, finishing.close_operation)
+                });
+                if let Some(identity) = identity {
+                    self.player_worker_lost(identity);
+                }
+                self.dirty = true;
+            }
             None => {}
         }
     }
@@ -4234,6 +4563,7 @@ impl AgentShow {
         }
         self.resolving = None;
         self.unpin_file(&old.file, old.pinned);
+        self.player_released(&old);
         if self.keep_stage_after_close || self.scene.is_some() || old.display_mode == DisplayMode::Pse {
             self.clear_material_keep_stage();
         } else {
@@ -4282,6 +4612,7 @@ impl AgentShow {
             self.video = None;
         }
         self.unpin_file(&old.file, old.pinned);
+        self.player_released(&old);
         jlog!("[AgentShow] PREVIOUS_RELEASED show={}", old.show_id);
         self.push_released(
             if old.close_operation != 0 { old.close_operation } else { old.operation_id },
@@ -4453,6 +4784,12 @@ impl AgentShow {
 
     fn fail_current(&mut self, error: String) {
         let Some(mut current) = self.current.take() else { return };
+        let identity = self.player_identity(&current, current.operation_id);
+        self.players.apply(PlayerEvent::with_detail(
+            identity.clone(),
+            PlayerEventKind::Failed,
+            error.clone(),
+        ));
         self.pse.cancel_preparation(current.show_id);
         self.pending_video_command = None;
         self.pending_video_mute = None;
@@ -4485,10 +4822,16 @@ impl AgentShow {
             current.closing = true;
             current.close_posted = false;
             current.failure = Some(error);
+            self.players.retire(&identity);
             self.finishing = Some(current);
             self.close_finishing();
-        } else {
+        } else if !current.open_started {
             self.unpin_file(&current.file, current.pinned);
+            self.player_released(&current);
+        } else {
+            current.failure = Some(error);
+            self.current = Some(current);
+            return;
         }
         self.dirty = true;
     }
@@ -4766,10 +5109,16 @@ impl AgentShow {
         self.resolving = None;
         match result {
             Ok(path) => {
+                let identity = self.current.as_ref().map(|current| {
+                    self.player_identity(current, current.operation_id)
+                });
                 if let Some(current) = self.current.as_mut() {
                     current.path = Some(path.clone());
                     current.opened = Instant::now();
                     current.phase = PptPhase::PreparingBackground;
+                }
+                if let Some(identity) = identity {
+                    self.apply_player_event(identity, PlayerEventKind::PreparationCompleted);
                 }
                 self.status.phase = PresentationPhase::Starting;
                 self.dirty = true;
@@ -4806,8 +5155,14 @@ impl AgentShow {
         };
         match self.pse.open(open) {
             Ok(super::pse::PseOpenStatus::Ready) => {
+                let identity = self.current.as_ref().map(|current| {
+                    self.player_identity(current, current.operation_id)
+                });
                 if let Some(current) = self.current.as_mut() {
                     current.open_started = true;
+                }
+                if let Some(identity) = identity {
+                    self.apply_player_event(identity, PlayerEventKind::CommandAccepted(PlayerOperationKind::Open));
                 }
                 jlog!("[AgentShow] PSE_OPEN_QUEUED show={} generation={com_gen}", self.status.show_id);
             }
@@ -4828,6 +5183,10 @@ impl AgentShow {
         for event in events {
             match event {
                 agent_pdf::PdfEvent::PageCount(pages) => {
+                    if let Some(current) = self.current.as_ref() {
+                        let identity = self.player_identity(current, current.operation_id);
+                        self.apply_player_event(identity, PlayerEventKind::Opened);
+                    }
                     let result = self.pdf.as_mut().expect("PDF runtime").position.set_total(pages);
                     match result {
                         Ok(total) => {
@@ -4873,6 +5232,11 @@ impl AgentShow {
             return;
         }
         let Some(confirmed) = self.pdf.as_mut().and_then(|pdf| pdf.confirm_presented(page, frame)) else { return };
+        if let Some(current) = self.current.as_ref() {
+            let identity = self.player_identity(current, current.operation_id);
+            self.apply_player_event(identity.clone(), PlayerEventKind::FirstFrame);
+            self.apply_player_event(identity, PlayerEventKind::Shown);
+        }
         self.status.current_slide = Some(confirmed);
         self.status.click_index = None;
         self.status.click_count = None;
@@ -4915,6 +5279,10 @@ impl AgentShow {
         for event in events {
             match event {
                 agent_raster::RasterEvent::Ready { total } => {
+                    if let Some(current) = self.current.as_ref() {
+                        let identity = self.player_identity(current, current.operation_id);
+                        self.apply_player_event(identity, PlayerEventKind::Opened);
+                    }
                     jlog!("[AgentShow] RASTER_DECODED show={gen} wait={:?} total={total}", self.raster_wait_slide);
                     if self.status.total_slides != Some(total) {
                         self.status.total_slides = Some(total);
@@ -4945,6 +5313,11 @@ impl AgentShow {
             return;
         };
         self.raster_wait_slide = None;
+        if let Some(current) = self.current.as_ref() {
+            let identity = self.player_identity(current, current.operation_id);
+            self.apply_player_event(identity.clone(), PlayerEventKind::FirstFrame);
+            self.apply_player_event(identity, PlayerEventKind::Shown);
+        }
         self.status.current_slide = Some(confirmed);
         self.status.click_index = None;
         self.status.click_count = None;
@@ -4968,6 +5341,10 @@ impl AgentShow {
         for event in events {
             match event {
                 agent_image::ImageEvent::Ready => {
+                    if let Some(current) = self.current.as_ref() {
+                        let identity = self.player_identity(current, current.operation_id);
+                        self.apply_player_event(identity, PlayerEventKind::Opened);
+                    }
                     self.status.total_slides = None;
                     self.status.current_slide = None;
                     self.status.error = None;
@@ -4986,6 +5363,9 @@ impl AgentShow {
     }
 
     fn start_image(&mut self, gen: u64) {
+        let identity = self.current.as_ref().map(|current| {
+            self.player_identity(current, current.operation_id)
+        });
         let Some(current) = self.current.as_mut() else { return };
         if current.closing || current.open_started {
             return;
@@ -5002,6 +5382,9 @@ impl AgentShow {
         match agent_image::ImageRuntime::new(gen, path, max_side) {
             Ok(runtime) => {
                 current.open_started = true;
+                if let Some(identity) = identity {
+                    self.apply_player_event(identity, PlayerEventKind::ResourceCreated { surface: None });
+                }
                 self.image = Some(runtime);
                 self.status.phase = PresentationPhase::Starting;
                 self.dirty = true;
@@ -5046,6 +5429,9 @@ impl AgentShow {
     }
 
     fn start_video(&mut self, gen: u64) {
+        let identity = self.current.as_ref().map(|current| {
+            self.player_identity(current, current.operation_id)
+        });
         let Some(current) = self.current.as_mut() else { return };
         if current.closing || current.open_started {
             return;
@@ -5064,6 +5450,9 @@ impl AgentShow {
                 let operation_id = current.video_applied_operation;
                 let seek_operation_id = current.video_seek_operation;
                 let show_id = current.show_id;
+                if let Some(identity) = identity {
+                    self.apply_player_event(identity, PlayerEventKind::ResourceCreated { surface: None });
+                }
                 self.status.video = Some(Self::video_protocol_status(
                     runtime.status(),
                     operation_id,
@@ -5137,6 +5526,12 @@ impl AgentShow {
                     use agent_video::VideoRuntimeState as S;
                     match state {
                         S::Ready => {
+                            if let Some(current) = self.current.as_ref() {
+                                let identity = self.player_identity(current, current.operation_id);
+                                self.apply_player_event(identity.clone(), PlayerEventKind::Opened);
+                                self.apply_player_event(identity.clone(), PlayerEventKind::FirstFrame);
+                                self.apply_player_event(identity, PlayerEventKind::Shown);
+                            }
                             if self.status.phase != PresentationPhase::Shown {
                                 self.status.phase = PresentationPhase::Shown;
                                 self.status.focus = PresentationFocus::NotApplicable;
@@ -5456,6 +5851,11 @@ impl AgentShow {
         if self.status.phase == PresentationPhase::Shown {
             return;
         }
+        if let Some(current) = self.current.as_ref() {
+            let identity = self.player_identity(current, current.operation_id);
+            self.apply_player_event(identity.clone(), PlayerEventKind::FirstFrame);
+            self.apply_player_event(identity, PlayerEventKind::Shown);
+        }
         self.status.phase = PresentationPhase::Shown;
         self.status.focus = PresentationFocus::NotApplicable;
         self.status.current_slide = None;
@@ -5468,6 +5868,9 @@ impl AgentShow {
     }
 
     fn start_pdf(&mut self, gen: u64) {
+        let identity = self.current.as_ref().map(|current| {
+            self.player_identity(current, current.operation_id)
+        });
         let Some(current) = self.current.as_mut() else { return };
         if current.closing || current.open_started {
             return;
@@ -5476,6 +5879,9 @@ impl AgentShow {
         match agent_pdf::PdfRuntime::new(gen, path) {
             Ok(runtime) => {
                 current.open_started = true;
+                if let Some(identity) = identity {
+                    self.apply_player_event(identity, PlayerEventKind::ResourceCreated { surface: None });
+                }
                 self.pdf = Some(runtime);
                 self.status.phase = PresentationPhase::Starting;
                 self.dirty = true;
@@ -5606,6 +6012,11 @@ impl AgentShow {
                 let rect = target.map(|m| m.rect);
                 match self.host.reveal_windows(gen, hwnd, rect) {
                     Ok(()) => {
+                        if let Some(current) = self.current.as_ref() {
+                            let identity = self.player_identity(current, current.operation_id);
+                            self.apply_player_event(identity.clone(), PlayerEventKind::FirstFrame);
+                            self.apply_player_event(identity, PlayerEventKind::Shown);
+                        }
                         jlog!("[AgentShow] SHOWN show={gen} hwnd={hwnd:#x} focus=pending");
                         self.status.phase = PresentationPhase::Shown;
                         self.status.focus = PresentationFocus::Unknown;
@@ -5717,6 +6128,9 @@ impl AgentShow {
     }
 
     fn start_powerpoint(&mut self, gen: u64) {
+        let identity = self.current.as_ref().map(|current| {
+            self.player_identity(current, current.operation_id)
+        });
         let Some(current) = self.current.as_mut() else { return };
         if current.closing || current.open_started {
             return;
@@ -5728,6 +6142,9 @@ impl AgentShow {
             Ok(()) => {
                 current.open_started = true;
                 current.phase = PptPhase::PreparingPowerPoint;
+                if let Some(identity) = identity {
+                    self.apply_player_event(identity, PlayerEventKind::CommandAccepted(PlayerOperationKind::Open));
+                }
                 self.status.phase = PresentationPhase::Starting;
                 self.dirty = true;
                 self.start_animation_analysis(&sha256, &path);
@@ -5850,6 +6267,14 @@ impl AgentShow {
                 } else {
                     return;
                 }
+                if let Some(current) = self.current.as_ref() {
+                    let identity = self.player_identity(current, current.operation_id);
+                    self.apply_player_event(
+                        identity.clone(),
+                        PlayerEventKind::ResourceCreated { surface: Some(hwnd as u64) },
+                    );
+                    self.apply_player_event(identity, PlayerEventKind::Opened);
+                }
                 ppt::set_show_hwnd(hwnd);
                 ppt::hide_slideshow(hwnd);
                 self.set_phase(gen, PptPhase::WaitingSlideshow(Instant::now()));
@@ -5891,6 +6316,14 @@ impl AgentShow {
             }
             ppt::PptEvent::CloseFailed(error) => {
                 if current_match {
+                    if let Some(current) = self.current.as_ref() {
+                        let identity = self.player_identity(current, current.close_operation);
+                        self.players.apply(PlayerEvent::with_detail(
+                            identity,
+                            PlayerEventKind::CloseFailed,
+                            error.clone(),
+                        ));
+                    }
                     self.resolving = None;
                     if let Some(current) = self.current.as_mut() {
                         current.closing = true;
@@ -5905,6 +6338,14 @@ impl AgentShow {
                     self.dirty = true;
                     jlog!("[AgentShow] CLOSE_FAILED show={} reason={error}", self.status.show_id);
                 } else if finishing_match {
+                    if let Some(finishing) = self.finishing.as_ref() {
+                        let identity = self.player_identity(finishing, finishing.close_operation);
+                        self.players.apply(PlayerEvent::with_detail(
+                            identity,
+                            PlayerEventKind::CloseFailed,
+                            error.clone(),
+                        ));
+                    }
                     if let Some(finishing) = self.finishing.as_mut() {
                         finishing.close_posted = false;
                         if finishing.failure.is_none() {
@@ -5922,11 +6363,34 @@ impl AgentShow {
             }
             ppt::PptEvent::Error(error) => {
                 if current_match {
+                    if let Some(current) = self.current.as_ref() {
+                        let identity = self.player_identity(current, current.operation_id);
+                        self.players.apply(PlayerEvent::with_detail(
+                            identity,
+                            PlayerEventKind::Failed,
+                            error.clone(),
+                        ));
+                    }
                     if self.current.as_ref().is_some_and(|current| current.closing) {
                         jlog!("[AgentShow] CLOSE_ERROR_IGNORED show={gen} reason={error}");
                     } else {
                         self.fail_current(error);
                     }
+                } else if finishing_match {
+                    if let Some(finishing) = self.finishing.as_ref() {
+                        let identity = self.player_identity(finishing, finishing.operation_id);
+                        self.players.apply(PlayerEvent::with_detail(
+                            identity,
+                            PlayerEventKind::Failed,
+                            error.clone(),
+                        ));
+                    }
+                    if let Some(finishing) = self.finishing.as_mut() {
+                        if finishing.failure.is_none() {
+                            finishing.failure = Some(error.clone());
+                        }
+                    }
+                    self.dirty = true;
                 }
             }
             ppt::PptEvent::Pos(current, total) => self.update_position(gen, current, total),
@@ -7034,6 +7498,14 @@ impl AgentShow {
 
     pub(crate) fn stop_async(&mut self) -> Option<Receiver<()>> {
         self.stopping = true;
+        let lifecycle = self.players.shutdown();
+        if lifecycle.retained > 0 {
+            presentator_diagnostics::jlog_critical!(
+                "[AgentShow] SHUTDOWN_RETAINED players={} unknown={}",
+                lifecycle.retained,
+                lifecycle.unknown
+            );
+        }
         self.reset_goto();
         self.resolving = None;
         if let Some(queued) = self.queued_open.take() {

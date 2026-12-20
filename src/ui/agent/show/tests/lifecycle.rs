@@ -609,6 +609,25 @@ use super::*;
     }
 
     #[test]
+    fn explicit_open_during_close_is_new_queued_intent_not_duplicate() {
+        let mut show = empty_show();
+        let mut a = current(5, 10, file("a.pptx", 'a'));
+        a.open_started = true;
+        a.closing = true;
+        show.current = Some(a);
+        show.status.operation_id = 5;
+        show.status.show_id = 10;
+        show.status.phase = PresentationPhase::Closing;
+
+        test_open(&mut show, 6, 11, file("a.pptx", 'a'));
+        assert!(show.queued_open.is_some());
+        assert_eq!(show.current.as_ref().map(|current| current.show_id), Some(10));
+        show.ppt_event(10, ppt::PptEvent::Closed);
+        show.promote_queued();
+        assert_eq!(show.current.as_ref().map(|current| current.show_id), Some(11));
+    }
+
+    #[test]
     fn controller_restart_with_new_ids_replaces_old_material_safely() {
         let mut show = empty_show();
         let mut a = current(5, 10, file("a.pptx", 'a'));
@@ -898,6 +917,7 @@ use super::*;
         let mut show = empty_show();
         show.current = Some(current(1, 10, file("a.pptx", 'a')));
         show.queued_open = Some(QueuedOpen {
+            com_gen: 2,
             operation_id: 2,
             show_id: 20,
             kind: MaterialKind::PowerPoint,

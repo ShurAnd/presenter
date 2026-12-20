@@ -149,7 +149,9 @@ impl PlayerRecord {
             accepted: true,
             unconfirmed: false,
         };
-        self.phase = PlayerPhase::Closing;
+        if self.phase != PlayerPhase::Failed {
+            self.phase = PlayerPhase::Closing;
+        }
         self.evidence.close_requested = true;
         if matches!(self.resource, PlayerResource::PossiblyCreated | PlayerResource::Created) {
             self.resource = PlayerResource::ReleasePending;
@@ -320,7 +322,7 @@ impl PlayerSlot {
                 decision: PlayerStartDecision::Start,
                 retire: Some(old.identity),
                 close_current: false,
-                cancelled_queued: None,
+                cancelled_queued: self.queued.take(),
             };
         }
         if self.retired.len() >= self.policy.max_retired {
@@ -336,7 +338,7 @@ impl PlayerSlot {
             decision: PlayerStartDecision::Start,
             retire: Some(retire),
             close_current: false,
-            cancelled_queued: None,
+            cancelled_queued: self.queued.take(),
         }
     }
 
@@ -379,7 +381,11 @@ impl PlayerSlot {
             if self.retired.len() >= self.policy.max_retired {
                 return PlayerStart::new(PlayerStartDecision::Saturated);
             }
-            return self.install(identity);
+            let mut outcome = self.install(identity);
+            if outcome.decision == PlayerStartDecision::Start {
+                outcome.cancelled_queued = self.queued.take();
+            }
+            return outcome;
         }
         if let Some(retired) = self.retired.iter().find(|record| record.identity.same_player(&identity)) {
             if retired.identity.operation_id == identity.operation_id {
@@ -390,7 +396,16 @@ impl PlayerSlot {
             return self.queue(identity, false);
         }
         self.current = Some(PlayerRecord::new(identity));
-        PlayerStart::new(PlayerStartDecision::Start)
+        PlayerStart {
+            decision: PlayerStartDecision::Start,
+            retire: None,
+            close_current: false,
+            cancelled_queued: self.queued.take(),
+        }
+    }
+
+    pub fn take_queued(&mut self) -> Option<PlayerIdentity> {
+        self.queued.take()
     }
 
     pub fn promote_queued(&mut self) -> PlayerStart {
@@ -428,6 +443,28 @@ impl PlayerSlot {
             return PlayerApply::Stale;
         };
         record.request_close(identity.operation_id, kind);
+        PlayerApply::Applied
+    }
+
+    pub fn retire(&mut self, identity: &PlayerIdentity) -> PlayerApply {
+        if !self.current.as_ref().is_some_and(|record| record.identity.same_player(identity)) {
+            return PlayerApply::Stale;
+        }
+        if self.retired.len() >= self.policy.max_retired {
+            return PlayerApply::Rejected;
+        }
+        let mut record = self.current.take().expect("current checked");
+        record.request_close(identity.operation_id, PlayerOperationKind::Close);
+        self.retired.push_back(record);
+        PlayerApply::Applied
+    }
+
+    pub fn rebind(&mut self, identity: &PlayerIdentity, scope: PlayerScope) -> PlayerApply {
+        let Some(record) = self.find_mut(identity) else {
+            return PlayerApply::Stale;
+        };
+        record.identity.scope = scope;
+        record.identity.show_id = scope.group_id;
         PlayerApply::Applied
     }
 
