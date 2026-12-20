@@ -599,7 +599,7 @@ impl PlaybackRuntime {
             })
         });
         if let Some((identity, generation, operation_id)) = close_timeout {
-            self.apply_player(&identity, generation, operation_id, PlayerEventKind::Timeout);
+            self.apply_player(&identity, generation, operation_id, PlayerEventKind::CloseFailed);
             self.last_error = Some(format!(
                 "закрытие локального движка generation={} не подтверждено; ресурс остаётся retired",
                 generation.0
@@ -746,7 +746,7 @@ impl PlaybackRuntime {
                 self.last_error = Some("локальный движок сообщил об ошибке".into());
             }
             PlaybackPhase::Unconfirmed => {
-                self.apply_player(&identity, generation, 0, PlayerEventKind::Timeout);
+                self.apply_player(&identity, generation, 0, PlayerEventKind::CloseFailed);
                 self.last_error = Some("локальный движок сообщил об ошибке".into());
             }
             PlaybackPhase::Preparing => {}
@@ -1457,7 +1457,7 @@ impl PlaybackRuntime {
                     &current.identity,
                     current.generation,
                     effect_id,
-                    PlayerEventKind::CloseFailed,
+                    PlayerEventKind::Timeout,
                 );
                 self.current = Some(current);
                 self.close_deferred_since = None;
@@ -1512,7 +1512,7 @@ impl PlaybackRuntime {
                     (current.identity.clone(), current.generation)
                 });
                 if let Some((identity, generation)) = close_failure {
-                    self.apply_player(&identity, generation, 0, PlayerEventKind::CloseFailed);
+                    self.apply_player(&identity, generation, 0, PlayerEventKind::Timeout);
                 }
                 // Не держим pending B вечно: его ожидание относилось к Close,
                 // который так и не был доставлен.
@@ -1743,5 +1743,68 @@ mod tests {
         runtime.sync_pdf_target(&show);
         assert_eq!(runtime.current.as_ref().unwrap().target.slide, Some(3));
         assert!(runtime.pdf_target_sent.is_none());
+    }
+}
+
+
+#[cfg(test)]
+mod close_backpressure_tests {
+    use super::*;
+    use crate::material_snapshot::{MaterialSnapshot, MaterialView, PreparationStatus, TransferStatus};
+
+    #[test]
+    fn full_close_deadline_is_unconfirmed() {
+        let dir = std::env::temp_dir().join("presentator-close-backpressure.bin");
+        std::fs::write(&dir, b"playback").unwrap();
+        let material = MaterialView {
+            id: 1,
+            revision: 1,
+            name: "playback-backpressure.bin".into(),
+            kind: MaterialKind::Image,
+            src: dir,
+            pdf: None,
+            pages: 1,
+            status: PreparationStatus::Ready,
+            slides: None,
+            repeat: false,
+            linked: Vec::new(),
+            sha256: Some("f".repeat(64)),
+            size: Some(8),
+            hash_generation: 1,
+            native_ready: true,
+            raster_ready: false,
+            raster_slides: 0,
+            transfer: TransferStatus::Missing,
+            transfer_progress: 0,
+            transfer_error: None,
+            agents: Default::default(),
+            readiness_generation: 0,
+        };
+        let materials = MaterialSnapshot {
+            revision: 1,
+            materials: std::sync::Arc::new(vec![material]),
+            active_material: None,
+        };
+        let show = ShowSnapshot::default();
+        let dummy = |id: u64| PlatformEffect::SceneMaterialStarted {
+            id,
+            generation: 0,
+            group_id: 0,
+            material_sha256: String::new(),
+            expires_at: Instant::now() + Duration::from_secs(600),
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut runtime = PlaybackRuntime::new(tx.clone(), crate::effects::new_cancelled_effect_set());
+        runtime.command(PlaybackCommand::OpenStandalone { item_id: 1 }, &show, &materials).unwrap();
+        println!("after open: {:?} current={} players={:?}", runtime.snapshot(), runtime.current.is_some(), runtime.players.current().map(|player| (player.phase(), player.resource())));
+        let _ = rx.recv();
+        tx.send(dummy(2)).unwrap();
+        runtime.command(PlaybackCommand::CloseCurrent { reason: "probe_full_close".into() }, &show, &materials).unwrap();
+        println!("after close: {:?} current={} players={:?}", runtime.snapshot(), runtime.current.is_some(), runtime.players.current().map(|player| (player.phase(), player.resource())));
+        runtime.tick(Instant::now() + Duration::from_secs(46), &show, &materials, true);
+        println!("after tick: {:?} current={} players={:?}", runtime.snapshot(), runtime.current.is_some(), runtime.players.current().map(|player| (player.phase(), player.resource())));
+        let lifecycle = runtime.snapshot();
+        assert_eq!(lifecycle.phase, PlaybackPhase::Unconfirmed);
+        assert!(!lifecycle.pending_open);
     }
 }

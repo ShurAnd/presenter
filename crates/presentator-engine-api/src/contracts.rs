@@ -91,7 +91,7 @@ impl EngineKind {
                 embedded_media: true,
                 video_controls: true,
                 audio_controls: true,
-                mute: true,
+                embedded_media_mute: true,
                 supported_recovery: RecoveryCapability::AbsolutePosition,
                 ..presented
             },
@@ -106,7 +106,7 @@ impl EngineKind {
                 embedded_media: true,
                 video_controls: true,
                 audio_controls: true,
-                mute: true,
+                embedded_media_mute: true,
                 supported_recovery: RecoveryCapability::AbsoluteSemanticPosition,
                 ..presented
             },
@@ -165,6 +165,7 @@ pub struct PlayerCapabilities {
     pub hyperlinks: bool,
     pub triggers: bool,
     pub embedded_media: bool,
+    pub embedded_media_mute: bool,
     pub video_playback: bool,
     pub video_controls: bool,
     pub audio_controls: bool,
@@ -200,7 +201,7 @@ impl PlayerCapabilities {
             PlayerCommand::EmbeddedMedia { control, .. } => {
                 self.embedded_media
                     && (!matches!(control, crate::adapter::EmbeddedMediaControl::Mute
-                        | crate::adapter::EmbeddedMediaControl::Unmute) || self.mute)
+                        | crate::adapter::EmbeddedMediaControl::Unmute) || self.embedded_media_mute)
             }
         };
         if supported {
@@ -358,6 +359,39 @@ mod tests {
         assert_ne!(
             EngineKind::resolve(Some(MaterialKind::PowerPoint), DisplayMode::Pse),
             Ok(EngineKind::NativePowerPoint)
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+    use crate::adapter::{CapabilitySupport, EmbeddedMediaControl, PlayerCommand};
+
+    #[test]
+    fn embedded_mute_is_separate_from_video_file_mute() {
+        for engine in [EngineKind::NativePowerPoint, EngineKind::OoxmlPowerPoint] {
+            let capabilities = engine.capabilities();
+            assert!(capabilities.embedded_media_mute);
+            assert!(!capabilities.mute);
+            assert_eq!(
+                capabilities.supports(&PlayerCommand::Mute(true)),
+                CapabilitySupport::Unsupported
+            );
+            assert_eq!(
+                capabilities.supports(&PlayerCommand::EmbeddedMedia {
+                    slide: 1,
+                    shape_id: 6,
+                    media: None,
+                    control: EmbeddedMediaControl::Mute,
+                }),
+                CapabilitySupport::Supported
+            );
+        }
+        assert_eq!(
+            EngineKind::Video.capabilities().supports(&PlayerCommand::Mute(true)),
+            CapabilitySupport::Supported
         );
     }
 }
