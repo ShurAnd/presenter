@@ -2373,133 +2373,6 @@ impl AgentShow {
         }
     }
 
-    fn video_control_inner(
-        &mut self,
-        session_id: u64,
-        operation_id: u64,
-        show_id: u64,
-        control: crate::fleet::protocol::VideoControl,
-        agent: &AgentHandle
-    ) {
-        let Some(current) = self.current.as_ref() else {
-            agent.reject_presentation(session_id, operation_id, show_id, "видео не открыто".into());
-            return;
-        };
-        if current.kind != MaterialKind::Video || current.show_id != show_id || current.closing {
-            agent.reject_presentation(session_id, operation_id, show_id, "команда не относится к текущему видео".into());
-            return;
-        }
-        if operation_id == 0 {
-            agent.reject_presentation(session_id, operation_id, show_id, "нулевой идентификатор операции".into());
-            return;
-        }
-        // Монотонная история операций видео: повтор и любая более старая команда
-        // не должны менять уже более новое намерение. Хранится только последний
-        // номер — этого достаточно для строго возрастающих operation_id.
-        if operation_id <= current.video_last_operation {
-            jlog!(
-                "[AgentShow] VIDEO_STALE_COMMAND operation={operation_id} last={} show={show_id}",
-                current.video_last_operation
-            );
-            return;
-        }
-        let is_mute = matches!(control, crate::fleet::protocol::VideoControl::SetMuted(_));
-        // Более новая команда отменяет не применённое раннее намерение того же
-        // вида. Mute и Start/Seek хранятся раздельно и не вытесняют друг друга.
-        if is_mute {
-            if self
-                .pending_video_mute
-                .as_ref()
-                .is_some_and(|pending| pending.operation_id < operation_id)
-            {
-                self.pending_video_mute = None;
-            }
-        } else if self
-            .pending_video_command
-            .as_ref()
-            .is_some_and(|pending| pending.operation_id < operation_id)
-        {
-            self.pending_video_command = None;
-        }
-        let runtime_state = self.video.as_ref().map(|video| video.status().state);
-        let unavailable = runtime_state.is_some_and(|state| {
-            matches!(
-                state,
-                agent_video::VideoRuntimeState::Closing
-                    | agent_video::VideoRuntimeState::Closed
-                    | agent_video::VideoRuntimeState::Failed
-            )
-        });
-        if unavailable {
-            agent.reject_presentation(
-                session_id,
-                operation_id,
-                show_id,
-                "VideoRuntime уже закрывается или завершился ошибкой".into(),
-            );
-            return;
-        }
-        // Команда может прийти сразу после Open, пока VideoRuntime ещё
-        // создаётся/готовится. Не терять номер операции и не выполнять команду
-        // вслепую: сохраняется одно последнее ограниченное намерение.
-        if runtime_state.is_none() || runtime_state == Some(agent_video::VideoRuntimeState::Preparing) {
-            self.current.as_mut().expect("current checked").video_last_operation = operation_id;
-            let pending = PendingVideoCommand {
-                operation_id,
-                show_id,
-                control,
-                deadline: Instant::now() + VIDEO_COMMAND_WAIT,
-            };
-            if is_mute {
-                self.pending_video_mute = Some(pending);
-            } else {
-                self.pending_video_command = Some(pending);
-            }
-            self.status.operation_id = operation_id;
-            self.status.show_id = show_id;
-            self.status.error = None;
-            self.dirty = true;
-            jlog!(
-                "[AgentShow] VIDEO_COMMAND_PENDING operation={operation_id} show={show_id} control={control:?} state={runtime_state:?} independent_mute={is_mute}"
-            );
-            return;
-        }
-        self.current.as_mut().expect("current checked").video_last_operation = operation_id;
-        let command = Self::map_video_command(control, operation_id);
-        match self.video_command(command) {
-            Ok(()) => {
-                if let Some(current) = self.current.as_mut() {
-                    current.video_applied_operation = operation_id;
-                    if matches!(control, crate::fleet::protocol::VideoControl::Seek(_)) {
-                        current.video_seek_operation = operation_id;
-                    }
-                }
-                let seek_operation_id = self
-                    .current
-                    .as_ref()
-                    .map_or(0, |current| current.video_seek_operation);
-                self.status.operation_id = operation_id;
-                self.status.show_id = show_id;
-                self.status.error = None;
-                if let Some(video) = self.video.as_ref() {
-                    self.status.video = Some(Self::video_protocol_status(
-                        video.status(),
-                        operation_id,
-                        seek_operation_id,
-                        show_id,
-                    ));
-                }
-                self.dirty = true;
-                jlog!(
-                    "[AgentShow] VIDEO_COMMAND_APPLIED operation={operation_id} show={show_id} control={control:?} source=runtime"
-                );
-            }
-            Err(error) => {
-                agent.reject_presentation(session_id, operation_id, show_id, error);
-            }
-        }
-    }
-
     fn go_to_slide(
         &mut self,
         session_id: u64,
@@ -2542,52 +2415,6 @@ impl AgentShow {
         }
     }
 
-    fn go_to_slide_inner(
-        &mut self,
-        session_id: u64,
-        operation_id: u64,
-        show_id: u64,
-        slide_number: u32,
-        agent: &AgentHandle,
-    ) {
-        let target = self
-            .current
-            .as_ref()
-            .filter(|current| current.show_id == show_id && !current.closing)
-            .map(|current| current.kind)
-            .or_else(|| {
-                self.queued_open
-                    .as_ref()
-                    .filter(|queued| queued.show_id == show_id)
-                    .map(|queued| queued.kind)
-            });
-        let Some(kind) = target else {
-            agent.reject_presentation(session_id, operation_id, show_id, "команда не относится к активному показу".into());
-            return;
-        };
-        if !kind.supports_navigation() {
-            agent.reject_presentation(session_id, operation_id, show_id, "формат не поддерживает навигацию по позициям".into());
-            return;
-        }
-        if slide_number == 0 || self.status.total_slides.is_some_and(|total| slide_number > total) {
-            agent.reject_presentation(session_id, operation_id, show_id, format!("номер {} вне допустимого диапазона", if kind == MaterialKind::Pdf { "страницы" } else { "слайда" }));
-            return;
-        }
-        let request = GotoRequest { operation_id, show_id, slide: slide_number, click: None, absolute: false };
-        if self.desired_goto == Some(request) || self.goto_in_flight.is_some_and(|flight| flight.request == request) {
-            return;
-        }
-        // Обычный GoToSlide — абсолютный переход: незавершённые
-        // последовательные шаги больше не являются обязательными.
-        self.reset_sequence();
-        self.desired_goto = Some(request);
-        self.status.operation_id = operation_id;
-        self.status.show_id = show_id;
-        self.status.error = None;
-        self.dirty = true;
-        jlog!("[AgentShow] GOTO_ACCEPTED operation={operation_id} show={show_id} slide={slide_number}");
-    }
-
     fn go_to_click(
         &mut self,
         session_id: u64,
@@ -2596,79 +2423,39 @@ impl AgentShow {
         slide_number: u32,
         click_index: i32,
         absolute: bool,
-        agent: &AgentHandle
+        agent: &AgentHandle,
     ) {
-        let Some(current) = self
+        let Some(identity) = self
             .current
             .as_ref()
             .filter(|current| current.show_id == show_id && !current.closing)
+            .map(|current| self.player_identity(current, operation_id))
         else {
-            agent.reject_presentation(
-                session_id,
-                operation_id,
-                show_id,
-                "команда не относится к активному показу".into()
-            );
+            agent.reject_presentation(session_id, operation_id, show_id, "команда не относится к активному показу".into());
             return;
         };
-        if current.kind != MaterialKind::PowerPoint
-            || current.display_mode != DisplayMode::Native
-        {
-            agent.reject_presentation(
-                session_id,
-                operation_id,
-                show_id,
-                "шаги анимации поддерживает только Native PowerPoint".into()
-            );
-            return;
-        }
-        if slide_number == 0
-            || self
-                .status
-                .total_slides
-                .is_some_and(|total| slide_number > total)
-        {
-            agent.reject_presentation(
-                session_id,
-                operation_id,
-                show_id,
-                format!("номер слайда {slide_number} вне допустимого диапазона")
-            );
-            return;
-        }
-        if !click_target_allowed(
-            self.status.current_slide,
-            self.status.click_count,
-            slide_number,
-            click_index
-        ) {
-            agent.reject_presentation(
-                session_id,
-                operation_id,
-                show_id,
-                "недопустимый шаг анимации".into()
-            );
-            return;
-        }
-        let request = GotoRequest {
-            operation_id,
-            show_id,
-            slide: slide_number,
-            click: Some(click_index),
-            absolute
-        };
-        match self.accept_goto_request(request) {
-            GotoAccept::Accepted => {}
-            GotoAccept::Duplicate | GotoAccept::Overflow => return,
-        }
-        self.status.operation_id = operation_id;
-        self.status.show_id = show_id;
-        self.status.error = None;
-        self.dirty = true;
-        jlog!(
-            "[AgentShow] GOTO_CLICK_ACCEPTED operation={operation_id} show={show_id} slide={slide_number} click={click_index} queue={}",
-            self.goto_sequence.len()
+        let receipt = players::submit(
+            self,
+            PlayerRequest {
+                identity,
+                command: PlayerCommand::GoToClick {
+                    slide: slide_number,
+                    click: click_index,
+                    absolute,
+                },
+                deadline: None,
+            },
+            None,
+            Some(agent),
         );
+        if !receipt.is_accepted() {
+            agent.reject_presentation(
+                session_id,
+                operation_id,
+                show_id,
+                format!("player adapter GoToClick отклонён: {receipt:?}"),
+            );
+        }
     }
 
     fn recover_pse_identity(
@@ -3116,201 +2903,6 @@ impl AgentShow {
                 format!("player adapter NativeAction отклонён: {receipt:?}"),
             );
         }
-    }
-
-    fn native_action_inner(
-        &mut self,
-        session_id: u64,
-        operation_id: u64,
-        show_id: u64,
-        action: crate::fleet::protocol::NativeAction,
-        agent: &AgentHandle
-    ) {
-        let Some(current) = self
-            .current
-            .as_ref()
-            .filter(|current| current.show_id == show_id && !current.closing)
-        else {
-            agent.reject_presentation(
-                session_id,
-                operation_id,
-                show_id,
-                "команда не относится к активному показу".into()
-            );
-            return;
-        };
-        if current.kind != MaterialKind::PowerPoint
-            || current.display_mode != DisplayMode::Native
-        {
-            agent.reject_presentation(
-                session_id,
-                operation_id,
-                show_id,
-                "прямое действие доступно только Native PowerPoint".into()
-            );
-            return;
-        }
-        if operation_id == 0 || operation_id <= current.native_action_last_operation {
-            jlog!(
-                "[AgentShow] NATIVE_NAV_DUPLICATE_IGNORED operation={operation_id} last={} show={show_id}",
-                current.native_action_last_operation
-            );
-            return;
-        }
-        if self.native_action_inflight.len() >= MAX_NATIVE_ACTION_SEQUENCE {
-            agent.reject_presentation(
-                session_id,
-                operation_id,
-                show_id,
-                "очередь прямых Native-действий заполнена".into(),
-            );
-            jlog!(
-                "[AgentShow] NATIVE_NAV_SEQUENCE_OVERFLOW operation={operation_id} show={show_id} limit={MAX_NATIVE_ACTION_SEQUENCE}"
-            );
-            return;
-        }
-        let gen = current.com_gen;
-        if let crate::fleet::protocol::NativeAction::ActivateTrigger { trigger } = &action {
-            if self.status.current_slide != Some(trigger.slide_number)
-                || !current.file.sha256.eq_ignore_ascii_case(&trigger.presentation_sha256)
-            {
-                agent.reject_presentation(
-                    session_id,
-                    operation_id,
-                    show_id,
-                    "trigger slide/material не совпадает с активным Native показом".into(),
-                );
-                return;
-            }
-        }
-        let current_sha256 = current.file.sha256.clone();
-        let request_id = self.next_goto_request_id();
-        let action_for_log = action.clone();
-        let trigger_for_flight = match &action {
-            crate::fleet::protocol::NativeAction::ActivateTrigger { trigger } => Some(trigger.clone()),
-            _ => None,
-        };
-        let dispatch = match action {
-            crate::fleet::protocol::NativeAction::Next => {
-                self.host.native_action(gen, request_id, ppt::NavAction::Next)
-            }
-            crate::fleet::protocol::NativeAction::Previous => {
-                self.host.native_action(gen, request_id, ppt::NavAction::Previous)
-            }
-            crate::fleet::protocol::NativeAction::ActivateTrigger { trigger } => {
-                let sha = current_sha256.to_ascii_lowercase();
-                match self.animation_analysis.as_ref().filter(|_| {
-                    self.animation_analysis_sha.as_deref() == Some(sha.as_str())
-                }) {
-                    Some(analysis) => resolve_native_trigger(analysis, &sha, &trigger)
-                        .and_then(|definition| self.host.native_trigger(gen, request_id, definition)),
-                    None => Err("локальный PPTX analysis Agent ещё не готов для Native trigger".into()),
-                }
-            }
-        };
-        self.status.trigger = None;
-        match dispatch {
-            Ok(()) => {
-                if let Some(current) = self.current.as_mut() {
-                    current.native_action_last_operation = operation_id;
-                }
-                self.native_action_inflight
-                    .push_back(AgentNativeActionFlight {
-                        request_id,
-                        operation_id,
-                        show_id,
-                        deadline: Instant::now() + NATIVE_ACTION_CONFIRM_TIMEOUT,
-                        trigger: trigger_for_flight,
-                    });
-                // operation_id публикуется только terminal completion, иначе
-                // промежуточная позиция предыдущего действия выглядела бы как
-                // подтверждение нового.
-                self.status.error = None;
-                self.dirty = true;
-                jlog!(
-                    "[AgentShow] NATIVE_NAV_ACTION_DISPATCHED operation={operation_id} show={show_id} gen={gen} request={request_id} action={action_for_log:?}"
-                );
-            }
-            Err(error) => {
-                agent.reject_presentation(session_id, operation_id, show_id, error);
-            }
-        }
-    }
-
-    fn go_to_raster(
-        &mut self,
-        session_id: u64,
-        operation_id: u64,
-        show_id: u64,
-        slide_number: u32,
-        agent: &AgentHandle,
-    ) {
-        self.reset_sequence();
-        if slide_number == 0 {
-            agent.reject_presentation(session_id, operation_id, show_id, "номер слайда не задан".into());
-            return;
-        }
-        let total = raster_navigation_total(
-            self.current.as_ref(),
-            self.raster.as_ref().and_then(agent_raster::RasterRuntime::total),
-            self.status.total_slides,
-            show_id,
-        );
-        if total.is_some_and(|total| slide_number > total) {
-            agent.reject_presentation(
-                session_id,
-                operation_id,
-                show_id,
-                format!("номер {slide_number} вне допустимого диапазона"),
-            );
-            return;
-        }
-        if self.current.as_ref().is_none_or(|current| current.show_id != show_id || current.closing) {
-            // Open ещё в очереди: цель будет применена после создания runtime.
-            self.desired_goto = Some(GotoRequest { operation_id, show_id, slide: slide_number, click: None, absolute: false });
-            self.status.operation_id = operation_id;
-            self.status.show_id = show_id;
-            self.status.error = Some(format!("Raster: ожидается открытие показа для слайда {slide_number}"));
-            self.dirty = true;
-            return;
-        }
-        let Some(raster) = self.raster.as_mut() else {
-            agent.reject_presentation(session_id, operation_id, show_id, "Raster runtime не запущен".into());
-            return;
-        };
-        // Ручная синхронизация с уже показанным слайдом подтверждает факт
-        // отображения и не должна ждать нового PNG.
-        if raster.shown() == Some(slide_number) {
-            // Отменяем возможный более новый целевой слайд: оператор явно
-            // синхронизирует показ на уже отображённом кадре.
-            let _ = raster.request(slide_number);
-            self.raster_wait_slide = None;
-            self.status.operation_id = operation_id;
-            self.status.show_id = show_id;
-            self.status.current_slide = Some(slide_number);
-            self.status.total_slides = raster.total().or(total);
-            self.status.display_mode = DisplayMode::Raster;
-            self.status.error = None;
-            self.dirty = true;
-            jlog!(
-                "[AgentShow] RASTER_CONFIRMED operation={operation_id} show={show_id} slide={slide_number}"
-            );
-            return;
-        }
-        if let Err(error) = raster.request(slide_number) {
-            agent.reject_presentation(session_id, operation_id, show_id, error);
-            return;
-        }
-        let now = Instant::now();
-        self.raster_wait_slide = Some(slide_number);
-        self.raster_retry_at = now + RASTER_RETRY_INTERVAL;
-        self.raster_wait_deadline = now + RASTER_GOTO_TIMEOUT;
-        self.status.operation_id = operation_id;
-        self.status.show_id = show_id;
-        self.status.display_mode = DisplayMode::Raster;
-        self.status.error = Some(format!("Raster: ожидается изображение слайда {slide_number}"));
-        self.dirty = true;
-        jlog!("[AgentShow] RASTER_GOTO operation={operation_id} show={show_id} slide={slide_number}");
     }
 
     fn open(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {

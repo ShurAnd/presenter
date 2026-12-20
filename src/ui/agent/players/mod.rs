@@ -7,6 +7,7 @@ use presentator_engine_api::{
 pub mod image;
 pub mod media;
 pub mod native;
+pub mod navigation;
 pub mod pdf;
 pub mod pse;
 pub mod raster;
