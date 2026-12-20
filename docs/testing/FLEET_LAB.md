@@ -134,7 +134,7 @@ powershell -ExecutionPolicy Bypass -File scripts\test_stage_host_visual.ps1 `
 Для Video, который использует обычный window layer, добавляется `-NonTopmostUnderlay`. Быстрые
 Reset сценарии могут использовать `-CaptureFps 60 -Width 64 -Height 64`. JSON в
 `target/test-results/15.5/visual/` содержит фактический FPS, число кадров, exposure timestamps,
-capture failures и ресурсные samples (RAM/threads/handles/visible HWND). `PASS` означает только
+capture failures и ресурсные samples (processes/RAM/threads/handles/visible HWND). `PASS` означает только
 отсутствие обнаруженной экспозиции в проверенных кадрах; `NOT TESTED`/`UNCONFIRMED` не выдаются
 за визуальную гарантию. Same-host functional серии с двумя Agent выполняются отдельно от capture.
 На одном мониторе `occluded_by_peer` явно распознаёт перекрытие другим Presentator StageHost:

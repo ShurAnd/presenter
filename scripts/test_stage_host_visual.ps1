@@ -368,6 +368,9 @@ if (Test-Path -LiteralPath $resourcePath -PathType Leaf) {
         $last = $samples[$samples.Count - 1]
         $resourceSummary = [pscustomobject]@{
             samples = $samples.Count
+            processes_first = [int]$first.processes
+            processes_last = [int]$last.processes
+            processes_peak = [int]($samples | Measure-Object processes -Maximum).Maximum
             working_set_first_bytes = [int64]$first.ram_bytes
             working_set_last_bytes = [int64]$last.ram_bytes
             working_set_peak_bytes = [int64]($samples | Measure-Object ram_bytes -Maximum).Maximum

@@ -528,8 +528,11 @@ try {
         $first = $resourceSamples[0]
         $last = $resourceSamples[$resourceSamples.Count - 1]
         $seconds = ([datetime]$last.timestamp - [datetime]$first.timestamp).TotalSeconds
-        $averageCpu = if ($seconds -gt 0) { ($last.cpu_seconds - $first.cpu_seconds) / $seconds * 100 } else { 0 }
-        Write-Output "RESOURCE_SUMMARY samples=$($resourceSamples.Count) peak_ram_mb=$([math]::Round($peak / 1MB, 1)) average_cpu_percent=$([math]::Round($averageCpu, 1)) path=$resourcePath"
+        $averageCpu = if ($seconds -gt 0 -and [int]$first.processes -eq [int]$last.processes) {
+            ($last.cpu_seconds - $first.cpu_seconds) / $seconds * 100
+        } else { $null }
+        $cpuText = if ($null -eq $averageCpu) { 'NOT_COMPARABLE' } else { [string][math]::Round($averageCpu, 1) }
+        Write-Output "RESOURCE_SUMMARY samples=$($resourceSamples.Count) peak_ram_mb=$([math]::Round($peak / 1MB, 1)) average_cpu_percent=$cpuText path=$resourcePath"
     }
     Write-Output "MULTI_AGENT_NAVIGATION OK profile=$controllerProfile agents=$($agentProfiles.Count) modes=$($modeList -join ',') progress=$progress"
 } catch {
