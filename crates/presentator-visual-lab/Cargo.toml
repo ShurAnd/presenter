@@ -1,0 +1,29 @@
+[package]
+name = "presentator-visual-lab"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "presentator_visual_lab"
+path = "src/lib.rs"
+
+[[bin]]
+name = "presentator-test-lab"
+path = "src/main.rs"
+
+[dependencies]
+presentator-platform-windows.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }

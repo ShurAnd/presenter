@@ -140,14 +140,19 @@ pub struct SpawnRequest {
     pub server: String,
     pub port: u16,
     pub lab_disconnect_after: Option<u64>,
+    pub visual_lab: Option<PathBuf>,
+    pub engine: Option<String>,
 }
 
 pub struct PreparedAgent {
+    pub index: usize,
     pub name: String,
     pub profile: String,
     pub agent_id: String,
     pub invite_id: String,
     pub lab_disconnect_after: Option<u64>,
+    pub visual_lab: Option<PathBuf>,
+    pub engine: Option<String>,
 }
 
 pub struct SpawnedAgent {
@@ -537,11 +542,14 @@ pub fn prepare_profile(
         jlog!("[FleetLab] Создан лабораторный профиль {profile_name}");
     }
     Ok(PreparedAgent {
+        index: req.index,
         name: cfg.agent.name.clone(),
         profile: profile_name,
         agent_id: cfg.agent.agent_id.clone(),
         invite_id,
         lab_disconnect_after: req.lab_disconnect_after,
+        visual_lab: req.visual_lab.clone(),
+        engine: req.engine.clone(),
     })
 }
 
@@ -562,6 +570,15 @@ pub fn spawn_process(prepared: PreparedAgent) -> Result<SpawnedAgent, String> {
         .stderr(Stdio::null());
     if let Some(secs) = prepared.lab_disconnect_after {
         cmd.arg("--lab-disconnect-after").arg(secs.to_string());
+    }
+    if let Some(run_dir) = &prepared.visual_lab {
+        cmd.arg("--visual-lab")
+            .arg(run_dir)
+            .arg("--visual-lab-participant")
+            .arg(format!("agent-{:02}", prepared.index));
+    }
+    if let Some(engine) = &prepared.engine {
+        cmd.env("PRESENTATOR_LAB_AGENT_DISPLAY_MODE", engine);
     }
     if let Some(dir) = exe.parent() {
         cmd.current_dir(dir);
@@ -616,11 +633,14 @@ mod tests {
     #[test]
     fn lab_args_never_contain_secret_or_shell() {
         let prepared = PreparedAgent {
+            index: 1,
             name: "Тестовый агент 01".into(),
             profile: "lab-agent-01".into(),
             agent_id: "id-1".into(),
             invite_id: "invite-1".into(),
             lab_disconnect_after: None,
+            visual_lab: None,
+            engine: None,
         };
         let args = [
             "--mode", "agent", "--profile", &prepared.profile, "--auto-connect", "--lab",
@@ -654,11 +674,14 @@ mod tests {
     fn adopt_child(mgr: &mut LabManager, index: usize, pid: u32, child: Child) {
         mgr.adopt(SpawnedAgent {
             prepared: PreparedAgent {
+                index,
                 name: format!("test-{index}"),
                 profile: format!("test-profile-{index}"),
                 agent_id: format!("test-id-{index}"),
                 invite_id: format!("test-invite-{index}"),
                 lab_disconnect_after: None,
+                visual_lab: None,
+                engine: None,
             },
             pid,
             child,
@@ -729,7 +752,7 @@ mod tests {
         let pid = child.id();
         let mut mgr = LabManager::default();
         mgr.adopt(SpawnedAgent {
-            prepared: PreparedAgent { name: "test".into(), profile: "test-profile".into(), agent_id: "test-id".into(), invite_id: "test-invite".into(), lab_disconnect_after: None },
+            prepared: PreparedAgent { index: 1, name: "test".into(), profile: "test-profile".into(), agent_id: "test-id".into(), invite_id: "test-invite".into(), lab_disconnect_after: None, visual_lab: None, engine: None },
             pid,
             child,
             job: None,

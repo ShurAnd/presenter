@@ -128,7 +128,7 @@ impl AgentApp {
             }
             Err(e) => (None, format!("Локальный кэш недоступен: {e}"), 0, 0),
         };
-        Self {
+        let mut app = Self {
             fleet: FleetState::new(cfg, Some(path)),
             settings_open: false,
             dark,
@@ -165,7 +165,12 @@ impl AgentApp {
             show_done: None,
             show_return: None,
             return_requested: None,
+        };
+        presentator_visual_lab::report_agent_id(&app.fleet.agent.cfg.agent_id);
+        if presentator_visual_lab::is_active() {
+            app.show.open_visual_lab_background();
         }
+        app
     }
 
     pub(crate) fn request_mode_switch(&mut self, target: fleet::AppMode) {

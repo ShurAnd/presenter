@@ -41,6 +41,21 @@ Production Agent использует Tauri/React для управления и
 сцены. PSE выполняется в WebView2, Native — через PowerPoint COM, Raster/PDF/Image —
 через подготовленные кадры, Video — через libmpv/MFPlay.
 
+### Visual Test Lab
+
+Developer-only `presentator-test-lab.exe` показывает настоящий Tauri Operator и 1–3 настоящих
+Fleet Agent в неперекрывающейся раскладке 2×2. Controller использует существующий LabManager,
+поэтому профили, DPAPI/invite, WSS/HMAC, cache, file sync, Application Runtime, ShowCoordinator
+и Player Supervisor остаются общими. Запуск и штатное завершение описаны в
+`docs/testing/VISUAL_TEST_LAB.md`; production EXE от Test Lab не зависит.
+
+`DisplayTarget::LabViewport` задаёт физические rect/DPI/session/participant/generation только
+явно запущенным участникам. Persistent StageHost использует viewport без `extra_h`, PSE —
+borderless WebView без fullscreen/TopMost, Native — настоящий windowed slideshow с COM-viewport
+identity, Video — существующий `VCmd::SetRect`. JSON manifest содержит PID/AgentId/HWND/rect и
+фактические состояния, visibility проверяется девятью точками и пересечениями. Обычные Fleet Lab
+и production geometry не изменяются. Повторный Native Close может быть `Unconfirmed` из-за COM.
+
 ### Classic и Legacy
 
 Classic — локальная функциональность Controller; `--mode classic` сохранён как alias.

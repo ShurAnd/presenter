@@ -16,6 +16,9 @@ pub struct CliOptions {
     pub lab_port: Option<u16>,
     /// Лабораторная авто-остановка сети через N секунд (проверка статуса Offline).
     pub lab_disconnect_after: Option<u64>,
+    pub visual_lab: Option<PathBuf>,
+    pub visual_lab_participant: Option<String>,
+    pub visual_lab_engines: Option<String>,
 }
 
 pub fn dir_for(root: &Path, name: &str) -> PathBuf {
@@ -61,6 +64,9 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 }
                 out.lab_disconnect_after = Some(n);
             }
+            "--visual-lab" => out.visual_lab = Some(PathBuf::from(take_value(&mut i)?)),
+            "--visual-lab-participant" => out.visual_lab_participant = Some(take_value(&mut i)?),
+            "--visual-lab-engines" => out.visual_lab_engines = Some(take_value(&mut i)?),
             other if other.starts_with("--profile=") => out.profile = Some(other["--profile=".len()..].to_string()),
             other if other.starts_with("--lab-agents=") => {
                 let v = &other["--lab-agents=".len()..];
@@ -86,6 +92,9 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 }
                 out.lab_disconnect_after = Some(n);
             }
+            other if other.starts_with("--visual-lab=") => out.visual_lab = Some(PathBuf::from(&other["--visual-lab=".len()..])),
+            other if other.starts_with("--visual-lab-participant=") => out.visual_lab_participant = Some(other["--visual-lab-participant=".len()..].to_string()),
+            other if other.starts_with("--visual-lab-engines=") => out.visual_lab_engines = Some(other["--visual-lab-engines=".len()..].to_string()),
             _ => {}
         }
         i += 1;
@@ -95,6 +104,20 @@ pub fn parse_args(args: &[String]) -> Result<CliOptions, String> {
     }
     if out.lab_disconnect_after.is_some() && !out.lab {
         return Err("--lab-disconnect-after доступен только вместе с --lab".into());
+    }
+    if out.visual_lab.is_some() {
+        if !out.lab {
+            return Err("--visual-lab доступен только вместе с --lab".into());
+        }
+        let participant = out.visual_lab_participant.as_deref().unwrap_or_default();
+        if participant != "controller" && !matches!(participant, "agent-01" | "agent-02" | "agent-03") {
+            return Err("--visual-lab требует --visual-lab-participant controller|agent-01|agent-02|agent-03".into());
+        }
+        if out.lab_agents.is_some_and(|count| count > 3) {
+            return Err("--visual-lab поддерживает не более трёх Agent".into());
+        }
+    } else if out.visual_lab_participant.is_some() || out.visual_lab_engines.is_some() {
+        return Err("параметры Visual Lab participant/engines требуют --visual-lab".into());
     }
     Ok(out)
 }

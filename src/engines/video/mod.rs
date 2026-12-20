@@ -1257,7 +1257,7 @@ mod win {
                                 }
                             }
                         }
-                        VCmd::SetRect(x, y, width, height) if embedded => {
+                        VCmd::SetRect(x, y, width, height) if embedded || !operator => {
                             let _ = SetWindowPos(
                                 main.hwnd,
                                 HWND_TOP,
@@ -1267,6 +1267,17 @@ mod win {
                                 height.max(1),
                                 SWP_NOACTIVATE,
                             );
+                            if let Some(spare) = spare.as_mut() {
+                                let _ = SetWindowPos(
+                                    spare.hwnd,
+                                    HWND_TOP,
+                                    x,
+                                    y,
+                                    width.max(1),
+                                    height.max(1),
+                                    SWP_NOACTIVATE,
+                                );
+                            }
                         }
                         VCmd::Toggle if started => main.engine.toggle(),
                         VCmd::Seek(d) if main.ready => main.engine.seek(d, true),

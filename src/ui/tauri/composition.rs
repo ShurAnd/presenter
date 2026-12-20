@@ -754,6 +754,19 @@ impl UserWorkflowAdapter for WorkflowAdapter {
             )
         })?;
         let controller_id = identity.info.controller_id.clone();
+        if !crate::fleet::trust_file().exists() {
+            crate::fleet::trust::SecurityStore::create_empty(
+                &crate::fleet::trust_file(),
+                &controller_id,
+                &presentator_platform_windows::WindowsFileLockProvider,
+            )
+            .map_err(|error| {
+                ApiError::new(
+                    ApiErrorCode::NotReady,
+                    format!("создание реестра доверия Controller: {error}"),
+                )
+            })?;
+        }
         let security = crate::fleet::trust::SecurityStore::load(
             &crate::fleet::trust_file(),
             &controller_id,
@@ -1136,6 +1149,7 @@ pub struct ControllerState {
     pub offline: Mutex<Option<OfflineHost>>,
     pub ooxml: Arc<OoxmlHost>,
     pub ppt: Arc<PptHost>,
+    lab: Mutex<crate::fleet::lab::LabManager>,
     _owner: ApplicationRuntimeOwner,
     shutdown_started: AtomicBool,
     frontend_ready: AtomicBool,
@@ -1188,6 +1202,7 @@ impl Drop for ControllerStartupCleanup {
 
 impl ControllerState {
     pub fn start(app: tauri::AppHandle) -> Result<Arc<Self>, String> {
+        prepare_lab_controller_config()?;
         let mut cleanup = ControllerStartupCleanup::default();
         if let Some(window) = app.get_webview_window("main") {
             window
@@ -1292,12 +1307,101 @@ impl ControllerState {
             offline: Mutex::new(cleanup.offline.take()),
             ooxml,
             ppt: cleanup.ppt.take().expect("PPT host initialized"),
+            lab: Mutex::new(crate::fleet::lab::LabManager::default()),
             _owner: owner,
             shutdown_started: AtomicBool::new(false),
             frontend_ready: AtomicBool::new(false),
             frontend_report: Mutex::new(None),
             wake,
         }))
+    }
+
+    pub fn spawn_lab_agents(&self, count: usize) -> Result<(), String> {
+        if !presentator_visual_lab::is_active() {
+            return Err("запуск Tauri LabManager без Visual Lab не разрешён этим маршрутом".into());
+        }
+        let cli = crate::storage::profile::cli();
+        let (identity, security) = self
+            .workflow
+            .security_context()
+            .map_err(|error| error.message)?;
+        let configured: Vec<String> = cli
+            .visual_lab_engines
+            .as_deref()
+            .unwrap_or("pse,native,raster")
+            .split(',')
+            .map(|engine| engine.trim().to_ascii_lowercase())
+            .filter(|engine| !engine.is_empty())
+            .collect();
+        if configured.len() != count {
+            return Err(format!(
+                "Visual Lab engines: получено {}, ожидалось {count}",
+                configured.len()
+            ));
+        }
+        let running = self
+            .lab
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .agents()
+            .iter()
+            .map(|agent| agent.profile.clone())
+            .collect::<std::collections::HashSet<_>>();
+        let requests = (1..=count)
+            .map(|index| crate::fleet::lab::SpawnRequest {
+                index,
+                controller_profile: crate::storage::profile::name().map(str::to_string),
+                server: "127.0.0.1".into(),
+                port: cli.lab_port.unwrap_or(crate::fleet::protocol::DEFAULT_PORT),
+                lab_disconnect_after: cli.lab_disconnect_after,
+                visual_lab: cli.visual_lab.clone(),
+                engine: configured.get(index - 1).cloned(),
+            })
+            .collect::<Vec<_>>();
+        let cancel = AtomicBool::new(false);
+        let results = crate::fleet::lab::spawn_many(
+            requests,
+            running,
+            &cancel,
+            &identity,
+            &security,
+        );
+        let mut errors = Vec::new();
+        let mut lab = self.lab.lock().unwrap_or_else(|error| error.into_inner());
+        for result in results {
+            match result.result {
+                Ok(spawned) => lab.adopt(spawned),
+                Err(error) => errors.push(format!("агент {:02}: {error}", result.index)),
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    fn shutdown_lab(&self) -> Vec<String> {
+        if !presentator_visual_lab::is_active() {
+            return Vec::new();
+        }
+        let count = crate::storage::profile::cli().lab_agents.unwrap_or(0);
+        let profiles = (1..=count)
+            .map(|index| {
+                crate::storage::profile::lab_agent_profile_name(
+                    crate::storage::profile::name(),
+                    index,
+                )
+            })
+            .collect::<Vec<_>>();
+        let security = self.workflow.security_context().ok().map(|(_, security)| security);
+        let mut lab = self.lab.lock().unwrap_or_else(|error| error.into_inner());
+        crate::fleet::lab::finish_shutdown(&mut lab, None, &profiles, security.as_deref());
+        if lab.agents().is_empty() {
+            Vec::new()
+        } else {
+            vec!["LabManager сохранил незавершённые Agent processes".into()]
+        }
     }
 
     pub fn probe_group_agent(&self, material_id: u64) -> Result<(), String> {
@@ -1454,6 +1558,8 @@ impl ControllerState {
             *current = Some(report);
         }
         self.frontend_ready.store(true, Ordering::SeqCst);
+        presentator_visual_lab::report_frontend_ready(true);
+        presentator_visual_lab::report_stage_ready(true);
         presentator_diagnostics::jlog!("[TauriFrontend] READY accepted");
         Ok(())
     }
@@ -1565,6 +1671,7 @@ impl ControllerState {
                 unconfirmed.push("Application ShutdownReport не подтвердил ресурсы".into());
             }
         }
+        unconfirmed.extend(self.shutdown_lab());
         if let Ok(mut preview) = self.preview.lock() {
             if let Some(mut preview) = preview.take() {
                 if !preview.stop() {
@@ -1641,6 +1748,17 @@ impl WakeBridge {
             }
         }
     }
+}
+
+fn prepare_lab_controller_config() -> Result<(), String> {
+    let cli = crate::storage::profile::cli();
+    if !cli.lab || (cli.lab_port.is_none() && cli.lab_agents.is_none()) {
+        return Ok(());
+    }
+    let path = crate::fleet::settings_path();
+    let mut config = crate::fleet::config::load_from(&path);
+    crate::fleet::lab::apply_lab_controller_defaults(&mut config.controller, cli.lab_port);
+    crate::fleet::config::save_to(&path, &config)
 }
 
 fn prepare_material(

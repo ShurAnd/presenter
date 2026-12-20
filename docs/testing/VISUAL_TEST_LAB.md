@@ -1,0 +1,153 @@
+# Presentator Visual Test Lab
+
+## Назначение
+
+Visual Test Lab — developer-only стенд настоящего Tauri Operator и 1–3 настоящих
+Fleet Agent на одном мониторе. Operator расположен слева вверху, Agent 1 — справа
+вверху, Agent 2 — слева внизу, Agent 3 — справа внизу. Области не перекрываются и
+остаются видимыми одновременно во время показа, Close, Reset и смены материалов.
+
+Production `presentator.exe` работает самостоятельно и не зависит от Test Lab. Обычный
+`--profile lab-*` и прежний Fleet Lab не включают Visual Lab geometry.
+
+## Архитектура
+
+- `presentator-test-lab.exe` — небольшой native Win32 host из workspace crate
+  `presentator-visual-lab`. Он создаёт fullscreen раскладку, кнопки запуска, остановки,
+  перезапуска, разворачивания и возврата 2×2, а также JSON manifest.
+- Host запускает один настоящий Tauri Controller. Controller использует существующий
+  `LabManager` для подготовки изолированных профилей, DPAPI/invite, запуска Agent,
+  Job Object и shutdown. Второго Agent launcher, Application Runtime, ShowCoordinator,
+  Fleet Controller или Player Supervisor не создаётся.
+- Agent проходят настоящие WSS/TLS, registration, HMAC authentication, cache и file sync
+  через Fleet Protocol 4. Application API остаётся версии 1. Секреты не передаются
+  аргументами командной строки и не записываются в manifest.
+- `DisplayTarget::Monitor` сохраняет production geometry. `DisplayTarget::LabViewport`
+  содержит физические `x/y/width/height`, DPI, `session_id`, `participant_id`, `generation`
+  и `visible`. Атомарный `layout.json` — единственный источник лабораторной геометрии;
+  координаты не сохраняются в пользовательские настройки.
+- Host позиционирует только primary surface каждого участника. Служебный Agent main
+  не восстанавливается из minimized состояния. Полосы управления имеют отдельный
+  TopMost region только вне content rect.
+
+### StageHost и движки
+
+Persistent StageHost получает rect из того же `LabViewport` на создании, refresh, Open,
+Close, Reset, resize и повторный Start. `extra_h=0`, поэтому окно не выходит за нижнюю
+границу tile. Физический монитор не подставляется повторно во время Visual session.
+BackgroundVisible проверяется фактическими HWND и девятью точками внутри области;
+`occluded_by_peer` допуск старого Fleet Lab в Visual Lab не используется.
+
+PSE остаётся production viewer в настоящем WebView2: borderless viewport вместо monitor
+fullscreen, без TopMost и без автоматического foreground захвата. Анимации, hyperlinks,
+triggers, embedded media, keyboard, Chairman и identity guards используют прежний код.
+Operator применяет WebView2 ZoomFactor, а `ooxml_probe_regions` дополнительно учитывает
+его при преобразовании DOM rect в физические координаты.
+
+Native использует настоящий `ShowType=window` slideshow и существующие COM worker,
+PID/HWND/document guards. `SlideShowWindow.Left/Top/Width/Height` привязывает окно к
+назначенному viewport, поэтому два Native на одном desktop различаются даже с общим
+POWERPNT и одинаковым cached document. Native TopMost ограничен его rect. Глобальные
+Esc/Chairman hotkeys в Visual Lab отключены; ввод принимает только активная область.
+Production hotkey и Chairman политика не изменяются.
+
+Video использует существующий libmpv/MFPlay и `VCmd::SetRect` без перезапуска движка.
+PDF/Image/Raster используют тот же persistent StageHost.
+
+## Запуск
+
+Из корня репозитория:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_visual_lab.ps1
+```
+
+По умолчанию выбирается доступная Release сборка, затем Debug. Operator и три Agent
+запускаются в раскладке 2×2 с движками PSE, Native, Raster. Сборка при обычном запуске
+не пересобирается.
+
+Расширенный пример:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_visual_lab.ps1 `
+  -Agents 3 -Engines PSE,Native,Raster -Configuration Release
+```
+
+Параметры:
+
+- `-Configuration Debug|Release`;
+- `-Exe <presentator.exe>` и `-TestLabExe <presentator-test-lab.exe>`;
+- `-Agents 1..3`, `-Engines <CSV или массив>` с одним значением на Agent;
+- `-Monitor <номер или \\.\DISPLAYN>`;
+- `-RunId <id>`, `-Port <1..65535>`, `-OutDir <каталог>`;
+- `-NoDialogs` для запуска без ручных диалогов;
+- `-Wait` для ожидания завершения host;
+- `-Build` для явной сборки выбранной конфигурации перед запуском;
+- `-Automation` для включения существующего production embedded probe с заданными
+  `PRESENTATOR_PROBE_*` переменными окружения.
+
+Доступные движки: `PSE`, `Native`, `Raster`. Неподдерживаемое сочетание получает явную
+ошибку до запуска процессов.
+
+## Управление и завершение
+
+Кнопки host: «Запуск», «Стоп», «Перезапуск», «2×2», «Развернуть» для каждой области.
+Разворачивание скрывает остальные области без остановки процессов или потери материала;
+возврат восстанавливает их прежние rect.
+
+Штатное завершение из PowerShell:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\stop_visual_lab.ps1 `
+  -RunDir .\target\test-results\visual-lab\<run-id> -Wait
+```
+
+Также принимается `-Manifest <путь к manifest.json>`. Controller завершает активный показ,
+закрывает своих Agent через `LabManager`, затем завершается host. Принудительное завершение
+выполняется только для принадлежащих запуску процессов после deadline; `taskkill /IM`,
+глобальное завершение WebView2/POWERPNT и завершение окон по заголовку не применяются.
+
+## Результаты и manifest
+
+Все файлы создаются в:
+
+```text
+target/test-results/visual-lab/<run-id>/
+├── manifest.json
+├── layout.json
+├── test-lab.log
+└── participants/<participant-id>.json
+```
+
+`manifest.json` содержит PID Test Lab и Controller, PID/AgentId каждого Agent, viewport,
+фактические process/connection/frontend/stage состояния, HWND/owner/rect и timestamps
+`started_at_ms`, `agents_connected_at_ms`, `ready_at_ms`. `visibility` содержит точный rect,
+9-точечную проверку, признак пересечения и offender HWND/PID/class. `ready=true` ставится
+только при фактической готовности всех участников и видимости primary surfaces. Принятая
+команда или Lab mode сама по себе Ready/BackgroundVisible не создаёт.
+
+Скриншот одного общего кадра можно сделать обычным `Graphics.CopyFromScreen` по `monitor`
+из `layout.json`. Скриншоты и ZIP не добавляются в Git.
+
+## Ограничения и отличия от production
+
+- Same-host стенд не заменяет независимые Windows/PowerPoint sessions, физические Agent,
+  мониторы, DPI, Wi-Fi и звук. G01–G10 являются детерминированными geometry tests,
+  а не физической проверкой DPI 125/150 или отрицательных координат.
+- Windowed Native не является эквивалентом физического fullscreen PowerPoint.
+- Повторный Native Close/Reset может завершиться `Unconfirmed` из-за in-process COM Invoke.
+  Новый Start тогда корректно блокируется до фактического release; результат не подменяется
+  успешным ResourceReleased и движок не подменяется.
+- Постороннее окно может перекрыть область. Manifest сообщает offender вместо ложного PASS.
+- Физические DPI 125/150 и мониторы с отрицательным origin требуют отдельной приёмки.
+
+## Предварительные измерения Release
+
+На Windows 10 x64, 1920×1040 work area, DPI 100%, трёх Agent: подключение 2009 мс,
+фактическая готовность 2256 мс. `presentator-test-lab.exe` занимает около 10.8 МБ;
+Idle CPU самого host за 10 с — 0.2812 процессорных секунды (2.81% одного ядра).
+Прежний Fleet Lab на том же host: подключение 1881 мс, готовность 4706 мс. Это измерения
+одного стенда, а не обещание ускорения или показатели слабого планшета.
+
+Следующий пакет — **15.5.2 Visual Lab Automation and Diagnostics**. Сценарии, screenshot
+diff, постоянная запись, watchdog, сетевые сбои и отдельное recovery в этот пакет не входят.

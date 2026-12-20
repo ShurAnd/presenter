@@ -27,14 +27,19 @@ impl AgentState {
         window
             .set_title(&crate::agent_window_title())
             .map_err(|error| error.to_string())?;
-        let _ = window.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize {
-            width: 360.0,
-            height: 480.0,
-        })));
-        let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize {
-            width: 720.0,
-            height: 650.0,
-        }));
+        if presentator_visual_lab::is_active() {
+            let _ = window.hide();
+            super::geometry::apply_visual_lab_window(&window, "agent");
+        } else {
+            let _ = window.set_min_size(Some(tauri::Size::Logical(tauri::LogicalSize {
+                width: 360.0,
+                height: 480.0,
+            })));
+            let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize {
+                width: 720.0,
+                height: 650.0,
+            }));
+        }
         crate::theme::apply_titlebar(main_hwnd, crate::load_main_config().dark);
         let runtime =
             AgentRuntimeHandle::start(main_hwnd, crate::storage::profile::auto_connect())?;
@@ -71,6 +76,7 @@ impl AgentState {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(report);
         self.frontend_ready.store(true, Ordering::SeqCst);
+        presentator_visual_lab::report_frontend_ready(true);
         presentator_diagnostics::jlog!("[TauriAgent] FRONTEND_READY accepted");
         Ok(())
     }

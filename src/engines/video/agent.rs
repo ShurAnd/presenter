@@ -76,6 +76,7 @@ enum PlayIntent {
 }
 
 trait VideoBackend: Send {
+    fn set_rect(&self, _x: i32, _y: i32, _width: i32, _height: i32) {}
     fn start(&self);
     fn pause(&self);
     fn resume(&self);
@@ -87,6 +88,9 @@ trait VideoBackend: Send {
 }
 
 impl VideoBackend for Video {
+    fn set_rect(&self, x: i32, y: i32, width: i32, height: i32) {
+        Video::set_rect(self, x, y, width, height);
+    }
     fn start(&self) { self.play(); }
     fn pause(&self) { Video::pause(self); }
     fn resume(&self) { Video::resume(self); }
@@ -111,7 +115,8 @@ pub(crate) struct VideoRuntime {
     /// Корректирующая команда уже отправлена; ждём следующий Pos, чтобы не
     /// заполнять очередь движка повторами.
     correction_pending: bool,
-    closed: bool
+    closed: bool,
+    target_rect: Option<(i32, i32, i32, i32)>,
 }
 
 impl VideoRuntime {
@@ -126,13 +131,15 @@ impl VideoRuntime {
         let video = Video::start_prepared(&path, false, rect, muted, move |event| {
             let _ = tx.send(event);
         });
-        Ok(Self::with_backend(
+        let mut runtime = Self::with_backend(
             generation,
             material_sha256,
             Box::new(video),
             rx,
             muted
-        ))
+        );
+        runtime.target_rect = rect;
+        Ok(runtime)
     }
 
     fn with_backend(
@@ -163,7 +170,18 @@ impl VideoRuntime {
             intent: PlayIntent::Stop,
             play_pending: false,
             correction_pending: false,
-            closed: false
+            closed: false,
+            target_rect: None,
+        }
+    }
+
+    pub(crate) fn set_target_rect(&mut self, rect: Option<(i32, i32, i32, i32)>) {
+        if self.target_rect == rect {
+            return;
+        }
+        self.target_rect = rect;
+        if let (Some(backend), Some((x, y, width, height))) = (self.backend.as_ref(), rect) {
+            backend.set_rect(x, y, width, height);
         }
     }
 

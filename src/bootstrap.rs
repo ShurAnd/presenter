@@ -51,6 +51,7 @@ fn message_box(text: &str, error: bool) {
 fn automated_launch(args: &[String]) -> bool {
     args.iter().any(|arg| {
         arg == "--lab"
+            || arg == "--visual-lab"
             || arg == "--lab-prepare-only"
             || arg == "--webview2-check"
             || arg == "--tauri-auto-close"
@@ -154,6 +155,20 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
     };
+    if let Some(run_dir) = profile::cli().visual_lab.clone() {
+        let participant = profile::cli().visual_lab_participant.clone().unwrap_or_default();
+        if let Err(error) = presentator_visual_lab::session::initialize(
+            run_dir,
+            &participant,
+            profile::name().unwrap_or("default").to_string(),
+        ) {
+            let message = format!("Не удалось инициализировать Visual Test Lab: {error}");
+            jlog!("[VisualLab] {message}");
+            eprintln!("{message}");
+            return Err(message.into());
+        }
+        jlog!("[VisualLab] SESSION participant={participant}");
+    }
     // Headless-проверка стабильного Application API поверх того же Runtime.
     if args.iter().any(|a| a == "--application-api-probe") {
         match presentator_api::probe::run() {
@@ -287,6 +302,8 @@ pub(crate) fn run() -> Result<(), Box<dyn std::error::Error>> {
                     server: "127.0.0.1".into(),
                     port,
                     lab_disconnect_after: None,
+                    visual_lab: None,
+                    engine: None,
                 })
                 .collect::<Vec<_>>();
             fleet::lab::prepare_profiles(&requests, cli.lab_port)

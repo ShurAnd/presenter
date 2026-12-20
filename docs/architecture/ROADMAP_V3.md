@@ -26,7 +26,9 @@ flowchart LR
   B --> C[15.3 Player lifecycle]
   C --> D[15.4 Player API adapters]
   D --> E[15.5 Supervisor + persistent StageHost]
-  E --> F[15.6 AgentSession]
+  E --> F1[15.5.1 Visual Test Lab]
+  F1 --> F2[15.5.2 Visual Lab Automation]
+  F2 --> F[15.6 AgentSession]
   F --> G[15.7 Desired / Observed / recovery]
   G --> H[15.8 ShowController decomposition]
   H --> I[15.9 Independent emergency route]
@@ -229,6 +231,23 @@ Supervisor, persistent StageHost и process isolation не входят в па�
   monitor/DPI/focus guards сохранены.
 - **Откат:** revert Supervisor package после confirmed shutdown; StageHost не уничтожается посреди показа.
 - **Приоритет/сложность:** P0, **8/10**.
+
+### 15.5.1 — Visual Test Lab
+
+**Состояние:** реализовано. Отдельный `presentator-test-lab.exe` запускает настоящий Tauri
+Operator и 1–3 настоящих Agent в раскладке 2×2. Controller использует существующий LabManager,
+WSS/HMAC, cache и Job Object; второй Runtime/launcher не создаётся. `DisplayTarget::LabViewport`
+ограничивает persistent StageHost, PSE borderless WebView, Native windowed slideshow и Video.
+Добавлены детерминированная geometry G01–G10, фактическая 9-точечная visibility диагностика,
+JSON manifest, one-command scripts и screenshots. Native+Native различается через COM-viewport
+identity. Исправлены циклы minimize/restore и WebView2 ZoomFactor в interactive probe.
+Повторный Native Close может оставаться `Unconfirmed`; физические DPI/мониторы/приёмка —
+OWNER PENDING. Документация: `docs/testing/VISUAL_TEST_LAB.md`.
+
+### 15.5.2 — Visual Lab Automation and Diagnostics
+
+**Состояние:** не начато. Предмет: machine-readable сценарии, дополнительная диагностика,
+capture/diff и управляемые lifecycle проверки без расширения production API/Protocol.
 
 ### 15.6 — Independent AgentSession
 

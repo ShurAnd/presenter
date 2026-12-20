@@ -269,11 +269,14 @@ pub fn ooxml_probe_regions(
         .height
         .saturating_sub(inner.height)
         .saturating_sub(border_x);
+    let zoom = presentator_visual_lab::viewport()
+        .map(|viewport| presentator_visual_lab::geometry::operator_zoom(&viewport))
+        .unwrap_or(1.0);
     for mut region in request.regions {
         region.x = outer_position.x as f64
             + border_x as f64
-            + (region.x * scale).round();
-        region.y = outer_position.y as f64 + top as f64 + (region.y * scale).round();
+            + (region.x * scale * zoom).round();
+        region.y = outer_position.y as f64 + top as f64 + (region.y * scale * zoom).round();
         let json = serde_json::to_string(&region).map_err(|error| ApiError::new(ApiErrorCode::InternalError, error.to_string()))?;
         println!("EMBEDDED_PLAYER_PROBE OOXML_HYPERLINK_TARGET {json}");
         presentator_diagnostics::jlog!("EMBEDDED_PLAYER_PROBE OOXML_HYPERLINK_TARGET {json}");

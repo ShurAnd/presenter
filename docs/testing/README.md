@@ -60,6 +60,7 @@ HWND/PID, DPI, видимая область и доступность цели.
 ## Ручная приёмка
 
 - `FLEET_LAB.md` — локальный Controller и несколько Agent.
+- `VISUAL_TEST_LAB.md` — одновременный Operator и 1–3 Agent в раскладке 2×2.
 - `FLEET_ENROLLMENT.md` — файл подключения, приглашения и доверие.
 - `PDFIUM_TESTS.md` — реальные PDF и renderer.
 - `PPT_FOCUS_TESTS.md` — PowerPoint focus/window scenarios.

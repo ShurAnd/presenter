@@ -36,6 +36,7 @@
 
 - `testing/README.md` — политика проверок и актуальные диагностические входы.
 - `testing/FLEET_LAB.md` — локальный стенд Fleet.
+- `testing/VISUAL_TEST_LAB.md` — одновременный Operator и 1–3 Agent в раскладке 2×2.
 - `testing/FLEET_ENROLLMENT.md` — регистрация и подключение Agent.
 - `testing/PDFIUM_TESTS.md` — проверки PDFium.
 - `testing/PPT_FOCUS_TESTS.md` — ручные сценарии фокуса PowerPoint.

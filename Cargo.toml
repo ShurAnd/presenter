@@ -14,6 +14,7 @@ members = [
     "crates/presentator-recovery",
     "crates/presentator-storage",
     "crates/presentator-vinteo",
+    "crates/presentator-visual-lab",
 ]
 default-members = ["."]
 resolver = "2"
@@ -36,6 +37,7 @@ presentator-pptx = { path = "crates/presentator-pptx", version = "3.2.0" }
 presentator-recovery = { path = "crates/presentator-recovery", version = "3.2.0" }
 presentator-storage = { path = "crates/presentator-storage", version = "3.2.0" }
 presentator-vinteo = { path = "crates/presentator-vinteo", version = "3.2.0" }
+presentator-visual-lab = { path = "crates/presentator-visual-lab", version = "3.2.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
@@ -72,6 +74,7 @@ presentator-pptx.workspace = true
 presentator-recovery.workspace = true
 presentator-storage.workspace = true
 presentator-vinteo.workspace = true
+presentator-visual-lab.workspace = true
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 # Production Tauri 2 Controller/Agent shells. Version pinned to the verified prototype;
 # explicit Legacy GUI (`--ui legacy`) does not initialise Tauri or WebView2.

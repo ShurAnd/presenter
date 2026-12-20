@@ -4535,6 +4535,7 @@ dependencies = [
  "presentator-recovery",
  "presentator-storage",
  "presentator-vinteo",
+ "presentator-visual-lab",
  "quick-xml 0.41.0",
  "raw-window-handle",
  "rfd",
@@ -4703,6 +4704,16 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "presentator-visual-lab"
+version = "3.2.0"
+dependencies = [
+ "presentator-platform-windows",
+ "serde",
+ "serde_json",
+ "windows 0.58.0",
 ]
 
 [[package]]

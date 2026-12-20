@@ -71,6 +71,9 @@ impl AgentShow {
             MaterialKind::PowerPoint if current.phase == PptPhase::Shown && current.hwnd != 0 => {
                 // Окно проверяется по PID и классу; чужие PowerPoint не трогаем.
                 // Невидимое/сменившееся окно не ошибка — повторим на следующем тике.
+                if let Some(rect) = display::target_rect("") {
+                    display::fit_hwnd(current.hwnd, rect, 0);
+                }
                 let _ = ppt::hold_slideshow_topmost(current.hwnd, self.host.powerpoint_pid());
             }
             _ => {}
@@ -128,7 +131,8 @@ impl AgentShow {
                 }
             }
         }
-        let normal_top = true;
+        let normal_top = !presentator_visual_lab::is_active()
+            || self.current.as_ref().is_none_or(|current| current.display_mode != DisplayMode::Pse);
         let video_hwnd = self.live_video_hwnd();
         let video_active = video_hwnd.is_some();
         let top = video::stage_on_top(normal_top, video_hwnd);
@@ -138,7 +142,7 @@ impl AgentShow {
             let gen = self.current.as_ref().map_or(0, |current| current.com_gen);
             jlog!("[AgentShow] STAGE_ZORDER_CHANGED gen={gen} top={top} previous={previous_top:?} video={video_active}");
         }
-        let monitor_rect = display::target("").map(|monitor| monitor.rect);
+        let monitor_rect = display::target_rect("");
         let (width, height) = monitor_rect
             .map(|rect| ((rect.2 - rect.0).max(16) as u32, (rect.3 - rect.1).max(16) as u32))
             .unwrap_or((1920, 1080));
@@ -186,7 +190,7 @@ impl AgentShow {
         }).or_else(|| {
             pdf_view.as_ref().map(|(_, frame, _)| (frame, false))
         });
-        let focus = top && (!sent || previous_top != Some(true));
+        let focus = top && !presentator_visual_lab::is_active() && (!sent || previous_top != Some(true));
         let presented = self.stage.present(
             selected.map(|(frame, _)| frame.clone()),
             selected.is_some_and(|(_, cover)| cover),

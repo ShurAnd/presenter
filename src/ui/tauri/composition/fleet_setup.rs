@@ -45,7 +45,7 @@ impl WorkflowAdapter {
         ApiError::new(code, message.into())
     }
 
-    fn security_context(&self) -> ApiResult<(ControllerIdentity, Arc<SecurityStore>)> {
+    pub(super) fn security_context(&self) -> ApiResult<(ControllerIdentity, Arc<SecurityStore>)> {
         let cached = {
             let state = self.setup_state();
             (state.identity.clone(), state.security.clone())

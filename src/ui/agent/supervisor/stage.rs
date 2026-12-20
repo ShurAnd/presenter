@@ -194,9 +194,10 @@ impl StageHost {
             return;
         }
         self.monitor_refreshed = Instant::now();
-        self.monitor_rect = display::target(&self.monitor).map(|monitor| monitor.rect);
+        self.monitor_rect = display::target_rect(&self.monitor);
         if let Some(rect) = self.monitor_rect {
-            display::fit_hwnd(self.native.hwnd(), rect, 1);
+            let extra_h = if presentator_visual_lab::is_active() { 0 } else { 1 };
+            display::fit_hwnd(self.native.hwnd(), rect, extra_h);
         }
     }
 
@@ -205,8 +206,12 @@ impl StageHost {
         let Some(actual) = self.native.rect() else { return false };
         actual.0 == expected.0
             && actual.1 == expected.1
-            && actual.2 - actual.0 == expected.2 - expected.0
-            && actual.3 - actual.1 >= expected.3 - expected.1
+            && actual.2 - actual.0 == expected.2
+            && if presentator_visual_lab::is_active() {
+                actual.3 - actual.1 == expected.3
+            } else {
+                actual.3 - actual.1 >= expected.3
+            }
     }
 
     fn refresh_evidence(&mut self) {
@@ -304,7 +309,9 @@ impl StageHost {
                         .map_err(|error| format!("DwmFlush(StageHost): {error}"))?;
                 }
             }
-            self.native.focus();
+            if !presentator_visual_lab::is_active() {
+                self.native.focus();
+            }
             let deadline = Instant::now() + ENSURE_PAINT_TIMEOUT;
             loop {
                 let inputs = self.native.pump();
@@ -313,7 +320,9 @@ impl StageHost {
                 self.refresh_evidence();
                 if self.evidence.background_painted
                     && (self.evidence.background_visible
-                        || (crate::storage::profile::is_lab() && self.evidence.occluded_by_peer))
+                        || (crate::storage::profile::is_lab()
+                            && !presentator_visual_lab::is_active()
+                            && self.evidence.occluded_by_peer))
                 {
                     break;
                 }
@@ -339,7 +348,7 @@ impl StageHost {
         self.destroyed = false;
         self.mock_created = true;
         let mut painted = self.present_internal(frame.as_ref(), cover, overlay, top)?;
-        if focus && !self.mock {
+        if focus && !self.mock && !presentator_visual_lab::is_active() {
             self.native.focus();
         }
         let inputs = self.native.pump();

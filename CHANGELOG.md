@@ -86,6 +86,11 @@
   Повторный Start того же файла во время Closing занимает bounded queue и продвигается после release;
   активный другой ShowId сохраняет Conflict. Добавлены S01–S30 fault tests и controlled visual capture
   без сохранения desktop изображений.
+- Добавлена Visual Test Lab для одновременного показа настоящего Operator и 1–3 Fleet Agent
+  в раскладке 2×2: существующий LabManager, физические LabViewport, persistent StageHost,
+  borderless PSE, windowed Native с COM-viewport identity и JSON manifest с фактической
+  9-точечной видимостью. Исправлены циклы minimize/restore и WebView2 ZoomFactor в interactive
+  probe. Повторный Native Close сохраняет честное `Unconfirmed` при зависшем COM Invoke.
 
 ### Fleet, PSE и воспроизведение
 

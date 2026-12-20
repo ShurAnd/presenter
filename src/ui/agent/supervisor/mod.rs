@@ -825,7 +825,15 @@ mod tests {
             let status = rx.recv_timeout(Duration::from_secs(1)).unwrap();
             assert_eq!(status.phase, PresentationPhase::Failed, "closing={closing}");
             assert!(supervisor.stage().evidence().background_visible);
-            let record = supervisor.current().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let record = loop {
+                let record = supervisor.current().unwrap();
+                if record.resource() == PlayerResource::Unknown {
+                    break record;
+                }
+                assert!(Instant::now() < deadline, "closing={closing}: resource={:?}", record.resource());
+                std::thread::sleep(Duration::from_millis(1));
+            };
             assert_eq!(record.resource(), PlayerResource::Unknown, "closing={closing}");
             assert!(record.operation().unconfirmed);
             assert!(supervisor.shutdown_and_wait(Duration::from_secs(1)));

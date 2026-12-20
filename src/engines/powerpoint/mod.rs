@@ -990,13 +990,25 @@ fn pick_unique_candidate(
 
 /// Обнаружить управляемое окно оконного показа. Возвращает 0, если окно не
 /// подтверждено; решение и причины отклонения пишутся в журнал.
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 fn discover_slideshow_window(
     pid: u32,
     filename: &str,
     pre_run: &[WindowSnapshot],
     generation: u64,
     verbose: bool,
+) -> isize {
+    discover_slideshow_window_target(pid, filename, pre_run, generation, verbose, None)
+}
+
+#[cfg(windows)]
+fn discover_slideshow_window_target(
+    pid: u32,
+    filename: &str,
+    pre_run: &[WindowSnapshot],
+    generation: u64,
+    verbose: bool,
+    target: Option<(i32, i32, i32, i32)>,
 ) -> isize {
     if pid == 0 {
         return 0;
@@ -1038,6 +1050,16 @@ fn discover_slideshow_window(
         if screen_candidate {
             screen.push(window);
         }
+    }
+    if let Some((x, y, width, height)) = target {
+        let inside = |window: &&WindowSnapshot| {
+            let (left, top, right, bottom) = window.rect;
+            let center_x = left + (right - left) / 2;
+            let center_y = top + (bottom - top) / 2;
+            center_x >= x && center_x < x + width && center_y >= y && center_y < y + height
+        };
+        frame.retain(|window| inside(window));
+        screen.retain(|window| inside(window));
     }
     // Оконный PPTFrameClass с точным заголовком показа — самый сильный
     // Win32-признак; screenClass используется только при его отсутствии.
@@ -2026,7 +2048,8 @@ pub fn hold_slideshow_topmost(hwnd: isize, pid: u32) -> bool {
         // и тогда фон закроет готовую презентацию.
         let stage = own_stage_window();
         let stage_above = stage != 0 && window_above(hwnd, stage);
-        let topmost = GetWindowLongW(hwnd, -20) & 0x8 != 0;
+        let topmost = GetWindowLongW(hwnd, -20) & 0x8 != 0
+            || presentator_visual_lab::is_active();
         match z_order_fix(topmost, stage_above) {
             ZOrderFix::None => {}
             ZOrderFix::RaiseShow => {
@@ -4275,38 +4298,55 @@ impl Host {
             // SetWindowPos — только при нарушении, без попеременного поднятия.
             let stage = own_stage_window();
             let stage_above = stage_relevant(stage) && window_above(slideshow, stage);
-            let topmost = GetWindowLongW(slideshow, -20) & 0x8 != 0;
-            match z_order_fix(topmost, stage_above) {
-                ZOrderFix::None => {}
-                ZOrderFix::RaiseShow => {
-                    if SetWindowPos(slideshow, -1, 0, 0, 0, 0, SWP) == 0 {
-                        crate::jlog!(
-                            "[PptRuntime] PPT_REVEAL_FAILED gen={gen} hwnd={slideshow:#x} reason=set_window_pos"
-                        );
-                        return Err("не удалось поднять окно показа (SetWindowPos)".into());
-                    }
-                    if stage_relevant(stage)
-                        && SetWindowPos(stage, slideshow, 0, 0, 0, 0, SWP & !0x0040) == 0
-                    {
-                        crate::jlog!(
-                            "[PptRuntime] PPT_REVEAL_ZORDER_UNCONFIRMED gen={gen} hwnd={slideshow:#x} stage={stage:#x} reason=set_window_pos"
-                        );
-                        return Err("не удалось опустить фоновую сцену под окно показа".into());
-                    }
-                    crate::jlog!(
-                        "[PptRuntime] PPT_REVEAL_ZORDER gen={gen} hwnd={slideshow:#x} action=show_topmost stage={stage:#x}"
-                    );
+            if presentator_visual_lab::is_active() {
+                if stage_relevant(stage)
+                    && SetWindowPos(stage, slideshow, 0, 0, 0, 0, SWP & !0x0040) == 0
+                {
+                    return Err("не удалось опустить Lab StageHost под slideshow".into());
                 }
-                ZOrderFix::LowerStage => {
-                    if SetWindowPos(stage, slideshow, 0, 0, 0, 0, SWP & !0x0040) == 0 {
-                        crate::jlog!(
-                            "[PptRuntime] PPT_REVEAL_ZORDER_UNCONFIRMED gen={gen} hwnd={slideshow:#x} stage={stage:#x} reason=set_window_pos"
-                        );
-                        return Err("не удалось опустить фоновую сцену под окно показа".into());
-                    }
+                if SetWindowPos(slideshow, -1, 0, 0, 0, 0, SWP) == 0 {
                     crate::jlog!(
-                        "[PptRuntime] PPT_REVEAL_ZORDER gen={gen} hwnd={slideshow:#x} action=stage_below_show stage={stage:#x}"
+                        "[PptRuntime] PPT_REVEAL_FAILED gen={gen} hwnd={slideshow:#x} reason=lab_set_window_pos"
                     );
+                    return Err("не удалось разместить Lab slideshow над StageHost".into());
+                }
+                crate::jlog!(
+                    "[PptRuntime] PPT_REVEAL_ZORDER gen={gen} hwnd={slideshow:#x} action=lab_show_above_stage stage={stage:#x}"
+                );
+            } else {
+                let topmost = GetWindowLongW(slideshow, -20) & 0x8 != 0;
+                match z_order_fix(topmost, stage_above) {
+                    ZOrderFix::None => {}
+                    ZOrderFix::RaiseShow => {
+                        if SetWindowPos(slideshow, -1, 0, 0, 0, 0, SWP) == 0 {
+                            crate::jlog!(
+                                "[PptRuntime] PPT_REVEAL_FAILED gen={gen} hwnd={slideshow:#x} reason=set_window_pos"
+                            );
+                            return Err("не удалось поднять окно показа (SetWindowPos)".into());
+                        }
+                        if stage_relevant(stage)
+                            && SetWindowPos(stage, slideshow, 0, 0, 0, 0, SWP & !0x0040) == 0
+                        {
+                            crate::jlog!(
+                                "[PptRuntime] PPT_REVEAL_ZORDER_UNCONFIRMED gen={gen} hwnd={slideshow:#x} stage={stage:#x} reason=set_window_pos"
+                            );
+                            return Err("не удалось опустить фоновую сцену под окно показа".into());
+                        }
+                        crate::jlog!(
+                            "[PptRuntime] PPT_REVEAL_ZORDER gen={gen} hwnd={slideshow:#x} action=show_topmost stage={stage:#x}"
+                        );
+                    }
+                    ZOrderFix::LowerStage => {
+                        if SetWindowPos(stage, slideshow, 0, 0, 0, 0, SWP & !0x0040) == 0 {
+                            crate::jlog!(
+                                "[PptRuntime] PPT_REVEAL_ZORDER_UNCONFIRMED gen={gen} hwnd={slideshow:#x} stage={stage:#x} reason=set_window_pos"
+                            );
+                            return Err("не удалось опустить фоновую сцену под окно показа".into());
+                        }
+                        crate::jlog!(
+                            "[PptRuntime] PPT_REVEAL_ZORDER gen={gen} hwnd={slideshow:#x} action=stage_below_show stage={stage:#x}"
+                        );
+                    }
                 }
             }
             // Повторная фактическая проверка: успешный вызов SetWindowPos сам
@@ -5170,12 +5210,13 @@ mod bridge {
                 // Ограниченная повторная проверка: только уникальное окно
                 // показа, появившееся после Run, с PID/классом/заголовком.
                 // Это не делает managed_hwnd доказательством.
-                let fallback = super::discover_slideshow_window(
+                let fallback = super::discover_slideshow_window_target(
                     pid,
                     &self.doc_name,
                     &self.pre_run_windows,
                     gen,
                     true,
+                    presentator_visual_lab::viewport_rect(),
                 );
                 if fallback != 0 {
                     // discover_slideshow_window уже применил более строгий
@@ -6169,12 +6210,13 @@ mod bridge {
                 let pid = self.ctx.pid.load(Ordering::SeqCst);
                 // Run может вернуться раньше, чем Windows создаст окно слайд-шоу.
                 for attempt in 0..20 {
-                    hwnd = super::discover_slideshow_window(
+                    hwnd = super::discover_slideshow_window_target(
                         pid,
                         path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
                         &self.pre_run_windows,
                         self.sid,
                         attempt == 0,
+                        presentator_visual_lab::viewport_rect(),
                     );
                     if hwnd != 0 { break; }
                     if attempt < 19 { std::thread::sleep(Duration::from_millis(50)); }
@@ -6201,6 +6243,9 @@ mod bridge {
                     self.ctx.pid.load(Ordering::SeqCst),
                     self.doc_name
                 );
+            }
+            if let Some(rect) = presentator_visual_lab::viewport_rect() {
+                crate::platform::windows::display::fit_hwnd(hwnd, rect, 0);
             }
             // Native/оконный показ не скрывается: он только опускается за
             // фоновую сцену до подтверждённого Reveal.
@@ -6259,6 +6304,14 @@ mod bridge {
             let pid = self.ctx.pid.load(Ordering::SeqCst);
             self.pre_run_windows = super::process_window_snapshots(pid);
             let win = ss.obj("Run")?;
+            if let Some((x, y, width, height)) = presentator_visual_lab::viewport_rect() {
+                let dpi = presentator_visual_lab::viewport().map_or(96, |viewport| viewport.dpi);
+                let points = |value: i32| (value as f64 * 72.0 / dpi as f64).round() as i32;
+                Self::soft("Visual Lab SlideShowWindow.Left недоступен", win.put("Left", i(points(x))));
+                Self::soft("Visual Lab SlideShowWindow.Top недоступен", win.put("Top", i(points(y))));
+                Self::soft("Visual Lab SlideShowWindow.Width недоступен", win.put("Width", i(points(width))));
+                Self::soft("Visual Lab SlideShowWindow.Height недоступен", win.put("Height", i(points(height))));
+            }
             let mut run_hwnd = 0isize;
             // Run создаёт окно slideshow сразу; до готовности сцены Native
             // опускаем его за фон.
@@ -6459,12 +6512,13 @@ mod bridge {
                 // COM не всегда отдаёт HWND; ищем окно своего процесса по
                 // имени управляемого документа, не затрагивая чужие окна.
                 let pid = self.ctx.pid.load(Ordering::SeqCst);
-                hwnd = super::discover_slideshow_window(
+                hwnd = super::discover_slideshow_window_target(
                     pid,
                     &doc_name,
                     &self.pre_run_windows,
                     self.sid,
                     true,
+                    presentator_visual_lab::viewport_rect(),
                 );
             }
             let identity = SlideshowIdentity::capture(hwnd);

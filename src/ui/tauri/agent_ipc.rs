@@ -216,7 +216,42 @@ pub fn agent_pse_stage(
 ) -> ApiResult<()> {
     let protected = state.agent()?.runtime.stage_active();
     presentator_diagnostics::jlog!("[TauriAgent] PSE_STAGE active={active} protected={protected}");
-    if active {
+    if active && presentator_visual_lab::is_active() {
+        super::geometry::apply_visual_lab_window(&window, "agent");
+        window
+            .unminimize()
+            .and_then(|_| window.show())
+            .map_err(|error| ApiError::new(ApiErrorCode::InternalError, error.to_string()))?;
+        if let (Ok(hwnd), Some(rect)) = (window.hwnd(), presentator_visual_lab::viewport_rect()) {
+            #[cfg(windows)]
+            unsafe {
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+                };
+                let stage = crate::ppt::own_stage_window();
+                if stage != 0 {
+                    let _ = SetWindowPos(
+                        HWND(stage as *mut _),
+                        HWND(hwnd.0 as *mut _),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                }
+            }
+            let rect = presentator_visual_lab::Rect {
+                x: rect.0,
+                y: rect.1,
+                width: rect.2,
+                height: rect.3,
+            };
+            let _ = presentator_visual_lab::window::place_window(hwnd.0 as isize, rect, true);
+            presentator_visual_lab::report_window("pse", hwnd.0 as isize);
+        }
+    } else if active {
         window
             .unminimize()
             .and_then(|_| window.show())
@@ -240,6 +275,12 @@ pub fn agent_pse_stage(
             .and_then(|_| window.set_fullscreen(true))
             .and_then(|_| window.set_focus())
             .map_err(|error| ApiError::new(ApiErrorCode::InternalError, error.to_string()))?;
+    } else if presentator_visual_lab::is_active() {
+        window
+            .set_always_on_top(false)
+            .and_then(|_| window.hide())
+            .map_err(|error| ApiError::new(ApiErrorCode::InternalError, error.to_string()))?;
+        presentator_visual_lab::report_window("pse", 0);
     } else if protected {
         window
             .set_always_on_top(false)

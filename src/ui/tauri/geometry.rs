@@ -1,4 +1,5 @@
-use tauri::{LogicalPosition, LogicalSize, Position, Size, WebviewWindow};
+use std::sync::Arc;
+use tauri::{LogicalPosition, LogicalSize, Manager, Position, Size, WebviewWindow};
 
 const DEFAULT_WIDTH: f64 = 1366.0;
 const DEFAULT_HEIGHT: f64 = 860.0;
@@ -8,6 +9,10 @@ const MIN_WIDTH: f64 = 640.0;
 const MIN_HEIGHT: f64 = 430.0;
 
 pub fn apply_controller_window(window: &WebviewWindow) {
+    if presentator_visual_lab::is_active() {
+        apply_visual_lab_window(window, "controller");
+        return;
+    }
     let scale = window.scale_factor().unwrap_or(1.0).max(0.01);
     let current = window.current_monitor().ok().flatten();
     let monitors = window.available_monitors().unwrap_or_default();
@@ -66,6 +71,9 @@ pub fn apply_controller_window(window: &WebviewWindow) {
 }
 
 pub fn save_controller_window(window: &WebviewWindow) {
+    if presentator_visual_lab::is_active() {
+        return;
+    }
     if window.is_maximized().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
         return;
     }
@@ -132,6 +140,71 @@ fn controller_window_geometry(saved: Option<[f64; 4]>, areas: &[[f64; 4]]) -> ([
     position[0] = position[0].clamp(area[0], area[0] + (area[2] - size[0]).max(0.0));
     position[1] = position[1].clamp(area[1], area[1] + (area[3] - size[1]).max(0.0));
     (position, size)
+}
+
+pub fn apply_visual_lab_window(window: &WebviewWindow, role: &str) {
+    let Some(viewport) = presentator_visual_lab::viewport() else { return };
+    let rect = viewport.rect;
+    let result = window
+        .set_min_size(Some(Size::Physical(tauri::PhysicalSize::new(240, 180))))
+        .and_then(|_| window.set_fullscreen(false))
+        .and_then(|_| window.set_always_on_top(false))
+        .and_then(|_| window.set_decorations(false))
+        .and_then(|_| {
+            window.set_position(Position::Physical(tauri::PhysicalPosition::new(rect.x, rect.y)))
+        })
+        .and_then(|_| {
+            window.set_size(Size::Physical(tauri::PhysicalSize::new(
+                rect.width.max(1) as u32,
+                rect.height.max(1) as u32,
+            )))
+        })
+        .and_then(|_| {
+            window.set_zoom(if role == "controller" {
+                presentator_visual_lab::geometry::operator_zoom(&viewport)
+            } else {
+                1.0
+            })
+        });
+    if role == "controller" {
+        let _ = window.unminimize();
+        let _ = window.show();
+    }
+    if let Err(error) = result {
+        presentator_diagnostics::jlog!("[VisualLab] WINDOW_GEOMETRY_FAILED role={role} error={error}");
+    }
+    if let Ok(hwnd) = window.hwnd() {
+        let visible = role == "controller"
+            || (window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false));
+        let _ = presentator_visual_lab::window::place_window(hwnd.0 as isize, rect, visible);
+        presentator_visual_lab::report_window("main", hwnd.0 as isize);
+        if role != "controller" {
+            if window.is_visible().unwrap_or(false) {
+                presentator_visual_lab::report_window("pse", hwnd.0 as isize);
+            } else {
+                presentator_visual_lab::report_window("pse", 0);
+            }
+        }
+    }
+}
+
+pub fn subscribe_visual_lab(app: tauri::AppHandle) {
+    let callback_app = app.clone();
+    let result = presentator_visual_lab::session::subscribe(Arc::new(move |_| {
+        let app = callback_app.clone();
+        let window_app = app.clone();
+        if let Err(error) = app.run_on_main_thread(move || {
+            if let Some(window) = window_app.get_webview_window("main") {
+                let role = presentator_visual_lab::participant_id().unwrap_or("agent");
+                apply_visual_lab_window(&window, role);
+            }
+        }) {
+            presentator_diagnostics::jlog!("[VisualLab] WINDOW_SUBSCRIBE_FAILED error={error}");
+        }
+    }));
+    if let Err(error) = result {
+        presentator_diagnostics::jlog!("[VisualLab] SESSION_SUBSCRIBE_FAILED error={error}");
+    }
 }
 
 #[cfg(test)]

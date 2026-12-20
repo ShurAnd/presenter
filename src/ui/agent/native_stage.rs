@@ -209,9 +209,10 @@ mod imp {
             if !self.visible {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_SHOW);
+                    let after = if presentator_visual_lab::is_active() { -2isize } else { -1isize };
                     let _ = SetWindowPos(
                         self.hwnd,
-                        HWND((-1isize) as *mut _),
+                        HWND(after as *mut _),
                         0,
                         0,
                         0,
@@ -247,12 +248,19 @@ mod imp {
                 {
                     return false;
                 }
-                let center = POINT {
-                    x: rect.left + (rect.right - rect.left) / 2,
-                    y: rect.top + (rect.bottom - rect.top) / 2,
+                let expected = presentator_visual_lab::Rect {
+                    x: rect.left,
+                    y: rect.top,
+                    width: rect.right - rect.left,
+                    height: rect.bottom - rect.top,
                 };
-                let hit = WindowFromPoint(center);
-                hit == self.hwnd || GetAncestor(hit, GA_ROOT) == self.hwnd
+                presentator_visual_lab::window::coverage(
+                    "agent",
+                    "stage",
+                    self.hwnd.0 as isize,
+                    expected,
+                )
+                .fully_visible
             }
         }
 
@@ -288,6 +296,9 @@ mod imp {
         }
 
         pub(crate) fn focus(&self) {
+            if presentator_visual_lab::is_active() {
+                return;
+            }
             if self.hwnd.0 as isize != 0 {
                 unsafe {
                     let _ = SetForegroundWindow(self.hwnd);

@@ -741,6 +741,8 @@ fn publish_snapshot(
 ) {
     let current_revision = shared.revision.load(Ordering::SeqCst);
     shared.stage_active.store(app.show.stage_active(), Ordering::SeqCst);
+    presentator_visual_lab::report_connection(app.fleet.agent.state == crate::fleet::AgentLinkState::Connected);
+    app.show.report_visual_lab();
     let lifecycle = if let Some(shutdown) = shutdown {
         AgentLifecycleDto {
             state: "stopping".into(),

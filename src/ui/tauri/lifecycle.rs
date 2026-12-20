@@ -92,8 +92,16 @@ pub fn run(mode: presentator_core::AppMode) -> Result<(), String> {
             let shell = ShellState::start(mode, app.handle().clone())
                 .map_err(std::io::Error::other)?;
             app.manage(shell.clone());
+            if presentator_visual_lab::is_active() {
+                super::geometry::subscribe_visual_lab(app.handle().clone());
+            }
             let embedded_probe = std::env::args().any(|arg| arg == "--embedded-player-probe")
                 && mode == presentator_core::AppMode::Controller;
+            if presentator_visual_lab::is_active() && mode == presentator_core::AppMode::Controller {
+                let visual_shell = shell.clone();
+                let visual_app = app.handle().clone();
+                std::thread::spawn(move || visual_lab_agents_run(visual_shell, visual_app, embedded_probe));
+            }
             let role_switch_probe = std::env::args().any(|arg| arg == "--role-switch-probe");
             let controller_probe = std::env::args().any(|arg| arg == "--tauri-production-probe")
                 && mode == presentator_core::AppMode::Controller;
@@ -479,6 +487,41 @@ fn embedded_native_animation_slides(
         ));
     }
     Ok(())
+}
+
+fn visual_lab_agents_run(shell: Arc<ShellState>, app: tauri::AppHandle, automation: bool) {
+    let result = (|| -> Result<(), String> {
+        let controller = shell.controller().map_err(|error| error.message)?;
+        let api = controller.api.clone();
+        embedded_wait(&api, |_| shell.frontend_ready(), "Visual Lab frontend readiness")?;
+        let mut sequence = 0u64;
+        if !automation && !api.snapshot().fleet.server_running {
+            embedded_submit(
+                &api,
+                presentator_api::UserCommand::StartFleet {
+                    input: presentator_api::commands::FleetStartInput {
+                        sync: presentator_api::commands::SyncLimits {
+                            max_parallel: 2,
+                            rate_mbit: 0,
+                        },
+                    },
+                },
+                &mut sequence,
+            )?;
+        }
+        embedded_wait(&api, |snapshot| snapshot.fleet.server_running, "Visual Lab Fleet listener")?;
+        let count = crate::storage::profile::cli()
+            .lab_agents
+            .ok_or_else(|| "Visual Lab требует --lab-agents 1..3".to_string())?;
+        controller.spawn_lab_agents(count)?;
+        embedded_log(&format!("VISUAL_LAB AGENTS_SPAWNED count={count}"));
+        Ok(())
+    })();
+    if let Err(error) = result {
+        presentator_visual_lab::report_error(Some(error.clone()));
+        embedded_log(&format!("VISUAL_LAB START_FAILED {error}"));
+        shell.begin_exit_with_code(app, 2);
+    }
 }
 
 fn embedded_player_probe_run(shell: Arc<ShellState>, app: tauri::AppHandle) {
@@ -3197,6 +3240,12 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         {
             return Err("Scene lifecycle оставил OOXML resource после Close".into());
         }
+    }
+    if let Some(raw) = std::env::var_os("PRESENTATOR_PROBE_POST_CLOSE_HOLD_MS") {
+        let hold = raw.to_string_lossy().parse::<u64>().ok()
+            .filter(|hold| (1..=60_000).contains(hold))
+            .ok_or_else(|| "PRESENTATOR_PROBE_POST_CLOSE_HOLD_MS должен быть в диапазоне 1..=60000".to_string())?;
+        std::thread::sleep(std::time::Duration::from_millis(hold));
     }
     Ok(format!("EMBEDDED_PLAYER_PROBE OK kind={kind:?} generation={generation} closed=true"))
 }

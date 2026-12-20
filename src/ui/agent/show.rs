@@ -3322,13 +3322,54 @@ impl AgentShow {
         );
     }
 
+    pub(crate) fn report_visual_lab(&self) {
+        if !presentator_visual_lab::is_active() {
+            return;
+        }
+        let evidence = self.stage.evidence();
+        if evidence.background_visible {
+            presentator_visual_lab::report_stage_ready(true);
+        }
+        presentator_visual_lab::report_window("stage", evidence.window_id);
+        match self.current.as_ref() {
+            Some(current) if current.kind == MaterialKind::PowerPoint && current.display_mode == DisplayMode::Native => {
+                presentator_visual_lab::report_window("native", current.hwnd);
+                presentator_visual_lab::report_window("video", 0);
+            }
+            Some(current) if current.kind == MaterialKind::Video => {
+                presentator_visual_lab::report_window("video", current.hwnd);
+                presentator_visual_lab::report_window("native", 0);
+            }
+            _ => {
+                presentator_visual_lab::report_window("native", 0);
+                presentator_visual_lab::report_window("video", 0);
+            }
+        }
+    }
+
+    pub(crate) fn open_visual_lab_background(&mut self) {
+        self.keep_stage_after_close = true;
+        self.stage_visible = true;
+        self.stage_sent = false;
+        match self.prepare_stage_for_player() {
+            Ok(()) => {
+                let evidence = self.stage.evidence();
+                presentator_visual_lab::report_stage_ready(evidence.background_visible);
+                presentator_visual_lab::report_window("stage", evidence.window_id);
+            }
+            Err(error) => presentator_visual_lab::report_error(Some(error)),
+        }
+    }
+
     fn prepare_stage_for_player(&mut self) -> Result<(), String> {
         let result = self.stage.ensure_covered().and_then(|evidence| {
             if evidence.created
                 && evidence.positioned
                 && evidence.background_painted
                 && (evidence.background_visible
-                    || (crate::storage::profile::is_lab() && evidence.occluded_by_peer))
+                    || (crate::storage::profile::is_lab()
+                        && !presentator_visual_lab::is_active()
+                        && evidence.occluded_by_peer))
             {
                 Ok(())
             } else {
@@ -5055,7 +5096,10 @@ impl AgentShow {
         self.stage_window();
         self.complete_force_resets();
         self.hold_show_windows();
-        ppt::grab_esc(self.current.is_some() || self.background_scene_active());
+        ppt::grab_esc(
+            !presentator_visual_lab::is_active()
+                && (self.current.is_some() || self.background_scene_active()),
+        );
         if self.current.is_none() {
             self.explicit_capture_latched = false;
         }
@@ -5065,7 +5109,7 @@ impl AgentShow {
                     && current.display_mode == DisplayMode::Native
                     && !current.closing
             });
-        ppt::grab_chairman_navigation(capture);
+        ppt::grab_chairman_navigation(capture && !presentator_visual_lab::is_active());
     }
 
     fn poll_resolve(&mut self) {
@@ -5415,7 +5459,7 @@ impl AgentShow {
             return;
         }
         let Some(path) = current.path.clone() else { return };
-        let rect = display::target("").map(|monitor| monitor.rect);
+        let rect = display::target_rect("");
         match agent_video::VideoRuntime::new(
             gen,
             &current.file.sha256,
@@ -5472,6 +5516,9 @@ impl AgentShow {
             self.expire_pending_video_mute();
             return;
         };
+        if presentator_visual_lab::is_active() {
+            runtime.set_target_rect(display::target_rect(""));
+        }
         let events = runtime.poll();
         let runtime_status = runtime.status().clone();
         let (applied_operation, seek_operation_id, show_id) = self
@@ -5958,7 +6005,7 @@ impl AgentShow {
         let opened = current.opened;
         let phase = current.phase;
         let hwnd = current.hwnd;
-        let target = display::target("");
+        let target = display::target_rect("");
         let stage_evidence = self.stage.evidence();
         let background_ready = self.stage_visible
             && self.stage_sent
@@ -5966,8 +6013,10 @@ impl AgentShow {
             && stage_evidence.positioned
             && stage_evidence.background_painted
             && (stage_evidence.background_visible
-                || (crate::storage::profile::is_lab() && stage_evidence.occluded_by_peer));
-        let minimize_needed = target.as_ref().is_some_and(|m| display::window_on(self.main_hwnd, m.rect));
+                || (crate::storage::profile::is_lab()
+                    && !presentator_visual_lab::is_active()
+                    && stage_evidence.occluded_by_peer));
+        let minimize_needed = display::target("").is_some_and(|monitor| display::window_on(self.main_hwnd, monitor.rect));
         let input = LaunchInput {
             now: Instant::now(),
             opened,
@@ -5995,16 +6044,15 @@ impl AgentShow {
                     self.fail_current("нет HWND окна показа".into());
                     return;
                 }
-                if let Some(monitor) = target {
-                    display::fit_hwnd(hwnd, monitor.rect, 0);
+                if let Some(rect) = target {
+                    display::fit_hwnd(hwnd, rect, 0);
                 }
                 ppt::hide_slideshow(hwnd);
                 ppt::set_show_hwnd(hwnd);
                 self.set_phase(gen, PptPhase::Revealing(Instant::now()));
             }
             LaunchStep::Reveal => {
-                let rect = target.map(|m| m.rect);
-                match self.host.reveal_windows(gen, hwnd, rect) {
+                match self.host.reveal_windows(gen, hwnd, target) {
                     Ok(()) => {
                         if let Some(current) = self.current.as_ref() {
                             let identity = self.player_identity(current, current.operation_id);
@@ -6133,7 +6181,15 @@ impl AgentShow {
         let Some(path) = current.path.clone() else { return };
         let sha256 = current.file.sha256.clone();
         let monitor = display::target("").map(|m| m.device).unwrap_or_default();
-        match self.host.open_identified(gen, &path, false, &monitor, None, 0, &sha256) {
+        match self.host.open_identified(
+            gen,
+            &path,
+            presentator_visual_lab::is_active(),
+            &monitor,
+            None,
+            0,
+            &sha256,
+        ) {
             Ok(()) => {
                 current.open_started = true;
                 current.phase = PptPhase::PreparingPowerPoint;
@@ -6150,6 +6206,12 @@ impl AgentShow {
     }
 
     fn request_activation(&mut self, gen: u64) {
+        if presentator_visual_lab::is_active() {
+            self.set_phase(gen, PptPhase::Shown);
+            self.status.focus = PresentationFocus::Unconfirmed;
+            self.dirty = true;
+            return;
+        }
         if self.activation_in_flight.is_some() {
             self.set_phase(gen, PptPhase::Shown);
             self.status.focus = PresentationFocus::Unconfirmed;

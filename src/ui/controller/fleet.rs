@@ -3408,6 +3408,8 @@ impl App {
                 server: server.clone(),
                 port,
                 lab_disconnect_after: crate::storage::profile::cli().lab_disconnect_after,
+                visual_lab: None,
+                engine: None,
             });
         }
         if requests.is_empty() {
