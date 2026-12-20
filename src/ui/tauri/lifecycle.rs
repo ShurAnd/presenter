@@ -73,13 +73,18 @@ pub fn run(mode: presentator_core::AppMode) -> Result<(), String> {
             super::role_switch::role_switch_exit,
         ])
         .on_page_load(|webview, payload| {
-            if webview.label() == "main"
-                && payload.event() == tauri::webview::PageLoadEvent::Started
-            {
-                if let Some(state) = webview.try_state::<Arc<ShellState>>() {
-                    // Reload создаёт новую frontend session; старые Rust
-                    // subscriptions не должны переживать навигацию.
-                    state.rotate_frontend_session();
+            if webview.label() == "main" {
+                presentator_diagnostics::jlog!(
+                    "[TauriFrontend] PAGE_LOAD event={:?} url={}",
+                    payload.event(),
+                    payload.url()
+                );
+                if payload.event() == tauri::webview::PageLoadEvent::Started {
+                    if let Some(state) = webview.try_state::<Arc<ShellState>>() {
+                        // Reload создаёт новую frontend session; старые Rust
+                        // subscriptions не должны переживать навигацию.
+                        state.rotate_frontend_session();
+                    }
                 }
             }
         })
