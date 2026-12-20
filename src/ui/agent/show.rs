@@ -487,6 +487,7 @@ fn click_target_allowed(
     click_count.map_or(true, |count| click_index <= count)
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OpenDecision {
     /// Повторная команда: физическое состояние уже соответствует.

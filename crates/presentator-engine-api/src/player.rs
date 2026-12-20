@@ -517,8 +517,13 @@ impl PlayerSlot {
                     accepted: true,
                     unconfirmed: false,
                 };
-                if kind == PlayerOperationKind::Open && record.resource == PlayerResource::NotCreated {
-                    record.resource = PlayerResource::PossiblyCreated;
+                if kind == PlayerOperationKind::Open {
+                    if record.phase == PlayerPhase::Preparing {
+                        record.phase = PlayerPhase::Opening;
+                    }
+                    if record.resource == PlayerResource::NotCreated {
+                        record.resource = PlayerResource::PossiblyCreated;
+                    }
                 }
             }
             PlayerEventKind::PreparationCompleted => {
@@ -707,6 +712,20 @@ mod tests {
 
     fn concurrent(limit: usize) -> PlayerSlot {
         PlayerSlot::with_policy(PlayerSlotPolicy { max_retired: limit, allow_concurrent: true })
+    }
+
+    #[test]
+    fn accepted_open_is_opening_without_opened_or_frame_evidence() {
+        let mut slot = PlayerSlot::new();
+        let a = identity(EngineKind::Image, 10, 1, "a");
+        slot.start(a.clone());
+        apply(&mut slot, &a, PlayerEventKind::CommandAccepted(PlayerOperationKind::Open));
+        let record = slot.current().unwrap();
+        assert_eq!(record.phase(), PlayerPhase::Opening);
+        assert!(!record.evidence().opened);
+        assert!(!record.evidence().first_frame);
+        assert!(!record.evidence().shown);
+        assert_ne!(record.resource(), PlayerResource::Released);
     }
 
     #[test]
