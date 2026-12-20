@@ -205,7 +205,7 @@ impl StageHost {
             self.evidence.created = self.mock_created && !self.destroyed;
             self.evidence.positioned = self.mock_created && !self.destroyed;
             self.evidence.window_id = if self.mock_created && !self.destroyed { 1 } else { 0 };
-            self.evidence.monitor_rect = Some((0, 0, 1920, 1080));
+            self.evidence.monitor_rect = self.monitor_rect.or(Some((0, 0, 1920, 1080)));
             self.evidence.dpi = Some(96);
             self.evidence.background_painted = self.visible && !self.showing_material && !self.destroyed;
             self.evidence.background_visible = self.evidence.background_painted;
@@ -371,5 +371,48 @@ impl StageHost {
 impl Drop for StageHost {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s24_background_decode_failure_keeps_opaque_fallback() {
+        let mut stage = StageHost::new();
+        stage.evidence.background_attempted = true;
+        stage.evidence.background_loading = false;
+        stage.evidence.last_error = Some("injected damaged background".into());
+        let evidence = stage.ensure_covered().unwrap();
+        assert!(evidence.created && evidence.positioned);
+        assert!(evidence.background_painted && evidence.background_visible);
+        assert!(!evidence.background_ready);
+        assert!(evidence.last_error.is_some());
+    }
+
+    #[test]
+    fn s25_resize_preserves_window_and_negative_coordinates() {
+        let mut stage = StageHost::new();
+        let initial = stage.ensure_covered().unwrap();
+        stage.monitor_rect = Some((-1920, -100, 0, 980));
+        stage.refresh_evidence();
+        let resized = stage.ensure_covered().unwrap();
+        assert_eq!(resized.monitor_rect, Some((-1920, -100, 0, 980)));
+        assert_eq!(resized.window_id, initial.window_id);
+        assert!(resized.positioned && resized.background_visible);
+    }
+
+    #[test]
+    fn s26_monitor_loss_uses_primary_fallback_without_recreating_stage() {
+        let mut stage = StageHost::new();
+        stage.monitor_rect = Some((1920, 0, 3840, 1080));
+        let initial = stage.ensure_covered().unwrap();
+        stage.monitor_rect = Some((0, 0, 1920, 1080));
+        let fallback = stage.ensure_covered().unwrap();
+        assert_eq!(fallback.monitor_rect, Some((0, 0, 1920, 1080)));
+        assert_eq!(fallback.window_id, initial.window_id);
+        assert!(fallback.positioned && fallback.background_visible);
     }
 }

@@ -2,6 +2,12 @@ use super::*;
 
 impl AgentShow {
     pub(crate) fn stop_async(&mut self) -> Option<Receiver<()>> {
+        if self.stopping {
+            presentator_diagnostics::jlog!("[AgentShow] SHUTDOWN_REQUEST_COALESCED");
+            let (tx, rx) = channel();
+            drop(tx);
+            return Some(rx);
+        }
         self.stopping = true;
         let lifecycle = self.players.shutdown();
         if lifecycle.retained > 0 {

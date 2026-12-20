@@ -187,6 +187,7 @@ use super::*;
         assert_eq!(pin_count(&cache, &material), 0);
         assert!(show.current.is_none() && show.players.current().is_none());
         assert_eq!(show.status.phase, PresentationPhase::Failed);
+        assert!(show.stage_visible && show.stage.evidence().background_visible);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -925,6 +926,90 @@ use super::*;
         assert!(show.current.is_none());
         show.promote_queued();
         assert_eq!(show.current.as_ref().map(|c| c.show_id), Some(11), "Open A после Closing перезапускает A");
+    }
+
+    #[test]
+    fn s01_stage_is_visible_before_first_player_and_reused_on_repeat() {
+        let (mut show, _cache, root) = cache_show("s01_stage_first");
+        let material = file("a.png", 'a');
+        assert!(!show.stage.evidence().created);
+        pinned_open(&mut show, 1, 10, material.clone());
+        let at_start = show.players.start_stage_evidence();
+        assert!(at_start.created && at_start.positioned);
+        assert!(at_start.background_painted && at_start.background_visible);
+        let window_id = at_start.window_id;
+
+        assert!(show.pin_file(&material));
+        let (_resolve_tx, resolve_rx) = channel();
+        show.begin_open_with_generation(
+            1,
+            1,
+            10,
+            MaterialKind::Image,
+            DisplayMode::Native,
+            material,
+            resolve_rx,
+            true,
+        );
+        assert_eq!(show.players.current().unwrap().identity().generation, EngineGeneration(1));
+        assert_eq!(show.players.retired_len(), 0);
+        assert_eq!(show.stage.evidence().window_id, window_id);
+        show.finish_current();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn s04_s08_every_engine_open_failure_preserves_safe_stage() {
+        let cases = [
+            (MaterialKind::Image, DisplayMode::Native, "image.png"),
+            (MaterialKind::Pdf, DisplayMode::Native, "document.pdf"),
+            (MaterialKind::PowerPoint, DisplayMode::Pse, "deck.pptx"),
+            (MaterialKind::PowerPoint, DisplayMode::Native, "native.pptx"),
+            (MaterialKind::Video, DisplayMode::Native, "video.mp4"),
+        ];
+        for (kind, display_mode, name) in cases {
+            let (mut show, cache, root) = cache_show("engine_stage_failure");
+            let material = file(name, 'a');
+            assert!(show.pin_file(&material));
+            let (_resolve_tx, resolve_rx) = channel();
+            show.begin_open_with_generation(
+                1,
+                1,
+                10,
+                kind,
+                display_mode,
+                material.clone(),
+                resolve_rx,
+                true,
+            );
+            let window_id = show.stage.evidence().window_id;
+            show.fail_current(format!("injected {kind:?} open failure"));
+            assert!(show.current.is_none(), "{kind:?}");
+            assert!(show.players.current().is_none(), "{kind:?}");
+            assert_eq!(show.status.phase, PresentationPhase::Failed, "{kind:?}");
+            assert!(show.stage_visible, "{kind:?}");
+            assert!(show.stage.evidence().background_visible, "{kind:?}");
+            assert_eq!(show.stage.evidence().window_id, window_id, "{kind:?}");
+            assert_eq!(pin_count(&cache, &material), 0, "{kind:?}");
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn s27_shutdown_waits_stopped_worker_and_coalesces_repeated_request() {
+        let mut show = empty_show();
+        let (release_tx, release_rx) = channel();
+        let mut retiring = current(1, 10, file("a.pdf", 'a'));
+        retiring.open_started = true;
+        retiring.pdf_release = Some(release_rx);
+        show.finishing = Some(retiring);
+        show.test_hold_finishing = true;
+        let done = show.stop_async().unwrap();
+        let duplicate = show.stop_async().unwrap();
+        assert!(duplicate.recv_timeout(Duration::from_millis(50)).is_err());
+        assert!(done.try_recv().is_err(), "worker ещё не подтвердил release");
+        release_tx.send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(2)).expect("late worker release and Supervisor ACK");
     }
 
     #[test]

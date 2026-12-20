@@ -3549,7 +3549,7 @@ impl AgentShow {
                 self.apply_player_event(identity.clone(), PlayerEventKind::Failed);
                 self.apply_player_event(identity, PlayerEventKind::ResourceNotCreated);
                 self.players.reap();
-                self.clear_stage();
+                self.clear_material_keep_stage();
                 self.reset_status_preserving_seq();
                 self.status.operation_id = pending.map_or(operation_id, |request| request.operation_id);
                 self.status.show_id = show_id;
@@ -4604,7 +4604,7 @@ impl AgentShow {
             // освобождения runtime, иначе Agent останется на рабочем столе.
             let failed_background = old.failure.is_some()
                 && self.stage_visible
-                && ppt::stage_window_ready();
+                && self.stage.evidence().background_visible;
             if keep_background_after_failure(
                 self.keep_stage_after_close || old.display_mode == DisplayMode::Pse,
                 self.scene.is_some(),
@@ -4772,7 +4772,7 @@ impl AgentShow {
         self.video_position_published = None;
         jlog!("[AgentShow] FAILED show={} reason={error}", current.show_id);
         self.resolving = None;
-        let stage_ready = self.stage_sent && ppt::stage_window_ready();
+        let stage_ready = self.stage_sent && self.stage.evidence().background_visible;
         if keep_background_after_failure(
             self.keep_stage_after_close || current.display_mode == DisplayMode::Pse,
             self.scene.is_some(),

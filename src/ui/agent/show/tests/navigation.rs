@@ -587,6 +587,44 @@ use super::*;
     }
 
     #[test]
+    fn s29_chairman_input_after_player_change_uses_only_new_identity() {
+        let mut show = empty_show();
+        let old_file = file("a.pptx", 'a');
+        show.current = Some(current(1, 10, old_file.clone()));
+        show.status.show_id = 10;
+        show.status.file = Some(old_file.clone());
+        show.status.phase = PresentationPhase::Shown;
+        show.status.current_slide = Some(4);
+        show.apply_chairman_update(1, Some(ChairmanAuthorityState {
+            show_id: 10,
+            presentation_sha256: old_file.sha256,
+            authority_epoch: 5,
+        }));
+        show.update_position(10, 5, 10);
+        assert!(show.chairman_navigation().is_some());
+
+        let new_file = file("b.pptx", 'b');
+        let mut replacement = current(2, 20, new_file.clone());
+        replacement.com_gen = 20;
+        show.current = Some(replacement);
+        show.status.show_id = 20;
+        show.status.file = Some(new_file.clone());
+        show.status.current_slide = Some(1);
+        show.apply_chairman_update(2, Some(ChairmanAuthorityState {
+            show_id: 20,
+            presentation_sha256: new_file.sha256,
+            authority_epoch: 6,
+        }));
+        show.update_position(10, 9, 10);
+        assert!(show.chairman_navigation().is_none(), "старый player не создаёт Chairman intent");
+        show.update_position(20, 2, 20);
+        let event = show.chairman_navigation().expect("новый Chairman keyboard input");
+        assert_eq!(event.show_id, 20);
+        assert_eq!(event.slide, 2);
+        assert_eq!(event.authority_epoch, 6);
+    }
+
+    #[test]
     fn controller_goto_is_not_reported_as_chairman_navigation() {
         let mut show = empty_show();
         let file = file("a.pptx", 'a');

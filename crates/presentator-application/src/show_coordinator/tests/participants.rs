@@ -813,3 +813,32 @@ use super::*;
         assert!(c.active().is_none(), "Controller не создаёт демонстрационную группу");
         assert!(c.retired().next().is_none());
     }
+
+
+#[test]
+fn s30_excluding_one_participant_preserves_other_players() {
+    let mut c = ShowCoordinator::default();
+    let now = Instant::now();
+    c.start(1, file(), vec![seed("a", 10), seed("b", 20)]);
+    c.on_status("a", &status(10, 1, 0, 1), now);
+    c.on_status("b", &status(20, 1, 0, 1), now);
+    let group_id = c.active().unwrap().group_id;
+
+    let excluded = c.exclude_participant("a");
+    assert_eq!(excluded.close.len(), 1);
+    assert_eq!(excluded.close[0].agent_id, "a");
+    assert_eq!(excluded.close[0].show_id, 10);
+    assert!(!c.active().unwrap().participants.contains_key("a"));
+    let participant = &c.active().unwrap().participants["b"];
+    assert_eq!(participant.phase, PresentationPhase::Shown);
+    assert_eq!(participant.show_id, 20);
+    assert_eq!(participant.actual_show_id, Some(20));
+    assert_eq!(c.active().unwrap().group_id, group_id);
+
+    let mut id = 90_000;
+    let mut next = || { id += 1; id };
+    let plan = c.go_to(2, now, &mut next).unwrap();
+    assert!(!plan.commands.is_empty());
+    assert!(plan.commands.iter().all(|command| command.agent_id == "b"));
+    assert_eq!(c.active().unwrap().participants["b"].phase, PresentationPhase::Shown);
+}
