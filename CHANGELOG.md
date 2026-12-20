@@ -51,6 +51,12 @@
   старого retirement по identity. PowerPoint Close/Quit имеют явный bounded failure path.
 - PSE preparation получил deadline, явную диагностику panic/зависшего worker, bounded tombstones
   и общий Arc для completed/cache; процессное recovery зависшего analyzer остаётся в roadmap.
+- Введён единый `PlayerSlot` для Controller и Agent: identity-checked Start/Close/Reset,
+  разделённые Opened/FirstFrame/Shown/Closed/Released evidence, bounded retirement и честный
+  Unknown после timeout/panic. Все существующие движки подключены через два production adapters;
+  повторный Start сохраняет lease, новый Start во время Closing остаётся queued. Sync worker
+  retirement больше не блокирует управляющий поток неограниченным `join`, а Reset boundaries
+  сохраняют более новые per-Agent ограничения.
 
 ### Fleet, PSE и воспроизведение
 

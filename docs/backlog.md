@@ -39,7 +39,6 @@
 | OFFLINE-001 | P2 | Offline import | Проверить реальный носитель, частичные ошибки, pinned objects, большие пакеты и внешние зависимости PPTX на другом компьютере | OWNER PENDING |
 | VINTEO-001 | P2 | Vinteo | Повторить текущую приёмку на реальном кодеке, включая reconnect, favorites и смену настроек; не выполнять команды активной конференции без разрешения | OWNER PENDING |
 | VINTEO-002 | P1 | Vinteo lifecycle | Разобрать 7 воспроизводимых FAIL остановки worker, freshness, смены адреса/устройства и сохранения настроек; дополнительный intermittent `unresolved_belongs_to_origin_not_login` требует race-диагностики, однократный PASS не закрывает проблему | FAIL |
-| TEST-002 | P2 | Legacy Runtime tests | Установить первопричину 5 baseline FAIL: `fast_a_b_c_d`, `no_agents_with_option`, `stable_local_intent`, `standalone_material_change`, legacy PowerPoint standalone; связь с production пока не доказана | OPEN |
 | TEST-003 | P2 | Test fixtures | Обновить 68 legacy tests к Application Runtime/текущим routes; задать file-transfer/platform capabilities в 7 Fleet fixtures и исправить длину RGBA в 1 image fixture; assertions и production contract не ослаблять | OPEN |
 | INPUT-001 | P2 | Drag & Drop | Проверить реальные Explorer Drop в список/центр/Player, смешанные форматы, дубликаты и отсутствие autoplay | OWNER PENDING |
 | WINDOW-001 | P1 | Fullscreen/Focus | Проверить первоначальный фокус, клавиатуру, Z-order, скрытие курсора и отсутствие мелькания на физических мониторах | OWNER PENDING |

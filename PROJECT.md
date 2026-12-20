@@ -101,10 +101,23 @@ Timeout не доказывает закрытие COM или worker. Смена
 После Reset устаревшие пользовательские намерения отменяются по monotonic scoped boundary,
 а подтверждения исполнения сохраняются и применяются по identity, независимо от CommandId.
 
+`PlayerSlot` в `presentator-engine-api` — единый детерминированный lifecycle текущего,
+queued и retiring players. Он разделяет phase, operation и resource ownership, проверяет
+runtime/session/group/show/generation/player/material identity и ограничивает retired records.
+`PlaybackRuntime` подключает Controller Stage/PSE, `AgentShow` — Native, PSE, Raster, PDF,
+Image и Video. Opened, FirstFrame, Shown, Closed, ResourceReleased, BackgroundPainted и
+BackgroundVisible являются отдельными evidence; Accepted, timeout и ошибка не подтверждают release.
+Повторный Start сохраняет lease, новый Start во время Closing остаётся queued intent, а Unknown
+resources не удаляются при смене показа.
+
 AgentShow разделяет заменяемые observations, operation completions и terminal lifecycle:
 обычная очередь не может вытеснить Closed/CloseFailed/Error или результат принятой операции
 без явного Unconfirmed. Sync отделяет terminal transfer/session events от Progress; переполнение
 критического пути завершает затронутую session/transfer и не останавливает остальные Agent.
+Отменённые file workers не объединяются в общем потоке Sync: bounded retirement учитывает их
+в worker budget, stale results отбрасываются по identity, а shutdown подтверждается только после
+фактического завершения transfer/hash workers. Групповой Reset не удаляет более новые per-Agent
+reset boundaries, а устаревшие Reset не изменяют их.
 
 PSE interactive analysis выполняется в отдельном generation-aware worker с bounded queue,
 results и кэшем; Close/Reset и независимые материалы не ждут ZIP/XML. Активный анализ имеет

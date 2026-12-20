@@ -10,6 +10,25 @@ generation и handoff; `ShowRuntime` делегирует группу един�
 Native/PSE/Raster режимы, Chairman, operation progress и recovery. Независимых
 одновременных групп нет. Controller не является участником Fleet.
 
+## PlayerSlot и evidence
+
+`PlayerSlot` (`presentator-engine-api`) владеет решениями Start/Close/Reset и bounded retired
+records. `PlaybackRuntime` является production adapter для Controller Stage/PSE, `AgentShow` —
+для Native/PSE/Raster/PDF/Image/Video Agent. Специализированные handles, COM launch phase,
+текстуры и release receivers остаются у соответствующих adapters, а не дублируют lifecycle.
+
+Phase, operation и resource разделены. `CommandAccepted` переводит Open в Opening, но не означает
+Opened или FirstFrame. Shown не доказывает видимость на физическом мониторе. Closed не означает
+ResourceReleased; Timeout/Failed/panic сохраняют Unknown ownership. BackgroundPainted и
+BackgroundVisible учитываются независимо. Запись удаляется только при доказанном release либо
+подтверждённом NotCreated; terminal storage ограничен и при исчерпании возвращает явный отказ.
+
+Start проверяет runtime/session/group/show/generation/player/operation/material/engine identity;
+SHA-256 не является identity экземпляра. Повтор активного Start сохраняет generation и lease.
+Новая operation во время Closing остаётся queued, а не исчезает как duplicate. События retiring A
+могут завершить только его release и не меняют B. Production сохраняет консервативный запрет
+несовместимого overlap до Player Supervisor; тестовая concurrent policy проверяет A→B→C→D.
+
 ## Identity и ordering
 
 Каждый эффект привязан к применимым session/group/show/material/generation/operation
@@ -47,6 +66,13 @@ Journal не выполняет filesystem write или flush в Runtime/UI. PSE
 ограничены по времени и при неподтверждённом worker возвращают Unconfirmed. Preview readiness
 и ошибка Preview не участвуют в допуске remote Start: требуются исходник, Agent cache readiness
 и обязательная подготовка выбранного движка, но успешный Show публикуется только по observations.
+
+Sync не выполняет неограниченный `join` в управляющем потоке. Отменённые transfer workers
+переходят в bounded retirement и продолжают занимать worker budget до фактического exit;
+результаты проверяются по agent/session/transfer identity. Исчерпание budget явно останавливает
+только запуск новых передач, остальные Agent продолжают работу в доступных slots. Shutdown ACK
+отдельного stop-thread приходит после завершения transfer/hash workers; timeout остаётся
+Unconfirmed, а не release.
 
 ## Open, Close и handoff
 

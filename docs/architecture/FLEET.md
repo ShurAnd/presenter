@@ -59,6 +59,11 @@ FileFailed, AgentOnline/Offline/Removed, LocalFail, SourceChanged и WorkerFinis
 работу. WSS failure terminal сообщения завершает свою session. При Cancel ACK timeout Reset
 ставится в канал ёмкости 1: Full означает уже поставленный Reset той же session, Closed
 переводит Agent в offline. Ни Progress, ни heartbeat, ни Reset не ждут blocking send.
+Отмена/timeout/offline не выполняют `join` зависшего file worker в Sync Manager. Bounded retirement
+сохраняет handle и занимает worker budget до exit; новые workers не создаются сверх лимита.
+`retiring_workers` и `worker_budget_exhausted` видны в Sync snapshot, stale results не меняют
+новую session/transfer. Подтверждение shutdown ожидает transfer/hash workers в отдельном stop-thread
+и не выдаёт их timeout за освобождение ресурсов.
 
 Raster preparation связана с SHA исходника и профилем экспорта. Offline import использует
 тот же SharedCache, но отдельные temporary paths и не смешивается с сетевой докачкой.

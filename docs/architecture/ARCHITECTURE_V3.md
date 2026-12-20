@@ -1,6 +1,6 @@
 # Architecture v3 — аудит отказоустойчивости и технический проект
 
-Статус: аудит исходного состояния и проект дальнейшей миграции; реализация №15.1, №15.2 и №15.2.1 отмечена в §2.1–2.3.
+Статус: аудит исходного состояния и проект дальнейшей миграции; реализация №15.1–15.3 отмечена в §2.1–2.4.
 База аудита: `1c38a369c05c2f346e4a862594095c3406e6579d`, ветка `v3.2`.
 Версии Application API 1, Fleet Protocol 4, `.fleet` 2 и `.presentatorpack` 1 сохраняются.
 
@@ -120,6 +120,25 @@ outcome не запускает действие повторно. OOXML→Nativ
 - PSE analyzer имеет 120-секундный deadline, panic isolation, bounded tombstones и общий Arc
   для completed/cache. Полное восстановление после навсегда зависшего in-process вызова требует
   owned process host и остаётся в №15.12.
+
+### 2.4. Состояние после реализации №15.3
+
+- `presentator-engine-api` содержит детерминированный `PlayerSlot`: phase/operation/resource,
+  полная player identity, один queued intent и bounded retired records. L01–L28 покрывают ошибки,
+  panic/timeout, stale session/generation, repeated Start/Close/Reset, fast A→B→C→D и reused HWND.
+- Production adapters подключены в `PlaybackRuntime` (Controller Stage/PSE) и `AgentShow`
+  (Image/PDF/Raster/Video/Native/PSE Agent). Прежний production Start classifier удалён;
+  `EngineLease.phase` и `ClosingLease.unconfirmed` заменены проекцией PlayerSlot. Platform launch
+  phase, HWND, pin и release receivers остаются специализированными adapter facts.
+- Opened/FirstFrame/Shown/Closed/ResourceReleased/Background evidence разделены. Unknown resources
+  сохраняются после timeout/panic/lost Close; поздний release адресно завершает старый player и не
+  меняет новый. Повторный Start сохраняет lease, новый Start во время Closing не теряется.
+- Sync получил bounded worker retirement без `join` в Manager: остальные Agent продолжают работу,
+  budget не создаёт orphan threads, shutdown ACK ждёт реальное завершение workers. Reset floors
+  монотонны по scope: старый group Reset не удаляет более новый individual boundary.
+- Player API №15.4, Supervisor/persistent StageHost №15.5, process isolation, watchdog и принудительное
+  завершение зависших Rust threads не реализованы. Консервативная блокировка несовместимого overlap,
+  физическая видимость фона и приёмка на устройствах остаются открытыми.
 
 ## 3. Фактическая архитектура
 

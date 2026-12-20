@@ -155,6 +155,13 @@ Vinteo/legacy-runtime FAIL классифицированы в backlog отде�
 
 ### 15.3 — Unified Player Lifecycle
 
+**Состояние:** реализовано. `PlayerSlot` подключён к `PlaybackRuntime` и `AgentShow`; все
+существующие движки используют единые identity/evidence transitions. Добавлены L01–L28,
+bounded Sync worker retirement и Reset boundary regressions. Пять Legacy baseline fixtures
+переведены на фактический Material/Show Runtime и проходят. Application API 1 и Fleet Protocol 4
+сохранены. Player API, Supervisor/StageHost и физическая приёмка не входят в выполненный объём;
+Owner pending остаётся обязательным.
+
 - **Цель/границы:** единый PlayerSlot state machine для current/opening/shown/closing/failed/unconfirmed
   и адресные evidence events; пока без новых процессов и без изменения движков.
 - **Зависимости:** №15.2.

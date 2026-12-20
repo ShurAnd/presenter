@@ -53,6 +53,11 @@ generation получает незавершённые Open/Close; старый 
 такая операция получает Failed/Unconfirmed и не replay-ится автоматически. Reset сохраняет lease
 до соответствующего Closed или честного terminal failure.
 
+Общий `PlayerSlot` получает generation/player identity ещё при принятии queued Open. PSE Accepted
+и preparation не считаются Opened; Ready/Playing дают действующие Opened/FirstFrame/Shown evidence,
+Closed и последующее освобождение ресурса записываются отдельно. Старый lease/COM callback может
+завершить только собственный retirement и не меняет следующий показ.
+
 StartSelected override относится к активному показу; next preference меняется только отдельной
 командой. Планирование нового запуска использует авторитетный Runtime, а не UI default в snapshot.
 
