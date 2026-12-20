@@ -5965,7 +5965,8 @@ impl AgentShow {
             && stage_evidence.created
             && stage_evidence.positioned
             && stage_evidence.background_painted
-            && stage_evidence.background_visible;
+            && (stage_evidence.background_visible
+                || (crate::storage::profile::is_lab() && stage_evidence.occluded_by_peer));
         let minimize_needed = target.as_ref().is_some_and(|m| display::window_on(self.main_hwnd, m.rect));
         let input = LaunchInput {
             now: Instant::now(),
@@ -6061,14 +6062,15 @@ impl AgentShow {
             LaunchStep::Fail(reason) => {
                 if phase == PptPhase::PreparingBackground {
                     jlog!(
-                        "[AgentShow] BACKGROUND_READY_FAILED show={gen} elapsed_ms={} stage_visible={} stage_sent={} created={} positioned={} painted={} visible={}",
+                        "[AgentShow] BACKGROUND_READY_FAILED show={gen} elapsed_ms={} stage_visible={} stage_sent={} created={} positioned={} painted={} visible={} occluded_by_peer={}",
                         opened.elapsed().as_millis(),
                         self.stage_visible,
                         self.stage_sent,
                         stage_evidence.created,
                         stage_evidence.positioned,
                         stage_evidence.background_painted,
-                        stage_evidence.background_visible
+                        stage_evidence.background_visible,
+                        stage_evidence.occluded_by_peer
                     );
                 }
                 if matches!(phase, PptPhase::ActivatingFocus { .. }) && hwnd != 0 {
