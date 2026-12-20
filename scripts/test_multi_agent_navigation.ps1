@@ -12,6 +12,7 @@ param(
     [switch]$Chairman,
     [string]$SecondFile = '',
     [string]$ThirdFile = '',
+    [string]$FourthFile = '',
     [string]$OutDir = '',
     [ValidateRange(1, 65535)][int]$Port = 16132,
     [ValidateRange(30, 180)][int]$TimeoutSeconds = 90,
@@ -32,7 +33,9 @@ $File = (Resolve-Path -LiteralPath $File).Path
 $isPowerPointProbe = [IO.Path]::GetExtension($File).ToLowerInvariant() -in @('.pptx', '.ppsx')
 if ($SecondFile) { $SecondFile = (Resolve-Path -LiteralPath $SecondFile).Path }
 if ($ThirdFile) { $ThirdFile = (Resolve-Path -LiteralPath $ThirdFile).Path }
+if ($FourthFile) { $FourthFile = (Resolve-Path -LiteralPath $FourthFile).Path }
 if ($ThirdFile -and -not $SecondFile) { throw 'ThirdFile requires SecondFile' }
+if ($FourthFile -and -not $ThirdFile) { throw 'FourthFile requires ThirdFile' }
 $stamp = Get-Date -Format 'HHmmss'
 $controllerProfile = "nav132-$stamp-$PID"
 $profileRoot = Join-Path $env:APPDATA 'presenter\profiles'
@@ -155,6 +158,7 @@ function Sample-Resources([string]$Phase, [switch]$Force) {
 $env:PRESENTATOR_PROBE_FILE = $File
 if ($SecondFile) { $env:PRESENTATOR_PROBE_SECOND_FILE = $SecondFile }
 if ($ThirdFile) { $env:PRESENTATOR_PROBE_THIRD_FILE = $ThirdFile }
+if ($FourthFile) { $env:PRESENTATOR_PROBE_FOURTH_FILE = $FourthFile }
 if ($Media) {
     $env:PRESENTATOR_PROBE_MEDIA = '1'
     $env:PRESENTATOR_PROBE_MEDIA_COMMANDS_ONLY = '1'
@@ -489,6 +493,7 @@ try {
     Remove-Item Env:PRESENTATOR_PROBE_FILE -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_SECOND_FILE -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_THIRD_FILE -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_FOURTH_FILE -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_HYPERLINK -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_HYPERLINK_TARGETS -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_TRIGGER -ErrorAction SilentlyContinue

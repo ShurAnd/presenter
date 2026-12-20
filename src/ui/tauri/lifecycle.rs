@@ -2862,6 +2862,49 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             embedded_wait(&api, |snapshot| snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle, "third material Close")?;
             embedded_log(&format!("EMBEDDED_PLAYER_PROBE THIRD_CLOSE kind={third_kind:?} media_stopped=true"));
         }
+        if let Some(fourth_path) = std::env::var_os("PRESENTATOR_PROBE_FOURTH_FILE").map(PathBuf::from) {
+            if !fourth_path.is_file() {
+                return Err("четвёртый probe material не существует".into());
+            }
+            let fourth_name = fourth_path.file_name().map(|name| name.to_string_lossy().into_owned())
+                .ok_or_else(|| "четвёртый probe material без имени".to_string())?;
+            let fourth_kind = presentator_core::material::MaterialKind::from_name(&fourth_name)
+                .ok_or_else(|| "четвёртый probe material имеет неизвестный формат".to_string())?;
+            embedded_submit(&api, presentator_api::UserCommand::AddMaterials {
+                files: vec![presentator_api::commands::MaterialFileInput { path: fourth_path, name: Some(fourth_name.clone()) }],
+            }, &mut sequence)?;
+            embedded_wait(&api, |snapshot| {
+                snapshot.materials.items.iter().any(|material| {
+                    material.name == fourth_name && material.status == presentator_api::PreparationStatusDto::Ready && material.sha256.is_some()
+                })
+            }, "fourth material preparation")?;
+            let fourth_id = api.snapshot().materials.items.into_iter().find(|material| material.name == fourth_name)
+                .map(|material| material.id).ok_or_else(|| "четвёртый MaterialId потерян".to_string())?;
+            if real_agents {
+                embedded_wait(&api, |snapshot| {
+                    snapshot.materials.items.iter().find(|material| material.id == fourth_id).is_some_and(|material| {
+                        real_agent_ids.iter().all(|agent_id| material.agents.get(agent_id).is_some_and(|readiness| readiness.ready))
+                    })
+                }, "fourth material Agent readiness")?;
+            }
+            embedded_submit(&api, presentator_api::UserCommand::StartShow { material_id: fourth_id }, &mut sequence)?;
+            embedded_wait(&api, |snapshot| {
+                snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Active
+                    && ((fourth_kind == presentator_core::material::MaterialKind::Video && snapshot.playback.engine == "video")
+                        || (fourth_kind == presentator_core::material::MaterialKind::Pdf && snapshot.playback.engine == "pdf")
+                        || (fourth_kind == presentator_core::material::MaterialKind::Image && snapshot.playback.engine == "image")
+                        || (fourth_kind == presentator_core::material::MaterialKind::PowerPoint && snapshot.playback.engine == "ooxml-powerpoint"))
+            }, "fourth material Active")?;
+            if real_agents {
+                embedded_wait(&api, |snapshot| {
+                    real_agent_ids.iter().all(|agent_id| snapshot.participation.agents.iter()
+                        .any(|agent| &agent.agent_id == agent_id && agent.showing))
+                }, "fourth material real Agents Shown")?;
+            }
+            embedded_submit(&api, presentator_api::UserCommand::CloseShow, &mut sequence)?;
+            embedded_wait(&api, |snapshot| snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle, "fourth material Close")?;
+            embedded_log(&format!("EMBEDDED_PLAYER_PROBE FOURTH_CLOSE kind={fourth_kind:?}"));
+        }
         embedded_submit(
             &api,
             presentator_api::UserCommand::StartShow { material_id: material_id.clone() },
