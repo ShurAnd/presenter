@@ -386,6 +386,12 @@ impl PlayerSlot {
             if current.identity.same_content(&identity)
                 && current.identity.show_id != identity.show_id
             {
+                if matches!(
+                    current.phase,
+                    PlayerPhase::Closing | PlayerPhase::Closed | PlayerPhase::Failed
+                ) {
+                    return self.queue(identity, false);
+                }
                 return PlayerStart::new(PlayerStartDecision::Conflict);
             }
             if !self.retired.is_empty() && !allow_concurrent {
@@ -990,6 +996,25 @@ mod tests {
             slot.close(&a);
             released(&mut slot, &a);
             assert_eq!(slot.start(b).decision, PlayerStartDecision::Start);
+        }
+    }
+
+    #[test]
+    fn same_content_closing_reopen_is_queued_with_compatible_overlap() {
+        for engine in ENGINES {
+            let mut slot = concurrent(1);
+            let a = identity(engine, 10, 1, "same");
+            let b = identity(engine, 11, 2, "same");
+            slot.start(a.clone());
+            shown(&mut slot, &a);
+            assert_eq!(slot.start(b.clone()).decision, PlayerStartDecision::Conflict);
+            slot.close(&a);
+            assert_eq!(slot.start(b.clone()).decision, PlayerStartDecision::Queue, "{engine:?}");
+            assert_eq!(slot.queued(), Some(&b));
+            released(&mut slot, &a);
+            assert_eq!(slot.promote_queued().decision, PlayerStartDecision::Start);
+            assert_eq!(slot.current().unwrap().identity(), &b);
+            assert_eq!(slot.retired_len(), 0);
         }
     }
 
