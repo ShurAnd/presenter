@@ -67,24 +67,14 @@ impl PlayerAdapter for PseAgentAdapter<'_> {
                     Ok(agent) => agent,
                     Err(error) => return error,
                 };
-                if semantic_step.is_some() {
-                    self.0.show.pse_go_to_inner(
-                        request.identity.scope.session_id,
-                        request.identity.operation_id,
-                        request.identity.show_id,
-                        *slide,
-                        *semantic_step,
-                        agent,
-                    );
-                } else {
-                    self.0.show.go_to_slide_inner(
-                        request.identity.scope.session_id,
-                        request.identity.operation_id,
-                        request.identity.show_id,
-                        *slide,
-                        agent,
-                    );
-                }
+                self.0.show.pse_go_to_inner(
+                    request.identity.scope.session_id,
+                    request.identity.operation_id,
+                    request.identity.show_id,
+                    *slide,
+                    *semantic_step,
+                    agent,
+                );
                 PlayerSubmission::Dispatched
             }
             PlayerCommand::Recover(position) => match position.slide {

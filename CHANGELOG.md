@@ -65,6 +65,8 @@
   adapters используют существующие renderers/workers; EngineKind строго разрешается по
   MaterialKind × DisplayMode, а lifecycle остаётся у PlayerSlot. AgentShow разделён на
   тематические player modules; Controller Stage и PSE используют общий typed dispatch.
+  PSE Agent исполняет абсолютный `GoToSlide` через `PseBridge` с сохранением semantic step;
+  очередь Native COM используется только соответствующим Native adapter.
 - Group embedded media Play больше не теряется при позднем Native media readiness: только ещё
   не отправленное намерение удерживается ограниченно по полной identity, готовые Agent не ждут,
   Stop/slide/session/authority отменяют pending, а отправленные действия не повторяются.

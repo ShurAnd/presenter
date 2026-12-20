@@ -126,6 +126,83 @@ fn production_unsupported_operations_are_explicit_per_adapter() {
     }
 }
 
+#[test]
+fn pse_absolute_navigation_uses_bridge_instead_of_com_queue() {
+    let analyzer: crate::ui::pse_preparation::Analyzer =
+        std::sync::Arc::new(|_, _| Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new())));
+    let bridge = crate::ui::agent::pse::PseBridge::new_with_analyzer(77, analyzer);
+    let mut show = AgentShow::new_with_pse(0, None, bridge.clone());
+    let file = material(MaterialKind::PowerPoint);
+    let (_resolve_tx, resolve_rx) = channel();
+    let open = AgentOpenContext::Material {
+        kind: MaterialKind::PowerPoint,
+        display_mode: DisplayMode::Pse,
+        file: file.clone(),
+        resolve: resolve_rx,
+        pinned: false,
+    };
+    let request = open_request(&show, MaterialKind::PowerPoint, DisplayMode::Pse, &file);
+    assert_eq!(
+        submit(&mut show, request, Some(open), None),
+        PlayerSubmission::Accepted
+    );
+    let path = PathBuf::from(format!("target/tmp/pse-adapter-navigation-{}.pptx", std::process::id()));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"PK\x03\x04test").unwrap();
+    let open = crate::ui::agent::pse::PseOpen {
+        operation_id: 100,
+        show_id: 50,
+        session_id: 0,
+        generation: 7,
+        file: file.clone(),
+        path: path.clone(),
+        target_slide: Some(1),
+        target_step: Some(0),
+        suppress_auto_media: false,
+    };
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match bridge.open(open.clone()).unwrap() {
+            crate::ui::agent::pse::PseOpenStatus::Ready => break,
+            crate::ui::agent::pse::PseOpenStatus::Preparing if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            crate::ui::agent::pse::PseOpenStatus::Preparing => {
+                panic!("PSE preparation не завершилась до deadline");
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
+    let (events, _rx) = std::sync::mpsc::sync_channel(8);
+    let agent = fleet::agent::start(
+        fleet::AgentSettings::default(),
+        String::new(),
+        events,
+        Arc::new(|| {}),
+        Arc::new(presentator_platform_windows::DpapiSecretProtector),
+        Arc::new(presentator_platform_windows::WindowsFileLockProvider),
+        Default::default(),
+    );
+    let mut request = open_request(&show, MaterialKind::PowerPoint, DisplayMode::Pse, &file);
+    request.identity.operation_id = 101;
+    request.command = PlayerCommand::GoToSlide { slide: 2, semantic_step: None };
+    assert_eq!(submit(&mut show, request, None, Some(&agent)), PlayerSubmission::Dispatched);
+    agent.stop();
+    assert!(show.desired_goto.is_none());
+    let session = bridge.attach(presentator_api::OoxmlPlayerAttachRequest {
+        api_version: 1,
+        runtime_instance_id: bridge.instance_id().into(),
+        engine_generation: 7.into(),
+        group_id: 50.into(),
+        material_id: 50.into(),
+        material_sha256: file.sha256.clone(),
+    }).unwrap();
+    assert_eq!(session.operations.len(), 2);
+    let operation = session.operations.last().unwrap();
+    assert_eq!(operation.action, presentator_api::OoxmlPlayerAction::GoToSlide);
+    assert_eq!(operation.target_slide, Some(2));
+}
+
 fn trigger_identity() -> presentator_core::interactive::TriggerIdentity {
     presentator_core::interactive::TriggerIdentity {
         presentation_sha256: "a".repeat(64),
