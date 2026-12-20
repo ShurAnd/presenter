@@ -2905,6 +2905,7 @@ impl AgentShow {
         }
     }
 
+    #[cfg(test)]
     fn open(&mut self, operation_id: u64, show_id: u64, file: FileMeta, agent: &AgentHandle) {
         self.open_mode(operation_id, show_id, file, DisplayMode::Native, agent);
     }
@@ -3249,6 +3250,7 @@ impl AgentShow {
         self.dirty = true;
     }
 
+    #[cfg(test)]
     fn begin_open(
         &mut self,
         operation_id: u64,
@@ -3261,6 +3263,7 @@ impl AgentShow {
         self.begin_open_mode(operation_id, show_id, kind, DisplayMode::Native, file, resolve, pinned);
     }
 
+    #[cfg(test)]
     fn begin_open_mode(
         &mut self,
         operation_id: u64,
@@ -3554,6 +3557,7 @@ impl AgentShow {
         }
     }
 
+    #[cfg(test)]
     fn queue_open(
         &mut self,
         operation_id: u64,
@@ -3575,6 +3579,7 @@ impl AgentShow {
         );
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn queue_open_mode(
         &mut self,
