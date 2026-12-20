@@ -69,6 +69,18 @@ public static class HyperlinkGroupInput {
     [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(uint pid);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    delegate bool EnumProc(IntPtr hwnd, IntPtr param);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, IntPtr param);
+    public static int VisibleWindows(uint wanted) {
+        int count = 0;
+        EnumWindows((hwnd, param) => {
+            uint pid; GetWindowThreadProcessId(hwnd, out pid);
+            if (pid == wanted && IsWindowVisible(hwnd)) count++;
+            return true;
+        }, IntPtr.Zero);
+        return count;
+    }
     [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint from, uint to, bool attach);
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd, int command);
@@ -84,6 +96,10 @@ function Read-Log([string]$path) {
     return ''
 }
 function Save-FailureScreen([string]$Suffix = 'failure') {
+    if ($env:PRESENTATOR_PROBE_VISUAL_NO_DESKTOP -eq '1') {
+        Write-Output 'DESKTOP_SCREENSHOT SKIPPED controlled visual capture mode'
+        return
+    }
     $outDir = Join-Path $root 'target\test-results\multi-agent-navigation'
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
     $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
@@ -179,12 +195,17 @@ function Sample-Resources([string]$Phase, [switch]$Force) {
     if ($running.Count -eq 0) { return }
     $ram = ($running | Measure-Object WorkingSet64 -Sum).Sum
     $cpu = ($running | Measure-Object CPU -Sum).Sum
+    $threads = ($running | ForEach-Object { $_.Threads.Count } | Measure-Object -Sum).Sum
+    $handles = ($running | Measure-Object HandleCount -Sum).Sum
+    $visibleHwnds = 0
+    foreach ($item in $running) { $visibleHwnds += [HyperlinkGroupInput]::VisibleWindows([uint32]$item.Id) }
     $row = [PSCustomObject]@{
         timestamp = $now.ToString('o'); phase = $Phase; processes = $running.Count
         ram_bytes = [int64]$ram; cpu_seconds = [double]$cpu
+        threads = [int]$threads; handles = [int]$handles; visible_hwnds = [int]$visibleHwnds
     }
     $script:resourceSamples = @($script:resourceSamples) + $row
-    Write-Output "RESOURCE_SAMPLE phase=$Phase processes=$($running.Count) ram_mb=$([math]::Round($ram / 1MB, 1)) cpu_seconds=$([math]::Round($cpu, 2))"
+    Write-Output "RESOURCE_SAMPLE phase=$Phase processes=$($running.Count) ram_mb=$([math]::Round($ram / 1MB, 1)) cpu_seconds=$([math]::Round($cpu, 2)) threads=$threads handles=$handles visible_hwnds=$visibleHwnds"
 }
 
 $env:PRESENTATOR_PROBE_FILE = $File
@@ -469,6 +490,14 @@ try {
     })
     $nativeLog = ($agentLogs | Where-Object { $_ -match 'COM_OPEN' } | Select-Object -First 1)
     $combined = $agentLogs -join "`n"
+    for ($index = 0; $index -lt $agentProfiles.Count; $index += 1) {
+        $releases = [regex]::Matches($agentLogs[$index], 'PLAYER_RESOURCE_RELEASED[^\r\n]+')
+        if ($releases.Count -gt 0) {
+            Write-Output "AGENT_RESOURCE_FINAL profile=$($agentProfiles[$index]) $($releases[$releases.Count - 1].Value)"
+        }
+    }
+    $resetMetrics = [regex]::Matches($combined, 'RESET_METRICS[^\r\n]+')
+    Write-Output "AGENT_EMERGENCY_METRICS count=$($resetMetrics.Count) last=$(if ($resetMetrics.Count) { $resetMetrics[$resetMetrics.Count - 1].Value } else { 'NONE' })"
     if ($isPowerPointProbe -and -not $CloseDuringOpen -and -not $env:PRESENTATOR_PROBE_RESET_DURING_OPEN -and -not $Hyperlink -and -not $Scenes -and -not $Media -and -not $SecondFile -and -not $Chairman -and -not $ForcedMode -and -not $env:PRESENTATOR_PROBE_SIMPLE_NAVIGATION -and ($modeList -contains 'native') -and $combined -notmatch 'NATIVE_NAV_ACTION_DISPATCHED') {
         throw 'No real NativeAction execution trace was found'
     }
