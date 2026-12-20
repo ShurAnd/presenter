@@ -928,6 +928,19 @@ use super::*;
     }
 
     #[test]
+    fn shutdown_ack_includes_supervisor_and_stage_host() {
+        let mut show = empty_show();
+        let done = show.stop_async().expect("shutdown coordinator");
+        done.recv_timeout(Duration::from_secs(2)).expect("Supervisor/StageHost ACK");
+        assert!(!show.stage.evidence().created);
+        let (resolve_tx, resolve_rx) = channel();
+        drop(resolve_tx);
+        show.begin_open(5, 50, MaterialKind::Pdf, file("a.pdf", 'a'), resolve_rx, false);
+        assert!(show.current.is_none());
+        assert!(show.players.current().is_none());
+    }
+
+    #[test]
     fn compatible_player_starts_while_previous_close_is_unconfirmed() {
         let (mut show, cache, root) = cache_show("compatible_overlap");
         let a = file("a.pdf", 'a');

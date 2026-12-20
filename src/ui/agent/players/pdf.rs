@@ -33,7 +33,7 @@ impl PlayerAdapter for PdfAgentAdapter<'_> {
             PlayerCommand::Close => close(&mut self.0, &request),
             PlayerCommand::GoToSlide { slide, .. } => self.go_to(&request, *slide),
             PlayerCommand::Next | PlayerCommand::Previous => {
-                let current = self.0.show.status.current_slide.unwrap_or(1);
+                let current = self.0.show.current_slide().unwrap_or(1);
                 let next = if matches!(request.command, PlayerCommand::Next) {
                     current.saturating_add(1)
                 } else {

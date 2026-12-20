@@ -5,6 +5,8 @@ use presentator_engine_api::{
 };
 
 pub mod image;
+mod execution;
+pub use execution::AgentPlayerExecution;
 pub mod media;
 pub mod native;
 pub mod navigation;
@@ -30,7 +32,7 @@ pub enum AgentOpenContext {
 }
 
 pub struct AgentAdapterContext<'a> {
-    pub show: &'a mut AgentShow,
+    pub show: &'a mut dyn AgentPlayerExecution,
     pub agent: Option<&'a AgentHandle>,
     pub open: Option<AgentOpenContext>,
 }

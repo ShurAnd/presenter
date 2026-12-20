@@ -23,13 +23,7 @@ impl PlayerAdapter for VideoAgentAdapter<'_> {
             PlayerCommand::Mute(muted) => VideoControl::SetMuted(*muted),
             PlayerCommand::Seek { seconds, relative } => {
                 let position = if *relative {
-                    let Some(current) = self
-                        .0
-                        .show
-                        .video
-                        .as_ref()
-                        .and_then(|video| video.status().position)
-                    else {
+                    let Some(current) = self.0.show.video_position() else {
                         return PlayerSubmission::Unconfirmed(
                             "относительный Seek не имеет подтверждённой позиции".into(),
                         );

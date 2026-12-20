@@ -23,12 +23,12 @@ impl NativeAgentAdapter<'_> {
 impl PlayerAdapter for NativeAgentAdapter<'_> {
     fn capabilities(&self) -> PlayerCapabilities {
         let mut capabilities = EngineKind::NativePowerPoint.capabilities();
-        capabilities.triggers = self.0.show.animation_analysis.is_some();
+        capabilities.triggers = self.0.show.native_analysis_ready();
         capabilities
     }
 
     fn supports(&self, command: &PlayerCommand) -> CapabilitySupport {
-        if matches!(command, PlayerCommand::Trigger(_)) && self.0.show.animation_analysis.is_none() {
+        if matches!(command, PlayerCommand::Trigger(_)) && !self.0.show.native_analysis_ready() {
             return CapabilitySupport::Unknown;
         }
         match command {

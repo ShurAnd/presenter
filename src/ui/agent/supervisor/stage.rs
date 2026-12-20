@@ -363,6 +363,9 @@ impl StageHost {
         self.evidence.window_id = 0;
     }
 
+    pub(super) fn workers_done(&self) -> bool {
+        self.loader.as_ref().is_none_or(|loader| loader.done.load(Ordering::SeqCst))
+    }
 }
 
 impl Drop for StageHost {

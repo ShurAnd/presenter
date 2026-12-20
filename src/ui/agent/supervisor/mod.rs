@@ -68,6 +68,7 @@ struct Shared {
     stage_inputs: Mutex<std::collections::VecDeque<NativeStageInput>>,
     stage_visible: AtomicBool,
     done: AtomicBool,
+    worker_unconfirmed: AtomicBool,
     normal_processed: AtomicU64,
     emergency_processed: AtomicU64,
     emergency_ping: AtomicU64,
@@ -81,6 +82,7 @@ impl Shared {
             stage_inputs: Mutex::new(std::collections::VecDeque::new()),
             stage_visible: AtomicBool::new(false),
             done: AtomicBool::new(false),
+            worker_unconfirmed: AtomicBool::new(false),
             normal_processed: AtomicU64::new(0),
             emergency_processed: AtomicU64::new(0),
             emergency_ping: AtomicU64::new(0),
@@ -325,7 +327,7 @@ impl PlayerSupervisorHandle {
         if let Some(join) = self.inner.join.lock().unwrap_or_else(|error| error.into_inner()).take() {
             let _ = join.join();
         }
-        true
+        !self.inner.shared.worker_unconfirmed.load(Ordering::SeqCst)
     }
 }
 
@@ -373,6 +375,9 @@ impl StageHostHandle {
     }
 
     pub(crate) fn shutdown(&self) {
+        if self.inner.shared.done.load(Ordering::SeqCst) {
+            return;
+        }
         if let Err(error) = self.request(Command::StageShutdown) {
             presentator_diagnostics::jlog_critical!("[StageHost] SHUTDOWN_UNCONFIRMED reason={error}");
         }
@@ -563,6 +568,7 @@ fn run(
         publish_stage(&shared, &mut stage);
     }
     stage.shutdown();
+    shared.worker_unconfirmed.store(!stage.workers_done(), Ordering::SeqCst);
     shared.stage_visible.store(false, Ordering::SeqCst);
     publish_stage(&shared, &mut stage);
     shared.done.store(true, Ordering::SeqCst);
