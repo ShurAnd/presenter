@@ -1,6 +1,6 @@
 # Architecture v3 — аудит отказоустойчивости и технический проект
 
-Статус: аудит исходного состояния и проект дальнейшей миграции; реализация №15.1–15.4 отмечена в §2.1–2.6.
+Статус: аудит исходного состояния и проект дальнейшей миграции; реализация №15.1–15.5 отмечена в §2.1–2.7.
 База аудита: `1c38a369c05c2f346e4a862594095c3406e6579d`, ветка `v3.2`.
 Версии Application API 1, Fleet Protocol 4, `.fleet` 2 и `.presentatorpack` 1 сохраняются.
 
@@ -180,6 +180,30 @@ outcome не запускает действие повторно. OOXML→Nativ
 - Application probe подтвердил два дополнительных boundary дефекта: недоставленный Close теперь
   получает Unconfirmed вместо отклонённого CloseFailed, а scoped embedded mute отделён от mute
   видеофайла. Supervisor, persistent StageHost и process isolation остаются следующими пакетами.
+
+### 2.7. Состояние после реализации №15.5
+
+- Agent Player Supervisor владеет единственным `PlayerSlot` в постоянном execution context с
+  normal 64/emergency 16 mailboxes. AgentShow получает snapshots и исполняет platform commands
+  через узкий `AgentPlayerExecution`; конкурирующего lifecycle и `Arc<Mutex<AgentShow>>` нет.
+- Persistent StageHost владеет Win32 окном/message pump, монитором/DPI, Z-order, видимостью,
+  cursor и фоном. HWND создаётся скрытым при запуске роли и переживает смену player, ошибки,
+  reconnect и Reset. Безопасный кадр/синхронный WM_PAINT предшествует focus, запуску background
+  loader и подготовке player; повторный Start сохраняет HWND. PSE WebView раскрывается после
+  FirstFrame/Shown и скрывается под защитным фоном во время переходов.
+- Авторизованный Fleet ForceReset устанавливает Supervisor boundary до execution queue и работает
+  независимо от остановленного AgentShow poll. Повторы коалесцируются без продления 3-секундного
+  deadline; BackgroundVisible, Closed, ResourceReleased и следующий Start измеряются отдельно.
+  Unknown resource сохраняется, terminal result не выдаёт timeout за release.
+- Production budget — один active и один retiring backend. Совместимый Start продолжается при
+  старом release; Native, повторный PSE/Video и третий конфликтующий intent остаются queued с
+  Supervisor deadline. Поздний release адресно освобождает pin и не меняет новый player.
+- Shutdown coordinator ждёт фактические backend ACK, затем ограниченно останавливает Supervisor,
+  StageHost и background loader. Созданы постоянные fault tests S01–S30 и controlled-rectangle
+  visual runner без сохранения desktop/посторонних окон. Физические мониторы/DPI, Windows 10,
+  планшеты, настоящий навсегда зависший COM/WebView и process isolation остаются последующей
+  аппаратной приёмкой/roadmap; Supervisor сам и in-process backend нельзя принудительно
+  реанимировать при hard hang.
 
 ## 3. Фактическая архитектура
 

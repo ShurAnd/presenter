@@ -30,9 +30,14 @@ Heartbeat и reconnect не меняют durable trust. Offline Agent не сч�
 Stale session/show/operation events отклоняются. Close и ForceReset имеют приоритет;
 недоступный Agent получает unavailable/unconfirmed, а не ложный успех. ControllerReq имеет
 отдельный bounded emergency вход; на Agent reset boundary ограничен монотонным handshake epoch,
-поэтому повторно используемый числовой SessionId не продлевает действие старого floor. Обычные
-очереди не блокируют постановку Reset при работающем исполнителе; уже отправленные WSS-кадры и
-выполняющийся блокирующий player call не обгоняются.
+поэтому повторно используемый числовой SessionId не продлевает действие старого floor. После
+session/epoch проверки ForceReset дополнительно передаётся через trusted callback прямо в
+Supervisor mailbox до обычного Agent Runtime poll. Callback использует существующую WSS-сессию
+и release channel, не открывает порт и не меняет Protocol 4. Supervisor boundary устанавливается
+до execution queue, поэтому AgentShow не может обработать managed Reset раньше его владельца.
+Обычные очереди не блокируют постановку Reset при работающем Supervisor; уже выполняющийся
+блокирующий player call не прерывается in-process и получает честный Unconfirmed при отсутствии
+фактического release.
 
 ## Синхронизация материалов
 

@@ -57,6 +57,12 @@ PSE Agent и PSE Controller имеют отдельные production adapters о
 typed Next/Previous/GoTo/trigger/media/Rebind через существующие PseBridge/OoxmlHost; semantic
 step не приравнивается к Native ClickIndex, LastViewed и одноразовые действия не повторяются.
 
+На Agent persistent StageHost покрывает монитор до подготовки PSE. WebView2 остаётся скрытым во
+время Loading, Close, ошибки и Reset; fullscreen/focus включается только после Ready/Playing и
+отдельных FirstFrame/Shown evidence. При подготовке следующего материала обычное окно Agent не
+восстанавливается, поэтому промежуточный desktop/white WebView не должен появляться в управляемом
+переходе. Явный выход из показа восстанавливает обычное окно по прежней политике.
+
 Общий `PlayerSlot` получает generation/player identity ещё при принятии queued Open. PSE Accepted
 и preparation не считаются Opened; Ready/Playing дают действующие Opened/FirstFrame/Shown evidence,
 Closed и последующее освобождение ресурса записываются отдельно. Старый lease/COM callback может

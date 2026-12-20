@@ -32,7 +32,9 @@
   остальных участников. Подтверждение разделяет принятие команды и фактический release.
 - Runtime/Controller emergency queues имеют приоритет и ограниченную ёмкость; повторные Reset
   коалесцируются без ложного Idle и продления deadline. Reset boundary привязан к handshake epoch;
-  навигация прежнего ShowId удаляется без затрагивания следующего показа.
+  навигация прежнего ShowId удаляется без затрагивания следующего показа. Emergency mailbox
+  проверяется также между командами ordinary batch, поэтому ожидающий Reset отменяет старый queued
+  Start до его применения; debug queue probes используют подтверждение входа в DiagnosticHold.
 - Active StartSelected mode отделён от next preference и сохраняется при scoped rejoin;
   `--application-probe` обновлён для отключённого recovery prompt.
 - Chairman reconciliation допускает только абсолютную correction и не повторяет один outcome;
@@ -74,6 +76,16 @@
   PSE запускает embedded media только по подтверждённому режиму или явной команде: click-only
   объект не стартует от внутреннего viewer autoplay. Диагностические observations привязаны
   к MediaIdentity, а Native readiness и playhead подтверждаются до Close в media runner.
+  Отмена просроченного/неприменимого pending media стала адресной: актуальная команда
+  независимого объекта сохраняет порядок, deadline и отсутствие replay.
+- Agent Player Supervisor стал единственным владельцем PlayerSlot, queued Start, retirement и
+  lifecycle deadlines; авторизованный ForceReset поступает в отдельный mailbox независимо от
+  AgentShow poll. Persistent StageHost сохраняет защитный Win32 фон, монитор/DPI/Z-order/cursor
+  между движками и Reset, а PSE раскрывается после FirstFrame. Совместимый Start допускается при
+  одном retiring backend без удаления Unknown resources; shutdown включает Supervisor/worker ACK.
+  Повторный Start того же файла во время Closing занимает bounded queue и продвигается после release;
+  активный другой ShowId сохраняет Conflict. Добавлены S01–S30 fault tests и controlled visual capture
+  без сохранения desktop изображений.
 
 ### Fleet, PSE и воспроизведение
 

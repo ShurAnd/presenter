@@ -13,9 +13,12 @@ Native/PSE/Raster режимы, Chairman, operation progress и recovery. Нез
 ## PlayerSlot и evidence
 
 `PlayerSlot` (`presentator-engine-api`) владеет решениями Start/Close/Reset и bounded retired
-records. `PlaybackRuntime` является production adapter для Controller Stage/PSE, `AgentShow` —
-для Native/PSE/Raster/PDF/Image/Video Agent. Специализированные handles, COM launch phase,
-текстуры и release receivers остаются у соответствующих adapters, а не дублируют lifecycle.
+records. `PlaybackRuntime` является production adapter для Controller Stage/PSE; на Agent
+`PlayerSlot` принадлежит единственному Player Supervisor в `src/ui/agent/supervisor/`.
+Supervisor имеет постоянный execution context, bounded normal/emergency mailboxes и monotonic
+deadlines. AgentShow выбирает прикладную видимость и исполняет platform commands через узкий
+`AgentPlayerExecution`; он не содержит второй lifecycle state machine. Специализированные handles,
+COM launch phase, текстуры и release receivers остаются у соответствующих adapters.
 
 Phase, operation и resource разделены. `CommandAccepted` переводит Open в Opening, но не означает
 Opened или FirstFrame. Shown не доказывает видимость на физическом мониторе. Closed не означает
@@ -25,9 +28,11 @@ BackgroundVisible учитываются независимо. Запись уд
 
 Start проверяет runtime/session/group/show/generation/player/operation/material/engine identity;
 SHA-256 не является identity экземпляра. Повтор активного Start сохраняет generation и lease.
-Новая operation во время Closing остаётся queued, а не исчезает как duplicate. События retiring A
-могут завершить только его release и не меняют B. Production сохраняет консервативный запрет
-несовместимого overlap до Player Supervisor; тестовая concurrent policy проверяет A→B→C→D.
+Новая operation во время Closing остаётся queued, а не исчезает как duplicate. Это относится и к
+повторному запуску того же SHA/engine после другого ShowId: bounded queue продвигается после release.
+События retiring A
+могут завершить только его release и не меняют B. Production запрещает несовместимый overlap и
+ограничивает совместимый одним retiring backend; тестовая concurrent policy проверяет A→B→C→D.
 
 AgentShow сохраняет исходную physical identity ресурса до release; reconnect меняет только
 authority для новых команд и не перепривязывает существующий player. `PlayerSlot.queued` является
@@ -96,12 +101,17 @@ Start во время Close является новым intent и использ
 | Journal normal / critical | 1024 / 128; отдельный consumer, batch до 64, потери и ошибки считаются |
 | PSE preparation jobs / results / cache | 16 / 32 / 8; generation-aware cancel и stale discard |
 | Agent commands / ForceReset | 16 / 16; последовательные команды сохраняют порядок |
+| Supervisor normal / emergency / Reset scopes / waiters | 64 / 16 / 4 / 16; emergency обгоняет ordinary, повтор не продлевает deadline |
+| StageHost inputs / background jobs / completions | 64 / 1 / bounded 64; terminal overflow и timeout остаются Unconfirmed |
 | Presentation latest / releases / outbound | 1 / 64 / 128; latest coalescing, terminal overflow → Unconfirmed |
 | CacheJob / CacheResult | 32 / 32; backpressure вне управляющих потоков |
 | AgentShow observations / completions / terminal generations | 128 / 64 / 4; observations latest-wins, completions отдельно, terminal per generation; overflow → Failed/Unconfirmed без ложного release |
 | AgentShow Esc / Chairman | 4 / 32; Esc до telemetry, переполнение Esc сворачивается в один one-bit сигнал без replay |
 | Sync ordinary / critical / cancel / reset / hash / file data | 256 / 256 / 64 / 1 / 32 / 8; Progress не конкурирует с terminal, cancel сохраняется до отправки |
 | PowerPoint normal / priority | 64 / 32; FIFO, Full даёт ошибку или Unconfirmed |
+
+Application Runtime проверяет зарезервированный emergency mailbox после каждой ordinary-команды внутри
+batch. Reset, полученный во время предыдущей команды, устанавливает boundary до следующего queued Start.
 
 Journal не выполняет filesystem write или flush в Runtime/UI. PSE analysis не выполняется
 в Application/Agent Runtime или общем EffectHost. `EffectHost::stop` и preparation shutdown
@@ -127,9 +137,27 @@ retained participants могут получить Unconfirmed. Accepted, network
 не означают Closed. Lease/player освобождаются по подтверждённому terminal outcome с
 совпадающей identity. Повторный Close не продлевает deadline бесконечно.
 
-PSE background остаётся под fullscreen player. Ошибка старого PSE Close не меняет фазу
-нового Image/PDF/PPTX. PDF/Image release подтверждается фактическим кадром/window state;
-COM release — соответствующим наблюдением, а не исчезновением одного handle.
+Persistent Agent StageHost владеет единственным защитным Win32 background, его message pump,
+монитором/DPI, Z-order и cursor policy в Supervisor context. Окно создаётся скрытым при запуске
+роли и переживает смену движка, ошибки Open/Close, reconnect, Reset и retirement. При первом
+Open безопасная заливка показывается и окрашивается синхронным WM_PAINT до focus и подготовки
+player; пользовательское изображение загружается отдельным lazy worker и не блокирует покрытие.
+Первый reveal дополнительно ожидает DWM composition через `DwmFlush`, без фиксированного sleep.
+Повторный Start использует тот же HWND. `BackgroundPainted` требует кадра/WM_PAINT, а
+`BackgroundVisible` дополнительно фактического rect, видимости и Z-order/hit-test evidence.
+Эти данные не являются аппаратным доказательством отсутствия перекрытий.
+
+Production Agent допускает один active и один retiring backend. PDF/Image/Raster и другие
+совместимые engine могут запускаться при неподтверждённом release старого player; Native,
+повторный PSE и повторный Video конфликтуют и остаются queued/Busy/Unconfirmed. Третий активный
+intent не создаёт неограниченную цепочку: сохраняется один queued Start с Supervisor deadline.
+Поздний release старого physical identity освобождает его pin и не меняет новый player.
+
+PSE background остаётся под fullscreen player. WebView2 скрыт во время подготовки, Close и Reset
+и раскрывается только после FirstFrame/Shown; обычное окно Agent восстанавливается при явном
+выходе из режима показа. Ошибка старого PSE Close не меняет фазу нового Image/PDF/PPTX.
+PDF/Image release подтверждается фактическим кадром/window state; COM release — соответствующим
+наблюдением, а не исчезновением одного handle.
 
 ## ForceReset и восстановление
 
@@ -138,10 +166,15 @@ COM release — соответствующим наблюдением, а не �
 `force_reset_agent_show` применяет scoped retired lifecycle только к выбранному Agent.
 Fleet Server, trust, кэш, engine preferences и `show_enabled` сохраняются.
 
-Agent использует отдельную bounded priority queue. Подтверждение требует фактического
-release и native background; недоступные/частичные результаты публикуются честно.
-Индивидуальный Reset подавляет auto-return только старого ShowId. Явный Restore создаёт
-новый ShowId; следующий материал восстанавливает обычную политику участия.
+Agent использует отдельную bounded priority queue и прямой trusted callback из авторизованного
+Fleet ingress в Supervisor mailbox. Session/epoch проверяются до callback; новый сетевой порт и
+wire-поля не создаются. Supervisor устанавливает reset boundary до постановки execution команды
+в AgentShow, коалесцирует повторы без продления 3-секундного deadline и раздельно измеряет accept,
+Stage request, BackgroundVisible, Close, Closed, ResourceReleased и доступность следующего Start.
+Подтверждение требует фактического release и native background; недоступные/частичные результаты
+публикуются честно через существующий release channel независимо от обычного Agent Runtime poll.
+Индивидуальный Reset подавляет auto-return только старого ShowId. Явный Restore создаёт новый
+ShowId; следующий материал восстанавливает обычную политику участия.
 
 Reset boundary отменяет только старые пользовательские намерения соответствующего scope.
 `LocalEngine`, `LocalNavigationOutcome`, `EffectResult` и `RecoveryCleanup` не отбрасываются

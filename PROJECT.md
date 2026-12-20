@@ -104,9 +104,12 @@ Timeout не доказывает закрытие COM или worker. Смена
 `PlayerSlot` в `presentator-engine-api` — единый детерминированный lifecycle текущего,
 queued и retiring players. Он разделяет phase, operation и resource ownership, проверяет
 runtime/session/group/show/generation/player/material identity и ограничивает retired records.
-`PlaybackRuntime` подключает Controller Stage/PSE, `AgentShow` — Native, PSE, Raster, PDF,
-Image и Video. Opened, FirstFrame, Shown, Closed, ResourceReleased, BackgroundPainted и
-BackgroundVisible являются отдельными evidence; Accepted, timeout и ошибка не подтверждают release.
+`PlaybackRuntime` подключает Controller Stage/PSE; на Agent единственный `PlayerSlot` принадлежит
+отдельному Player Supervisor. Supervisor исполняется в собственном постоянном context с bounded
+normal/emergency mailboxes, владеет запуском, queued Start, retirement и lifecycle deadlines.
+AgentShow и production adapters передают ему команды и evidence, но не владеют вторым lifecycle.
+Opened, FirstFrame, Shown, Closed, ResourceReleased, BackgroundPainted и BackgroundVisible являются
+отдельными evidence; Accepted, timeout и ошибка не подтверждают release.
 Повторный Start сохраняет lease, новый Start во время Closing остаётся queued intent, а Unknown
 resources не удаляются при смене показа. Physical identity сохраняется до release после reconnect;
 PlayerSlot выбирает queued Start, adapter хранит только согласованный platform-контекст и владеет
@@ -119,7 +122,29 @@ MaterialKind, DisplayMode и выбранный backend; недопустимы�
 Adapter подтверждает только постановку ограниченного задания, completion приходит отдельным
 событием. `PlayerSlot` остаётся единственным владельцем lifecycle, а Platform/COM/HWND handles
 не попадают в нейтральный контракт. Тематические execution methods вынесены из AgentShow в
-`src/ui/agent/players/`; Controller использует Tauri player adapters.
+`src/ui/agent/players/`; typed adapters получают узкий `AgentPlayerExecution` context.
+Controller использует Tauri player adapters.
+
+Persistent Agent StageHost находится в том же Supervisor execution context и владеет Win32
+window/message pump, монитором/DPI, Z-order, видимостью, cursor policy и фоном. Скрытое окно
+создаётся при запуске Agent role, не пересоздаётся при смене материала и переживает Open ошибки,
+Close, Reset, reconnect и retiring workers. Безопасная непрозрачная заливка предшествует загрузке
+пользовательского фона; загрузка выполняется одним lazy bounded worker. Перед первым Open
+требуются StageCreated/Positioned/BackgroundPainted/BackgroundVisible, а первый reveal
+дополнительно синхронизируется с DWM composition через `DwmFlush`. PSE WebView раскрывается
+только после FirstFrame/Shown и скрывается под StageHost во время подготовки, Close и Reset.
+
+Production overlap ограничен одним active и одним retiring backend. Совместимые PDF/Image/Raster,
+PSE или Video переходы могут продолжаться при старом release; Native, повторный PSE и повторный
+Video ждут фактического освобождения конфликтующего ресурса. Неизвестные ресурсы сохраняются,
+а следующий Start после подтверждённого release использует тот же StageHost.
+
+Авторизованный Fleet ForceReset поступает в отдельный Supervisor mailbox до обычного Agent Runtime
+poll. Supervisor устанавливает scoped boundary, коалесцирует повторы без продления 3-секундного
+deadline, возвращает StageHost фон и отдельно публикует release/background результат через
+существующий Fleet channel. AgentShow исполняет backend Close при работающем poll, но не дублирует
+managed Reset ACK. Shutdown coordinator сначала получает фактические backend ACK, затем ограниченно
+останавливает Supervisor/StageHost и фоновый loader.
 
 AgentShow разделяет заменяемые observations, operation completions и terminal lifecycle:
 обычная очередь не может вытеснить Closed/CloseFailed/Error или результат принятой операции

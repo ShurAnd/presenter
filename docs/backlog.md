@@ -8,16 +8,14 @@
 
 | ID | Приоритет | Подсистема | Задача | Статус |
 |---|---|---|---|---|
-| OPS-001 | P0 | Operator/Runtime | Обеспечить восстановление при зависшем Application/Agent Runtime и WebView: Supervisor, независимый Emergency Controller и heartbeat; текущий Runtime остаётся SPOF | OPEN |
-| OPS-002 | P0 | Engines/Runtime | Устранить блокировку нового материала при зависшем `AgentShow.finishing`; ввести Player Supervisor без выдачи timeout за release и изолировать отказ от остальных Agent | OPEN |
+| OPS-001 | P0 | Operator/Runtime | Обеспечить восстановление при зависшем Application Runtime и WebView: независимый Emergency Controller и heartbeat; Runtime и сам in-process Supervisor остаются SPOF | OPEN |
 | PSE-001 | P0 | PSE lifecycle | Продолжить поиск intermittent PSE Open Failed на физических Agent; attach race исправлен, 20 same-host Open/Close не дают terminal failure, но не заменяют приёмку | OPEN |
 | QUEUE-002 | P2 | Engines/Queues | Ограничить PDF/Image/Raster/Video result channels с сохранением terminal release и latest-frame semantics | OPEN |
 | FLEET-004 | P0 | Fleet Controller | Не останавливать весь Controller при критическом FleetEvent overflow; обеспечить per-Agent terminal buffers/resync и тест paused Runtime | OPEN |
-| STAGE-001 | P0 | StageHost/Recovery | Вынести фон/Z-order/монитор/DPI/cursor из AgentShow в persistent StageHost; подтверждать FirstFrame и фактическую видимость, исключить desktop flash при player crash/reset | OPEN |
 | ARCH-001 | P1 | Architecture v3 | Выполнять поэтапную миграцию по `architecture/ROADMAP_V3.md`; исходники, доказательства и границы отказов — `architecture/ARCHITECTURE_V3.md` | OPEN |
 | TEST-001 | P2 | Native diagnostics | Восстановить SHA-matching `Presentator_1421_coordinates.json` и `Presentator_143_media_coordinates.json`; в исходном дереве они отсутствовали, runners принимают явный `-CoordinatesFile` | BLOCKED |
 | PHYS-1447 | P0 | Приёмка №14.4.7 | На физических Agent проверить duplicate Start/Preparing, PSE↔Image, PDF→PPTX→Image, Close ошибок, оба Reset, Restore, Chairman и новый Start | OWNER PENDING |
-| FAULT-001 | P1 | Lifecycle | Выполнить серии отказов остальных движков при переключении материалов; GUI Image Failed → ForceReset → PSE Shown уже проверен, hung Runtime/worker остаётся в пакетах Supervisor/isolation | OPEN |
+| FAULT-001 | P1 | Lifecycle | Выполнить физические серии отказов движков при переключении материалов; детерминированные Supervisor faults реализованы, навсегда зависший in-process COM/WebView требует process isolation | OPEN |
 | SOAK-001 | P1 | Все подсистемы | Длительный soak PPT/PDF/Image/Video, open/close, reconnect и Reset с памятью, handles, очередями, звуком и отзывчивостью | OWNER PENDING |
 | PHYS-001 | P0 | Fleet/Agent | Провести приёмку нескольких физических Agent, реального Wi-Fi, Windows 10, DPI 125/150 % и нескольких мониторов | OWNER PENDING |
 | MEDIA-001 | P1 | Audio/Embedded media | Проверить слышимый звук, остаточный звук после Close/Stop и фактический per-device mute на каждом типе Agent | OWNER PENDING |

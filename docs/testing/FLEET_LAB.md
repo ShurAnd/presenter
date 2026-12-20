@@ -115,6 +115,34 @@ Runners используют реальные Tauri/WSS и foreground/DPI guards
 и сценарии указаны в заголовках соответствующих scripts. Выходные файлы создаются в
 `target/test-results/` или явно переданном каталоге.
 
+## StageHost visual capture
+
+`scripts/test_stage_host_visual.ps1` запускает реальный Release/Tauri/WSS navigation probe и
+контролируемую magenta-подложку в малой тестовой области. Capture выполняется только в этот rect,
+в памяти сохраняются timestamp и цветовая статистика кадров, изображения desktop и окон не
+записываются. Локальный Agent handoff, первая acquisition-фаза покрытия и protected continuity
+после подтверждённого фона измеряются отдельно до финального OK/Reset/release. Пример:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\test_stage_host_visual.ps1 `
+  -File tests\fixtures\3.0\pptx_5_slides.pptx `
+  -SecondFile tests\fixtures\3.0\image_1920x1080.png `
+  -ThirdFile tests\fixtures\3.0\pptx_5_slides.pptx `
+  -AgentModes pse -Prefix pse-image-pse -DuplicateStart -OpenCloseCycles 2
+```
+
+Для Video, который использует обычный window layer, добавляется `-NonTopmostUnderlay`. Быстрые
+Reset сценарии могут использовать `-CaptureFps 60 -Width 64 -Height 64`. JSON в
+`target/test-results/15.5/visual/` содержит фактический FPS, число кадров, exposure timestamps,
+capture failures и ресурсные samples (RAM/threads/handles/visible HWND). `PASS` означает только
+отсутствие обнаруженной экспозиции в проверенных кадрах; `NOT TESTED`/`UNCONFIRMED` не выдаются
+за визуальную гарантию. Same-host functional серии с двумя Agent выполняются отдельно от capture.
+На одном мониторе `occluded_by_peer` явно распознаёт перекрытие другим Presentator StageHost:
+только Lab допускает Open с painted/positioned evidence, сохраняя `BackgroundVisible=false`;
+production и Reset visibility guards этот Lab-допуск не используют. Два Native на одном desktop также
+конкурируют за глобальный Escape hotkey; для same-host Native серий используется смешанный
+`native,pse`/`native,raster` состав. Физические Agent с отдельными мониторами проверяются отдельно.
+
 ## Что требует отдельной приёмки
 
 - несколько физических Agent и независимые Windows/PowerPoint sessions;

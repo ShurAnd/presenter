@@ -209,10 +209,18 @@ Supervisor, persistent StageHost и process isolation не входят в па�
 
 ### 15.5 — Player Supervisor и persistent StageHost
 
+**Состояние:** реализовано. Supervisor владеет PlayerSlot/deadlines/retirement и получает
+авторизованный ForceReset независимо от AgentShow poll. Persistent StageHost сохраняет Win32 фон,
+монитор/DPI/Z-order/cursor между players; PSE раскрывается после FirstFrame. Production overlap
+ограничен одним active и одним retiring backend, Unknown resources сохраняются. ShutdownBarrier
+включает Supervisor/background worker. S01–S30 и controlled visual runner добавлены; физические
+мониторы/DPI/планшеты, hard-hung in-process backend и process isolation остаются OWNER PENDING
+или последующими пакетами.
+
 - **Цель/границы:** один Agent Supervisor владеет PlayerSlot и StageHost независимо от AgentShow poll;
   StageHost переживает player error/change и получает отдельный emergency input. Процессов пока нет.
 - **Зависимости:** №15.4.
-- **Модули:** Agent Runtime/Show/NativeStage, `src/ui/agent/supervisor.rs`, `stage.rs`, player adapters.
+- **Модули:** Agent Runtime/Show/NativeStage, `src/ui/agent/supervisor/`, player adapters.
   AgentShow перестаёт владеть окном фона и единственным blocking finishing route.
 - **Риски/инвариант:** in-process hung native call не считается освобождённым. Supervisor может вернуть
   фон, но новый конфликтующий Start остаётся Unconfirmed до release. Нет второго Runtime/Coordinator.
