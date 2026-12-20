@@ -824,6 +824,8 @@ pub(crate) struct AgentShow {
     /// Удалённый Close/сцена оставляют фон; локальный Escape возвращает
     /// управляющее окно Agent.
     keep_stage_after_close: bool,
+    #[cfg(test)]
+    test_hold_finishing: bool,
 }
 
 fn push_bounded_release(releases: &mut Vec<PresentationStatus>, status: PresentationStatus) {
@@ -1844,6 +1846,8 @@ impl AgentShow {
             animation_com_seq: 0,
             animation_window_sha: None,
             keep_stage_after_close: false,
+            #[cfg(test)]
+            test_hold_finishing: false,
         }
     }
 
@@ -2052,6 +2056,35 @@ impl AgentShow {
                 "queued Start отменён: отсутствует согласованный platform-контекст",
             );
         }
+    }
+
+    fn poll_expired_queued(&mut self) {
+        let Some(expected) = self.players.take_expired_queued() else { return };
+        let actual = self.queued_open.take();
+        let actual_identity = actual.as_ref().map(|queued| queued.identity.clone());
+        if let Some(queued) = actual {
+            let matches = actual_identity.as_ref() == Some(&expected)
+                && queued.operation_id == expected.operation_id;
+            self.unpin_file(&queued.file, queued.pinned);
+            self.push_released(
+                queued.operation_id,
+                queued.show_id,
+                queued.file,
+                Some(if matches {
+                    "queued Start отменён по Supervisor deadline; ресурс не создавался".into()
+                } else {
+                    "queued Start отменён: platform-контекст не совпадает с PlayerSlot".into()
+                }),
+            );
+        }
+        if actual_identity.as_ref() != Some(&expected) {
+            self.push_force_reset_failure(
+                expected.operation_id,
+                expected.show_id,
+                "queued Start истёк: согласованный platform-контекст отсутствует",
+            );
+        }
+        self.dirty = true;
     }
 
     pub(crate) fn status(&self) -> &PresentationStatus {
@@ -4135,6 +4168,13 @@ impl AgentShow {
             let identity = self.player_identity(finishing, finishing.close_operation);
             self.players.close(&identity);
         }
+        #[cfg(test)]
+        if self.test_hold_finishing {
+            if let Some(finishing) = self.finishing.as_mut() {
+                finishing.close_requested_at.get_or_insert_with(Instant::now);
+            }
+            return;
+        }
         let Some(finishing) = self.finishing.as_mut() else { return };
         let need_post = finishing.open_started && !finishing.close_posted;
         finishing.close_requested_at.get_or_insert_with(Instant::now);
@@ -4761,8 +4801,16 @@ impl AgentShow {
             self.unpin_file(&current.file, current.pinned);
             self.player_released(&current);
         } else {
-            current.failure = Some(error);
+            current.failure = Some(error.clone());
+            let operation_id = current.operation_id;
+            let show_id = current.show_id;
             self.current = Some(current);
+            self.begin_close(operation_id, show_id);
+            if self.current.as_ref().is_some_and(|current| current.show_id == show_id) {
+                self.status.phase = PresentationPhase::Failed;
+                self.status.error = Some(error);
+            }
+            self.dirty = true;
             return;
         }
         self.dirty = true;
@@ -4977,6 +5025,7 @@ impl AgentShow {
                 self.begin_close(operation_id, show_id);
             }
         }
+        self.poll_expired_queued();
         self.poll_pse_prepare();
         self.poll_pse();
         self.poll_resolve();
@@ -5046,7 +5095,7 @@ impl AgentShow {
                 self.status.phase = PresentationPhase::Starting;
                 self.dirty = true;
                 if self.current.as_ref().is_some_and(|current| current.display_mode == DisplayMode::Pse)
-                    && self.finishing.is_none()
+                    && !self.current_retirement_conflicts()
                 {
                     self.start_pse(com_gen);
                 }
@@ -5844,20 +5893,32 @@ impl AgentShow {
         }
     }
 
+    fn current_retirement_conflicts(&self) -> bool {
+        let engine = |presentation: &AgentPresentation| {
+            EngineKind::resolve(Some(presentation.kind), presentation.display_mode)
+                .unwrap_or(EngineKind::None)
+        };
+        self.current.as_ref().is_some_and(|current| {
+            self.finishing.as_ref().is_some_and(|finishing| {
+                !super::supervisor::engines_may_overlap(engine(current), engine(finishing))
+            })
+        })
+    }
+
     fn tick(&mut self) {
         self.expire_native_action_flights();
         let Some(current) = self.current.as_ref() else { return };
         let gen = current.com_gen;
         if current.display_mode == DisplayMode::Pse {
-            if !current.closing && !current.open_started && current.path.is_some() && self.finishing.is_none() {
+            if !current.closing && !current.open_started && current.path.is_some() && !self.current_retirement_conflicts() {
                 self.start_pse(gen);
             }
             return;
         }
         if current.kind == MaterialKind::Video {
-            // Новый VideoRuntime не стартует, пока не подтверждено освобождение
-            // предыдущего показа: иначе два движка/окна пересекаются.
-            if self.finishing.is_some() {
+            // Повторный Video и любой Native ждут фактического release;
+            // совместимый статичный кадр или PSE может использовать StageHost.
+            if self.current_retirement_conflicts() {
                 return;
             }
             let gen = current.com_gen;
@@ -5870,8 +5931,9 @@ impl AgentShow {
             self.tick_raster();
             return;
         }
-        if self.finishing.is_some() {
-            // Предыдущий показ ещё не подтвердил освобождение ресурсов.
+        if self.current_retirement_conflicts() {
+            // Несовместимый backend ждёт release; совместимый PDF/Image/Raster
+            // уже использует освобождённый platform slot и общий StageHost.
             return;
         }
         if current.closing || current.path.is_none() {

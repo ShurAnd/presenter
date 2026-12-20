@@ -4,6 +4,7 @@ mod stage;
 
 use emergency::{EmergencyOwner, ResetRequest};
 use lifecycle::{LifecycleOwner, LifecycleSnapshot};
+pub(crate) use lifecycle::engines_may_overlap;
 use stage::{StageEvidence, StageHost, StagePresentation};
 use super::native_stage::{NativeStageInput, SceneOverlay};
 use crate::engines::image::frame::AgentFrame;
@@ -33,6 +34,7 @@ enum Command {
     ResetManaged(u64, u64, u64, u64, SyncSender<bool>),
     Retire(PlayerIdentity, SyncSender<PlayerApply>),
     TakeQueued(SyncSender<Option<PlayerIdentity>>),
+    TakeExpiredQueued(SyncSender<Option<PlayerIdentity>>),
     UpdateQueued(PlayerIdentity, SyncSender<PlayerApply>),
     Reap(SyncSender<()>),
     Shutdown(SyncSender<PlayerShutdown>),
@@ -55,6 +57,8 @@ enum EmergencyCommand {
     Reset(ResetRequest),
     #[cfg(test)]
     ExpireResets(SyncSender<()>),
+    #[cfg(test)]
+    ExpireLifecycle(SyncSender<()>),
     Stop,
 }
 
@@ -232,6 +236,15 @@ impl PlayerSupervisorHandle {
         })
     }
 
+    pub(crate) fn take_expired_queued(&self) -> Option<PlayerIdentity> {
+        self.request(Command::TakeExpiredQueued).unwrap_or_else(|error| {
+            presentator_diagnostics::jlog_critical!(
+                "[PlayerSupervisor] QUEUED_DEADLINE_UNCONFIRMED reason={error}"
+            );
+            None
+        })
+    }
+
     pub(crate) fn update_queued_operation(&self, identity: &PlayerIdentity) -> PlayerApply {
         let identity = identity.clone();
         self.apply_fallback(self.request(|reply| Command::UpdateQueued(identity, reply)))
@@ -282,6 +295,13 @@ impl PlayerSupervisorHandle {
     pub(crate) fn expire_emergency_for_test(&self) {
         let (reply, rx) = sync_channel(1);
         let _ = self.inner.emergency_tx.try_send(EmergencyCommand::ExpireResets(reply));
+        let _ = rx.recv_timeout(REPLY_TIMEOUT);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_lifecycle_for_test(&self) {
+        let (reply, rx) = sync_channel(1);
+        let _ = self.inner.emergency_tx.try_send(EmergencyCommand::ExpireLifecycle(reply));
         let _ = rx.recv_timeout(REPLY_TIMEOUT);
     }
 
@@ -425,6 +445,13 @@ fn run(
                     emergency.expire_deadlines();
                     let _ = reply.send(());
                 }
+                #[cfg(test)]
+                Ok(EmergencyCommand::ExpireLifecycle(reply)) => {
+                    owner.expire_deadlines_for_test();
+                    owner.tick(Instant::now());
+                    publish(&shared, &owner);
+                    let _ = reply.send(());
+                }
                 Ok(EmergencyCommand::Stop) => break 'run,
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break 'run,
@@ -440,25 +467,25 @@ fn run(
                 shared.normal_processed.fetch_add(1, Ordering::SeqCst);
                 match command {
                     Command::Start(identity, reply) => {
-                        let result = owner.slot().start(identity);
+                        let result = owner.start(identity);
                         publish(&shared, &owner);
                         let _ = reply.send(result);
                     }
                     Command::Apply(event, reply) => {
                         emergency.observe_event(&event, Instant::now());
-                        let result = owner.slot().apply(event);
+                        let result = owner.apply(event);
                         publish(&shared, &owner);
                         let _ = reply.send(result);
                     }
                     Command::Close(identity, reply) => {
                         emergency.close_dispatched(&identity, Instant::now());
-                        let result = owner.slot().close(&identity);
+                        let result = owner.close(&identity, false);
                         publish(&shared, &owner);
                         let _ = reply.send(result);
                     }
                     Command::Reset(identity, reply) => {
                         emergency.close_dispatched(&identity, Instant::now());
-                        let result = owner.slot().reset(&identity);
+                        let result = owner.close(&identity, true);
                         publish(&shared, &owner);
                         let _ = reply.send(result);
                     }
@@ -471,22 +498,27 @@ fn run(
                         let _ = reply.send(result);
                     }
                     Command::TakeQueued(reply) => {
-                        let result = owner.slot().take_queued();
+                        let result = owner.take_queued();
+                        publish(&shared, &owner);
+                        let _ = reply.send(result);
+                    }
+                    Command::TakeExpiredQueued(reply) => {
+                        let result = owner.take_expired_queued(Instant::now());
                         publish(&shared, &owner);
                         let _ = reply.send(result);
                     }
                     Command::UpdateQueued(identity, reply) => {
-                        let result = owner.slot().update_queued_operation(&identity);
+                        let result = owner.update_queued_operation(&identity);
                         publish(&shared, &owner);
                         let _ = reply.send(result);
                     }
                     Command::Reap(reply) => {
-                        owner.slot().reap();
+                        owner.reap();
                         publish(&shared, &owner);
                         let _ = reply.send(());
                     }
                     Command::Shutdown(reply) => {
-                        let result = owner.slot().shutdown();
+                        let result = owner.shutdown();
                         publish(&shared, &owner);
                         let _ = reply.send(result);
                     }
@@ -525,6 +557,7 @@ fn run(
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
         stage.tick();
+        owner.tick(Instant::now());
         emergency.tick(&mut owner, &stage.evidence(), Instant::now());
         publish(&shared, &owner);
         publish_stage(&shared, &mut stage);
@@ -575,16 +608,20 @@ mod tests {
         })
     }
 
-    fn identity() -> PlayerIdentity {
+    fn player(engine: EngineKind, show: u64, generation: u64, operation: u64, sha: &str) -> PlayerIdentity {
         PlayerIdentity {
-            scope: PlayerScope::default(),
-            show_id: 10,
-            generation: EngineGeneration(1),
-            player: 1,
-            operation_id: 20,
-            material_sha256: "a".repeat(64),
-            engine: EngineKind::Image,
+            scope: PlayerScope { group_id: show, ..PlayerScope::default() },
+            show_id: show,
+            generation: EngineGeneration(generation),
+            player: generation,
+            operation_id: operation,
+            material_sha256: sha.repeat(64),
+            engine,
         }
+    }
+
+    fn identity() -> PlayerIdentity {
+        player(EngineKind::Image, 10, 1, 20, "a")
     }
 
     #[test]
@@ -606,6 +643,62 @@ mod tests {
         assert!(supervisor.emergency_ping().is_ok());
         let after = supervisor.processed();
         assert!(after.1 > before.1);
+        assert!(supervisor.shutdown_and_wait(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn supervisor_enforces_compatibility_and_bounded_retirement() {
+        let supervisor = PlayerSupervisorHandle::spawn(PlayerSlotPolicy::default());
+        let pdf = player(EngineKind::Pdf, 10, 1, 100, "a");
+        supervisor.start(pdf.clone());
+        supervisor.apply(PlayerEvent::new(pdf.clone(), PlayerEventKind::ResourceCreated { surface: None }));
+        let image = player(EngineKind::Image, 20, 2, 200, "b");
+        assert_eq!(supervisor.start(image.clone()).decision, presentator_engine_api::PlayerStartDecision::Start);
+        supervisor.apply(PlayerEvent::new(image, PlayerEventKind::ResourceCreated { surface: None }));
+        assert_eq!(supervisor.retired_len(), 1);
+        let pse = player(EngineKind::OoxmlPowerPoint, 30, 3, 300, "c");
+        assert_eq!(supervisor.start(pse.clone()).decision, presentator_engine_api::PlayerStartDecision::Queue);
+        assert_eq!(supervisor.queued().unwrap().operation_id, 300);
+        supervisor.expire_lifecycle_for_test();
+        assert_eq!(supervisor.take_expired_queued().unwrap().operation_id, 300);
+
+        supervisor.apply(PlayerEvent::new(pdf.clone(), PlayerEventKind::Closed));
+        supervisor.apply(PlayerEvent::new(pdf, PlayerEventKind::ResourceReleased));
+        supervisor.reap();
+        assert_eq!(supervisor.start(pse).decision, presentator_engine_api::PlayerStartDecision::Start);
+        assert_eq!(supervisor.retired_len(), 1);
+        assert!(supervisor.shutdown_and_wait(Duration::from_secs(1)));
+
+        for (old, new) in [
+            (EngineKind::OoxmlPowerPoint, EngineKind::OoxmlPowerPoint),
+            (EngineKind::NativePowerPoint, EngineKind::Image),
+            (EngineKind::Video, EngineKind::Video),
+        ] {
+            let supervisor = PlayerSupervisorHandle::spawn(PlayerSlotPolicy::default());
+            let old_player = player(old, 10, 1, 100, "a");
+            supervisor.start(old_player.clone());
+            supervisor.close(&old_player);
+            let decision = supervisor.start(player(new, 20, 2, 200, "b")).decision;
+            assert_eq!(decision, presentator_engine_api::PlayerStartDecision::Queue, "{old:?} -> {new:?}");
+            assert!(supervisor.current().unwrap().identity().engine == old);
+            assert!(supervisor.shutdown_and_wait(Duration::from_secs(1)));
+        }
+    }
+
+    #[test]
+    fn supervisor_close_deadline_retains_unknown_resource() {
+        let supervisor = PlayerSupervisorHandle::spawn(PlayerSlotPolicy::default());
+        let original = identity();
+        supervisor.start(original.clone());
+        supervisor.apply(PlayerEvent::new(original.clone(), PlayerEventKind::ResourceCreated { surface: None }));
+        let mut close = original;
+        close.operation_id = 500;
+        assert_eq!(supervisor.close(&close), PlayerApply::Applied);
+        supervisor.expire_lifecycle_for_test();
+        let retained = supervisor.current().unwrap();
+        assert_eq!(retained.resource(), PlayerResource::Unknown);
+        assert!(retained.operation().unconfirmed);
+        assert_eq!(supervisor.retired_len(), 0);
         assert!(supervisor.shutdown_and_wait(Duration::from_secs(1)));
     }
 

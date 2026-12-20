@@ -928,6 +928,81 @@ use super::*;
     }
 
     #[test]
+    fn compatible_player_starts_while_previous_close_is_unconfirmed() {
+        let (mut show, cache, root) = cache_show("compatible_overlap");
+        let a = file("a.pdf", 'a');
+        let b = file("b.png", 'b');
+        pinned_open(&mut show, 1, 10, a.clone());
+        show.current.as_mut().unwrap().open_started = true;
+        let identity = show.players.current().unwrap().identity().clone();
+        show.apply_player_event(identity, PlayerEventKind::ResourceCreated { surface: None });
+        let (release_tx, release_rx) = channel();
+        {
+            let current = show.current.as_mut().unwrap();
+            current.closing = true;
+            current.close_posted = true;
+            current.close_operation = 90;
+            current.pdf_release = Some(release_rx);
+        }
+        let close_identity = show.player_identity(show.current.as_ref().unwrap(), 90);
+        show.players.close(&close_identity);
+        show.test_hold_finishing = true;
+
+        pinned_open(&mut show, 2, 20, b.clone());
+        assert_eq!(show.current.as_ref().map(|current| current.show_id), Some(20));
+        assert_eq!(show.finishing.as_ref().map(|finishing| finishing.show_id), Some(10));
+        assert!(!show.current_retirement_conflicts());
+        assert_eq!(show.players.retired_len(), 1);
+        assert_eq!(pin_count(&cache, &a), 1);
+        assert_eq!(pin_count(&cache, &b), 1);
+        show.status.show_id = 20;
+
+        release_tx.send(()).unwrap();
+        show.poll_pdf_release();
+        assert!(show.finishing.is_none());
+        assert_eq!(show.current.as_ref().map(|current| current.show_id), Some(20));
+        assert_eq!(show.status.show_id, 20);
+        assert_eq!(show.players.retired_len(), 0);
+        assert_eq!(pin_count(&cache, &a), 0);
+        assert_eq!(pin_count(&cache, &b), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn supervisor_deadline_cancels_only_expired_queued_open() {
+        let (mut show, cache, root) = cache_show("queued_deadline");
+        let a = file("a.pptx", 'a');
+        let b = file("b.pptx", 'b');
+        pinned_open(&mut show, 1, 10, a.clone());
+        show.current.as_mut().unwrap().open_started = true;
+        let identity = show.players.current().unwrap().identity().clone();
+        show.apply_player_event(identity, PlayerEventKind::ResourceCreated { surface: None });
+        {
+            let current = show.current.as_mut().unwrap();
+            current.closing = true;
+            current.close_posted = true;
+            current.close_operation = 90;
+        }
+        let close_identity = show.player_identity(show.current.as_ref().unwrap(), 90);
+        show.players.close(&close_identity);
+        pinned_open(&mut show, 2, 20, b.clone());
+        assert!(show.queued_open.is_some());
+        assert_eq!(pin_count(&cache, &b), 1);
+
+        show.players.expire_lifecycle_for_test();
+        show.poll_expired_queued();
+        assert!(show.queued_open.is_none());
+        assert_eq!(show.current.as_ref().map(|current| current.show_id), Some(10));
+        assert_eq!(pin_count(&cache, &a), 1);
+        assert_eq!(pin_count(&cache, &b), 0);
+        let released = show.take_released();
+        assert!(released.iter().any(|status| {
+            status.operation_id == 2 && status.show_id == 20 && status.phase == PresentationPhase::Failed
+        }));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn explicit_open_during_close_is_new_queued_intent_not_duplicate() {
         let mut show = empty_show();
         let mut a = current(5, 10, file("a.pptx", 'a'));

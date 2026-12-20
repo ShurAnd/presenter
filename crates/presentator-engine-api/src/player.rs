@@ -352,6 +352,10 @@ impl PlayerSlot {
     }
 
     pub fn start(&mut self, identity: PlayerIdentity) -> PlayerStart {
+        self.start_with_concurrency(identity, self.policy.allow_concurrent)
+    }
+
+    pub fn start_with_concurrency(&mut self, identity: PlayerIdentity, allow_concurrent: bool) -> PlayerStart {
         if !self.accepts_starts || !identity.valid_start() {
             return PlayerStart::new(PlayerStartDecision::Rejected);
         }
@@ -376,7 +380,7 @@ impl PlayerSlot {
                 }
                 return PlayerStart::new(PlayerStartDecision::Existing);
             }
-            if current.phase == PlayerPhase::Closing && !self.policy.allow_concurrent {
+            if current.phase == PlayerPhase::Closing && !allow_concurrent {
                 return self.queue(identity, false);
             }
             if current.identity.same_content(&identity)
@@ -384,7 +388,7 @@ impl PlayerSlot {
             {
                 return PlayerStart::new(PlayerStartDecision::Conflict);
             }
-            if !self.retired.is_empty() && !self.policy.allow_concurrent {
+            if !self.retired.is_empty() && !allow_concurrent {
                 return self.queue(identity, true);
             }
             if self.retired.len() >= self.policy.max_retired {
@@ -397,7 +401,7 @@ impl PlayerSlot {
                 return PlayerStart::new(PlayerStartDecision::Existing);
             }
         }
-        if !self.retired.is_empty() && !self.policy.allow_concurrent {
+        if !self.retired.is_empty() && !allow_concurrent {
             return self.queue(identity, false);
         }
         self.current = Some(PlayerRecord::new(identity));
