@@ -1,6 +1,6 @@
 # Architecture v3 — аудит отказоустойчивости и технический проект
 
-Статус: аудит исходного состояния и проект дальнейшей миграции; реализация №15.1–15.3.1 отмечена в §2.1–2.5.
+Статус: аудит исходного состояния и проект дальнейшей миграции; реализация №15.1–15.4 отмечена в §2.1–2.6.
 База аудита: `1c38a369c05c2f346e4a862594095c3406e6579d`, ветка `v3.2`.
 Версии Application API 1, Fleet Protocol 4, `.fleet` 2 и `.presentatorpack` 1 сохраняются.
 
@@ -136,8 +136,8 @@ outcome не запускает действие повторно. OOXML→Nativ
 - Sync получил bounded worker retirement без `join` в Manager: остальные Agent продолжают работу,
   budget не создаёт orphan threads, shutdown ACK ждёт реальное завершение workers. Reset floors
   монотонны по scope: старый group Reset не удаляет более новый individual boundary.
-- Player API №15.4, Supervisor/persistent StageHost №15.5, process isolation, watchdog и принудительное
-  завершение зависших Rust threads не реализованы. Консервативная блокировка несовместимого overlap,
+- Supervisor/persistent StageHost №15.5, process isolation, watchdog и принудительное завершение
+  зависших Rust threads не реализованы. Консервативная блокировка несовместимого overlap,
   физическая видимость фона и приёмка на устройствах остаются открытыми.
 
 ### 2.5. Состояние после реализации №15.3.1
@@ -157,6 +157,29 @@ outcome не запускает действие повторно. OOXML→Nativ
 - Native embedded media production path не изменён. Diagnostic probe ждёт следующее observation
   после Resume: COM возвращает миллисекунды, а Fleet status хранит целые секунды, поэтому немедленный
   `Some(0)` не является подтверждённым отсутствием playhead.
+
+### 2.6. Состояние после реализации №15.4
+
+- `presentator-engine-api` содержит typed `PlayerRequest`/`PlayerCommand`, `PlayerCapabilities`,
+  `PlayerAdapter` и явно собираемую `PlayerRegistry`. Receipt разделяет Accepted/Dispatched и
+  Rejected/Busy/Cancelled/Failed/Unconfirmed/Unsupported; completion и lifecycle evidence
+  приходят отдельно. `PlayerSlot` остаётся единственным владельцем lifecycle transitions.
+- Production adapters: Image, PDF, Raster, Video, Native PowerPoint, PSE Agent и PSE Controller.
+  Agent format execution вынесен в `src/ui/agent/players/`, Controller effects проходят через
+  Tauri adapters. Renderer/COM/PDF/video workers и PSE viewer не переписаны; новых крупных
+  зависимостей нет. `EngineKind::resolve` строго различает MaterialKind × DisplayMode и
+  возвращает ошибку для недопустимых сочетаний.
+- Capabilities отделяют engine/backend/material readiness и scoped operations; embedded mute
+  не смешивается с mute видеофайла. A01–A25 и test-only MockHtmlPlayer проверяют registration,
+  lifecycle/fault boundaries и extension без изменений ShowCoordinator/Chairman/Fleet state machines.
+- NATIVE-004 воспроизведён детерминированно: участник с подтверждённым Shown/slide/show/material,
+  но `current_media=None` раньше пропускался без media-команды. Coordinator теперь хранит bounded
+  pending только для неотправленного intent по полной identity и deadline. Готовые Agent не ждут,
+  Stop/slide/session/authority/Close отменяют pending, duplicate/transport outcomes не вызывают replay.
+  Диагностика разделяет intent/plan/eligibility/dispatch/transport/Agent/backend/observed.
+- Application probe подтвердил два дополнительных boundary дефекта: недоставленный Close теперь
+  получает Unconfirmed вместо отклонённого CloseFailed, а scoped embedded mute отделён от mute
+  видеофайла. Supervisor, persistent StageHost и process isolation остаются следующими пакетами.
 
 ## 3. Фактическая архитектура
 

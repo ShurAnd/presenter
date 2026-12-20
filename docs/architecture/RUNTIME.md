@@ -39,6 +39,38 @@ authority для новых команд и не перепривязывает 
 а адресный Closed/ResourceReleased допускается для своего physical player независимо от завершения
 старой команды.
 
+## Unified Player API и capabilities
+
+`presentator-engine-api` содержит typed `PlayerRequest`/`PlayerCommand`, `PlayerAdapter`,
+`PlayerRegistry` и `PlayerSubmission`. Adapter получает полную `PlayerIdentity`, проверяет
+capability и возвращает только результат постановки ограниченного задания. Accepted/Dispatched
+не означают Completed или физическое воспроизведение; completion, observations и release
+приходят отдельными событиями. Unsupported/Busy/Rejected/Cancelled/Failed/Unconfirmed являются
+явными результатами, тихого fallback нет. COM, HWND, XML/ZIP, чтение файлов и тяжёлое
+декодирование остаются в существующих workers, а не исполняются в общем Runtime.
+
+Registry явно регистрирует adapters и создаёт их лениво, но не владеет mutable player state.
+`PlayerSlot` остаётся единственным источником lifecycle transitions. Production подключены
+Image, PDF, Raster, Video, Native PowerPoint, PSE Agent и PSE Controller. Controller effects
+проходят через Tauri adapters, Agent format execution — через `src/ui/agent/players/`.
+Capabilities различают свойства engine, backend/material readiness и scoped operations:
+например, `embedded_media_mute` не совпадает с mute видеофайла. Fleet negotiation и
+Operator/Chairman authority остаются отдельными проверками.
+
+Engine resolution строгая:
+
+| MaterialKind | Native | PSE | Raster |
+|---|---|---|---|
+| PowerPoint | NativePowerPoint | OoxmlPowerPoint | Raster |
+| PDF | Pdf | ошибка | ошибка |
+| Image | Image | ошибка | ошибка |
+| Video | Video | ошибка | ошибка |
+| Audio | Audio | ошибка | ошибка |
+| отсутствует | None | ошибка | ошибка |
+
+`EngineKind::Html` существует только как внутренняя точка расширения contract tests;
+MockHtmlPlayer не регистрируется в production и не добавляет MaterialKind, GUI или Fleet capability.
+
 ## Identity и ordering
 
 Каждый эффект привязан к применимым session/group/show/material/generation/operation

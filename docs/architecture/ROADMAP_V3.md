@@ -185,6 +185,14 @@ queued Start; AgentShow хранит только согласованный pla
 
 ### 15.4 — Unified Player API и adapters
 
+**Состояние:** реализовано. `presentator-engine-api` содержит typed PlayerRequest/Command,
+capabilities, receipts и явно собираемую registry. Семь production adapters подключены: Image,
+PDF, Raster, Video, Native PowerPoint, PSE Agent и PSE Controller. AgentShow разделён на
+тематические player modules, Controller effects проходят через Tauri adapters. Строгая
+MaterialKind × DisplayMode × EngineKind resolution заменяет прежний classifier. MockHtmlPlayer
+и A01–A25 проверяют extension/fault boundaries без изменения Coordinator/Chairman/Fleet.
+Supervisor, persistent StageHost и process isolation не входят в пакет.
+
 - **Цель/границы:** PlayerRequest/Event/Capabilities и PlayerSlot adapter registry; Chairman/Fleet/Recovery
   не импортируют concrete drivers. HtmlPlayer показывается только mock-контрактным примером, не функцией UI.
 - **Зависимости:** №15.3.

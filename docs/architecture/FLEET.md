@@ -73,7 +73,9 @@ Raster preparation связана с SHA исходника и профилем 
 
 ShowCommand выполняется только внутри авторизованной сессии и с актуальной identity.
 Native/PSE/Raster имеют собственные подтверждения. Навигация использует bounded per-Agent
-queues; observation не порождает второй пользовательский intent.
+queues; observation не порождает второй пользовательский intent. Fleet передаёт протокольные
+команды и capabilities, но не импортирует concrete player drivers: execution находится в
+adapter registry на Agent и в Tauri Controller adapters.
 
 Chairman может быть назначен одному поддерживаемому Agent без отзыва постоянных прав
 Operator. AuthorityEpoch и accepted outcome предотвращают anti-echo. Reset Chairman

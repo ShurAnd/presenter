@@ -61,6 +61,14 @@
   имеет один владелец решения и согласованный adapter-контекст. Cache pin получил scoped ownership
   для всех ранних выходов и отмен; `cancelled_queued` сохраняет точную identity. Operation-scoped
   acceptance/failure/timeout отделены от адресных physical release events.
+- Введён единый внутренний Player API с typed requests, capabilities и registry. Семь production
+  adapters используют существующие renderers/workers; EngineKind строго разрешается по
+  MaterialKind × DisplayMode, а lifecycle остаётся у PlayerSlot. AgentShow разделён на
+  тематические player modules; Controller Stage и PSE используют общий typed dispatch.
+- Group embedded media Play больше не теряется при позднем Native media readiness: только ещё
+  не отправленное намерение удерживается ограниченно по полной identity, готовые Agent не ждут,
+  Stop/slide/session/authority отменяют pending, а отправленные действия не повторяются.
+  Недоставленный Close получает честный Unconfirmed, scoped embedded mute отделён от video mute.
 
 ### Fleet, PSE и воспроизведение
 

@@ -112,6 +112,15 @@ resources не удаляются при смене показа. Physical ident
 PlayerSlot выбирает queued Start, adapter хранит только согласованный platform-контекст и владеет
 одним cache pin на каждый принятый Open, включая отказы и отмены.
 
+`presentator-engine-api` дополняет PlayerSlot typed `PlayerRequest`/`PlayerCommand`, capabilities,
+receipts и registry. Production execution разделён на adapters Image, PDF, Raster, Video,
+Native PowerPoint, PSE Agent и PSE Controller. `EngineKind::resolve` строго различает
+MaterialKind, DisplayMode и выбранный backend; недопустимые сочетания получают явную ошибку.
+Adapter подтверждает только постановку ограниченного задания, completion приходит отдельным
+событием. `PlayerSlot` остаётся единственным владельцем lifecycle, а Platform/COM/HWND handles
+не попадают в нейтральный контракт. Тематические execution methods вынесены из AgentShow в
+`src/ui/agent/players/`; Controller использует Tauri player adapters.
+
 AgentShow разделяет заменяемые observations, operation completions и terminal lifecycle:
 обычная очередь не может вытеснить Closed/CloseFailed/Error или результат принятой операции
 без явного Unconfirmed. Sync отделяет terminal transfer/session events от Progress; переполнение

@@ -53,6 +53,10 @@ generation получает незавершённые Open/Close; старый 
 такая операция получает Failed/Unconfirmed и не replay-ится автоматически. Reset сохраняет lease
 до соответствующего Closed или честного terminal failure.
 
+PSE Agent и PSE Controller имеют отдельные production adapters общего Player API. Они исполняют
+typed Next/Previous/GoTo/trigger/media/Rebind через существующие PseBridge/OoxmlHost; semantic
+step не приравнивается к Native ClickIndex, LastViewed и одноразовые действия не повторяются.
+
 Общий `PlayerSlot` получает generation/player identity ещё при принятии queued Open. PSE Accepted
 и preparation не считаются Opened; Ready/Playing дают действующие Opened/FirstFrame/Shown evidence,
 Closed и последующее освобождение ресурса записываются отдельно. Старый lease/COM callback может
