@@ -279,7 +279,7 @@ impl ShowCoordinator {
                         "[ShowCoordinator] MEDIA_TARGET_ELIGIBILITY agent={} operation={operation} outcome=cancelled reason={reason} slide={slide} shape={shape}",
                         participant.agent_id,
                     );
-                    participant.pending_media.clear();
+                    participant.pending_media.pop_front();
                     participant.error = Some(match reason {
                         "readiness_deadline" => "медиаобъект не подтверждён до deadline; команда не отправлялась".into(),
                         "show_closing" | "slide_changed" | "superseded_by_stop" => {
@@ -287,7 +287,7 @@ impl ShowCoordinator {
                         }
                         _ => "отложенная media-команда отклонена по identity до отправки".into(),
                     });
-                    break;
+                    continue;
                 }
                 match media_eligibility(
                     participant,
@@ -304,11 +304,11 @@ impl ShowCoordinator {
                             "[ShowCoordinator] MEDIA_TARGET_ELIGIBILITY agent={} operation={operation} outcome=cancelled reason={reason}",
                             participant.agent_id,
                         );
-                        participant.pending_media.clear();
+                        participant.pending_media.pop_front();
                         participant.error = Some(format!(
                             "отложенная media-команда отменена до отправки: {reason}"
                         ));
-                        break;
+                        continue;
                     }
                     MediaEligibility::Ready => {
                         let pending = participant.pending_media.pop_front().expect("front checked");

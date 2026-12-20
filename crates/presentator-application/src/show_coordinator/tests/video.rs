@@ -894,3 +894,91 @@ fn media_readiness_two_agents_do_not_wait_for_each_other() {
     assert_ne!(plan.media[0].operation_id, ready_operation);
     assert!(pending_media(&c, "ready") == 0 && pending_media(&c, "delayed") == 0);
 }
+
+#[test]
+fn media_readiness_deadline_cancels_only_expired_independent_intent() {
+    let mut c = ShowCoordinator::default();
+    let now = Instant::now();
+    c.start(1, file(), vec![seed("a", 10)]);
+    c.update_embedded_media_capability("a", true);
+    c.on_status("a", &status(10, 1, 0, 1), now);
+    let mut id = 78_000;
+    let mut next = || { id += 1; id };
+
+    c.media_control_inner(
+        1,
+        6,
+        MediaControl::Play,
+        None,
+        Some(media_identity(1, 6)),
+        now,
+        &mut next,
+    ).unwrap();
+    let expired_operation = c.active().unwrap().participants["a"].pending_media[0].command.operation_id;
+    c.media_control_inner(
+        1,
+        7,
+        MediaControl::Play,
+        None,
+        Some(media_identity(1, 7)),
+        now + Duration::from_millis(1500),
+        &mut next,
+    ).unwrap();
+    let valid_operation = c.active().unwrap().participants["a"].pending_media[1].command.operation_id;
+
+    let expired = c.pump_pending_media(now + Duration::from_millis(2100));
+    assert!(expired.media.is_empty());
+    assert_eq!(pending_media(&c, "a"), 1);
+    assert_eq!(
+        c.active().unwrap().participants["a"].pending_media[0].command.operation_id,
+        valid_operation
+    );
+    assert_ne!(expired_operation, valid_operation);
+
+    let plan = c.on_status_reconciled(
+        "a",
+        &status_with_media(10, 1, vec![media_obj(7, true)], 2),
+        now + Duration::from_millis(2200),
+        &mut next,
+    );
+    assert_eq!(plan.media.len(), 1);
+    assert_eq!(plan.media[0].operation_id, valid_operation);
+    assert_eq!(plan.media[0].shape_id, 7);
+    assert_eq!(pending_media(&c, "a"), 0);
+
+    let duplicate = c.on_status_reconciled(
+        "a",
+        &status_with_media(10, 1, vec![media_obj(7, true)], 3),
+        now + Duration::from_millis(2300),
+        &mut next,
+    );
+    assert!(duplicate.media.is_empty());
+}
+
+#[test]
+fn media_readiness_of_one_object_does_not_confirm_another() {
+    let mut c = ShowCoordinator::default();
+    let now = Instant::now();
+    c.start(1, file(), vec![seed("a", 10)]);
+    c.update_embedded_media_capability("a", true);
+    c.on_status("a", &status(10, 1, 0, 1), now);
+    let mut id = 79_000;
+    let mut next = || { id += 1; id };
+
+    c.media_control(1, 6, MediaControl::Play, &mut next).unwrap();
+    let missing_operation = c.active().unwrap().participants["a"].pending_media[0].command.operation_id;
+    c.media_control(1, 7, MediaControl::Play, &mut next).unwrap();
+    let ready_operation = c.active().unwrap().participants["a"].pending_media[1].command.operation_id;
+
+    let plan = c.on_status_reconciled(
+        "a",
+        &status_with_media(10, 1, vec![media_obj(7, true)], 2),
+        now,
+        &mut next,
+    );
+    assert_eq!(plan.media.len(), 1);
+    assert_eq!(plan.media[0].operation_id, ready_operation);
+    assert_eq!(plan.media[0].shape_id, 7);
+    assert!(plan.media.iter().all(|command| command.operation_id != missing_operation));
+    assert_eq!(pending_media(&c, "a"), 0);
+}
