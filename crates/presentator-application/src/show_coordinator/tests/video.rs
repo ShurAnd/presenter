@@ -41,7 +41,8 @@ use super::*;
 
         // Старый Agent без capability не получает команду.
         c.update_embedded_media_capability("b", false);
-        assert!(c.media_control(1, 5, MediaControl::Play, &mut next).is_err());
+        assert!(c.media_control_scoped(1, 5, MediaControl::Play, Some("b"), &mut next).is_err());
+        assert_eq!(c.active().unwrap().participants["b"].pending_media.len(), 0);
     }
 
     #[test]
@@ -609,4 +610,287 @@ fn embedded_mute_is_capability_gated_and_scoped() {
     assert_eq!(group.media.len(), 1);
     assert_eq!(group.media[0].agent_id, "a");
     assert_eq!(group.media[0].control, MediaControl::Unmute);
+}
+
+
+#[test]
+fn media_readiness_delayed_dispatches_original_intent_once() {
+    let mut c = ShowCoordinator::default();
+    let now = Instant::now();
+    c.start(1, file(), vec![seed("a", 10)]);
+    c.update_embedded_media_capability("a", true);
+    let mut id = 70_000;
+    let mut next = || { id += 1; id };
+    c.go_to(2, now, &mut next).unwrap();
+    c.on_status("a", &status(10, 2, 0, 2), now);
+
+    let plan = c
+        .media_control(2, 6, MediaControl::Play, &mut next)
+        .expect("не отправленное намерение ожидает media readiness");
+    assert!(plan.media.is_empty());
+    assert_eq!(plan.media_pending, 1);
+
+    let plan = c.on_status_reconciled(
+        "a",
+        &status_with_media(10, 2, vec![media_obj(6, true)], 3),
+        now,
+        &mut next,
+    );
+    assert_eq!(plan.media.len(), 1);
+    assert_eq!(plan.media[0].agent_id, "a");
+    assert_eq!(plan.media[0].control, MediaControl::Play);
+
+    let duplicate = c.on_status_reconciled(
+        "a",
+        &status_with_media(10, 2, vec![media_obj(6, true)], 4),
+        now,
+        &mut next,
+    );
+    assert!(duplicate.media.is_empty());
+}
+
+
+fn media_identity(slide: u32, shape_id: u32) -> presentator_core::interactive::MediaIdentity {
+    presentator_core::interactive::MediaIdentity {
+        presentation_sha256: file().sha256,
+        slide_id: 255 + slide,
+        slide_number: slide,
+        shape_id,
+        relationship_id: "rId3".into(),
+        action_id: Some(2),
+    }
+}
+
+fn pending_media(c: &ShowCoordinator, agent: &str) -> usize {
+    c.active().unwrap().participants[agent].pending_media.len()
+}
+
+#[test]
+fn media_readiness_empty_list_is_not_delayed_readiness() {
+    let mut c = ShowCoordinator::default();
+    let now = Instant::now();
+    c.start(1, file(), vec![seed("a", 10)]);
+    c.update_embedded_media_capability("a", true);
+    c.on_status("a", &status_with_media(10, 1, vec![], 1), now);
+    let mut id = 71_000;
+    let mut next = || { id += 1; id };
+
+    assert!(c.media_control(1, 6, MediaControl::Play, &mut next).is_err());
+    assert_eq!(pending_media(&c, "a"), 0);
+    let plan = c.on_status_reconciled(
+        "a",
+        &status_with_media(10, 1, vec![media_obj(6, true)], 2),
+        now,
+        &mut next,
+    );
+    assert!(plan.media.is_empty(), "подтверждённое ранее отсутствие объекта не создаёт pending");
+}
+
+#[test]
+fn media_readiness_preserves_order_and_stop_cancels_older_play() {
+    let mut c = ShowCoordinator::default();
+    let now = Instant::now();
+    c.start(1, file(), vec![seed("a", 10)]);
+    c.update_embedded_media_capability("a", true);
+    c.on_status("a", &status(10, 1, 0, 1), now);
+    let mut id = 72_000;
+    let mut next = || { id += 1; id };
+
+    c.media_control(1, 6, MediaControl::Play, &mut next).unwrap();
+    c.media_control(1, 6, MediaControl::Pause, &mut next).unwrap();
+    c.media_control(1, 6, MediaControl::Resume, &mut next).unwrap();
+    let plan = c.on_status_reconciled(
+        "a",
+        &status_with_media(10, 1, vec![media_obj(6, true)], 2),
+        now,
+        &mut next,
+    );
+    let controls: Vec<_> = plan.media.iter().map(|command| command.control).collect();
+    assert_eq!(controls, [MediaControl::Play, MediaControl::Pause, MediaControl::Resume]);
+
+    let mut delayed = status(10, 1, 0, 3);
+    delayed.media = None;
+    c.on_status("a", &delayed, now);
+    c.media_control(1, 6, MediaControl::Play, &mut next).unwrap();
+    c.media_control(1, 6, MediaControl::Pause, &mut next).unwrap();
+    c.media_control(1, 6, MediaControl::Stop, &mut next).unwrap();
+    assert_eq!(pending_media(&c, "a"), 1);
+    let plan = c.on_status_reconciled(
+        "a",
+        &status_with_media(10, 1, vec![media_obj(6, true)], 4),
+        now,
+        &mut next,
+    );
+    assert_eq!(plan.media.len(), 1);
+    assert_eq!(plan.media[0].control, MediaControl::Stop);
+    assert!(plan.media.iter().all(|command| command.control != MediaControl::Play));
+}
+
+#[test]
+fn media_readiness_after_slide_change_and_close_is_cancelled() {
+    for close in [false, true] {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(1, file(), vec![seed("a", 10)]);
+        c.update_embedded_media_capability("a", true);
+        c.go_to(2, now, &mut || 20).unwrap();
+        c.on_status("a", &status(10, 2, 0, 1), now);
+        let mut id = 73_000;
+        let mut next = || { id += 1; id };
+        c.media_control(2, 6, MediaControl::Play, &mut next).unwrap();
+        assert_eq!(pending_media(&c, "a"), 1);
+
+        if close {
+            c.close_active();
+        } else {
+            c.go_to(3, now, &mut next).unwrap();
+        }
+        let plan = c.on_status_reconciled(
+            "a",
+            &status_with_media(10, if close { 2 } else { 3 }, vec![media_obj(6, true)], 2),
+            now,
+            &mut next,
+        );
+        assert!(plan.media.is_empty(), "close={close}");
+        assert_eq!(pending_media(&c, "a"), 0, "close={close}");
+    }
+}
+
+#[test]
+fn media_readiness_after_reconnect_is_not_replayed() {
+    let mut c = ShowCoordinator::default();
+    let now = Instant::now();
+    c.start(1, file(), vec![seed("a", 10)]);
+    c.authorize_session("a", 1);
+    c.update_embedded_media_capability("a", true);
+    c.on_status("a", &status(10, 1, 0, 1), now);
+    let mut id = 74_000;
+    let mut next = || { id += 1; id };
+    c.media_control(1, 6, MediaControl::Play, &mut next).unwrap();
+
+    c.on_offline("a", 1);
+    c.authorize_session("a", 2);
+    let mut ready = status_with_media(10, 1, vec![media_obj(6, true)], 2);
+    ready.session_id = 2;
+    let plan = c.on_status_reconciled("a", &ready, now, &mut next);
+    assert!(plan.media.is_empty());
+    assert_eq!(pending_media(&c, "a"), 0);
+}
+
+#[test]
+fn media_readiness_deadline_and_transport_rejection_do_not_retry() {
+    let mut c = ShowCoordinator::default();
+    let now = Instant::now();
+    c.start(1, file(), vec![seed("a", 10)]);
+    c.update_embedded_media_capability("a", true);
+    c.on_status("a", &status(10, 1, 0, 1), now);
+    let mut id = 75_000;
+    let mut next = || { id += 1; id };
+    c.media_control(1, 6, MediaControl::Play, &mut next).unwrap();
+    assert!(c.pump_pending_media(now + Duration::from_secs(3)).media.is_empty());
+    assert_eq!(pending_media(&c, "a"), 0);
+
+    c.media_control(1, 6, MediaControl::Play, &mut next).unwrap();
+    let plan = c.on_status_reconciled(
+        "a",
+        &status_with_media(10, 1, vec![media_obj(6, true)], 2),
+        now,
+        &mut next,
+    );
+    assert_eq!(plan.media.len(), 1);
+    let operation = plan.media[0].operation_id;
+    c.on_reject("a", 1, operation, "transport rejected".into());
+    assert!(c.pump_pending_media(now).media.is_empty());
+    let duplicate = c.on_status_reconciled(
+        "a",
+        &status_with_media(10, 1, vec![media_obj(6, true)], 3),
+        now,
+        &mut next,
+    );
+    assert!(duplicate.media.is_empty());
+}
+
+#[test]
+fn media_readiness_native_pse_and_raster_are_independent() {
+    for second_mode in [DisplayMode::Pse, DisplayMode::Raster] {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start_with_modes(
+            1,
+            file(),
+            vec![seed("native", 10), seed("other", 20)],
+            &BTreeMap::from([
+                ("native".to_string(), DisplayMode::Native),
+                ("other".to_string(), second_mode),
+            ]),
+        );
+        c.update_embedded_media_capability("native", true);
+        c.update_embedded_media_capability("other", true);
+        c.on_status("native", &status(10, 1, 0, 1), now);
+        let mut other = status_with_media(20, 1, vec![media_obj(6, true)], 1);
+        other.display_mode = second_mode;
+        c.on_status("other", &other, now);
+        let mut id = 76_000;
+        let mut next = || { id += 1; id };
+
+        let plan = c.media_control_inner(
+            1,
+            6,
+            MediaControl::Play,
+            None,
+            Some(media_identity(1, 6)),
+            now,
+            &mut next,
+        ).unwrap();
+        if second_mode == DisplayMode::Pse {
+            assert_eq!(plan.media.len(), 1);
+            assert_eq!(plan.media[0].agent_id, "other");
+            assert_eq!(plan.media_pending, 1);
+        } else {
+            assert!(plan.media.is_empty());
+            assert_eq!(plan.media_pending, 1);
+            assert_eq!(pending_media(&c, "other"), 0);
+        }
+
+        let plan = c.on_status_reconciled(
+            "native",
+            &status_with_media(10, 1, vec![media_obj(6, true)], 2),
+            now,
+            &mut next,
+        );
+        assert_eq!(plan.media.len(), 1);
+        assert_eq!(plan.media[0].agent_id, "native");
+        assert_eq!(pending_media(&c, "native"), 0);
+        assert_eq!(pending_media(&c, "other"), 0);
+    }
+}
+
+#[test]
+fn media_readiness_two_agents_do_not_wait_for_each_other() {
+    let mut c = ShowCoordinator::default();
+    let now = Instant::now();
+    c.start(1, file(), vec![seed("ready", 10), seed("delayed", 20)]);
+    for agent in ["ready", "delayed"] {
+        c.update_embedded_media_capability(agent, true);
+    }
+    c.on_status("ready", &status_with_media(10, 1, vec![media_obj(6, true)], 1), now);
+    c.on_status("delayed", &status(20, 1, 0, 1), now);
+    let mut id = 77_000;
+    let mut next = || { id += 1; id };
+
+    let plan = c.media_control(1, 6, MediaControl::Play, &mut next).unwrap();
+    assert_eq!(plan.media.len(), 1);
+    assert_eq!(plan.media[0].agent_id, "ready");
+    let ready_operation = plan.media[0].operation_id;
+    assert_eq!(pending_media(&c, "delayed"), 1);
+    let plan = c.on_status_reconciled(
+        "delayed",
+        &status_with_media(20, 1, vec![media_obj(6, true)], 2),
+        now,
+        &mut next,
+    );
+    assert_eq!(plan.media.len(), 1);
+    assert_eq!(plan.media[0].agent_id, "delayed");
+    assert_ne!(plan.media[0].operation_id, ready_operation);
+    assert!(pending_media(&c, "ready") == 0 && pending_media(&c, "delayed") == 0);
 }

@@ -1,3 +1,5 @@
+mod media;
+
 use presentator_diagnostics::jlog;
 use presentator_fleet::protocol::{
     ChairmanAuthorityAck, ChairmanAuthorityState, ChairmanInputMode, ChairmanNavigationEvent, FileMeta,
@@ -474,6 +476,7 @@ pub struct Participant {
     pub embedded_media_mute: bool,
     /// Подтверждённый список медиа текущего слайда; None — недоступен.
     pub current_media: Option<Vec<MediaObjectStatus>>,
+    pub(crate) pending_media: VecDeque<media::PendingMediaIntent>,
     pub total_slides: Option<u32>,
     /// Клавиатурный фокус Agent — отдельное от синхронизации позиции состояние.
     pub focus: PresentationFocus,
@@ -537,6 +540,7 @@ impl Participant {
             embedded_media: false,
             embedded_media_mute: false,
             current_media: None,
+            pending_media: VecDeque::new(),
             total_slides: None,
             focus: PresentationFocus::NotApplicable,
             state_seq: 0,
@@ -1163,6 +1167,8 @@ pub struct NavigationPlan {
     pub native_actions: Vec<NativeActionCommand>,
     /// 6.7.3: команды встроенному медиа Native-участников.
     pub media: Vec<MediaGroupCommand>,
+    /// Принятые, но ещё не отправленные намерения, ожидающие media readiness.
+    pub media_pending: usize,
     pub open: Vec<OpenCommand>,
     /// Open, созданный управляемым переключением режима, а не recovery.
     pub transition_open: Vec<OpenCommand>,
@@ -2582,6 +2588,7 @@ impl ShowCoordinator {
         if had_transfer || had_chairman || had_appointment {
             self.chairman_intent_seq = self.chairman_intent_seq.saturating_add(1).max(1);
             self.cancel_native_actions(reason, None);
+            self.cancel_pending_media("authority_changed", None);
         }
         self.revoke_authority(reason);
     }
@@ -3344,6 +3351,7 @@ impl ShowCoordinator {
             .is_some_and(|previous| *previous != session_id);
         if session_changed {
             self.cancel_native_actions("session changed", Some(agent_id));
+            self.cancel_pending_media("session_changed", Some(agent_id));
         }
         self.authorized.insert(agent_id.to_string(), session_id);
         if self.chairman_revocation.as_ref().is_some_and(|pending| pending.0 == agent_id && pending.1 != session_id) {
@@ -3375,6 +3383,7 @@ impl ShowCoordinator {
                     participant.session_id = session_id;
                     participant.state_seq = 0;
                     participant.pending = None;
+                    participant.pending_media.clear();
                     participant.inflight = None;
                     // Режим и show_id — желаемое состояние Controller. Фактические
                     // данные прежней сессии больше не являются доказательством.
@@ -3433,6 +3442,7 @@ impl ShowCoordinator {
         self.chairman_revocation = None;
         self.authorized.clear();
         self.cancel_native_actions("fleet sessions revoked", None);
+        self.cancel_pending_media("sessions_revoked", None);
         if let Some(active) = self.active.as_mut() {
             for participant in active.participants.values_mut() {
                 if participant.agent_id != LOCAL_TARGET {
@@ -5179,6 +5189,7 @@ impl ShowCoordinator {
         self.restore_operations.clear();
         self.abort_chairman_control("мероприятие завершается");
         self.cancel_native_actions("show closing", None);
+        self.cancel_pending_media("show_closing", None);
         if let Some(active) = self.active.as_mut() {
             active.closing = true;
             active
@@ -7355,9 +7366,10 @@ impl ShowCoordinator {
                     })
                 });
                 if has_native {
-                    match self.media_control_inner(slide, shape_id, control, None, Some(media), next_operation) {
+                    match self.media_control_inner(slide, shape_id, control, None, Some(media), now, next_operation) {
                         Ok(native_plan) => {
                             let count = native_plan.media.len();
+                            plan.media_pending = native_plan.media_pending;
                             plan.media.extend(native_plan.media);
                             plan.notice = native_plan.notice;
                             if let Some(last) = self.active.as_mut().and_then(|active| active.last_navigation.as_mut()) {
@@ -8176,118 +8188,6 @@ impl ShowCoordinator {
         )
     }
 
-    /// Управление одним встроенным медиаобъектом текущего слайда на всех
-    /// подходящих Native-участниках. Назначение Chairman не отзывает права Operator.
-    pub fn media_control(
-        &mut self,
-        slide: u32,
-        shape_id: i32,
-        control: MediaControl,
-        next_operation: &mut dyn FnMut() -> u64
-    ) -> Result<NavigationPlan, String> {
-        self.media_control_inner(slide, shape_id, control, None, None, next_operation)
-    }
-
-    pub fn media_control_scoped(
-        &mut self,
-        slide: u32,
-        shape_id: i32,
-        control: MediaControl,
-        agent_id: Option<&str>,
-        next_operation: &mut dyn FnMut() -> u64
-    ) -> Result<NavigationPlan, String> {
-        self.media_control_inner(slide, shape_id, control, agent_id, None, next_operation)
-    }
-
-    fn media_control_inner(
-        &mut self,
-        slide: u32,
-        shape_id: i32,
-        control: MediaControl,
-        target_agent_id: Option<&str>,
-        media_identity: Option<presentator_core::interactive::MediaIdentity>,
-        next_operation: &mut dyn FnMut() -> u64
-    ) -> Result<NavigationPlan, String> {
-        let active = self.active.as_ref().ok_or("нет активной группы показа")?;
-        if active.kind != Some(MaterialKind::PowerPoint) {
-            return Err("встроенное медиа доступно только для Native/PSE".into());
-        }
-        if active.closing {
-            return Err("группа показа закрывается".into());
-        }
-        if active.target_slide.index() != Some(slide) {
-            return Err("медиа относится не к текущему слайду".into());
-        }
-        let material_sha = active.material.sha256.clone();
-        let mut plan = NavigationPlan::default();
-        let mut skipped = 0usize;
-        for participant in active.participants.values() {
-            if target_agent_id.is_some_and(|target| participant.agent_id != target) {
-                continue;
-            }
-            if !participant.online
-                || !matches!(participant.display_mode, DisplayMode::Native | DisplayMode::Pse)
-            {
-                skipped += 1;
-                continue;
-            }
-            if participant.phase != PresentationPhase::Shown
-                || participant.locally_closed
-                || participant.actual_show_id != Some(participant.show_id)
-                || participant.current_position != Some(ShowPosition::Indexed(slide))
-                || !participant.actual_material.as_ref().is_some_and(|file| {
-                    file.sha256.eq_ignore_ascii_case(&material_sha)
-                        && file.size == active.material.size
-                })
-            {
-                skipped += 1;
-                continue;
-            }
-            let media_present = participant
-                .current_media
-                .as_ref()
-                .is_some_and(|media| media.iter().any(|item| item.shape_id == shape_id));
-            if !media_present {
-                skipped += 1;
-                continue;
-            }
-            let operation_id = next_operation();
-            let supported = if matches!(control, MediaControl::Mute | MediaControl::Unmute) {
-                participant.embedded_media_mute
-            } else {
-                participant.embedded_media
-            };
-            if !supported {
-                skipped += 1;
-                continue;
-            }
-            plan.media.push(MediaGroupCommand {
-                agent_id: participant.agent_id.clone(),
-                session_id: participant.session_id,
-                show_id: participant.show_id,
-                operation_id,
-                presentation_sha256: material_sha.clone(),
-                slide_number: slide,
-                shape_id,
-                control,
-                media: media_identity.clone(),
-            });
-        }
-        if plan.media.is_empty() {
-            return Err(if skipped > 0 {
-                "нет Native/PSE участников с подтверждённым медиаобъектом".into()
-            } else {
-                "медиаобъект не найден на текущем слайде".into()
-            });
-        }
-        if skipped > 0 {
-            plan.notice = Some(format!(
-                "Управление медиа применено не ко всем участникам: пропущено {skipped}"
-            ));
-        }
-        Ok(plan)
-    }
-
     /// Ручная синхронизация может повторить восстановление или согласование
     /// режима после явной ошибки. Автоматически этот метод не вызывается.
     fn reconcile_manual_modes(&mut self, now: Instant) {
@@ -8982,6 +8882,7 @@ impl ShowCoordinator {
             command.control,
             None,
             None,
+            Instant::now(),
             next_operation
         )?;
         if let Some(chairman) = self.chairman.as_mut() {
@@ -9878,6 +9779,9 @@ impl ShowCoordinator {
             }
             self.finish_active_if_closed();
             self.validate_chairman();
+            let mut media = self.pump_pending_media(now);
+            plan.media.append(&mut media.media);
+            plan.media_pending = media.media_pending;
             return plan;
         }
 
@@ -10966,6 +10870,7 @@ impl ShowCoordinator {
             );
         if offline_is_current {
             self.cancel_native_actions("agent offline", Some(agent_id));
+            self.cancel_pending_media("agent_offline", Some(agent_id));
         }
         let authority = self.chairman.as_ref().is_some_and(|chairman| {
             chairman.agent_id == agent_id && chairman.session_id == session_id
@@ -10983,6 +10888,7 @@ impl ShowCoordinator {
             if let Some(participant) = active.participants.get_mut(agent_id) {
                 if participant.session_id == session_id {
                     participant.online = false;
+                    participant.pending_media.clear();
                     if let Some(pending) = participant.pending.as_mut() {
                         pending.error = Some("соединение прервано до подтверждения перехода".into());
                     }
@@ -11426,6 +11332,7 @@ fn session_matches(participant: &mut Participant, status: &PresentationStatus, t
     participant.state_seq = 0;
     participant.semantic_clicks.clear();
     participant.pending = None;
+    participant.pending_media.clear();
     participant.inflight = None;
     participant.error = None;
     true
@@ -11469,6 +11376,7 @@ fn apply_status(participant: &mut Participant, status: &PresentationStatus, kind
     participant.current_position = current_position;
     if previous_position != current_position {
         participant.current_media = None;
+        participant.pending_media.clear();
     }
     if kind == Some(MaterialKind::PowerPoint) && status.display_mode == DisplayMode::Native {
         participant.current_click = status.click_index;

@@ -247,6 +247,7 @@ impl ShowEventOutcome {
         if plan.commands.is_empty()
             && plan.native_actions.is_empty()
             && plan.media.is_empty()
+            && plan.media_pending == 0
             && plan.open.is_empty()
             && plan.transition_open.is_empty()
             && plan.close.is_empty()
@@ -540,6 +541,10 @@ impl ShowService {
             return NavigationPlan::default();
         }
         self.mutate().pump_native_actions(None, now)
+    }
+
+    pub fn pump_pending_media(&mut self, now: Instant) -> NavigationPlan {
+        self.mutate().pump_pending_media(now)
     }
 
     pub fn synchronize(

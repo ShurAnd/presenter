@@ -121,6 +121,8 @@ pub struct ShowRuntime {
     last_effect_status: Option<String>,
     last_dispatch_sent: usize,
     last_dispatch_failed: usize,
+    last_media_dispatch_sent: usize,
+    last_media_dispatch_failed: usize,
     return_sent: HashMap<String, (u64, Option<ShowReturnState>)>,
     last_chairman_send: Option<(String, u64, Instant)>,
     recovery_hint: Option<ShowRecoveryHint>,
@@ -150,6 +152,8 @@ impl ShowRuntime {
             last_effect_status: None,
             last_dispatch_sent: 0,
             last_dispatch_failed: 0,
+            last_media_dispatch_sent: 0,
+            last_media_dispatch_failed: 0,
             return_sent: HashMap::new(),
             last_chairman_send: None,
             recovery_hint: None,
@@ -1189,11 +1193,15 @@ impl ShowRuntime {
         self.dispatch_plan(plan.clone(), registry, now, &mut next);
         let last = self.service.snapshot().playback.last_navigation;
         presentator_diagnostics::jlog!(
-            "[ShowRuntime] OOXML_NAV_DISPATCH intent={} effect={} native={} slides={} dispatch_us={}",
+            "[ShowRuntime] OOXML_NAV_DISPATCH intent={} effect={} native={} slides={} media={} media_pending={} media_sent={} media_failed={} dispatch_us={}",
             last.as_ref().map_or(0, |last| last.operation_id),
             last.as_ref().map_or(0, |last| last.effect_id),
             plan.native_actions.len(),
             plan.commands.len(),
+            plan.media.len(),
+            plan.media_pending,
+            self.last_media_dispatch_sent,
+            self.last_media_dispatch_failed,
             started.elapsed().as_micros()
         );
         self.drain_local_navigation(now, registry);
@@ -1210,6 +1218,7 @@ impl ShowRuntime {
                     && plan.close.is_empty()
                     && plan.video.is_empty()
                     && plan.media.is_empty()
+                    && plan.media_pending == 0
                     && plan.notice.is_none() => {}
                 Ok(plan) => self.dispatch_plan(plan, registry, now, &mut next),
                 Err(error) => {
@@ -1793,6 +1802,10 @@ impl ShowRuntime {
         if !native_plan.native_actions.is_empty() || !native_plan.commands.is_empty() {
             self.dispatch_plan(native_plan, registry, now, &mut next);
         }
+        let media_plan = self.service.pump_pending_media(now);
+        if !media_plan.media.is_empty() {
+            self.dispatch_plan(media_plan, registry, now, &mut next);
+        }
         self.service.expire_transitions(now);
         self.service.restore_tick(now);
         let _ = self.service.validate_chairman();
@@ -2174,6 +2187,15 @@ impl ShowRuntime {
             sink,
             &mut raster,
         );
+        self.last_media_dispatch_failed = result
+            .failures
+            .iter()
+            .filter(|failure| failure.kind == "media")
+            .count();
+        self.last_media_dispatch_sent = plan
+            .media
+            .len()
+            .saturating_sub(self.last_media_dispatch_failed);
         for command in &plan.native_actions {
             let dispatch = if view.ppt_closing {
                 Err("показ закрывается до отправки NativeAction".to_string())

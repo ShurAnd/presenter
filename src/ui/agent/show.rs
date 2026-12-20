@@ -1,5 +1,7 @@
 use crate::*;
 use super::native_stage;
+#[path = "players/media.rs"]
+mod player_media;
 use presentator_core::interactive::{InteractiveTrigger, MediaIdentity, TriggerIdentity};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -2270,163 +2272,6 @@ impl AgentShow {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn media_control(
-        &mut self,
-        session_id: u64,
-        operation_id: u64,
-        show_id: u64,
-        presentation_sha256: &str,
-        slide_number: u32,
-        shape_id: i32,
-        control: MediaControl,
-        media_identity: Option<MediaIdentity>,
-        agent: &AgentHandle
-    ) {
-        let Some(current) = self.current.as_ref() else {
-            agent.reject_presentation(
-                session_id,
-                operation_id,
-                show_id,
-                "медиа не открыто".into()
-            );
-            return;
-        };
-        if current.display_mode == DisplayMode::Pse {
-            let valid = current.kind == MaterialKind::PowerPoint
-                && current.show_id == show_id
-                && !current.closing
-                && current.file.sha256.eq_ignore_ascii_case(presentation_sha256)
-                && self.status.current_slide == Some(slide_number);
-            let Some(identity) = media_identity.filter(|identity| {
-                identity.is_valid()
-                    && identity.slide_number == slide_number
-                    && u32::try_from(shape_id).ok() == Some(identity.shape_id)
-                    && identity.presentation_sha256.eq_ignore_ascii_case(&current.file.sha256)
-            }) else {
-                agent.reject_presentation(session_id, operation_id, show_id, "PSE media identity отсутствует или не совпадает".into());
-                return;
-            };
-            if !valid {
-                agent.reject_presentation(session_id, operation_id, show_id, "PSE media command имеет устаревшую identity".into());
-                return;
-            }
-            if let Err(error) = self.pse.media(operation_id, show_id, identity, control) {
-                agent.reject_presentation(session_id, operation_id, show_id, error);
-            }
-            return;
-        }
-        if current.kind != MaterialKind::PowerPoint
-            || current.display_mode != DisplayMode::Native
-            || current.show_id != show_id
-            || current.closing
-        {
-            agent.reject_presentation(
-                session_id,
-                operation_id,
-                show_id,
-                "команда не относится к текущему Native PowerPoint".into()
-            );
-            return;
-        }
-        if !current
-            .file
-            .sha256
-            .eq_ignore_ascii_case(presentation_sha256)
-        {
-            agent.reject_presentation(
-                session_id,
-                operation_id,
-                show_id,
-                "команда относится к другому материалу".into()
-            );
-            return;
-        }
-        if self.status.current_slide != Some(slide_number) {
-            agent.reject_presentation(
-                session_id,
-                operation_id,
-                show_id,
-                "слайд медиа уже изменился".into()
-            );
-            return;
-        }
-        if let Some(identity) = media_identity.as_ref() {
-            let identity_matches = identity.is_valid()
-                && identity.slide_number == slide_number
-                && u32::try_from(shape_id).ok() == Some(identity.shape_id)
-                && identity.presentation_sha256.eq_ignore_ascii_case(&current.file.sha256);
-            let locally_resolved = self.animation_analysis_sha.as_deref().is_some_and(|sha| {
-                sha.eq_ignore_ascii_case(&current.file.sha256)
-            }) && self.animation_analysis.as_ref().is_some_and(|analysis| {
-                resolve_native_media(analysis, &current.file.sha256, &identity).is_some()
-            });
-            if !identity_matches || !locally_resolved {
-                let candidates = self.animation_analysis.as_ref().map(|analysis| {
-                    analysis.embedded_media.iter().map(|candidate| candidate.id.clone()).collect::<Vec<_>>()
-                });
-                jlog!(
-                    "[AgentShow] MEDIA_IDENTITY_REJECT operation={operation_id} identity_matches={identity_matches} locally_resolved={locally_resolved} analysis_sha={:?} identity={identity:?} candidates={candidates:?}",
-                    self.animation_analysis_sha
-                );
-                agent.reject_presentation(
-                    session_id,
-                    operation_id,
-                    show_id,
-                    "media identity не подтверждена локальным PPTX analysis Agent".into()
-                );
-                return;
-            }
-        }
-        if operation_id == 0 || operation_id <= self.media_last_operation {
-            jlog!(
-                "[AgentShow] MEDIA_STALE operation={operation_id} last={} show={show_id}",
-                self.media_last_operation
-            );
-            return;
-        }
-        let Some(media) = self.media.as_ref() else {
-            agent.reject_presentation(
-                session_id,
-                operation_id,
-                show_id,
-                "список медиа текущего слайда не подтверждён".into()
-            );
-            return;
-        };
-        if !media.iter().any(|item| item.id == shape_id) {
-            agent.reject_presentation(
-                session_id,
-                operation_id,
-                show_id,
-                "медиаобъект отсутствует на текущем слайде".into()
-            );
-            return;
-        }
-        self.media_last_operation = operation_id;
-        match self.host.media_checked(
-            current.com_gen,
-            operation_id,
-            slide_number as usize,
-            shape_id,
-            control,
-            media_identity
-        ) {
-            Ok(()) => {
-                self.status.operation_id = operation_id;
-                self.status.show_id = show_id;
-                self.status.error = None;
-                self.dirty = true;
-                jlog!(
-                    "[AgentShow] MEDIA_ACCEPTED operation={operation_id} show={show_id} slide={slide_number} shape={shape_id} control={control:?}"
-                );
-            }
-            Err(error) => {
-                agent.reject_presentation(session_id, operation_id, show_id, error);
-            }
-        }
-    }
-
     fn video_control(
         &mut self,
         session_id: u64,
@@ -2945,6 +2790,17 @@ impl AgentShow {
                     if let Some(media) = observation.media.as_ref() {
                         jlog!(
                             "[AgentShow] PSE_MEDIA_OBSERVED shape={} control={:?} playing={} position_ms={:?} duration_ms={:?} muted={:?}",
+                            media.media.shape_id,
+                            media.control,
+                            media.playing,
+                            media.position_ms,
+                            media.duration_ms,
+                            media.muted
+                        );
+                        jlog!(
+                            "[AgentShow] MEDIA_OBSERVED backend=pse operation={} slide={} shape={} control={:?} playing={} position_ms={:?} duration_ms={:?} muted={:?}",
+                            self.status.operation_id,
+                            media.media.slide_number,
                             media.media.shape_id,
                             media.control,
                             media.playing,
@@ -6573,6 +6429,11 @@ impl AgentShow {
                     .as_ref()
                     .is_some_and(|current| current.com_gen == gen && !current.closing);
                 if current_match {
+                    jlog!(
+                        "[AgentShow] MEDIA_BACKEND_RESULT generation={gen} operation={request_id} result={} error={:?}",
+                        if result.is_ok() { "completed" } else { "failed" },
+                        result.as_ref().err(),
+                    );
                     self.status.operation_id = request_id;
                     self.status.error = result.err();
                     if let Some(error) = self.status.error.as_deref() {
@@ -6921,6 +6782,16 @@ impl AgentShow {
                 for item in media {
                     jlog!(
                         "[AgentShow] MEDIA_STATUS slide={:?} shape={} state={:?} position={:?} duration={:?} muted={:?}",
+                        self.status.current_slide,
+                        item.shape_id,
+                        item.state,
+                        item.position,
+                        item.duration,
+                        item.muted
+                    );
+                    jlog!(
+                        "[AgentShow] MEDIA_OBSERVED backend=native operation={} slide={:?} shape={} state={:?} position={:?} duration={:?} muted={:?}",
+                        self.status.operation_id,
                         self.status.current_slide,
                         item.shape_id,
                         item.state,

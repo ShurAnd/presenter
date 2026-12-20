@@ -462,7 +462,22 @@ pub fn execute_actions(
     }
 
     for command in media {
+        presentator_diagnostics::jlog!(
+            "[ShowDispatch] MEDIA_DISPATCH agent={} session={} operation={} show={} slide={} shape={} control={:?}",
+            command.agent_id,
+            command.session_id,
+            command.operation_id,
+            command.show_id,
+            command.slide_number,
+            command.shape_id,
+            command.control,
+        );
         if !valid_session(view, &command.agent_id, command.session_id) {
+            presentator_diagnostics::jlog!(
+                "[ShowDispatch] MEDIA_TRANSPORT_RESULT agent={} operation={} result=rejected reason=stale_session",
+                command.agent_id,
+                command.operation_id,
+            );
             result.stale_session += 1;
             result.failures.push(failure(
                 "media",
@@ -475,6 +490,11 @@ pub fn execute_actions(
             continue;
         }
         let Some(sink) = sink else {
+            presentator_diagnostics::jlog!(
+                "[ShowDispatch] MEDIA_TRANSPORT_RESULT agent={} operation={} result=rejected reason=no_connection",
+                command.agent_id,
+                command.operation_id,
+            );
             result.no_connection += 1;
             result.failures.push(failure(
                 "media",
@@ -497,15 +517,29 @@ pub fn execute_actions(
             command.control,
             command.media.clone(),
         ) {
-            Ok(()) => result.sent += 1,
-            Err(error) => result.failures.push(failure(
-                "media",
-                &command.agent_id,
-                command.operation_id,
-                command.show_id,
-                error,
-                false,
-            )),
+            Ok(()) => {
+                presentator_diagnostics::jlog!(
+                    "[ShowDispatch] MEDIA_TRANSPORT_RESULT agent={} operation={} result=accepted",
+                    command.agent_id,
+                    command.operation_id,
+                );
+                result.sent += 1;
+            }
+            Err(error) => {
+                presentator_diagnostics::jlog!(
+                    "[ShowDispatch] MEDIA_TRANSPORT_RESULT agent={} operation={} result=rejected reason={error}",
+                    command.agent_id,
+                    command.operation_id,
+                );
+                result.failures.push(failure(
+                    "media",
+                    &command.agent_id,
+                    command.operation_id,
+                    command.show_id,
+                    error,
+                    false,
+                ));
+            }
         }
     }
 
