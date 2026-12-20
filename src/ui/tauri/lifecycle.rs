@@ -1662,15 +1662,28 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                 && snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Failed)
     }, "embedded Active")?;
     if real_agents {
+        let image_recovery = kind == presentator_core::material::MaterialKind::Image
+            && std::env::var_os("PRESENTATOR_PROBE_IMAGE_RECOVERY").is_some();
         embedded_wait(&api, |snapshot| {
-            real_agent_ids.iter().all(|agent_id| {
-                snapshot
-                    .participation
-                    .agents
-                    .iter()
-                    .find(|agent| &agent.agent_id == agent_id)
-                    .is_some_and(|agent| agent.showing)
-            })
+            if image_recovery {
+                let failed = snapshot.participation.agents.iter().filter(|agent| {
+                    real_agent_ids.contains(&agent.agent_id)
+                        && agent.phase == Some(presentator_api::PresentationPhaseDto::Failed)
+                }).count();
+                let healthy = snapshot.participation.agents.iter().filter(|agent| {
+                    real_agent_ids.contains(&agent.agent_id) && agent.showing
+                }).count();
+                failed == 1 && healthy == 1
+            } else {
+                real_agent_ids.iter().all(|agent_id| {
+                    snapshot
+                        .participation
+                        .agents
+                        .iter()
+                        .find(|agent| &agent.agent_id == agent_id)
+                        .is_some_and(|agent| agent.showing)
+                })
+            }
         }, "real Native+Raster Shown")?;
         let snapshot = api.snapshot();
         for agent_id in &real_agent_ids {
@@ -2918,7 +2931,7 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         embedded_submit(
             &api,
             presentator_api::UserCommand::StartShow {
-                material_id: second_id,
+                material_id: second_id.clone(),
             },
             &mut sequence,
         )?;
@@ -2935,7 +2948,7 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             embedded_image_failure_recovery_probe(
                 &controller,
                 &api,
-                &material_id,
+                &second_id,
                 &real_agent_ids,
                 &mut sequence,
             )?;
@@ -3195,16 +3208,6 @@ fn embedded_image_failure_recovery_probe(
     real_agent_ids: &[String],
     sequence: &mut u64,
 ) -> Result<(), String> {
-    embedded_wait(api, |snapshot| {
-        let failed = snapshot.participation.agents.iter().filter(|agent| {
-            real_agent_ids.contains(&agent.agent_id)
-                && agent.phase == Some(presentator_api::PresentationPhaseDto::Failed)
-        }).count();
-        let healthy = snapshot.participation.agents.iter().filter(|agent| {
-            real_agent_ids.contains(&agent.agent_id) && agent.showing
-        }).count();
-        failed == 1 && healthy == 1
-    }, "injected Image failure and healthy second Agent")?;
     embedded_log("EMBEDDED_PLAYER_PROBE IMAGE_OPEN_FAILED isolated=true other_agent=shown");
     let group_id = api.snapshot().active_show.as_ref()
         .ok_or_else(|| "активный показ потерян до Reset после Image failure".to_string())?
