@@ -950,12 +950,16 @@ fn embedded_media_probe(
         "auto_video_resume",
     )?;
     if resumed.position_ms == Some(0) {
-        return Err("autoplay video не подтвердил media position".into());
+        embedded_wait(api, |_| {
+            controller.ooxml.last_media_probe(&video).is_some_and(|observation| {
+                observation.playing && observation.position_ms.is_some_and(|position| position > 0)
+            })
+        }, "OOXML autoplay playhead observation")?;
     }
     let click_video = media(2)?;
     goto(2, sequence)?;
     std::thread::sleep(std::time::Duration::from_millis(700));
-    if controller.ooxml.last_observation().and_then(|observation| observation.media).is_some_and(|media| media.playing) {
+    if controller.ooxml.last_media_probe(&click_video).is_some_and(|observation| observation.playing) {
         return Err("on-click video запустился до click".into());
     }
     embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_INPUT_READY stage=click_video synthetic=false");
@@ -1000,7 +1004,7 @@ fn embedded_media_probe(
     goto(2, sequence)?;
     embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_STAGE stage=return_click_video");
     std::thread::sleep(std::time::Duration::from_millis(700));
-    if controller.ooxml.last_observation().and_then(|observation| observation.media).is_some_and(|media| media.playing) {
+    if controller.ooxml.last_media_probe(&click_video).is_some_and(|observation| observation.playing) {
         return Err("manual video запустился при повторном входе".into());
     }
     let audio = media(3)?;
@@ -1026,7 +1030,7 @@ fn embedded_media_probe(
     let click_audio = media(4)?;
     goto(4, sequence)?;
     std::thread::sleep(std::time::Duration::from_millis(700));
-    if controller.ooxml.last_observation().and_then(|observation| observation.media).is_some_and(|media| media.playing) {
+    if controller.ooxml.last_media_probe(&click_audio).is_some_and(|observation| observation.playing) {
         return Err("on-click audio запустился до click".into());
     }
     embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_INPUT_READY stage=click_audio synthetic=false");
@@ -1040,6 +1044,9 @@ fn embedded_media_probe(
         }, "OOXML on-click audio playback")?;
     }
     embedded_log("EMBEDDED_PLAYER_PROBE OOXML_MEDIA_CLICK audio=true same_slide=true close_during_play=true");
+    if let Some(gate) = std::env::var_os("PRESENTATOR_PROBE_NATIVE_AUDIO_GATE") {
+        embedded_wait(&api, |_| std::path::Path::new(&gate).is_file(), "Native embedded audio playhead observation")?;
+    }
     std::thread::sleep(std::time::Duration::from_millis(4000));
     Ok(())
 }

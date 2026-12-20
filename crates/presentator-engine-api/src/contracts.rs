@@ -349,7 +349,7 @@ mod tests {
                     (MaterialKind::Audio, DisplayMode::Native) => Some(EngineKind::Audio),
                     _ => None,
                 };
-                assert_eq!(resolved.ok(), expected, "{material:?} × {mode:?}");
+                assert_eq!(resolved.ok(), expected, "{material:?} x {mode:?}");
             }
         }
         assert_eq!(EngineKind::resolve(None, DisplayMode::Native), Ok(EngineKind::None));

@@ -256,9 +256,10 @@ pub fn ooxml_probe_regions(
     );
     state.controller()?.ooxml.validate_player_request(&OoxmlPlayerRequest {
         api_version: request.api_version,
-        runtime_instance_id: request.runtime_instance_id,
-        player_instance: request.player_instance,
+        runtime_instance_id: request.runtime_instance_id.clone(),
+        player_instance: request.player_instance.clone(),
     })?;
+    state.controller()?.ooxml.record_probe_regions(&request);
     let scale = webview.scale_factor().map_err(|error| ApiError::new(ApiErrorCode::InternalError, error.to_string()))?;
     let outer_position = webview.outer_position().map_err(|error| ApiError::new(ApiErrorCode::InternalError, error.to_string()))?;
     let outer = webview.outer_size().map_err(|error| ApiError::new(ApiErrorCode::InternalError, error.to_string()))?;

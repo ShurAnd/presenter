@@ -51,6 +51,7 @@ $stdout = Join-Path $OutDir 'controller.out.log'
 $stderr = Join-Path $OutDir 'controller.err.log'
 $nativePlayingGate = Join-Path $OutDir 'native-playing.gate'
 $nativePlayheadGate = Join-Path $OutDir 'native-playhead.gate'
+$nativeAudioGate = Join-Path $OutDir 'native-audio-playhead.gate'
 $controller = $null
 $prepare = $null
 $processes = @()
@@ -66,6 +67,17 @@ function Wait-Until([scriptblock]$condition, [string]$message) {
         Start-Sleep -Milliseconds 25
     }
     throw $message
+}
+function Get-MediaShapeId([int]$slideId) {
+    $shapeId = 0
+    foreach ($match in [regex]::Matches((Read-Log $controllerLog), 'OOXML_HYPERLINK_TARGET (\{[^\r\n]+\})')) {
+        $candidate = $match.Groups[1].Value | ConvertFrom-Json
+        if ($candidate.action -eq 'media' -and $candidate.matched -eq $true -and $null -ne $candidate.media -and [int]$candidate.media.slide_id -eq $slideId) {
+            $shapeId = [int]$candidate.media.shape_id
+        }
+    }
+    if ($shapeId -le 0) { throw "Media Shape.Id is missing for slide_id=$slideId" }
+    return $shapeId
 }
 function Wait-Marker([string]$marker) {
     Wait-Until { (Read-Log $controllerLog).Contains($marker) } "Marker timeout: $marker"
@@ -230,37 +242,30 @@ function Assert-MediaTelemetry {
     if ($log -notmatch 'EMBEDDED_PLAYER_PROBE OK kind=PowerPoint generation=1 closed=true') { throw 'OOXML Close/resource release was not confirmed' }
     Write-Output "OOXML_MEDIA_TELEMETRY OK records=$($records.Count) autoplay=true onclick_guard=true pause_resume=true close=true"
 }
-function Wait-NativeVideoPlaying([string[]]$profiles) {
+function Wait-NativeMediaObservation(
+    [string[]]$profiles,
+    [int]$slideNumber,
+    [ValidateSet('Ready', 'Playing', 'Playhead')][string]$observation,
+    [string]$gate = ''
+) {
     $nativeProfile = if ((Read-Log (Join-Path $profileRoot "$($profiles[0])\presentator.log")) -match 'COM_OPEN') {
         $profiles[0]
     } else {
         $profiles[1]
     }
     $nativeLog = Join-Path $profileRoot "$nativeProfile\presentator.log"
+    $shapeId = Get-MediaShapeId (255 + $slideNumber)
+    $state = if ($observation -eq 'Ready') { '' } else { ' state=Some\(Playing\)' }
+    $position = if ($observation -eq 'Playhead') { ' position=Some\([1-9]' } else { '' }
+    $pattern = "MEDIA_STATUS slide=Some\($slideNumber\) shape=$shapeId$state$position"
     Wait-Until {
-        if ((Read-Log $nativeLog) -match 'MEDIA_STATUS slide=Some\(2\) shape=6 state=Some\(Playing\)') {
-            Set-Content -LiteralPath $nativePlayingGate -Value 'confirmed' -Encoding ASCII
+        if ((Read-Log $nativeLog) -match $pattern) {
+            if ($gate) { Set-Content -LiteralPath $gate -Value 'confirmed' -Encoding ASCII }
             return $true
         }
         return $false
-    } "Native video Playing was not confirmed. Log: $nativeLog"
-    Write-Output "OOXML_NATIVE_PLAYING_CONFIRMED profile=$nativeProfile"
-}
-function Wait-NativeVideoPlayhead([string[]]$profiles) {
-    $nativeProfile = if ((Read-Log (Join-Path $profileRoot "$($profiles[0])\presentator.log")) -match 'COM_OPEN') {
-        $profiles[0]
-    } else {
-        $profiles[1]
-    }
-    $nativeLog = Join-Path $profileRoot "$nativeProfile\presentator.log"
-    Wait-Until {
-        if ((Read-Log $nativeLog) -match 'MEDIA_STATUS slide=Some\(2\) shape=6 state=Some\(Playing\) position=Some\([1-9]') {
-            Set-Content -LiteralPath $nativePlayheadGate -Value 'confirmed' -Encoding ASCII
-            return $true
-        }
-        return $false
-    } "Native video playhead was not confirmed. Log: $nativeLog"
-    Write-Output "OOXML_NATIVE_PLAYHEAD_CONFIRMED profile=$nativeProfile"
+    } "Native media $observation was not confirmed for slide $slideNumber. Log: $nativeLog"
+    Write-Output "OOXML_NATIVE_OBSERVED kind=$observation slide=$slideNumber profile=$nativeProfile"
 }
 if ($CapturePhases -and $RealAgents) { throw '-CapturePhases requires standalone OOXML without overlapping Native windows' }
 $env:PRESENTATOR_PROBE_FILE = $File
@@ -270,6 +275,7 @@ if ($RealAgents) {
     $env:PRESENTATOR_PROBE_REAL_AGENTS = '1'
     $env:PRESENTATOR_PROBE_NATIVE_PLAYING_GATE = $nativePlayingGate
     $env:PRESENTATOR_PROBE_NATIVE_PLAYHEAD_GATE = $nativePlayheadGate
+    $env:PRESENTATOR_PROBE_NATIVE_AUDIO_GATE = $nativeAudioGate
 }
 try {
     if ($RealAgents) {
@@ -295,11 +301,19 @@ try {
     }
     if ($CapturePhases) { Capture-VideoPhases }
     Wait-Marker 'OOXML_MEDIA_INPUT_READY stage=click_video'
+    if ($RealAgents) { Wait-NativeMediaObservation $agentProfiles 2 Ready }
     Invoke-MediaClick 'click_video' 257
-    Wait-NativeVideoPlaying $agentProfiles
-    Wait-NativeVideoPlayhead $agentProfiles
+    if ($RealAgents) {
+        Wait-NativeMediaObservation $agentProfiles 2 Playing $nativePlayingGate
+        Wait-NativeMediaObservation $agentProfiles 2 Playhead $nativePlayheadGate
+    }
     Wait-Marker 'OOXML_MEDIA_INPUT_READY stage=click_audio'
+    if ($RealAgents) { Wait-NativeMediaObservation $agentProfiles 4 Ready }
     Invoke-MediaClick 'click_audio' 259
+    if ($RealAgents) {
+        Wait-NativeMediaObservation $agentProfiles 4 Playing
+        Wait-NativeMediaObservation $agentProfiles 4 Playhead $nativeAudioGate
+    }
     if (-not $controller.WaitForExit($TimeoutSeconds * 1000)) { throw 'OOXML media probe did not close' }
     $exitCode = $controller.ExitCode
     if ($null -ne $exitCode -and $exitCode -ne 0) { throw "OOXML media probe failed with exit code $exitCode" }
@@ -309,9 +323,11 @@ try {
         $rasterProfile = if ($nativeProfile -eq $agentProfiles[0]) { $agentProfiles[1] } else { $agentProfiles[0] }
         $nativeLog = Read-Log (Join-Path $profileRoot "$nativeProfile\presentator.log")
         $rasterLog = Read-Log (Join-Path $profileRoot "$rasterProfile\presentator.log")
-        if ($nativeLog -notmatch 'MEDIA_STATUS slide=Some\(2\) shape=6 state=Some\(Playing\) position=Some\([1-9]') { throw 'Native video playing position was not confirmed' }
-        if ($nativeLog -notmatch 'MEDIA_STATUS slide=Some\(4\) shape=6 state=Some\(Playing\) position=Some\([1-9]') { throw 'Native audio playing position was not confirmed' }
-        if ($nativeLog -notmatch 'MEDIA_STATUS slide=Some\(2\) shape=6 state=Some\(Paused\)') { throw 'Native video Pause was not confirmed' }
+        $videoShape = Get-MediaShapeId 257
+        $audioShape = Get-MediaShapeId 259
+        if ($nativeLog -notmatch "MEDIA_STATUS slide=Some\(2\) shape=$videoShape state=Some\(Playing\) position=Some\([1-9]") { throw 'Native video playing position was not confirmed' }
+        if ($nativeLog -notmatch "MEDIA_STATUS slide=Some\(4\) shape=$audioShape state=Some\(Playing\) position=Some\([1-9]") { throw 'Native audio playing position was not confirmed' }
+        if ($nativeLog -notmatch "MEDIA_STATUS slide=Some\(2\) shape=$videoShape state=Some\(Paused\)") { throw 'Native video Pause was not confirmed' }
         if ($rasterLog -match 'MEDIA_ACCEPTED') { throw 'Raster received embedded media action' }
         Write-Output "OOXML_NATIVE_MEDIA OK native_profile=$nativeProfile video_position=true audio_position=true pause=true raster_static=true"
     }
@@ -325,5 +341,6 @@ try {
     Remove-Item Env:PRESENTATOR_PROBE_REAL_AGENTS -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_NATIVE_PLAYING_GATE -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_NATIVE_PLAYHEAD_GATE -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_NATIVE_AUDIO_GATE -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_HOLD_MS -ErrorAction SilentlyContinue
 }

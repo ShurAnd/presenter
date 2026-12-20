@@ -53,6 +53,7 @@ export class OoxmlAdapter {
   private lastMediaSignature = '';
   private suppressAutoMedia = false;
   private mediaProbeAt = 0;
+  private allowedMediaPlay = new WeakSet<HTMLMediaElement>();
   private listeners = new Set<(mediaOnly?: boolean) => void>();
   private state: AdapterState = {
     generation: 0,
@@ -80,6 +81,19 @@ export class OoxmlAdapter {
 
   private mediaEventHandler = (event: Event): void => {
     if (!(event.target instanceof HTMLMediaElement) || !this.viewer) return;
+    const player = event.target;
+    if (event.type === 'play' && !this.allowedMediaPlay.has(player)) {
+      const auto = this.interactions?.mediaEntries().some((entry) =>
+        findMediaElementByElementId(entry.elementId, this.host) === player
+          && ['auto', 'sequence'].includes(entry.media.start_mode),
+      ) ?? false;
+      if (!auto) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        player.pause();
+        return;
+      }
+    }
     this.emit(true);
     const now = performance.now();
     if (now - this.mediaProbeAt >= 500) {
@@ -336,7 +350,7 @@ export class OoxmlAdapter {
           this.state.lastAction = `slide ${index + 1}`;
           this.lastRuntimeSignature = this.runtimeSignature(this.readSnapshot());
           this.refreshInteractions();
-          if (!this.suppressAutoMedia) this.ensureAutoplay();
+          this.ensureAutoplay();
           this.emit();
           this.scheduleStateRefresh();
         },
@@ -527,9 +541,9 @@ export class OoxmlAdapter {
       if (control === 'restart') {
         player.pause();
         player.currentTime = 0;
-        await player.play();
+        await this.playMedia(player);
       } else if (control === 'play' || control === 'resume') {
-        await player.play();
+        await this.playMedia(player);
       } else if (control === 'pause') {
         player.pause();
       } else if (control === 'mute' || control === 'unmute') {
@@ -539,6 +553,7 @@ export class OoxmlAdapter {
         player.currentTime = 0;
       }
       await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      this.allowedMediaPlay.delete(player);
       if (generation !== this.generation || !player.isConnected) {
         return this.outcome('cancelled', before);
       }
@@ -553,6 +568,7 @@ export class OoxmlAdapter {
       outcome.media = this.mediaObservation(identity, control);
       return outcome;
     } catch (error) {
+      this.allowedMediaPlay.delete(player);
       const outcome = this.fail(error, before);
       outcome.media = this.mediaObservation(identity, control);
       return outcome;
@@ -607,13 +623,27 @@ export class OoxmlAdapter {
     return result;
   }
 
+  private async playMedia(player: HTMLMediaElement): Promise<void> {
+    this.allowedMediaPlay.add(player);
+    try {
+      await player.play();
+    } finally {
+      this.allowedMediaPlay.delete(player);
+    }
+  }
+
   private ensureAutoplay(): void {
     if (!this.interactions) return;
     for (const entry of this.interactions.mediaEntries()) {
-      if (entry.media.start_mode !== 'auto') continue;
       const player = findMediaElementByElementId(entry.elementId, this.host);
-      if (!player || !player.paused) continue;
-      void player.play().catch(() => this.emit(true));
+      if (!player) continue;
+      const auto = ['auto', 'sequence'].includes(entry.media.start_mode) && !this.suppressAutoMedia;
+      player.autoplay = auto;
+      if (!auto) {
+        player.pause();
+        continue;
+      }
+      if (player.paused) void this.playMedia(player).catch(() => this.emit(true));
     }
   }
 

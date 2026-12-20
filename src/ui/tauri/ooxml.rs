@@ -6,7 +6,7 @@ use presentator_api::{
     OoxmlInteractionStatus, OoxmlOperationOutcome, OoxmlPlayerAction, OoxmlPlayerAttachRequest,
     OoxmlPlayerInteractionRequest, OoxmlPlayerMediaRequest, OoxmlPlayerObservation,
     OoxmlPlayerOperation, OoxmlPlayerPhase, OoxmlPlayerRequest, OoxmlPlayerSession,
-    OoxmlPlayerTriggerRequest, OoxmlResourceRequest,
+    OoxmlPlayerTriggerRequest, OoxmlProbeRegionsRequest, OoxmlResourceRequest,
 };
 use presentator_application::commands::{AppCommand, ShowCommand};
 use presentator_application::effects::{EffectStatus, PlatformEffect, PlatformEffectResult};
@@ -164,6 +164,14 @@ struct CloseIntent {
     terminal: Option<CloseTerminal>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct OoxmlMediaProbe {
+    pub playing: bool,
+    pub position_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub muted: Option<bool>,
+}
+
 #[derive(Default)]
 struct State {
     leases: BTreeMap<u64, Lease>,
@@ -176,6 +184,7 @@ struct State {
     outbound: OutboundQueue,
     pending_close: Option<CloseIntent>,
     last_observation: Option<OoxmlPlayerObservation>,
+    probe_media: Vec<(MediaIdentity, OoxmlMediaProbe)>,
     pending_open: Option<PlatformEffect>,
     next_player: u64,
     stopped: bool,
@@ -1266,6 +1275,36 @@ impl OoxmlHost {
             .clone()
     }
 
+    pub(crate) fn record_probe_regions(&self, request: &OoxmlProbeRegionsRequest) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        for region in &request.regions {
+            let Some(identity) = region.media.as_ref() else { continue };
+            let known = state.players.values().any(|player| {
+                player.lease.material_sha256.eq_ignore_ascii_case(&identity.presentation_sha256)
+                    && player.lease.embedded_media.iter().any(|media| media.id == *identity)
+            });
+            if !known {
+                continue;
+            }
+            let Some(observation) = parse_media_probe(&region.target) else { continue };
+            if let Some(existing) = state.probe_media.iter_mut().find(|(media, _)| media == identity) {
+                existing.1 = observation;
+            } else {
+                state.probe_media.push((identity.clone(), observation));
+            }
+        }
+    }
+
+    pub fn last_media_probe(&self, identity: &MediaIdentity) -> Option<OoxmlMediaProbe> {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .probe_media
+            .iter()
+            .find(|(media, _)| media == identity)
+            .map(|(_, observation)| observation.clone())
+    }
+
     pub(crate) fn validate_player_request(&self, request: &OoxmlPlayerRequest) -> ApiResult<()> {
         validate_version(
             request.api_version,
@@ -1275,6 +1314,24 @@ impl OoxmlHost {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         validate_player_in_state(&state, &request.player_instance)
     }
+}
+
+fn parse_media_probe(target: &str) -> Option<OoxmlMediaProbe> {
+    let mut observation = OoxmlMediaProbe::default();
+    let mut playing = None;
+    for part in target.split(':') {
+        if let Some(value) = part.strip_prefix("playing=") {
+            playing = Some(value == "true");
+        } else if let Some(value) = part.strip_prefix("position_ms=") {
+            observation.position_ms = value.parse().ok();
+        } else if let Some(value) = part.strip_prefix("duration_ms=") {
+            observation.duration_ms = value.parse().ok();
+        } else if let Some(value) = part.strip_prefix("muted=") {
+            observation.muted = Some(value == "true");
+        }
+    }
+    observation.playing = playing?;
+    Some(observation)
 }
 
 fn validate_player_in_state(state: &State, player_instance: &str) -> ApiResult<()> {
@@ -3041,5 +3098,23 @@ mod tests {
         observation.media.as_mut().unwrap().media.shape_id = 6;
         observation.navigation.as_mut().unwrap().outcome = presentator_engine_api::NavigationOutcome::TriggerStarted;
         assert!(validate_operation_completion(&operation, OoxmlOperationOutcome::Completed, &observation).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod media_probe_tests {
+    use super::*;
+
+    #[test]
+    fn media_probe_parses_actual_playhead_and_mute() {
+        let probe = parse_media_probe(
+            "video:auto:playing=true:position_ms=1250:duration_ms=3000:muted=false",
+        )
+        .unwrap();
+        assert!(probe.playing);
+        assert_eq!(probe.position_ms, Some(1250));
+        assert_eq!(probe.duration_ms, Some(3000));
+        assert_eq!(probe.muted, Some(false));
     }
 }

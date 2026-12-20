@@ -835,6 +835,26 @@ mod media_tests {
     }
 
     #[test]
+    fn embedded_media_fixture_preserves_auto_and_click_modes() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/interactive");
+        let analysis = super::super::analyze_pptx(
+            &root.join("Presentator_143_Embedded_Media_Test.pptx"),
+        ).unwrap();
+        let modes = analysis
+            .embedded_media
+            .iter()
+            .map(|media| (media.id.slide_id, media.start_mode))
+            .collect::<Vec<_>>();
+        assert_eq!(modes, [
+            (256, EmbeddedMediaStartMode::Auto),
+            (257, EmbeddedMediaStartMode::Click),
+            (258, EmbeddedMediaStartMode::Auto),
+            (259, EmbeddedMediaStartMode::Click),
+        ]);
+    }
+
+    #[test]
     fn external_media_is_not_an_embedded_executor_target() {
         let mut relationships = relationships();
         for relationship in relationships.values_mut() {
