@@ -1311,7 +1311,12 @@ fn embedded_duplicate_start_probe(
     embedded_submit(api, presentator_api::UserCommand::GoToSlide { slide: 1 }, sequence)?;
     embedded_wait(api, |snapshot| {
         snapshot.playback.observed.as_ref().and_then(|position| position.slide) == Some(1)
-    }, "duplicate Start absolute GoTo")?;
+            && real_agent_ids.iter().all(|agent_id| {
+                snapshot.participation.agents.iter().any(|agent| {
+                    &agent.agent_id == agent_id && agent.current_slide == Some(1)
+                })
+            })
+    }, "duplicate Start absolute GoTo observed by every participant")?;
     embedded_log("EMBEDDED_PLAYER_PROBE DUPLICATE_START same_group=true same_shows=true position_preserved=true navigation=next_previous_goto");
     Ok(())
 }
