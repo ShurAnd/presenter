@@ -25,7 +25,7 @@ pub struct PlayerIdentity {
 }
 
 impl PlayerIdentity {
-    fn same_player(&self, other: &Self) -> bool {
+    pub fn same_player(&self, other: &Self) -> bool {
         self.scope == other.scope
             && self.show_id == other.show_id
             && self.generation == other.generation

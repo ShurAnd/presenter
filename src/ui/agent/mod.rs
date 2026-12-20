@@ -786,7 +786,7 @@ impl AgentApp {
         let _ = self.fleet.save_section(fleet::config::FleetSection::Agent);
         let (tx, rx) = std::sync::mpsc::sync_channel(fleet::agent::AGENT_EVENT_QUEUE);
         let wake = self.wake.clone();
-        self.fleet.agent.handle = Some(fleet::agent::start_with_cache(
+        let handle = fleet::agent::start_with_cache(
             self.fleet.agent.cfg.clone(),
             secret,
             tx,
@@ -795,7 +795,9 @@ impl AgentApp {
             Arc::new(presentator_platform_windows::DpapiSecretProtector),
             Arc::new(presentator_platform_windows::WindowsFileLockProvider),
             crate::platform::windows::agent::platform_info(),
-        ));
+        );
+        handle.set_emergency_reset_handler(self.show.emergency_handler());
+        self.fleet.agent.handle = Some(handle);
         self.fleet.agent.rx = Some(rx);
         self.fleet.agent.state = AgentLinkState::Connecting;
         self.fleet.agent.note = "подключение…".into();

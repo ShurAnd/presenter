@@ -200,6 +200,17 @@ fn emit_agent_event(
 
 type ScopedPresentationCommand = (u64, u64, PresentationCommand);
 
+pub type EmergencyResetCompletion = Arc<
+    dyn Fn(PresentationStatus) -> Result<(), PresentationStatus> + Send + Sync + 'static,
+>;
+pub type EmergencyResetHandler = Arc<
+    dyn Fn(u64, u64, PresentationCommand, EmergencyResetCompletion) -> Result<(), String>
+        + Send
+        + Sync
+        + 'static,
+>;
+type SharedEmergencyResetHandler = Arc<std::sync::Mutex<Option<EmergencyResetHandler>>>;
+
 pub struct AgentHandle {
     cancel: Arc<AtomicBool>,
     drop_requested: Arc<AtomicBool>,
@@ -210,6 +221,7 @@ pub struct AgentHandle {
     snapshot: SharedAgentSnapshot,
     presentation_commands: Arc<std::sync::Mutex<tokio::sync::mpsc::Receiver<ScopedPresentationCommand>>>,
     force_reset_commands: Arc<std::sync::Mutex<tokio::sync::mpsc::Receiver<ScopedPresentationCommand>>>,
+    emergency_reset_handler: SharedEmergencyResetHandler,
 
     presentation_status: tokio::sync::watch::Sender<PresentationStatus>,
     /// Отдельная очередь подтверждений освобождения: watch хранит только последнее.
@@ -290,6 +302,10 @@ impl AgentHandle {
             out.push(command);
         }
         out
+    }
+
+    pub fn set_emergency_reset_handler(&self, handler: EmergencyResetHandler) {
+        *self.emergency_reset_handler.lock().unwrap_or_else(|error| error.into_inner()) = Some(handler);
     }
 
     pub fn take_scene_command(&self) -> Option<(u64, SceneState)> {
@@ -992,12 +1008,14 @@ pub fn start_with_cache(
     file_locks: Arc<dyn FileLockProvider>,
     platform: AgentPlatformInfo,
 ) -> AgentHandle {
+    let emergency_reset_handler: SharedEmergencyResetHandler = Arc::new(std::sync::Mutex::new(None));
     let signals = Signals {
         cancel: Arc::new(AtomicBool::new(false)),
         drop: Arc::new(AtomicBool::new(false)),
         retry: Arc::new(AtomicBool::new(false)),
         skip_next: Arc::new(AtomicBool::new(false)),
         notify: Arc::new(tokio::sync::Notify::new()),
+        emergency: emergency_reset_handler,
     };
     let done = Arc::new(AtomicBool::new(false));
     let snapshot: SharedAgentSnapshot = Arc::new(std::sync::Mutex::new(AgentSnapshot::default()));
@@ -1037,6 +1055,7 @@ pub fn start_with_cache(
     let chairman_explicit_thread = chairman_explicit_enabled.clone();
     let interactive_acks_thread = interactive_acks.clone();
     let cache_jobs_handle = cache.as_ref().map(|_| cache_jobs.clone());
+    let presentation_release_thread = presentation_releases.clone();
     std::thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
             Ok(r) => r,
@@ -1074,7 +1093,7 @@ pub fn start_with_cache(
         });
         runtime.block_on(run_agent(
             settings, secret, ev, wake, thread_signals, snapshot_thread, cache, worker, command_tx,
-            force_reset_tx, presentation_rx, session_thread, session_epoch_thread, chairman_thread, chairman_navigation_thread,
+            force_reset_tx, presentation_release_thread, presentation_rx, session_thread, session_epoch_thread, chairman_thread, chairman_navigation_thread,
             chairman_notify_thread, chairman_ack_thread, interactive_thread, chairman_explicit_thread,
             interactive_acks_thread, rejection_rx, presentation_release_rx,
             secrets, file_locks, platform,
@@ -1091,6 +1110,7 @@ pub fn start_with_cache(
         snapshot,
         presentation_commands: Arc::new(std::sync::Mutex::new(command_rx)),
         force_reset_commands: Arc::new(std::sync::Mutex::new(force_reset_rx)),
+        emergency_reset_handler: signals.emergency.clone(),
         presentation_status,
         presentation_releases,
         session_id,
@@ -1150,6 +1170,7 @@ struct Signals {
     retry: Arc<AtomicBool>,
     skip_next: Arc<AtomicBool>,
     notify: Arc<tokio::sync::Notify>,
+    emergency: SharedEmergencyResetHandler,
 }
 
 impl Signals {
@@ -1231,6 +1252,7 @@ async fn run_agent(
     mut worker: Option<CacheWorker>,
     command_tx: tokio::sync::mpsc::Sender<ScopedPresentationCommand>,
     force_reset_tx: tokio::sync::mpsc::Sender<ScopedPresentationCommand>,
+    presentation_releases: tokio::sync::mpsc::Sender<PresentationStatus>,
     presentation: tokio::sync::watch::Receiver<PresentationStatus>,
     session_id: Arc<AtomicU64>,
     session_epoch: Arc<AtomicU64>,
@@ -1288,6 +1310,7 @@ async fn run_agent(
             worker.as_mut(),
             command_tx.clone(),
             force_reset_tx.clone(),
+            &presentation_releases,
             presentation.clone(),
             &session_id,
             &session_epoch,
@@ -1683,6 +1706,7 @@ async fn run_once(
     worker: Option<&mut CacheWorker>,
     command_tx: tokio::sync::mpsc::Sender<ScopedPresentationCommand>,
     force_reset_tx: tokio::sync::mpsc::Sender<ScopedPresentationCommand>,
+    presentation_releases: &tokio::sync::mpsc::Sender<PresentationStatus>,
     mut presentation: tokio::sync::watch::Receiver<PresentationStatus>,
     session_shared: &Arc<AtomicU64>,
     session_epoch: &Arc<AtomicU64>,
@@ -2220,10 +2244,59 @@ async fn run_once(
                                     continue;
                                 }
                                 if matches!(command, PresentationCommand::ForceReset { .. }) {
+                                    let handler = signals
+                                        .emergency
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner())
+                                        .clone();
+                                    let mut supervised = false;
+                                    if let Some(handler) = handler {
+                                        let releases = presentation_releases.clone();
+                                        let completion: EmergencyResetCompletion = Arc::new(move |status| {
+                                            let metrics = presentator_diagnostics::queue::register(
+                                                "fleet.agent.presentation.releases",
+                                                PRESENTATION_RELEASE_QUEUE,
+                                            );
+                                            match releases.try_send(status) {
+                                                Ok(()) => {
+                                                    metrics.enqueued();
+                                                    Ok(())
+                                                }
+                                                Err(error) => {
+                                                    metrics.rejected();
+                                                    Err(match error {
+                                                        tokio::sync::mpsc::error::TrySendError::Full(status)
+                                                        | tokio::sync::mpsc::error::TrySendError::Closed(status) => status,
+                                                    })
+                                                }
+                                            }
+                                        });
+                                        match handler(
+                                            session_id,
+                                            current_epoch,
+                                            command.clone(),
+                                            completion,
+                                        ) {
+                                            Ok(()) => supervised = true,
+                                            Err(error) => jlog!(
+                                                "[FleetAgent] EMERGENCY_SUPERVISOR_FALLBACK operation={} show={} reason={error}",
+                                                command.operation_id(),
+                                                command.show_id()
+                                            ),
+                                        }
+                                    }
                                     if force_reset_tx.try_send((session_id, current_epoch, command.clone())).is_err() {
-                                        let status = presentation_command_failure(session_id, &command, "очередь аварийного сброса Agent недоступна");
-                                        if send_split(&mut sink, &AgentToController::PresentationState { status }).await.is_err() {
-                                            return session_outcome(Failure::Network("не удалось ответить на аварийный сброс".into()), true);
+                                        if supervised {
+                                            presentator_diagnostics::jlog_critical!(
+                                                "[FleetAgent] RESET_EXECUTION_QUEUE_UNCONFIRMED operation={} show={}",
+                                                command.operation_id(),
+                                                command.show_id()
+                                            );
+                                        } else {
+                                            let status = presentation_command_failure(session_id, &command, "очередь аварийного сброса Agent недоступна");
+                                            if send_split(&mut sink, &AgentToController::PresentationState { status }).await.is_err() {
+                                                return session_outcome(Failure::Network("не удалось ответить на аварийный сброс".into()), true);
+                                            }
                                         }
                                     }
                                     (wake)();

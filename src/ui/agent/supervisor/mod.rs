@@ -1,6 +1,8 @@
+mod emergency;
 mod lifecycle;
 mod stage;
 
+use emergency::{EmergencyOwner, ResetRequest};
 use lifecycle::{LifecycleOwner, LifecycleSnapshot};
 use stage::{StageEvidence, StageHost, StagePresentation};
 use super::native_stage::{NativeStageInput, SceneOverlay};
@@ -9,10 +11,12 @@ use presentator_engine_api::{
     PlayerApply, PlayerEvent, PlayerIdentity, PlayerRecord, PlayerShutdown, PlayerSlotPolicy,
     PlayerStart,
 };
+use presentator_fleet::agent::{EmergencyResetCompletion, EmergencyResetHandler};
+use presentator_fleet::protocol::PresentationCommand;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const NORMAL_QUEUE: usize = 64;
 const EMERGENCY_QUEUE: usize = 16;
@@ -26,6 +30,7 @@ enum Command {
     Apply(PlayerEvent, SyncSender<PlayerApply>),
     Close(PlayerIdentity, SyncSender<PlayerApply>),
     Reset(PlayerIdentity, SyncSender<PlayerApply>),
+    ResetManaged(u64, u64, u64, u64, SyncSender<bool>),
     Retire(PlayerIdentity, SyncSender<PlayerApply>),
     TakeQueued(SyncSender<Option<PlayerIdentity>>),
     UpdateQueued(PlayerIdentity, SyncSender<PlayerApply>),
@@ -45,9 +50,11 @@ enum Command {
     StageShutdown(SyncSender<()>),
 }
 
-#[derive(Debug)]
 enum EmergencyCommand {
     Ping(Arc<AtomicU64>),
+    Reset(ResetRequest),
+    #[cfg(test)]
+    ExpireResets(SyncSender<()>),
     Stop,
 }
 
@@ -161,6 +168,56 @@ impl PlayerSupervisorHandle {
         self.apply_fallback(self.request(|reply| Command::Reset(identity, reply)))
     }
 
+    pub(crate) fn is_reset_managed(
+        &self,
+        session_id: u64,
+        session_epoch: u64,
+        operation_id: u64,
+        show_id: u64,
+    ) -> bool {
+        self.request(|reply| Command::ResetManaged(
+            session_id,
+            session_epoch,
+            operation_id,
+            show_id,
+            reply,
+        )).unwrap_or(false)
+    }
+
+    pub(crate) fn submit_emergency_reset(
+        &self,
+        session_id: u64,
+        session_epoch: u64,
+        command: PresentationCommand,
+        completion: EmergencyResetCompletion,
+    ) -> Result<(), String> {
+        let PresentationCommand::ForceReset { operation_id, show_id } = command else {
+            return Err("emergency mailbox принимает только ForceReset".into());
+        };
+        let (accepted, acceptance) = sync_channel(1);
+        self.inner.emergency_tx.try_send(EmergencyCommand::Reset(ResetRequest::new(
+            session_id,
+            session_epoch,
+            operation_id,
+            show_id,
+            completion,
+            accepted,
+        ))).map_err(|error| match error {
+            TrySendError::Full(_) => "очередь emergency Supervisor заполнена".to_string(),
+            TrySendError::Disconnected(_) => "emergency Supervisor остановлен".to_string(),
+        })?;
+        acceptance
+            .recv_timeout(REPLY_TIMEOUT)
+            .map_err(|_| "Supervisor не подтвердил Reset boundary".to_string())?
+    }
+
+    pub(crate) fn emergency_handler(&self) -> EmergencyResetHandler {
+        let supervisor = self.clone();
+        Arc::new(move |session_id, session_epoch, command, completion| {
+            supervisor.submit_emergency_reset(session_id, session_epoch, command, completion)
+        })
+    }
+
     pub(crate) fn retire(&self, identity: &PlayerIdentity) -> PlayerApply {
         let identity = identity.clone();
         self.apply_fallback(self.request(|reply| Command::Retire(identity, reply)))
@@ -219,6 +276,13 @@ impl PlayerSupervisorHandle {
         }
         let value = observed.load(Ordering::SeqCst);
         (value != 0).then_some(value).ok_or_else(|| "Supervisor emergency ping timeout".into())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_emergency_for_test(&self) {
+        let (reply, rx) = sync_channel(1);
+        let _ = self.inner.emergency_tx.try_send(EmergencyCommand::ExpireResets(reply));
+        let _ = rx.recv_timeout(REPLY_TIMEOUT);
     }
 
     #[cfg(test)]
@@ -330,6 +394,7 @@ fn run(
     policy: PlayerSlotPolicy,
 ) {
     let mut owner = LifecycleOwner::new(policy);
+    let mut emergency = EmergencyOwner::default();
     let mut stage = StageHost::new();
     publish(&shared, &owner);
     publish_stage(&shared, &mut stage);
@@ -341,6 +406,25 @@ fn run(
                     observed.store(value, Ordering::SeqCst);
                     shared.emergency_processed.fetch_add(1, Ordering::SeqCst);
                 }
+                Ok(EmergencyCommand::Reset(request)) => {
+                    let accepted = request.accepted.clone();
+                    let result = emergency.accept(request, &mut owner, &mut stage, Instant::now());
+                    if let Err(error) = &result {
+                        presentator_diagnostics::jlog_critical!(
+                            "[PlayerSupervisor] EMERGENCY_RESET_REJECTED reason={error}"
+                        );
+                    }
+                    let _ = accepted.send(result);
+                    shared.emergency_processed.fetch_add(1, Ordering::SeqCst);
+                    shared.stage_visible.store(true, Ordering::SeqCst);
+                    publish(&shared, &owner);
+                    publish_stage(&shared, &mut stage);
+                }
+                #[cfg(test)]
+                Ok(EmergencyCommand::ExpireResets(reply)) => {
+                    emergency.expire_deadlines();
+                    let _ = reply.send(());
+                }
                 Ok(EmergencyCommand::Stop) => break 'run,
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break 'run,
@@ -349,6 +433,7 @@ fn run(
         let active = owner.snapshot().current.is_some()
             || owner.snapshot().queued.is_some()
             || owner.snapshot().retired != 0
+            || emergency.is_active()
             || shared.stage_visible.load(Ordering::SeqCst);
         match rx.recv_timeout(if active { ACTIVE_POLL } else { IDLE_POLL }) {
             Ok(command) => {
@@ -360,19 +445,25 @@ fn run(
                         let _ = reply.send(result);
                     }
                     Command::Apply(event, reply) => {
+                        emergency.observe_event(&event, Instant::now());
                         let result = owner.slot().apply(event);
                         publish(&shared, &owner);
                         let _ = reply.send(result);
                     }
                     Command::Close(identity, reply) => {
+                        emergency.close_dispatched(&identity, Instant::now());
                         let result = owner.slot().close(&identity);
                         publish(&shared, &owner);
                         let _ = reply.send(result);
                     }
                     Command::Reset(identity, reply) => {
+                        emergency.close_dispatched(&identity, Instant::now());
                         let result = owner.slot().reset(&identity);
                         publish(&shared, &owner);
                         let _ = reply.send(result);
+                    }
+                    Command::ResetManaged(session_id, session_epoch, operation_id, show_id, reply) => {
+                        let _ = reply.send(emergency.is_managed(session_id, session_epoch, operation_id, show_id));
                     }
                     Command::Retire(identity, reply) => {
                         let result = owner.slot().retire(&identity);
@@ -434,6 +525,8 @@ fn run(
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
         stage.tick();
+        emergency.tick(&mut owner, &stage.evidence(), Instant::now());
+        publish(&shared, &owner);
         publish_stage(&shared, &mut stage);
     }
     stage.shutdown();
@@ -472,7 +565,15 @@ pub(crate) fn stage_host_probe() -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use presentator_engine_api::{EngineGeneration, EngineKind, PlayerScope};
+    use presentator_engine_api::{EngineGeneration, EngineKind, PlayerEventKind, PlayerResource, PlayerScope};
+    use presentator_fleet::protocol::{PresentationPhase, PresentationStatus};
+
+    fn completion(tx: SyncSender<PresentationStatus>) -> EmergencyResetCompletion {
+        Arc::new(move |status| match tx.try_send(status) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(status)) | Err(TrySendError::Disconnected(status)) => Err(status),
+        })
+    }
 
     fn identity() -> PlayerIdentity {
         PlayerIdentity {
@@ -505,6 +606,64 @@ mod tests {
         assert!(supervisor.emergency_ping().is_ok());
         let after = supervisor.processed();
         assert!(after.1 > before.1);
+        assert!(supervisor.shutdown_and_wait(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn emergency_reset_survives_stopped_show_polling_and_allows_late_release() {
+        let supervisor = PlayerSupervisorHandle::spawn(PlayerSlotPolicy::default());
+        let original = identity();
+        assert_eq!(supervisor.start(original.clone()).decision, presentator_engine_api::PlayerStartDecision::Start);
+        supervisor.apply(PlayerEvent::new(original.clone(), PlayerEventKind::ResourceCreated { surface: None }));
+        let initial_stage = supervisor.stage().ensure_covered().unwrap();
+        let (tx, rx) = sync_channel(4);
+        supervisor.submit_emergency_reset(
+            7,
+            11,
+            PresentationCommand::ForceReset { operation_id: 100, show_id: 10 },
+            completion(tx.clone()),
+        ).unwrap();
+        supervisor.submit_emergency_reset(
+            7,
+            11,
+            PresentationCommand::ForceReset { operation_id: 101, show_id: 10 },
+            completion(tx),
+        ).unwrap();
+        assert!(supervisor.is_reset_managed(7, 11, 100, 10));
+        assert!(supervisor.is_reset_managed(7, 11, 101, 10));
+
+        supervisor.expire_emergency_for_test();
+        let mut results = vec![
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ];
+        results.sort_by_key(|status| status.operation_id);
+        assert_eq!(results.iter().map(|status| status.operation_id).collect::<Vec<_>>(), [100, 101]);
+        assert!(results.iter().all(|status| {
+            status.phase == PresentationPhase::Failed
+                && !status.confirmed
+                && status.error.as_deref().is_some_and(|error| {
+                    error.contains("background_returned=true") && error.contains("player_release=unconfirmed")
+                })
+        }));
+        let retained = supervisor.current().unwrap();
+        assert_eq!(retained.resource(), PlayerResource::Unknown);
+        assert_eq!(retained.operation().id, 100, "повторный Reset не создал новый lifecycle");
+        assert!(supervisor.stage().evidence().background_visible);
+
+        supervisor.apply(PlayerEvent::new(original.clone(), PlayerEventKind::Closed));
+        supervisor.apply(PlayerEvent::new(original, PlayerEventKind::ResourceReleased));
+        supervisor.reap();
+        assert!(supervisor.current().is_none());
+        let mut next = identity();
+        next.show_id = 20;
+        next.scope.group_id = 20;
+        next.generation = EngineGeneration(2);
+        next.player = 2;
+        next.operation_id = 200;
+        assert_eq!(supervisor.start(next).decision, presentator_engine_api::PlayerStartDecision::Start);
+        assert_eq!(supervisor.stage().evidence().window_id, initial_stage.window_id);
+        assert!(rx.try_recv().is_err(), "поздний release не породил второй Reset result");
         assert!(supervisor.shutdown_and_wait(Duration::from_secs(1)));
     }
 

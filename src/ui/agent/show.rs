@@ -2076,6 +2076,10 @@ impl AgentShow {
         self.stage_visible
     }
 
+    pub(crate) fn emergency_handler(&self) -> fleet::agent::EmergencyResetHandler {
+        self.players.emergency_handler()
+    }
+
     pub(crate) fn take_dirty(&mut self) -> bool {
         let dirty = std::mem::take(&mut self.dirty);
         if dirty {
@@ -3715,6 +3719,12 @@ impl AgentShow {
             return;
         }
         self.force_reset_floor = self.force_reset_floor.max(operation_id);
+        let managed = self.players.is_reset_managed(
+            self.last_command_session,
+            self.last_command_epoch,
+            operation_id,
+            show_id,
+        );
         let generation = self
             .current
             .as_ref()
@@ -3814,6 +3824,10 @@ impl AgentShow {
             }
         }
         if !queued_matches && !current_matches && !finishing_matches {
+            if managed {
+                self.dirty = true;
+                return;
+            }
             let background_visible = self.current.is_none()
                 && self.finishing.is_none()
                 && self.queued_open.is_none()
@@ -3830,6 +3844,10 @@ impl AgentShow {
                 );
                 jlog!("[AgentShow] FORCE_SHOW_RESET_UNCONFIRMED operation={operation_id} show={show_id} reason=absent_background_unconfirmed");
             }
+            return;
+        }
+        if managed {
+            self.dirty = true;
             return;
         }
         self.force_resets.push(ForceResetWait {
