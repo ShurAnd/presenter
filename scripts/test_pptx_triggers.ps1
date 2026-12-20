@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory = $true)][string]$File,
     [Parameter(Mandatory = $true)][string]$Prefix,
     [string]$ExePath = '',
+    [string]$OutDir = '',
     [string[]]$TriggerText = @('TRIGGER A', 'TRIGGER B'),
     [int]$Stages = 0,
     [int[]]$NextTargets = @(),
@@ -34,7 +35,7 @@ public static class TriggerInput {
 }
 '@
 $profile = New-TestProfileName ('trigger-' + $Prefix + '-' + (Get-Date -Format 'HHmmss') + '-' + $PID)
-$outDir = Join-Path $root 'target\test-results\pptx-triggers'
+$outDir = if ($OutDir) { $OutDir } else { Join-Path $root 'target\test-results\pptx-triggers' }
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $stdout = Join-Path $outDir ($Prefix + '.out.log')
 $stderr = Join-Path $outDir ($Prefix + '.err.log')

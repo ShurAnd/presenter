@@ -1,6 +1,7 @@
 param(
     [string]$ExePath = '',
     [int]$TimeoutSeconds = 60,
+    [string]$OutDir = '',
     [switch]$CloseDuringSwitch,
     [switch]$ReloadDuringSwitch
 )
@@ -31,7 +32,7 @@ $switchAgent = Text @(0x41F,0x435,0x440,0x435,0x439,0x442,0x438,0x20,0x432,0x20,
 $switchController = Text @(0x41F,0x435,0x440,0x435,0x439,0x442,0x438,0x20,0x432,0x20,0x440,0x435,0x436,0x438,0x43C,0x20,0x41E,0x43F,0x435,0x440,0x430,0x442,0x43E,0x440)
 $profile = 'role-switch-gui-' + (Get-Date -Format 'HHmmss') + '-' + $PID
 $profileDir = Join-Path $env:APPDATA "presenter\profiles\$profile"
-$screenshots = Join-Path $root 'docs\screenshots'
+$screenshots = if ($OutDir) { $OutDir } else { Join-Path $root 'docs\screenshots' }
 New-Item -ItemType Directory -Force -Path $screenshots | Out-Null
 function Focus-Main([System.Diagnostics.Process]$process) {
     $process.Refresh()
