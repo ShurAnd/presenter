@@ -132,7 +132,8 @@ powershell -ExecutionPolicy Bypass -File scripts\test_stage_host_visual.ps1 `
 ```
 
 Для Video, который использует обычный window layer, добавляется `-NonTopmostUnderlay`. Быстрые
-Reset сценарии могут использовать `-CaptureFps 60 -Width 64 -Height 64`. JSON в
+Reset сценарии могут использовать `-CaptureFps 60 -Width 64 -Height 64`. `-ImageFailure` использует
+Lab injection, compiled только в Debug; на Release этот fault-сценарий не запускается. JSON в
 `target/test-results/15.5/visual/` содержит фактический FPS, число кадров, exposure timestamps,
 capture failures и ресурсные samples (processes/RAM/threads/handles/visible HWND). `PASS` означает только
 отсутствие обнаруженной экспозиции в проверенных кадрах; `NOT TESTED`/`UNCONFIRMED` не выдаются

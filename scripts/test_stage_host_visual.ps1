@@ -261,7 +261,8 @@ $environmentNames = @(
     'PRESENTATOR_PROBE_DUPLICATE_START',
     'PRESENTATOR_PROBE_REPEATED_CLOSE',
     'PRESENTATOR_PROBE_OPEN_CLOSE_CYCLES',
-    'PRESENTATOR_PROBE_SWITCH_BEFORE_CLOSE'
+    'PRESENTATOR_PROBE_SWITCH_BEFORE_CLOSE',
+    'PRESENTATOR_PROBE_SIMPLE_NAVIGATION'
 )
 
 try {
@@ -275,7 +276,7 @@ try {
     $capture.ResetStats()
     $env:PRESENTATOR_PROBE_VISUAL_NO_DESKTOP = '1'
     if ($ResetDuringOpen) { $env:PRESENTATOR_PROBE_RESET_DURING_OPEN = '1' }
-    if ($ResetDuringClose) { $env:PRESENTATOR_PROBE_RESET_DURING_CLOSE = '1' }
+    if ($ResetDuringClose) { $env:PRESENTATOR_PROBE_RESET_DURING_CLOSE = '1'; $env:PRESENTATOR_PROBE_SIMPLE_NAVIGATION = '1' }
     if ($ForceReset) { $env:PRESENTATOR_PROBE_FORCE_RESET = '1' }
     if ($Reconnect) { $env:PRESENTATOR_PROBE_RECONNECT = '1' }
     if ($ImageFailure) { $env:PRESENTATOR_PROBE_IMAGE_RECOVERY = '1' }
@@ -293,7 +294,10 @@ try {
     if ($ThirdFile) { $parameters.ThirdFile = $ThirdFile }
     if ($FourthFile) { $parameters.FourthFile = $FourthFile }
     if ($Reopen) { $parameters.Reopen = $true }
-    $functionalOutput = @(& $runner @parameters *>&1)
+    & $runner @parameters *>&1 | ForEach-Object {
+        $functionalOutput = @($functionalOutput) + $_
+        $_
+    }
     $functionalOutput | Out-File -LiteralPath $functionalLog -Encoding UTF8
     $functionalOk = $true
 } catch {
