@@ -33,7 +33,6 @@
 | NATIVE-001 | P1 | Native PowerPoint | Проверить быстрые Next/Previous, automatic phases, Previous с OnClick и Close во время recovery на физических Agent | OWNER PENDING |
 | NATIVE-002 | P1 | Native identity | Разрешить same-host `ambiguous_or_unconfirmed` при двух одинаковых `screenClass` HWND; не назначать HWND только по PID | OPEN |
 | NATIVE-003 | P2 | Native triggers/media | Сложные triggers, произвольная групповая trigger sync и typed Chairman media/trigger input не поддержаны | LIMITED |
-| NATIVE-004 | P1 | Native embedded media | Устранить intermittent потерю group Play после OOXML click: Controller принимает effect, Agent не получает команду и остаётся `NotStarted` с `position=0`; отделить dispatch race от COM `CurrentPosition` | FAIL |
 | FLEET-001 | P1 | Fleet transfer | Проверить реальные большие файлы до 10 ГиБ, докачку при повторных обрывах, управление под нагрузкой и Wi-Fi latency | OWNER PENDING |
 | FLEET-002 | P1 | Fleet enrollment | Проверить `.fleet`/clipboard, ручное подтверждение, trust после restart и замену сертификата на физических устройствах | OWNER PENDING |
 | FLEET-003 | P2 | Fleet scale | Подтвердить масштабную группу, Selective Sync, Offline/Reconnect, ForceReset недоступного Agent и отсутствие блокировки группы | OWNER PENDING |

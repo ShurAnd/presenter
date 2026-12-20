@@ -75,7 +75,9 @@ shape-click reveal/hide и bounded scoped сценарии с hidden/covered gua
 групповая trigger sync не заявляется.
 
 Embedded video/audio имеют MediaIdentity и поддерживают Auto/Click, Play/Pause/Resume/
-Stop/Restart и cleanup. Group/scoped mute использует фактический readback и capability;
+Stop/Restart и cleanup. Внутренний viewer autoplay не запускает click-only объект: adapter
+разрешает воспроизведение по подтверждённому режиму либо typed media command и учитывает
+`suppress_auto_media`. Group/scoped mute использует фактический readback и capability;
 Windows endpoint не изменяется. Точной групповой синхронизации playhead нет.
 
 ## Native и Raster

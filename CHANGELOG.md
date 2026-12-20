@@ -69,6 +69,9 @@
   не отправленное намерение удерживается ограниченно по полной identity, готовые Agent не ждут,
   Stop/slide/session/authority отменяют pending, а отправленные действия не повторяются.
   Недоставленный Close получает честный Unconfirmed, scoped embedded mute отделён от video mute.
+  PSE запускает embedded media только по подтверждённому режиму или явной команде: click-only
+  объект не стартует от внутреннего viewer autoplay. Диагностические observations привязаны
+  к MediaIdentity, а Native readiness и playhead подтверждаются до Close в media runner.
 
 ### Fleet, PSE и воспроизведение
 
