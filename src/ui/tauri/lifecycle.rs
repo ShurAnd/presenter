@@ -2632,6 +2632,19 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         return Ok("EMBEDDED_PLAYER_PROBE OK kind=PowerPoint role_switch=agent ooxml_released=true".into());
     }
     if real_agents {
+        if api.snapshot().playback.phase == presentator_api::PlaybackPhaseDto::Active
+            && std::env::var_os("PRESENTATOR_PROBE_RECOVERY_SIGNAL").is_none()
+        {
+            embedded_wait(&api, |snapshot| {
+                real_agent_ids.iter().all(|agent_id| {
+                    snapshot.playback.agent_navigation.iter().any(|navigation| {
+                        &navigation.agent_id == agent_id
+                            && (navigation.target_slide.is_none()
+                                || navigation.observed.slide == navigation.target_slide)
+                    })
+                })
+            }, "real Agent observed target slide")?;
+        }
         let snapshot = api.snapshot();
         for agent_id in &real_agent_ids {
             let navigation = snapshot

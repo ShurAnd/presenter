@@ -65,6 +65,8 @@ public static class HyperlinkGroupInput {
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern IntPtr SetActiveWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr SetFocus(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(uint pid);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint from, uint to, bool attach);
@@ -127,6 +129,36 @@ function Close-Owned([System.Diagnostics.Process]$process) {
         $process.Kill()
         $process.WaitForExit(5000) | Out-Null
     }
+}
+function Enter-GroupForeground([IntPtr]$hwnd) {
+    foreach ($attempt in 1..10) {
+        $currentThread = [HyperlinkGroupInput]::GetCurrentThreadId()
+        $foreground = [HyperlinkGroupInput]::GetForegroundWindow()
+        $foregroundPid = [uint32]0
+        $controllerPid = [uint32]0
+        $foregroundThread = [HyperlinkGroupInput]::GetWindowThreadProcessId($foreground, [ref]$foregroundPid)
+        $targetThread = [HyperlinkGroupInput]::GetWindowThreadProcessId($hwnd, [ref]$controllerPid)
+        $attachForeground = $foregroundThread -ne 0 -and $foregroundThread -ne $currentThread -and [HyperlinkGroupInput]::AttachThreadInput($currentThread, $foregroundThread, $true)
+        $attachTarget = $targetThread -ne 0 -and $targetThread -ne $currentThread -and $targetThread -ne $foregroundThread -and [HyperlinkGroupInput]::AttachThreadInput($currentThread, $targetThread, $true)
+        try {
+            [HyperlinkGroupInput]::ShowWindowAsync($hwnd, 9) | Out-Null
+            [HyperlinkGroupInput]::BringWindowToTop($hwnd) | Out-Null
+            [HyperlinkGroupInput]::AllowSetForegroundWindow([uint32]::MaxValue) | Out-Null
+            [HyperlinkGroupInput]::SetWindowPos($hwnd, [IntPtr]::new(-1), 0, 0, 0, 0, 0x53) | Out-Null
+            [HyperlinkGroupInput]::SetForegroundWindow($hwnd) | Out-Null
+            [HyperlinkGroupInput]::SetActiveWindow($hwnd) | Out-Null
+            [HyperlinkGroupInput]::SetFocus($hwnd) | Out-Null
+        } finally {
+            if ($attachTarget) { [HyperlinkGroupInput]::AttachThreadInput($currentThread, $targetThread, $false) | Out-Null }
+            if ($attachForeground) { [HyperlinkGroupInput]::AttachThreadInput($currentThread, $foregroundThread, $false) | Out-Null }
+        }
+        Start-Sleep -Milliseconds 120
+        if ([HyperlinkGroupInput]::GetForegroundWindow() -eq $hwnd) { return }
+    }
+    $actual = [HyperlinkGroupInput]::GetForegroundWindow()
+    $actualPid = [uint32]0
+    [HyperlinkGroupInput]::GetWindowThreadProcessId($actual, [ref]$actualPid) | Out-Null
+    throw "Controller foreground was not confirmed: actual=$actual pid=$actualPid expected=$hwnd"
 }
 function Sample-Resources([string]$Phase, [switch]$Force) {
     $now = Get-Date
@@ -235,12 +267,7 @@ try {
         if ($controller.MainWindowHandle -eq 0) { throw 'Controller main window is unavailable for hyperlink input' }
         [HyperlinkGroupInput]::ShowWindowAsync($controller.MainWindowHandle, 9) | Out-Null
         [HyperlinkGroupInput]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-1), 0, 0, 0, 0, 0x53) | Out-Null
-        foreach ($focusAttempt in 1..10) {
-            [HyperlinkGroupInput]::SetForegroundWindow($controller.MainWindowHandle) | Out-Null
-            Start-Sleep -Milliseconds 200
-            if ([HyperlinkGroupInput]::GetForegroundWindow() -eq $controller.MainWindowHandle) { break }
-            if ($focusAttempt -eq 10) { throw 'Controller foreground HWND was not confirmed for hyperlink input' }
-        }
+        Enter-GroupForeground $controller.MainWindowHandle
         $found = 0
         $target = $null
         $log = Read-Log $controllerLog
@@ -254,8 +281,7 @@ try {
         }
         if ($null -eq $target) { throw "No matched hyperlink target in Controller log: $LinkText shape=$ShapeId" }
         if (-not [HyperlinkGroupInput]::SetCursorPos([int]$target.x, [int]$target.y)) { throw 'SetCursorPos failed' }
-        [HyperlinkGroupInput]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-1), 0, 0, 0, 0, 0x53) | Out-Null
-        [HyperlinkGroupInput]::SetForegroundWindow($controller.MainWindowHandle) | Out-Null
+        Enter-GroupForeground $controller.MainWindowHandle
         Write-Output "HYPERLINK_GROUP_BEFORE_INPUT foreground=$([HyperlinkGroupInput]::GetForegroundWindow()) controller=$($controller.MainWindowHandle)"
         [HyperlinkGroupInput]::mouse_event(0x02, 0, 0, 0, [UIntPtr]::Zero)
         Start-Sleep -Milliseconds 80
@@ -268,10 +294,7 @@ try {
         Wait-Until { (Read-Log $controllerLog) -match 'OOXML_TRIGGER_INPUT_READY stage=1' } $TimeoutSeconds 'OOXML trigger input was not ready'
         $controller.Refresh()
         if ($controller.MainWindowHandle -eq 0) { throw 'Controller main window is unavailable for trigger input' }
-        [HyperlinkGroupInput]::ShowWindowAsync($controller.MainWindowHandle, 9) | Out-Null
-        [HyperlinkGroupInput]::SetForegroundWindow($controller.MainWindowHandle) | Out-Null
-        Start-Sleep -Milliseconds 250
-        if ([HyperlinkGroupInput]::GetForegroundWindow() -ne $controller.MainWindowHandle) { throw 'Controller foreground HWND was not confirmed for trigger input' }
+        Enter-GroupForeground $controller.MainWindowHandle
         $target = $null
         $matches = [regex]::Matches((Read-Log $controllerLog), 'OOXML_HYPERLINK_TARGET (\{[^\r\n]+\})')
         foreach ($match in $matches) {
@@ -279,10 +302,7 @@ try {
             if ($region.action -eq 'trigger' -and $region.matched -eq $true -and ([string]$region.text).StartsWith($TriggerText)) { $target = $region }
         }
         if ($null -eq $target) { throw "No current matched trigger target: $TriggerText" }
-        [HyperlinkGroupInput]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-1), 0, 0, 0, 0, 0x53) | Out-Null
-        [HyperlinkGroupInput]::SetForegroundWindow($controller.MainWindowHandle) | Out-Null
-        Start-Sleep -Milliseconds 100
-        if ([HyperlinkGroupInput]::GetForegroundWindow() -ne $controller.MainWindowHandle) { throw 'Controller foreground changed before trigger input' }
+        Enter-GroupForeground $controller.MainWindowHandle
         if (-not [HyperlinkGroupInput]::SetCursorPos([int]$target.x, [int]$target.y)) { throw 'SetCursorPos failed' }
         Start-Sleep -Milliseconds 80
         [HyperlinkGroupInput]::mouse_event(0x02, 0, 0, 0, [UIntPtr]::Zero)
