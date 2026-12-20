@@ -461,7 +461,7 @@ try {
         }
         if ($log -notmatch 'SHARED_CHAIRMAN ASSIGN' -or $log -notmatch 'SHARED_CHAIRMAN REVOKE') { throw 'Chairman assignment/revoke evidence is missing' }
     }
-    if ($SecondFile -and ($modeList -contains 'pse') -and -not $env:PRESENTATOR_PROBE_IMAGE_RECOVERY -and $log -notmatch 'MATERIAL_RETURN .* actual=Some\(Pse\)') {
+    if ($isPowerPointProbe -and $SecondFile -and ($modeList -contains 'pse') -and -not $env:PRESENTATOR_PROBE_IMAGE_RECOVERY -and -not $env:PRESENTATOR_PROBE_MATERIAL_RETURN_MODE -and $log -notmatch 'MATERIAL_RETURN .* actual=Some\(Pse\)') {
         throw 'PSE Agent did not resume PSE after material lifecycle switch'
     }
     if ($Media -and ($modeList -contains 'pse')) {
@@ -506,6 +506,7 @@ try {
     Remove-Item Env:PRESENTATOR_PROBE_FORCED_DISPLAY_MODE -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_REOPEN -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_RETURN_AUTO -ErrorAction SilentlyContinue
+    Remove-Item Env:PRESENTATOR_PROBE_MATERIAL_RETURN_MODE -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_CLOSE_DURING_OPEN -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_SCENES -ErrorAction SilentlyContinue
     Remove-Item Env:PRESENTATOR_PROBE_SCENE_VISUAL -ErrorAction SilentlyContinue

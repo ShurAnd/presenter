@@ -3027,6 +3027,17 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             embedded_wait(&api, |snapshot| snapshot.playback.phase == presentator_api::PlaybackPhaseDto::Idle, "fourth material Close")?;
             embedded_log(&format!("EMBEDDED_PLAYER_PROBE FOURTH_CLOSE kind={fourth_kind:?}"));
         }
+        let return_mode = std::env::var("PRESENTATOR_PROBE_MATERIAL_RETURN_MODE").ok().map(|mode| {
+            match mode.to_ascii_lowercase().as_str() {
+                "native" => Ok(presentator_api::commands::DisplayModeDto::Native),
+                "pse" => Ok(presentator_api::commands::DisplayModeDto::Pse),
+                "raster" => Ok(presentator_api::commands::DisplayModeDto::Raster),
+                _ => Err("PRESENTATOR_PROBE_MATERIAL_RETURN_MODE должен быть native/pse/raster".to_string()),
+            }
+        }).transpose()?;
+        if let Some(mode) = return_mode.clone() {
+            embedded_submit(&api, presentator_api::UserCommand::SetForcedDisplayMode { mode: Some(mode) }, &mut sequence)?;
+        }
         embedded_submit(
             &api,
             presentator_api::UserCommand::StartShow { material_id: material_id.clone() },
@@ -3045,6 +3056,9 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                     .find(|agent| &agent.agent_id == agent_id)
                     .and_then(|agent| agent.actual_display_mode.clone());
                 embedded_log(&format!("EMBEDDED_PLAYER_PROBE MATERIAL_RETURN agent={agent_id} actual={actual:?}"));
+                if return_mode.as_ref().is_some_and(|expected| actual.as_ref() != Some(expected)) {
+                    return Err(format!("Material return engine не совпадает с запрошенным: agent={agent_id} actual={actual:?} expected={return_mode:?}"));
+                }
             }
         }
         if kind == presentator_core::material::MaterialKind::Pdf {
