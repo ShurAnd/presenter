@@ -18,8 +18,9 @@ use fleet::raster::{RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
 use presentator_engine_api::{
     EmbeddedMediaControl, EngineGeneration, EngineKind, PlaybackPosition, PlayerApply, PlayerCommand, PlayerEvent,
     PlayerEventKind, PlayerIdentity, PlayerOpen, PlayerOperationKind, PlayerRequest, PlayerScope,
-    PlayerSlot, PlayerSlotPolicy, PlayerStartDecision,
+    PlayerSlotPolicy, PlayerStartDecision,
 };
+use super::supervisor::PlayerSupervisorHandle;
 
 /// Space в окне показа не является Toggle: действие выводится из фактической
 /// фазы, поэтому при неоднозначном состоянии команда не отправляется.
@@ -712,7 +713,7 @@ pub(crate) struct AgentShow {
     current: Option<AgentPresentation>,
     /// Предыдущий показ, который ещё не подтвердил освобождение ресурсов.
     finishing: Option<AgentPresentation>,
-    players: PlayerSlot,
+    players: PlayerSupervisorHandle,
     queued_open: Option<QueuedOpen>,
     force_resets: Vec<ForceResetWait>,
     force_reset_floor: u64,
@@ -1769,13 +1770,13 @@ impl AgentShow {
             cache,
             current: None,
             finishing: None,
-            players: if crate::storage::profile::is_lab()
+            players: PlayerSupervisorHandle::spawn(if crate::storage::profile::is_lab()
                 && std::env::var_os("PRESENTATOR_PROBE_AGENT_SATURATED_RETIREMENT").is_some()
             {
-                PlayerSlot::with_policy(PlayerSlotPolicy { max_retired: 0, allow_concurrent: false })
+                PlayerSlotPolicy { max_retired: 0, allow_concurrent: false }
             } else {
-                PlayerSlot::new()
-            },
+                PlayerSlotPolicy::default()
+            }),
             queued_open: None,
             force_resets: Vec::new(),
             force_reset_floor: 0,
@@ -2000,7 +2001,7 @@ impl AgentShow {
         match (self.players.queued(), self.queued_open.as_ref()) {
             (None, None) => true,
             (Some(expected), Some(actual)) => {
-                expected == &actual.identity && expected.operation_id == actual.operation_id
+                expected == actual.identity && expected.operation_id == actual.operation_id
             }
             _ => false,
         }

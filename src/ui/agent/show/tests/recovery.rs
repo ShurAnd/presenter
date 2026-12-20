@@ -173,7 +173,7 @@ use super::*;
         show.finish_current();
         assert!(show.players.current().is_none());
         test_open(&mut show, 3, 20, material);
-        let second = show.players.current().unwrap().identity();
+        let second = show.players.current().unwrap().identity().clone();
         assert_ne!(second.generation, first.generation);
         assert_eq!(second.show_id, 20);
         assert_eq!(show.players.retired_len(), 0);

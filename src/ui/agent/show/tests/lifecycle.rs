@@ -69,7 +69,7 @@ use super::*;
         let _ = std::fs::remove_dir_all(conflict_root);
 
         let (mut saturated, saturated_cache, saturated_root) = cache_show("saturated");
-        saturated.players = PlayerSlot::with_policy(presentator_engine_api::PlayerSlotPolicy {
+        saturated.players = PlayerSupervisorHandle::spawn(presentator_engine_api::PlayerSlotPolicy {
             max_retired: 1,
             allow_concurrent: true,
         });

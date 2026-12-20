@@ -6,6 +6,7 @@ pub(crate) mod pse;
 pub(crate) mod runtime;
 pub(crate) mod show;
 pub(crate) mod stage;
+pub(crate) mod supervisor;
 
 use crate::*;
 use fleet::protocol::HEARTBEAT_SECS;

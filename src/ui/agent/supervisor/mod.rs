@@ -1,0 +1,350 @@
+mod lifecycle;
+
+use lifecycle::{LifecycleOwner, LifecycleSnapshot};
+use presentator_engine_api::{
+    PlayerApply, PlayerEvent, PlayerIdentity, PlayerRecord, PlayerShutdown, PlayerSlotPolicy,
+    PlayerStart,
+};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const NORMAL_QUEUE: usize = 64;
+const EMERGENCY_QUEUE: usize = 16;
+const REPLY_TIMEOUT: Duration = Duration::from_secs(1);
+const IDLE_POLL: Duration = Duration::from_millis(120);
+const ACTIVE_POLL: Duration = Duration::from_millis(20);
+
+#[derive(Debug)]
+enum Command {
+    Start(PlayerIdentity, SyncSender<PlayerStart>),
+    Apply(PlayerEvent, SyncSender<PlayerApply>),
+    Close(PlayerIdentity, SyncSender<PlayerApply>),
+    Reset(PlayerIdentity, SyncSender<PlayerApply>),
+    Retire(PlayerIdentity, SyncSender<PlayerApply>),
+    TakeQueued(SyncSender<Option<PlayerIdentity>>),
+    UpdateQueued(PlayerIdentity, SyncSender<PlayerApply>),
+    Reap(SyncSender<()>),
+    Shutdown(SyncSender<PlayerShutdown>),
+}
+
+#[derive(Debug)]
+enum EmergencyCommand {
+    Ping(Arc<AtomicU64>),
+    Stop,
+}
+
+struct Shared {
+    snapshot: Mutex<LifecycleSnapshot>,
+    done: AtomicBool,
+    normal_processed: AtomicU64,
+    emergency_processed: AtomicU64,
+    emergency_ping: AtomicU64,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            snapshot: Mutex::new(LifecycleSnapshot::default()),
+            done: AtomicBool::new(false),
+            normal_processed: AtomicU64::new(0),
+            emergency_processed: AtomicU64::new(0),
+            emergency_ping: AtomicU64::new(0),
+        }
+    }
+}
+
+struct Inner {
+    tx: SyncSender<Command>,
+    emergency_tx: SyncSender<EmergencyCommand>,
+    shared: Arc<Shared>,
+    join: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let _ = self.emergency_tx.try_send(EmergencyCommand::Stop);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PlayerSupervisorHandle {
+    inner: Arc<Inner>,
+}
+
+impl PlayerSupervisorHandle {
+    pub(crate) fn spawn(policy: PlayerSlotPolicy) -> Self {
+        let (tx, rx) = sync_channel(NORMAL_QUEUE);
+        let (emergency_tx, emergency_rx) = sync_channel(EMERGENCY_QUEUE);
+        let shared = Arc::new(Shared::new());
+        let worker_shared = shared.clone();
+        let join = std::thread::Builder::new()
+            .name("presentator-player-supervisor".into())
+            .spawn(move || run(rx, emergency_rx, worker_shared, policy))
+            .expect("Player Supervisor thread must be creatable");
+        Self {
+            inner: Arc::new(Inner {
+                tx,
+                emergency_tx,
+                shared,
+                join: Mutex::new(Some(join)),
+            }),
+        }
+    }
+
+    fn request<T>(&self, make: impl FnOnce(SyncSender<T>) -> Command) -> Result<T, String> {
+        let (reply, rx) = sync_channel(1);
+        self.inner.tx.try_send(make(reply)).map_err(|error| match error {
+            TrySendError::Full(_) => "очередь Player Supervisor заполнена".to_string(),
+            TrySendError::Disconnected(_) => "Player Supervisor остановлен".to_string(),
+        })?;
+        rx.recv_timeout(REPLY_TIMEOUT)
+            .map_err(|_| "Player Supervisor не подтвердил lifecycle request".to_string())
+    }
+
+    fn apply_fallback(&self, result: Result<PlayerApply, String>) -> PlayerApply {
+        result.unwrap_or_else(|error| {
+            presentator_diagnostics::jlog_critical!(
+                "[PlayerSupervisor] LIFECYCLE_REQUEST_UNCONFIRMED reason={error}"
+            );
+            PlayerApply::Rejected
+        })
+    }
+
+    pub(crate) fn start(&self, identity: PlayerIdentity) -> PlayerStart {
+        self.request(|reply| Command::Start(identity, reply)).unwrap_or_else(|error| {
+            presentator_diagnostics::jlog_critical!(
+                "[PlayerSupervisor] START_UNCONFIRMED reason={error}"
+            );
+            PlayerStart::rejected()
+        })
+    }
+
+    pub(crate) fn apply(&self, event: PlayerEvent) -> PlayerApply {
+        self.apply_fallback(self.request(|reply| Command::Apply(event, reply)))
+    }
+
+    pub(crate) fn close(&self, identity: &PlayerIdentity) -> PlayerApply {
+        let identity = identity.clone();
+        self.apply_fallback(self.request(|reply| Command::Close(identity, reply)))
+    }
+
+    pub(crate) fn reset(&self, identity: &PlayerIdentity) -> PlayerApply {
+        let identity = identity.clone();
+        self.apply_fallback(self.request(|reply| Command::Reset(identity, reply)))
+    }
+
+    pub(crate) fn retire(&self, identity: &PlayerIdentity) -> PlayerApply {
+        let identity = identity.clone();
+        self.apply_fallback(self.request(|reply| Command::Retire(identity, reply)))
+    }
+
+    pub(crate) fn take_queued(&self) -> Option<PlayerIdentity> {
+        self.request(Command::TakeQueued).unwrap_or_else(|error| {
+            presentator_diagnostics::jlog_critical!(
+                "[PlayerSupervisor] QUEUED_TAKE_UNCONFIRMED reason={error}"
+            );
+            None
+        })
+    }
+
+    pub(crate) fn update_queued_operation(&self, identity: &PlayerIdentity) -> PlayerApply {
+        let identity = identity.clone();
+        self.apply_fallback(self.request(|reply| Command::UpdateQueued(identity, reply)))
+    }
+
+    pub(crate) fn reap(&self) {
+        if let Err(error) = self.request(Command::Reap) {
+            presentator_diagnostics::jlog_critical!(
+                "[PlayerSupervisor] REAP_UNCONFIRMED reason={error}"
+            );
+        }
+    }
+
+    pub(crate) fn shutdown(&self) -> PlayerShutdown {
+        self.request(Command::Shutdown).unwrap_or_else(|error| {
+            presentator_diagnostics::jlog_critical!(
+                "[PlayerSupervisor] SHUTDOWN_UNCONFIRMED reason={error}"
+            );
+            PlayerShutdown { retained: 1, unknown: 1, cancelled_queued: 0 }
+        })
+    }
+
+    pub(crate) fn current(&self) -> Option<PlayerRecord> {
+        self.inner.shared.snapshot.lock().unwrap_or_else(|error| error.into_inner()).current.clone()
+    }
+
+    pub(crate) fn queued(&self) -> Option<PlayerIdentity> {
+        self.inner.shared.snapshot.lock().unwrap_or_else(|error| error.into_inner()).queued.clone()
+    }
+
+    pub(crate) fn retired_len(&self) -> usize {
+        self.inner.shared.snapshot.lock().unwrap_or_else(|error| error.into_inner()).retired
+    }
+
+    #[cfg(test)]
+    pub(crate) fn emergency_ping(&self) -> Result<u64, String> {
+        let observed = Arc::new(AtomicU64::new(0));
+        self.inner.emergency_tx.try_send(EmergencyCommand::Ping(observed.clone())).map_err(|error| error.to_string())?;
+        let deadline = std::time::Instant::now() + REPLY_TIMEOUT;
+        while observed.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let value = observed.load(Ordering::SeqCst);
+        (value != 0).then_some(value).ok_or_else(|| "Supervisor emergency ping timeout".into())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn processed(&self) -> (u64, u64) {
+        (
+            self.inner.shared.normal_processed.load(Ordering::SeqCst),
+            self.inner.shared.emergency_processed.load(Ordering::SeqCst),
+        )
+    }
+
+    pub(crate) fn shutdown_and_wait(&self, timeout: Duration) -> bool {
+        let _ = self.inner.emergency_tx.try_send(EmergencyCommand::Stop);
+        let deadline = std::time::Instant::now() + timeout;
+        while !self.inner.shared.done.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !self.inner.shared.done.load(Ordering::SeqCst) {
+            return false;
+        }
+        if let Some(join) = self.inner.join.lock().unwrap_or_else(|error| error.into_inner()).take() {
+            let _ = join.join();
+        }
+        true
+    }
+}
+
+fn publish(shared: &Shared, owner: &LifecycleOwner) {
+    *shared.snapshot.lock().unwrap_or_else(|error| error.into_inner()) = owner.snapshot();
+}
+
+fn run(
+    rx: Receiver<Command>,
+    emergency_rx: Receiver<EmergencyCommand>,
+    shared: Arc<Shared>,
+    policy: PlayerSlotPolicy,
+) {
+    let mut owner = LifecycleOwner::new(policy);
+    publish(&shared, &owner);
+    loop {
+        loop {
+            match emergency_rx.try_recv() {
+                Ok(EmergencyCommand::Ping(observed)) => {
+                    let value = shared.emergency_ping.fetch_add(1, Ordering::SeqCst) + 1;
+                    observed.store(value, Ordering::SeqCst);
+                    shared.emergency_processed.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(EmergencyCommand::Stop) => {
+                    shared.done.store(true, Ordering::SeqCst);
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    shared.done.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
+        }
+        let active = owner.snapshot().current.is_some() || owner.snapshot().queued.is_some() || owner.snapshot().retired != 0;
+        match rx.recv_timeout(if active { ACTIVE_POLL } else { IDLE_POLL }) {
+            Ok(command) => {
+                match command {
+                    Command::Start(identity, reply) => {
+                        let result = owner.slot().start(identity);
+                        publish(&shared, &owner);
+                        let _ = reply.send(result);
+                    }
+                    Command::Apply(event, reply) => {
+                        let result = owner.slot().apply(event);
+                        publish(&shared, &owner);
+                        let _ = reply.send(result);
+                    }
+                    Command::Close(identity, reply) => {
+                        let result = owner.slot().close(&identity);
+                        publish(&shared, &owner);
+                        let _ = reply.send(result);
+                    }
+                    Command::Reset(identity, reply) => {
+                        let result = owner.slot().reset(&identity);
+                        publish(&shared, &owner);
+                        let _ = reply.send(result);
+                    }
+                    Command::Retire(identity, reply) => {
+                        let result = owner.slot().retire(&identity);
+                        publish(&shared, &owner);
+                        let _ = reply.send(result);
+                    }
+                    Command::TakeQueued(reply) => {
+                        let result = owner.slot().take_queued();
+                        publish(&shared, &owner);
+                        let _ = reply.send(result);
+                    }
+                    Command::UpdateQueued(identity, reply) => {
+                        let result = owner.slot().update_queued_operation(&identity);
+                        publish(&shared, &owner);
+                        let _ = reply.send(result);
+                    }
+                    Command::Reap(reply) => {
+                        owner.slot().reap();
+                        publish(&shared, &owner);
+                        let _ = reply.send(());
+                    }
+                    Command::Shutdown(reply) => {
+                        let result = owner.slot().shutdown();
+                        publish(&shared, &owner);
+                        let _ = reply.send(result);
+                    }
+                }
+                shared.normal_processed.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    shared.done.store(true, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use presentator_engine_api::{EngineGeneration, EngineKind, PlayerScope};
+
+    fn identity() -> PlayerIdentity {
+        PlayerIdentity {
+            scope: PlayerScope::default(),
+            show_id: 10,
+            generation: EngineGeneration(1),
+            player: 1,
+            operation_id: 20,
+            material_sha256: "a".repeat(64),
+            engine: EngineKind::Image,
+        }
+    }
+
+    #[test]
+    fn supervisor_is_the_only_slot_mutator() {
+        let supervisor = PlayerSupervisorHandle::spawn(PlayerSlotPolicy::default());
+        assert_eq!(supervisor.start(identity()).decision, presentator_engine_api::PlayerStartDecision::Start);
+        assert_eq!(supervisor.current().unwrap().identity().show_id, 10);
+        assert_eq!(supervisor.processed().0, 1);
+        assert!(supervisor.shutdown_and_wait(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn emergency_input_does_not_use_normal_mailbox() {
+        let supervisor = PlayerSupervisorHandle::spawn(PlayerSlotPolicy::default());
+        for _ in 0..NORMAL_QUEUE {
+            std::mem::forget(supervisor.inner.tx.try_send(Command::Reap(sync_channel(1).0)));
+        }
+        let before = supervisor.processed();
+        assert!(supervisor.emergency_ping().is_ok());
+        let after = supervisor.processed();
+        assert!(after.1 > before.1);
+        assert!(supervisor.shutdown_and_wait(Duration::from_secs(1)));
+    }
+}

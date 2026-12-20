@@ -233,6 +233,10 @@ impl PlayerStart {
     fn new(decision: PlayerStartDecision) -> Self {
         Self { decision, retire: None, close_current: false, cancelled_queued: None }
     }
+
+    pub fn rejected() -> Self {
+        Self::new(PlayerStartDecision::Rejected)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
