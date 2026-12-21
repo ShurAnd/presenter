@@ -14,6 +14,7 @@ pub(crate) mod resources;
 pub(crate) mod role_switch;
 pub(crate) mod shell;
 pub(crate) mod stage;
+pub(crate) mod visual_lab;
 pub(crate) mod webview2;
 
 pub(crate) fn run(mode: presentator_core::AppMode) -> Result<(), String> {

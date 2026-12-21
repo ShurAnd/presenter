@@ -385,6 +385,7 @@ mod reliability_tests {
             agent_id: None,
             engine: Some("native".into()),
             native_player: Some(NativePlayerManifest { show_id: 10, generation: 2, closing: false }),
+            render: None,
             process_state: "running".into(),
             connected: true,
             frontend_ready: true,

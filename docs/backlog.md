@@ -9,7 +9,7 @@
 | ID | Приоритет | Подсистема | Задача | Статус |
 |---|---|---|---|---|
 | OPS-001 | P0 | Operator/Runtime | Обеспечить восстановление при зависшем Application Runtime и WebView: независимый Emergency Controller и heartbeat; Runtime и сам in-process Supervisor остаются SPOF | OPEN |
-| PSE-001 | P0 | PSE lifecycle | Продолжить поиск intermittent PSE Open Failed на физических Agent; attach race исправлен, 20 same-host Open/Close не дают terminal failure, но не заменяют приёмку | OPEN |
+| PSE-001 | P0 | PSE lifecycle | Продолжить поиск intermittent PSE Open/Close Failed и `pse_close_timeout` на физических Agent; attach race исправлен, одиночные same-host серии проходят, длинная combined matrix иногда оставляет следующий Start queued | OPEN |
 | QUEUE-002 | P2 | Engines/Queues | Ограничить PDF/Image/Raster/Video result channels с сохранением terminal release и latest-frame semantics | OPEN |
 | FLEET-004 | P0 | Fleet Controller | Не останавливать весь Controller при критическом FleetEvent overflow; обеспечить per-Agent terminal buffers/resync и тест paused Runtime | OPEN |
 | ARCH-001 | P1 | Architecture v3 | Выполнять поэтапную миграцию по `architecture/ROADMAP_V3.md`; исходники, доказательства и границы отказов — `architecture/ARCHITECTURE_V3.md` | OPEN |
@@ -40,7 +40,7 @@
 | TEST-003 | P2 | Test fixtures | Обновить 68 legacy tests к Application Runtime/текущим routes; задать file-transfer/platform capabilities в 7 Fleet fixtures и исправить длину RGBA в 1 image fixture; assertions и production contract не ослаблять | OPEN |
 | INPUT-001 | P2 | Drag & Drop | Проверить реальные Explorer Drop в список/центр/Player, смешанные форматы, дубликаты и отсутствие autoplay | OWNER PENDING |
 | WINDOW-001 | P1 | Fullscreen/Focus | Проверить первоначальный фокус, клавиатуру, Z-order, скрытие курсора и отсутствие мелькания на физических мониторах | OWNER PENDING |
-| RASTER-001 | P2 | Raster/PDF/Image | Подтвердить визуально отсутствие перекрытий; нарисованная текстура не является аппаратной гарантией | OWNER PENDING |
+| RASTER-001 | P2 | Raster/PDF/Image | Same-host Visual Lab проверяет capture/offenders автоматически; подтвердить отсутствие перекрытий и качество на физических устройствах/DPI | OWNER PENDING |
 | IMAGE-001 | P3 | Animated images | При необходимости поддержать удалённую анимацию GIF/APNG/WebP; сейчас показывается первый кадр | LIMITED |
 | AUDIO-001 | P3 | Remote audio | Отдельное решение об удалённом аудиопоказе; сейчас аудио доступно только локально | LIMITED |
 | GROUP-001 | P3 | Architecture | Независимые одновременные группы показа не реализованы и требуют отдельного архитектурного задания | LIMITED |

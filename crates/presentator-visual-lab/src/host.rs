@@ -932,6 +932,9 @@ pub fn run(options: HostOptions) -> Result<i32, String> {
             state.poll();
             std::thread::sleep(Duration::from_millis(25));
         }
+        if state.state == "failed" || state.last_error.is_some() {
+            return Ok(2);
+        }
     }
     Ok(0)
 }
@@ -940,6 +943,21 @@ pub fn request_external_shutdown(run_dir: &Path) -> Result<(), String> {
     let request_id = format!("{}-{}", timestamp_id(), std::process::id());
     let text = format!("{{\"schema\":1,\"action\":\"shutdown\",\"request_id\":\"{request_id}\"}}\n");
     crate::session::write_atomic(&run_dir.join("shutdown.request"), text.as_bytes())
+}
+
+pub fn request_layout(run_dir: &Path, participant: Option<&str>) -> Result<String, String> {
+    let request_id = format!("layout-{}-{}", now_ms(), std::process::id());
+    let request = serde_json::json!({
+        "schema": 1,
+        "request_id": request_id,
+        "action": if participant.is_some() { "expand" } else { "grid" },
+        "participant": participant,
+    });
+    crate::session::write_atomic(
+        &run_dir.join("control.request"),
+        serde_json::to_vec(&request).map_err(|error| error.to_string())?.as_slice(),
+    )?;
+    Ok(request_id)
 }
 
 fn acquire_lab_instance() -> Result<LabInstance, String> {
@@ -1066,12 +1084,16 @@ fn should_reposition(is_primary: bool, actual_outside: bool) -> bool {
     is_primary && actual_outside
 }
 
-fn agent_main_is_actual_surface(window: &crate::session::WindowManifest) -> bool {
+pub(crate) fn agent_main_is_actual_surface(window: &crate::session::WindowManifest) -> bool {
     crate::window::inspect_window("main-observation", window.hwnd as isize)
         .is_some_and(|actual| actual.visible && !actual.minimized)
 }
 
-fn primary_window(manifest: &ParticipantManifest) -> Option<&crate::session::WindowManifest> {
+fn surface_state_allows_primary(minimized: bool) -> bool {
+    !minimized
+}
+
+pub(crate) fn primary_window(manifest: &ParticipantManifest) -> Option<&crate::session::WindowManifest> {
     if manifest.participant_id == "controller" {
         return manifest.windows.iter().find(|window| window.kind == "main");
     }
@@ -1083,6 +1105,8 @@ fn primary_window(manifest: &ParticipantManifest) -> Option<&crate::session::Win
     for kind in preferred {
         if let Some(window) = manifest.windows.iter().find(|window| {
             window.kind == *kind
+                && crate::window::inspect_window("primary-observation", window.hwnd as isize)
+                    .is_some_and(|actual| surface_state_allows_primary(actual.minimized))
                 && (window.kind != "main" || agent_main_is_actual_surface(window))
                 && (window.kind != "native"
                     || (window.player.is_some()
@@ -1249,6 +1273,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lpar
                     host.lock().unwrap_or_else(|error| error.into_inner()).request_stop(false);
                 }
             }
+            control_requested();
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -1269,6 +1294,46 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lpar
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+fn control_requested() {
+    let Some(host) = HOST.get() else { return };
+    let run_dir = host.lock().unwrap_or_else(|error| error.into_inner()).run_dir.clone();
+    let path = run_dir.join("control.request");
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    let Ok(request) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+    let Some(request_id) = request.get("request_id").and_then(serde_json::Value::as_str) else { return };
+    let handled_path = run_dir.join("control.handled");
+    if std::fs::read_to_string(&handled_path).ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|handled| handled.get("request_id").and_then(serde_json::Value::as_str).map(str::to_string))
+        .as_deref() == Some(request_id)
+    {
+        return;
+    }
+    let action = request.get("action").and_then(serde_json::Value::as_str).unwrap_or_default();
+    let participant = request.get("participant").and_then(serde_json::Value::as_str);
+    let result = {
+        let mut state = host.lock().unwrap_or_else(|error| error.into_inner());
+        match action {
+            "expand" => state.layout.participants.iter().position(|candidate| {
+                Some(candidate.participant_id.as_str()) == participant
+            }).ok_or_else(|| "неизвестная область для разворачивания".to_string())
+                .and_then(|index| state.expand(index, false)),
+            "grid" => state.expand(0, true),
+            _ => Err(format!("неизвестное Visual Lab action: {action}")),
+        }
+    };
+    let handled = serde_json::json!({
+        "request_id": request_id,
+        "action": action,
+        "status": if result.is_ok() { "confirmed" } else { "failed" },
+        "error": result.as_ref().err().cloned(),
+        "handled_at_ms": now_ms(),
+    });
+    if let Ok(bytes) = serde_json::to_vec(&handled) {
+        let _ = crate::session::write_atomic(&handled_path, &bytes);
     }
 }
 
@@ -1321,10 +1386,16 @@ fn wide(value: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_readiness, participant_state_allows_actions, should_reposition};
+    use super::{compute_readiness, participant_state_allows_actions, should_reposition, surface_state_allows_primary};
     use crate::geometry::{compute_layout, LabLayout, Rect};
     use crate::session::ParticipantManifest;
     use crate::window::{VisibilityReport, VisibilityStatus};
+
+    #[test]
+    fn minimized_surface_is_rejected_but_hidden_stage_may_be_restored() {
+        assert!(!surface_state_allows_primary(true));
+        assert!(surface_state_allows_primary(false));
+    }
 
     #[test]
     fn minimized_nonprimary_agent_main_is_never_restored_by_host() {
@@ -1365,6 +1436,7 @@ mod tests {
                 agent_id: (index > 0).then(|| format!("agent-{index}")),
                 engine: assigned.engine.clone(),
                 native_player: None,
+                render: None,
                 process_state: "running".into(),
                 connected: index > 0,
                 frontend_ready: true,

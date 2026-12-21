@@ -123,6 +123,10 @@ target/test-results/visual-lab/<run-id>/
 ├── manifest.json
 ├── layout.json
 ├── test-lab.log
+├── results.json
+├── summary.md
+├── performance.json
+├── captures/<scenario-id>/
 └── participants/<participant-id>.json
 ```
 
@@ -140,13 +144,56 @@ offender, причину, число коррекций, время, generation 
 хранит не более 32 последних спонтанных нарушений. `ready=true` ставится только при
 фактической готовности участников и видимости primary surfaces текущей раскладки.
 
-Скриншот одного общего кадра можно сделать обычным `Graphics.CopyFromScreen` по `monitor`
-из `layout.json`. Скриншоты и ZIP не добавляются в Git.
+`participants/*.json` дополнительно содержит Lab-only render evidence: material/show/generation,
+page/frame identity, requested/decoded/rendered sizes и content rect. Эти данные не входят в
+Application API или Fleet Protocol.
+
+## Автоматические сценарии
+
+Из корня репозитория:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite quick
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite render
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite lifecycle
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite full -Configuration Release
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite render -Scenario pdf-render
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_production_render.ps1 -File .\tests\fixtures\3.0\pdf_10_slides.pdf -RunId prod-pdf
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_production_render.ps1 -File .\tests\fixtures\3.0\image_1920x1080.png -RunId prod-image
+```
+
+`quick`, `render`, `lifecycle` и `full` — JSON в `tests/fixtures/visual-lab/`. `-Build` выполняет
+одну сборку перед запуском; без него бинарники не пересобираются. `full` объединяет остальные
+наборы, добавляет Video motion, 21 переключение и negative control. Один Operator и три Agent
+используются для всех сценариев набора, с штатным recovery между независимыми сценариями.
+
+Каждый шаг имеет уникальный ID, timeout, expected/actual, elapsed_ms, identities, диагностику и
+ссылки на PNG. Команды отправляются через существующий Application API; Next/Previous/MediaAction
+не повторяются после неопределённого результата. Ожидания используют snapshots и manifest с
+deadline, а не длинные фиксированные паузы. Обязательные `FAIL`, `UNCONFIRMED`, `UNKNOWN` и
+`NOT_TESTED` дают ненулевой exit code; `RECOVERED` сохраняется в истории.
+
+Capture выполняется через Win32 в PNG без потерь: общий layout, Operator, каждый Agent и фактический
+content rect. Metadata связывает run/scenario/step/participant, engine, material/show/generation,
+viewport, размеры и timestamp. Перед любым сохранением выполняется preflight всех областей: при
+перекрытии результат `UNKNOWN`, посторонние окна не попадают в review-файлы. Production вне Visual
+Lab capture не выполняет.
+
+`test_production_render.ps1` проверяет обычный production fullscreen на одном настоящем Agent с
+изолированным профилем и существующим Fleet Lab. Он использует тот же production embedded probe,
+не Visual Lab, и завершается только после foreground/ownership проверки и подтверждённого Close.
+
+Visual assertions проверяют не только HWND/9 точек, но и ожидаемое содержимое, render size,
+generation/page, aspect ratio, основные цвета, угловые метки, детали, ориентацию, Background,
+совпадение статических Agent и движение Video. Эталон создаётся независимо от экранного capture;
+для Image используется строгий diff, для PSE/Native/Raster — допустимые различия рендеринга.
+G11–G24 проверяют XYWH/LTRB, origin, DPI, resize и stale generation; Q01–Q18 — заведомо
+повреждённые кадры и отсутствие ложных PASS.
 
 ## Ограничения и отличия от production
 
 - Same-host стенд не заменяет независимые Windows/PowerPoint sessions, физические Agent,
-  мониторы, DPI, Wi-Fi и звук. G01–G10 являются детерминированными geometry tests,
+  мониторы, DPI, Wi-Fi и звук. G01–G24 являются детерминированными geometry tests,
   а не физической проверкой DPI 125/150 или отрицательных координат.
 - Windowed Native не является эквивалентом физического fullscreen PowerPoint.
 - Повторный Native Close использует подтверждённый managed HWND без повторного enumeration
@@ -161,7 +208,9 @@ offender, причину, число коррекций, время, generation 
 
 `cargo test --locked -p presentator-visual-lab --lib` покрывает stale/wrong manifests,
 owner PID и reused HWND, exited participant, Expand/Restore readiness, сохранение первого
-наблюдения, `RECOVERED`, запрет Show для closing player и собственное зависшее тестовое окно.
+наблюдения, `RECOVERED`, запрет Show для closing player, собственное зависшее тестовое окно,
+G01–G10 и Q01–Q18. G11–G24 и чистые RGBA/BGRA/resize tests находятся в root binary;
+PDFium и Hayro проверяются существующим PDF runtime suite.
 Native decision tests R12–R14 находятся в `engines::powerpoint::close_after_exit_tests`.
 Диагностический embedded probe принимает `PRESENTATOR_PROBE_REPEAT_GROUP_RESET=1` и
 `PRESENTATOR_PROBE_OPEN_CLOSE_CYCLES=1..50`; повторные циклы сохраняют фактический engine
@@ -175,5 +224,6 @@ Idle CPU самого host за 10 с — 0.2812 процессорных сек
 Прежний Fleet Lab на том же host: подключение 1881 мс, готовность 4706 мс. Это измерения
 одного стенда, а не обещание ускорения или показатели слабого планшета.
 
-Следующий пакет — **15.5.2 Visual Lab Automation and Diagnostics**. Сценарии, screenshot
-diff, постоянная запись, watchdog, сетевые сбои и отдельное recovery в этот пакет не входят.
+Постоянного screenshot loop нет: capture выполняется только по шагам сценария и при FAIL.
+Физические DPI 125/150, мониторы с отрицательным origin, слабые планшеты, независимые
+Windows/PowerPoint sessions и полная аппаратная приёмка остаются **OWNER PENDING**.

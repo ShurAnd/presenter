@@ -30,14 +30,16 @@ mod imp {
     use crate::engines::image::frame::AgentFrame;
     use std::collections::{HashMap, VecDeque};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
         CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
-        SelectObject, SetBkMode, SetTextColor, StretchDIBits, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FW_BOLD, HDC, HFONT, PAINTSTRUCT,
-        SRCCOPY, TRANSPARENT,
+        SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, UpdateWindow,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
+        FW_BOLD, HALFTONE, HDC, HFONT, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -56,9 +58,80 @@ mod imp {
         frame_id: u64,
         width: u32,
         height: u32,
+        x: i32,
+        y: i32,
         bgra: Vec<u8>,
-        cover: bool,
         overlay: Option<SceneOverlay>,
+    }
+
+    struct PrepareJob {
+        frame_id: u64,
+        frame: Option<AgentFrame>,
+        cover: bool,
+        target_size: (i32, i32),
+    }
+
+    struct PrepareWorker {
+        wake: SyncSender<()>,
+        pending: Arc<Mutex<Option<PrepareJob>>>,
+        result: Arc<Mutex<Option<(u64, Result<Surface, String>)>>>,
+        stop: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+        _join: std::thread::JoinHandle<()>,
+    }
+
+    impl PrepareWorker {
+        fn spawn() -> Result<Self, String> {
+            let (wake, wake_rx) = sync_channel(1);
+            let pending = Arc::new(Mutex::new(None::<PrepareJob>));
+            let result = Arc::new(Mutex::new(None::<(u64, Result<Surface, String>)>));
+            let stop = Arc::new(AtomicBool::new(false));
+            let done = Arc::new(AtomicBool::new(false));
+            let worker_pending = pending.clone();
+            let worker_result = result.clone();
+            let worker_stop = stop.clone();
+            let worker_done = done.clone();
+            let join = std::thread::Builder::new()
+                .name("presentator-stage-prepare".into())
+                .spawn(move || {
+                    while !worker_stop.load(Ordering::SeqCst) {
+                        match wake_rx.recv_timeout(Duration::from_millis(100)) {
+                            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                        let job = worker_pending.lock().unwrap_or_else(|error| error.into_inner()).take();
+                        let Some(job) = job else { continue };
+                        if worker_stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let prepared = prepare_surface(
+                            job.frame_id,
+                            job.frame.as_ref(),
+                            job.cover,
+                            None,
+                            job.target_size,
+                        );
+                        *worker_result.lock().unwrap_or_else(|error| error.into_inner()) = Some((job.frame_id, prepared));
+                    }
+                    worker_done.store(true, Ordering::SeqCst);
+                })
+                .map_err(|error| format!("StageHost prepare worker: {error}"))?;
+            Ok(Self { wake, pending, result, stop, done, _join: join })
+        }
+
+        fn request(&self, job: PrepareJob) {
+            *self.pending.lock().unwrap_or_else(|error| error.into_inner()) = Some(job);
+            let _ = self.wake.try_send(());
+        }
+
+        fn take_result(&self) -> Option<(u64, Result<Surface, String>)> {
+            self.result.lock().unwrap_or_else(|error| error.into_inner()).take()
+        }
+
+        fn stop(&self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = self.wake.try_send(());
+        }
     }
 
     fn surfaces() -> &'static Mutex<HashMap<isize, Surface>> {
@@ -96,6 +169,9 @@ mod imp {
         painted_id: u64,
         queued: Vec<NativeStageInput>,
         visible: bool,
+        surface_size: (i32, i32),
+        cover: bool,
+        prepare: Option<PrepareWorker>,
     }
 
     impl NativeStage {
@@ -107,6 +183,9 @@ mod imp {
                 painted_id: 0,
                 queued: Vec::new(),
                 visible: false,
+                surface_size: (0, 0),
+                cover: true,
+                prepare: None,
             }
         }
 
@@ -159,6 +238,23 @@ mod imp {
             Ok(())
         }
 
+        pub(crate) fn poll_prepare(&mut self, overlay: Option<SceneOverlay>) -> Result<(), String> {
+            if let Some((ready_id, prepared)) = self.prepare.as_ref().and_then(PrepareWorker::take_result) {
+                if ready_id == self.frame_id {
+                    let mut surface = prepared?;
+                    surface.overlay = overlay;
+                    surfaces()
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(self.hwnd.0 as isize, surface);
+                    unsafe {
+                        let _ = InvalidateRect(self.hwnd, None, false);
+                    }
+                }
+            }
+            Ok(())
+        }
+
         pub(crate) fn present(
             &mut self,
             frame: Option<&AgentFrame>,
@@ -166,45 +262,45 @@ mod imp {
             overlay: Option<SceneOverlay>,
         ) -> Result<bool, String> {
             self.ensure()?;
+            let mut client = RECT::default();
+            unsafe { GetClientRect(self.hwnd, &mut client) }
+                .map_err(|error| format!("GetClientRect(Agent stage): {error}"))?;
+            let target_size = (client.right - client.left, client.bottom - client.top);
+            self.poll_prepare(overlay.clone())?;
             let identity = frame.map_or(0, AgentFrame::identity);
             let overlay_changed = surfaces()
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .get(&(self.hwnd.0 as isize))
-                .is_some_and(|surface| surface.overlay != overlay || surface.cover != cover);
+                .is_some_and(|surface| surface.overlay != overlay);
             let source_changed = identity != self.source || self.frame_id == 0;
-            if source_changed || overlay_changed {
+            let geometry_changed = target_size.0 > 0 && target_size.1 > 0 && target_size != self.surface_size;
+            let cover_changed = cover != self.cover;
+            if source_changed || geometry_changed || cover_changed {
                 self.source = identity;
+                self.cover = cover;
+                self.surface_size = target_size;
                 self.frame_id = self.frame_id.wrapping_add(1).max(1);
                 painted_frames()
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .remove(&(self.hwnd.0 as isize));
-                let mut surfaces = surfaces().lock().unwrap_or_else(|error| error.into_inner());
-                if let Some(surface) = surfaces.get_mut(&(self.hwnd.0 as isize)) {
-                    surface.frame_id = self.frame_id;
-                    surface.cover = cover;
-                    surface.overlay = overlay.clone();
+                if self.prepare.is_none() {
+                    self.prepare = Some(PrepareWorker::spawn()?);
                 }
-                if source_changed {
-                    let (width, height, bgra) = frame.map_or((0, 0, Vec::new()), |frame| {
-                        let mut bgra = Vec::with_capacity(frame.rgba.len());
-                        for pixel in frame.rgba.chunks_exact(4) {
-                            bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
-                        }
-                        (frame.size[0] as u32, frame.size[1] as u32, bgra)
-                    });
-                    surfaces.insert(
-                        self.hwnd.0 as isize,
-                        Surface {
-                            frame_id: self.frame_id,
-                            width,
-                            height,
-                            bgra,
-                            cover,
-                            overlay,
-                        },
-                    );
+                self.prepare.as_ref().expect("prepare worker").request(PrepareJob {
+                    frame_id: self.frame_id,
+                    frame: frame.cloned(),
+                    cover,
+                    target_size,
+                });
+            } else if overlay_changed {
+                if let Some(surface) = surfaces()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get_mut(&(self.hwnd.0 as isize))
+                {
+                    surface.overlay = overlay.clone();
                 }
                 unsafe {
                     let _ = InvalidateRect(self.hwnd, None, false);
@@ -230,11 +326,21 @@ mod imp {
                     let _ = UpdateWindow(self.hwnd);
                 }
             }
-            Ok(self.painted_id == self.frame_id && self.frame_id != 0)
+            Ok(self.requested_painted())
         }
 
         pub(crate) fn is_painted(&self) -> bool {
-            self.visible && self.painted_id == self.frame_id && self.frame_id != 0
+            self.visible
+                && self.painted_id != 0
+                && surfaces()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(&(self.hwnd.0 as isize))
+                    .is_some_and(|surface| surface.frame_id == self.painted_id)
+        }
+
+        pub(crate) fn requested_painted(&self) -> bool {
+            self.is_painted() && self.painted_id == self.frame_id
         }
 
         pub(crate) fn has_visibility_evidence(&self) -> bool {
@@ -350,8 +456,8 @@ mod imp {
             }
             self.visible = false;
             self.source = 0;
-            self.frame_id = 0;
             self.painted_id = 0;
+            self.surface_size = (0, 0);
             painted_frames()
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -406,6 +512,9 @@ mod imp {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .remove(&(self.hwnd.0 as isize));
+            if let Some(prepare) = &self.prepare {
+                prepare.stop();
+            }
             self.hwnd = HWND(std::ptr::null_mut());
             self.visible = false;
         }
@@ -417,25 +526,125 @@ mod imp {
         }
     }
 
+    impl NativeStage {
+        pub(crate) fn workers_done(&self) -> bool {
+            self.prepare.as_ref().is_none_or(|worker| {
+                worker.done.load(Ordering::SeqCst) || worker._join.is_finished()
+            })
+        }
+
+        pub(crate) fn wait_workers(&self, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            while !self.workers_done() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            self.workers_done()
+        }
+    }
+
+    fn prepare_surface(
+        frame_id: u64,
+        frame: Option<&AgentFrame>,
+        cover: bool,
+        overlay: Option<SceneOverlay>,
+        target_size: (i32, i32),
+    ) -> Result<Surface, String> {
+        let empty = || Surface {
+            frame_id,
+            width: 0,
+            height: 0,
+            x: 0,
+            y: 0,
+            bgra: Vec::new(),
+            overlay: overlay.clone(),
+        };
+        let Some(frame) = frame else { return Ok(empty()) };
+        if target_size.0 <= 0 || target_size.1 <= 0 {
+            return Ok(empty());
+        }
+        let source_width = u32::try_from(frame.size[0]).map_err(|_| "ширина кадра превышает u32".to_string())?;
+        let source_height = u32::try_from(frame.size[1]).map_err(|_| "высота кадра превышает u32".to_string())?;
+        if source_width == 0 || source_height == 0 {
+            return Err("кадр имеет нулевой размер".into());
+        }
+        let expected = source_width as usize * source_height as usize * 4;
+        if frame.rgba.len() != expected {
+            return Err(format!("RGBA stride/размер не совпадает: {} != {expected}", frame.rgba.len()));
+        }
+        let mut rgba = frame.rgba.as_ref().clone();
+        for pixel in rgba.chunks_exact_mut(4) {
+            let alpha = pixel[3] as u16;
+            for channel in &mut pixel[..3] {
+                *channel = ((*channel as u16 * alpha + 127) / 255) as u8;
+            }
+        }
+        let source = image::RgbaImage::from_raw(source_width, source_height, rgba)
+            .ok_or_else(|| "не удалось создать RGBA buffer".to_string())?;
+        let client_width = target_size.0 as u32;
+        let client_height = target_size.1 as u32;
+        let (scaled, x, y) = if cover {
+            let target_aspect = client_width as f64 / client_height as f64;
+            let source_aspect = source_width as f64 / source_height as f64;
+            let (crop_x, crop_y, crop_width, crop_height) = if source_aspect > target_aspect {
+                let width = ((source_height as f64 * target_aspect).round() as u32).clamp(1, source_width);
+                ((source_width - width) / 2, 0, width, source_height)
+            } else {
+                let height = ((source_width as f64 / target_aspect).round() as u32).clamp(1, source_height);
+                (0, (source_height - height) / 2, source_width, height)
+            };
+            let cropped = image::imageops::crop_imm(&source, crop_x, crop_y, crop_width, crop_height).to_image();
+            let scaled = if (crop_width, crop_height) == (client_width, client_height) {
+                cropped
+            } else {
+                image::imageops::resize(&cropped, client_width, client_height, image::imageops::FilterType::Lanczos3)
+            };
+            (scaled, 0, 0)
+        } else {
+            let scale = (client_width as f64 / source_width as f64)
+                .min(client_height as f64 / source_height as f64);
+            let width = ((source_width as f64 * scale).round() as u32).max(1);
+            let height = ((source_height as f64 * scale).round() as u32).max(1);
+            let scaled = if (width, height) == (source_width, source_height) {
+                source
+            } else {
+                image::imageops::resize(&source, width, height, image::imageops::FilterType::Lanczos3)
+            };
+            let x = (target_size.0 - width as i32) / 2;
+            let y = (target_size.1 - height as i32) / 2;
+            (scaled, x, y)
+        };
+        let width = scaled.width();
+        let height = scaled.height();
+        let mut bgra = Vec::with_capacity(width as usize * height as usize * 4);
+        const BACKGROUND: [u32; 3] = [31, 111, 200];
+        for pixel in scaled.pixels() {
+            let alpha = pixel[3] as u32;
+            let mut rgb = [0u8; 3];
+            for index in 0..3 {
+                let value = pixel[index] as u32 + (BACKGROUND[index] * (255 - alpha) + 127) / 255;
+                rgb[index] = value.min(255) as u8;
+            }
+            bgra.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
+        }
+        Ok(Surface {
+            frame_id,
+            width,
+            height,
+            x,
+            y,
+            bgra,
+            overlay,
+        })
+    }
+
     fn draw_image(hdc: HDC, rect: &RECT, surface: &Surface) -> bool {
         if surface.width == 0 || surface.height == 0 || surface.bgra.is_empty() {
             return true;
         }
-        let client_width = (rect.right - rect.left).max(1);
-        let client_height = (rect.bottom - rect.top).max(1);
         let source_width = surface.width as i32;
         let source_height = surface.height as i32;
-        let scale = if surface.cover {
-            (client_width as f64 / source_width as f64)
-                .max(client_height as f64 / source_height as f64)
-        } else {
-            (client_width as f64 / source_width as f64)
-                .min(client_height as f64 / source_height as f64)
-        };
-        let width = ((source_width as f64 * scale).round() as i32).max(1);
-        let height = ((source_height as f64 * scale).round() as i32).max(1);
-        let x = rect.left + (client_width - width) / 2;
-        let y = rect.top + (client_height - height) / 2;
+        let x = rect.left + surface.x;
+        let y = rect.top + surface.y;
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -449,12 +658,14 @@ mod imp {
             ..Default::default()
         };
         unsafe {
+            let _ = SetStretchBltMode(hdc, HALFTONE);
+            let _ = SetBrushOrgEx(hdc, x, y, None);
             StretchDIBits(
                 hdc,
                 x,
                 y,
-                width,
-                height,
+                source_width,
+                source_height,
                 0,
                 0,
                 source_width,
@@ -645,7 +856,7 @@ mod imp {
             .get(&(stage.hwnd.0 as isize))
             .copied()
             .unwrap_or(0);
-        if frame == stage.frame_id && frame != 0 {
+        if frame != 0 {
             stage.painted_id = frame;
         }
     }
@@ -664,6 +875,55 @@ mod imp {
                 let _ = ShowWindow(HWND(hwnd as *mut _), SW_RESTORE);
                 let _ = SetForegroundWindow(HWND(hwnd as *mut _));
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod rendering_tests {
+        use super::*;
+
+        #[test]
+        fn bgra_stride_orientation_and_channels_are_preserved_at_one_to_one() {
+            let frame = AgentFrame::from_rgba([2, 2], vec![
+                255, 0, 0, 255, 0, 255, 0, 255,
+                0, 0, 255, 255, 255, 255, 255, 255,
+            ]);
+            let surface = prepare_surface(1, Some(&frame), false, None, (2, 2)).unwrap();
+            assert_eq!((surface.width, surface.height, surface.x, surface.y), (2, 2, 0, 0));
+            assert_eq!(surface.bgra, vec![
+                0, 0, 255, 255, 0, 255, 0, 255,
+                255, 0, 0, 255, 255, 255, 255, 255,
+            ]);
+        }
+
+        #[test]
+        fn fit_preserves_aspect_and_centers_letterboxed_content() {
+            let frame = AgentFrame::from_rgba([1920, 1080], vec![255; 1920 * 1080 * 4]);
+            let surface = prepare_surface(1, Some(&frame), false, None, (960, 478)).unwrap();
+            assert_eq!((surface.width, surface.height), (850, 478));
+            assert_eq!((surface.x, surface.y), (55, 0));
+            assert_eq!(surface.bgra.len(), 850 * 478 * 4);
+        }
+
+        #[test]
+        fn cover_crops_before_resize_to_bound_output_memory() {
+            let frame = AgentFrame::from_rgba([1080, 1920], vec![255; 1080 * 1920 * 4]);
+            let surface = prepare_surface(1, Some(&frame), true, None, (1920, 1080)).unwrap();
+            assert_eq!((surface.width, surface.height, surface.x, surface.y), (1920, 1080, 0, 0));
+            assert_eq!(surface.bgra.len(), 1920 * 1080 * 4);
+        }
+
+        #[test]
+        fn translucent_pixels_are_composited_without_double_premultiplication() {
+            let frame = AgentFrame::from_rgba([1, 1], vec![200, 100, 50, 128]);
+            let surface = prepare_surface(1, Some(&frame), false, None, (1, 1)).unwrap();
+            assert_eq!(surface.bgra, vec![125, 105, 115, 255]);
+        }
+
+        #[test]
+        fn invalid_rgba_length_is_rejected_before_gdi() {
+            let frame = AgentFrame::from_rgba([2, 2], vec![0; 15]);
+            assert!(prepare_surface(1, Some(&frame), false, None, (2, 2)).is_err());
         }
     }
 
@@ -686,6 +946,9 @@ impl NativeStage {
     pub(crate) fn ensure(&mut self) -> Result<(), String> {
         Ok(())
     }
+    pub(crate) fn poll_prepare(&mut self, _overlay: Option<SceneOverlay>) -> Result<(), String> {
+        Ok(())
+    }
     pub(crate) fn present(
         &mut self,
         _frame: Option<&AgentFrame>,
@@ -695,6 +958,7 @@ impl NativeStage {
         Ok(true)
     }
     pub(crate) fn is_painted(&self) -> bool { true }
+    pub(crate) fn requested_painted(&self) -> bool { true }
     pub(crate) fn has_visibility_evidence(&self) -> bool { false }
     #[cfg(test)]
     pub(crate) fn test_mark_painted_without_window(&mut self) {}
@@ -708,6 +972,8 @@ impl NativeStage {
         Vec::new()
     }
     pub(crate) fn destroy(&mut self) {}
+    pub(crate) fn workers_done(&self) -> bool { true }
+    pub(crate) fn wait_workers(&self, _timeout: Duration) -> bool { true }
 }
 
 #[cfg(not(windows))]

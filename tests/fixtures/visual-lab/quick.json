@@ -1,0 +1,144 @@
+{
+  "schema": 1,
+  "suite": "quick",
+  "continue_on_error": false,
+  "scenarios": [
+    {
+      "id": "quick",
+      "steps": [
+        { "id": "ready", "type": "wait_ready", "expect": "Operator and three real Agents are ready" },
+        {
+          "id": "idle",
+          "type": "capture",
+          "params": {
+            "name": "background",
+            "participant": null,
+            "assertion": {
+              "kind": "reference",
+              "reference": "assets/background.png",
+              "cover": true,
+              "max_mean_error": 5.0,
+              "max_p99_error": 40.0,
+              "min_detail_ratio": 0.75
+            }
+          },
+          "expect": "clean production background on every Agent"
+        },
+        { "id": "add-image", "type": "add_material", "params": { "path": "tests/fixtures/3.0/image_1920x1080.png", "name": "image" } },
+        { "id": "start-image", "type": "start", "params": { "material": "image" } },
+        {
+          "id": "image-a1",
+          "type": "capture",
+          "params": {
+            "name": "image",
+            "participant": "agent-01",
+            "assertion": {
+              "kind": "reference",
+              "reference": "tests/fixtures/3.0/image_1920x1080.png",
+              "cover": false,
+              "min_render_size": [850, 478],
+              "require_full_viewport": true
+            }
+          }
+        },
+        {
+          "id": "image-a2",
+          "type": "capture",
+          "params": {
+            "name": "image",
+            "participant": "agent-02",
+            "assertion": {
+              "kind": "same",
+              "compare_step": "image-a1",
+              "min_render_size": [850, 478],
+              "require_full_viewport": true
+            }
+          }
+        },
+        {
+          "id": "image-a3",
+          "type": "capture",
+          "params": {
+            "name": "image",
+            "participant": "agent-03",
+            "assertion": {
+              "kind": "same",
+              "compare_step": "image-a1",
+              "min_render_size": [850, 478],
+              "require_full_viewport": true
+            }
+          }
+        },
+        { "id": "add-pdf", "type": "add_material", "params": { "path": "tests/fixtures/3.0/pdf_10_slides.pdf", "name": "pdf" } },
+        { "id": "start-pdf", "type": "start", "params": { "material": "pdf" } },
+        {
+          "id": "pdf-a1",
+          "type": "capture",
+          "params": {
+            "name": "pdf-page-1",
+            "participant": "agent-01",
+            "assertion": {
+              "kind": "non_blank",
+              "min_render_size": [676, 478],
+              "expected_page": 1,
+              "require_full_viewport": true
+            }
+          }
+        },
+        {
+          "id": "pdf-a2",
+          "type": "capture",
+          "params": {
+            "name": "pdf-page-1",
+            "participant": "agent-02",
+            "assertion": {
+              "kind": "same",
+              "compare_step": "pdf-a1",
+              "min_render_size": [676, 478],
+              "expected_page": 1,
+              "require_full_viewport": true
+            }
+          }
+        },
+        {
+          "id": "pdf-a3",
+          "type": "capture",
+          "params": {
+            "name": "pdf-page-1",
+            "participant": "agent-03",
+            "assertion": {
+              "kind": "same",
+              "compare_step": "pdf-a1",
+              "min_render_size": [676, 478],
+              "expected_page": 1,
+              "require_full_viewport": true
+            }
+          }
+        },
+        { "id": "add-pptx", "type": "add_material", "params": { "path": "tests/fixtures/3.0/pptx_5_slides.pptx", "name": "pptx" }, "timeout_ms": 90000 },
+        { "id": "start-pptx", "type": "start", "params": { "material": "pptx" }, "timeout_ms": 90000 },
+        { "id": "pptx-a1", "type": "capture", "params": { "name": "slide-1", "participant": "agent-01", "assertion": { "kind": "non_blank" } } },
+        { "id": "pptx-a2", "type": "capture", "params": { "name": "slide-1", "participant": "agent-02", "assertion": { "kind": "non_blank" } } },
+        { "id": "pptx-a3", "type": "capture", "params": { "name": "slide-1", "participant": "agent-03", "assertion": { "kind": "non_blank" } } },
+        { "id": "close", "type": "close", "timeout_ms": 60000 },
+        {
+          "id": "closed-background",
+          "type": "capture",
+          "params": {
+            "name": "background",
+            "participant": null,
+            "assertion": {
+              "kind": "reference",
+              "reference": "assets/background.png",
+              "cover": true,
+              "max_mean_error": 5.0,
+              "max_p99_error": 40.0,
+              "min_detail_ratio": 0.75
+            }
+          },
+          "expect": "clean Background after Close"
+        }
+      ]
+    }
+  ]
+}

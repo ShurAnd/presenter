@@ -53,6 +53,34 @@ impl Rect {
         (self.x, self.y, self.width, self.height)
     }
 
+    pub fn as_ltrb(self) -> (i32, i32, i32, i32) {
+        (self.x, self.y, self.right(), self.bottom())
+    }
+
+    pub fn size(self) -> Option<(u32, u32)> {
+        self.validate().ok().map(|_| (self.width as u32, self.height as u32))
+    }
+
+    pub fn content_rect(self, source_width: u32, source_height: u32, cover: bool) -> Option<Self> {
+        self.validate().ok()?;
+        if source_width == 0 || source_height == 0 {
+            return None;
+        }
+        if cover {
+            return Some(self);
+        }
+        let scale = (self.width as f64 / source_width as f64)
+            .min(self.height as f64 / source_height as f64);
+        let width = ((source_width as f64 * scale).round() as i32).max(1);
+        let height = ((source_height as f64 * scale).round() as i32).max(1);
+        Self::new(
+            self.x + (self.width - width) / 2,
+            self.y + (self.height - height) / 2,
+            width,
+            height,
+        ).ok()
+    }
+
     pub fn intersection(self, other: Self) -> Option<Self> {
         let x = self.x.max(other.x);
         let y = self.y.max(other.y);

@@ -95,6 +95,10 @@
   раздельные readiness и `PASS/RECOVERED/FAIL/UNKNOWN` с bounded историей коррекций.
   Native Close использует managed HWND и актуальное состояние документа после `View.Exit`;
   group Reset сохраняет EngineKind effect и подтверждает локальный фон отдельным наблюдением.
+- Visual Lab получила quick/render/lifecycle/full JSON-automation, Win32 PNG capture,
+  render evidence, визуальные assertions, отрицательные Q01–Q18 и geometry G11–G24.
+  Исправлены XYWH/LTRB размер PDF, программное масштабирование Image/Background через bounded
+  worker, Expand/Restore primary surface и мерцание Native из-за конкурирующего StageHost Z-order.
 
 ### Fleet, PSE и воспроизведение
 

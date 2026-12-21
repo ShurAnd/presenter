@@ -1,6 +1,20 @@
 use super::*;
 
+fn render_target_size(rect: Option<(i32, i32, i32, i32)>) -> Option<(u32, u32)> {
+    rect.and_then(|(x, y, width, height)| {
+        presentator_visual_lab::Rect::new(x, y, width, height).ok()?.size()
+    })
+}
+
+fn stage_top_allowed(lab_active: bool, native_shown: bool, pse_active: bool) -> bool {
+    !lab_active || (!native_shown && !pse_active)
+}
+
 impl AgentShow {
+    pub(super) fn stage_target_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        self.stage.evidence().monitor_rect
+    }
+
     /// HWND текущего либо ещё освобождающегося видео этого AgentShow. Проверка
     /// процесса/класса не даёт устаревшему значению удерживать сцену.
     fn live_video_hwnd(&self) -> Option<isize> {
@@ -71,7 +85,7 @@ impl AgentShow {
             MaterialKind::PowerPoint if current.phase == PptPhase::Shown && current.hwnd != 0 => {
                 // Окно проверяется по PID и классу; чужие PowerPoint не трогаем.
                 // Невидимое/сменившееся окно не ошибка — повторим на следующем тике.
-                if let Some(rect) = display::target_rect("") {
+                if let Some(rect) = self.stage_target_rect() {
                     display::fit_hwnd(current.hwnd, rect, 0);
                 }
                 let _ = ppt::hold_slideshow_topmost(current.hwnd, self.host.powerpoint_pid());
@@ -131,8 +145,17 @@ impl AgentShow {
                 }
             }
         }
-        let normal_top = !presentator_visual_lab::is_active()
-            || self.current.as_ref().is_none_or(|current| current.display_mode != DisplayMode::Pse);
+        let native_shown = self.current.as_ref().is_some_and(|current| {
+            current.kind == MaterialKind::PowerPoint
+                && current.display_mode == DisplayMode::Native
+                && current.phase == PptPhase::Shown
+                && !current.closing
+        });
+        let normal_top = stage_top_allowed(
+            presentator_visual_lab::is_active(),
+            native_shown,
+            self.current.as_ref().is_some_and(|current| current.display_mode == DisplayMode::Pse),
+        );
         let video_hwnd = self.live_video_hwnd();
         let video_active = video_hwnd.is_some();
         let top = video::stage_on_top(normal_top, video_hwnd);
@@ -142,13 +165,10 @@ impl AgentShow {
             let gen = self.current.as_ref().map_or(0, |current| current.com_gen);
             jlog!("[AgentShow] STAGE_ZORDER_CHANGED gen={gen} top={top} previous={previous_top:?} video={video_active}");
         }
-        let monitor_rect = display::target_rect("");
-        let (width, height) = monitor_rect
-            .map(|rect| ((rect.2 - rect.0).max(16) as u32, (rect.3 - rect.1).max(16) as u32))
-            .unwrap_or((1920, 1080));
+        let render_size = render_target_size(self.stage_target_rect());
         let pdf_gen = self.current.as_ref().filter(|current| current.kind == MaterialKind::Pdf)
             .map(|current| current.com_gen);
-        if let Some(gen) = pdf_gen {
+        if let (Some(gen), Some((width, height))) = (pdf_gen, render_size) {
             if let Some(pdf) = self.pdf.as_mut() {
                 pdf.want(width, height, gen);
             }
@@ -238,5 +258,118 @@ impl AgentShow {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod geometry_regressions {
+    use super::{render_target_size, stage_top_allowed};
+    use presentator_visual_lab::{geometry::compute_layout, Rect};
+
+    fn engines() -> Vec<String> {
+        ["pse", "native", "raster"].into_iter().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn g11_primary_xywh_uses_width_and_height() {
+        assert_eq!(render_target_size(Some((0, 0, 1920, 1080))), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn g12_positive_origin_does_not_change_render_size() {
+        assert_eq!(render_target_size(Some((1920, 0, 1920, 1080))), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn g13_negative_x_does_not_change_render_size() {
+        assert_eq!(render_target_size(Some((-1920, 0, 1920, 1080))), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn g14_negative_y_does_not_change_render_size() {
+        assert_eq!(render_target_size(Some((0, -1080, 1920, 1080))), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn g15_agent_one_lab_viewport_is_full_size() {
+        assert_eq!(render_target_size(Some((960, 60, 960, 478))), Some((960, 478)));
+    }
+
+    #[test]
+    fn g16_agent_two_lab_viewport_is_full_size() {
+        assert_eq!(render_target_size(Some((0, 562, 960, 478))), Some((960, 478)));
+    }
+
+    #[test]
+    fn g17_agent_three_lab_viewport_is_full_size() {
+        assert_eq!(render_target_size(Some((960, 562, 960, 478))), Some((960, 478)));
+    }
+
+    #[test]
+    fn g18_odd_dimensions_are_preserved() {
+        assert_eq!(render_target_size(Some((-17, 23, 1367, 769))), Some((1367, 769)));
+    }
+
+    #[test]
+    fn g19_dpi125_scales_chrome_not_physical_render_pixels() {
+        let layout = compute_layout("g19", 1, Rect::new(0, 0, 2560, 1440).unwrap(), 120, 3, &engines(), None).unwrap();
+        let rect = layout.participants[1].viewport.rect;
+        assert_eq!(render_target_size(Some(rect.as_xywh())), Some((1280, 667)));
+        assert_eq!(layout.dpi, 120);
+    }
+
+    #[test]
+    fn g20_dpi150_scales_chrome_not_physical_render_pixels() {
+        let layout = compute_layout("g20", 1, Rect::new(0, 0, 1920, 1080).unwrap(), 144, 3, &engines(), None).unwrap();
+        let rect = layout.participants[1].viewport.rect;
+        assert_eq!(render_target_size(Some(rect.as_xywh())), Some((960, 477)));
+        assert_eq!(layout.dpi, 144);
+    }
+
+    #[test]
+    fn g21_expand_restore_requests_each_actual_size_once_per_change() {
+        let grid = compute_layout("g21", 1, Rect::new(0, 0, 1920, 1040).unwrap(), 96, 3, &engines(), None).unwrap();
+        let expanded = compute_layout("g21", 2, grid.monitor, 96, 3, &engines(), Some("agent-01")).unwrap();
+        let restored = compute_layout("g21", 3, grid.monitor, 96, 3, &engines(), None).unwrap();
+        let grid_size = render_target_size(Some(grid.participants[1].viewport.rect.as_xywh()));
+        let expanded_size = render_target_size(Some(expanded.participants[1].viewport.rect.as_xywh()));
+        assert_eq!(grid_size, Some((960, 478)));
+        assert_eq!(expanded_size, Some((1920, 980)));
+        assert_eq!(render_target_size(Some(restored.participants[1].viewport.rect.as_xywh())), grid_size);
+    }
+
+    #[test]
+    fn g22_monitor_change_with_equal_size_keeps_render_resolution() {
+        let first = render_target_size(Some((0, 0, 1920, 1080)));
+        let second = render_target_size(Some((-1920, 0, 1920, 1080)));
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn g23_invalid_geometry_does_not_create_render_request() {
+        assert_eq!(render_target_size(None), None);
+        assert_eq!(render_target_size(Some((0, 0, 0, 1080))), None);
+        assert_eq!(render_target_size(Some((0, 0, 1920, -1))), None);
+        assert_eq!(render_target_size(Some((i32::MAX - 5, 0, 10, 10))), None);
+    }
+
+    #[test]
+    fn render_size_is_origin_invariant_for_equal_dimensions() {
+        for rect in [
+            (0, 0, 960, 478),
+            (960, 60, 960, 478),
+            (-960, -478, 960, 478),
+            (1920, -1080, 960, 478),
+        ] {
+            assert_eq!(render_target_size(Some(rect)), Some((960, 478)));
+        }
+    }
+
+    #[test]
+    fn native_shown_does_not_compete_with_stage_topmost() {
+        assert!(!stage_top_allowed(true, true, false));
+        assert!(stage_top_allowed(true, false, false));
+        assert!(!stage_top_allowed(true, false, true));
+        assert!(stage_top_allowed(false, true, true));
     }
 }

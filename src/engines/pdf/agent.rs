@@ -135,7 +135,7 @@ impl PdfRuntime {
             textures: HashMap::new(),
             failed: HashSet::new(),
             shown_texture: None,
-            page_px: (1920, 1080),
+            page_px: (0, 0),
         })
     }
 
@@ -206,7 +206,10 @@ impl PdfRuntime {
     }
 
     pub(crate) fn want(&mut self, width: u32, height: u32, gen: u64) {
-        self.page_px = (width.max(16), height.max(16));
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.page_px = (width, height);
         let current = self.position.desired().saturating_sub(1) as usize;
         self.failed.retain(|key| key.page.abs_diff(current) <= PDF_PREFETCH_AHEAD + 2);
         let total = self.position.total().map(|total| total as usize);
@@ -234,6 +237,10 @@ impl PdfRuntime {
         self.last_want = Some(keys.clone());
         *self.wanted.lock().unwrap_or_else(|error| error.into_inner()) = Some(keys);
         let _ = self.wake.try_send(());
+    }
+
+    pub(crate) fn requested_size(&self) -> (u32, u32) {
+        self.page_px
     }
 
     pub(crate) fn frame(&self, gen: u64) -> Option<(usize, crate::engines::image::frame::AgentFrame, bool)> {
@@ -425,6 +432,30 @@ mod tests {
         assert!(runtime.shown_texture.is_some(), "последний показанный кадр потерян");
         assert!(runtime.textures.keys().any(|key| (key.page, key.w, key.h) == (1, 640, 480)),
             "текущий вариант показанной страницы вытеснен");
+        runtime.stop_async().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    #[test]
+    fn g24_stale_size_and_generation_after_resize_cannot_replace_current_frame() {
+        let mut runtime = PdfRuntime::with_engine(21, fixture(), "hayro").unwrap();
+        runtime.position.set_total(3).unwrap();
+        runtime.want(960, 478, 21);
+        let make_frame = |width| {
+            let image = egui::ColorImage::from_rgba_unmultiplied([width, 478], &vec![255; width * 478 * 4]);
+            crate::engines::image::frame::AgentFrame::from_color(image)
+        };
+        for (id, width, height) in [(20, 960, 478), (21, 16, 16), (21, 960, 478)] {
+            let key = PageKey { id, page: 0, w: width, h: height, thumb: false, view: FULL_VIEW };
+            runtime.textures.insert(key, PdfTexture {
+                frame: make_frame(width as usize),
+                bytes: (width * height * 4) as u64,
+            });
+        }
+        assert_eq!(runtime.frame(21).map(|(_, frame, current)| (frame.size, current)), Some(([960, 478], true)));
+        runtime.want(1920, 980, 21);
+        assert!(runtime.frame(21).is_none(), "старый размер не должен выдаваться за актуальный кадр");
+        assert!(runtime.frame(20).is_none(), "старая generation не должна выдаваться за актуальный кадр");
+        assert!(runtime.last_want.as_ref().is_some_and(|keys| keys.iter().all(|key| key.id == 21 && key.w == 1920 && key.h == 980)));
         runtime.stop_async().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
     }
 

@@ -1525,6 +1525,9 @@ fn embedded_force_reset_probe(
 }
 
 fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Result<String, String> {
+    if presentator_visual_lab::is_active() && std::env::var_os("PRESENTATOR_VISUAL_LAB_SCENARIO").is_some() {
+        return super::visual_lab::run_scenario(shell, app);
+    }
     let path = std::env::var_os("PRESENTATOR_PROBE_FILE")
         .map(PathBuf::from)
         .ok_or_else(|| "PRESENTATOR_PROBE_FILE не задан".to_string())?;

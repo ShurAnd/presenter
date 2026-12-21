@@ -9,6 +9,11 @@ use std::time::{Duration, Instant};
 
 const ENSURE_PAINT_TIMEOUT: Duration = Duration::from_millis(500);
 const MONITOR_REFRESH: Duration = Duration::from_millis(500);
+const PREPARE_WORKER_SHUTDOWN: Duration = if cfg!(debug_assertions) {
+    Duration::from_secs(30)
+} else {
+    Duration::from_secs(3)
+};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StageEvidence {
@@ -314,6 +319,7 @@ impl StageHost {
             }
             let deadline = Instant::now() + ENSURE_PAINT_TIMEOUT;
             loop {
+                self.native.poll_prepare(self.overlay.clone())?;
                 let inputs = self.native.pump();
                 self.inputs.extend(inputs);
                 native_stage::take_painted(&mut self.native);
@@ -354,7 +360,7 @@ impl StageHost {
         let inputs = self.native.pump();
         self.inputs.extend(inputs);
         native_stage::take_painted(&mut self.native);
-        painted |= !self.mock && self.native.is_painted();
+        painted |= !self.mock && self.native.requested_painted();
         self.refresh_evidence();
         Ok(StagePresentation { painted, evidence: self.evidence() })
     }
@@ -411,7 +417,8 @@ impl StageHost {
     }
 
     pub(super) fn workers_done(&self) -> bool {
-        self.loader.as_ref().is_none_or(|loader| loader.done.load(Ordering::SeqCst))
+        self.native.wait_workers(PREPARE_WORKER_SHUTDOWN)
+            && self.loader.as_ref().is_none_or(|loader| loader.done.load(Ordering::SeqCst))
     }
 }
 

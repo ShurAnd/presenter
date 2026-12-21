@@ -246,8 +246,14 @@ OWNER PENDING. Документация: `docs/testing/VISUAL_TEST_LAB.md`.
 
 ### 15.5.2 — Visual Lab Automation and Diagnostics
 
-**Состояние:** не начато. Предмет: machine-readable сценарии, дополнительная диагностика,
-capture/diff и управляемые lifecycle проверки без расширения production API/Protocol.
+**Состояние:** реализовано. Machine-readable quick/render/lifecycle/full сценарии используют
+существующий Application API без новых production routes. Lab-only Win32 capture связывает PNG,
+render evidence и identity; assertions проверяют содержимое, render size, детали и generation/page.
+Добавлены G11–G24, Q01–Q18, recovery/report statuses и `scripts/run_visual_tests.ps1`.
+Исправлены XYWH/LTRB PDF geometry, качество Image/Background через bounded asynchronous
+Lanczos3 preparation, primary-surface Restore и конкуренция Native/StageHost Z-order.
+Физические DPI/мониторы/планшеты, независимые Windows sessions и полная аппаратная приёмка —
+OWNER PENDING. Следующий пакет — 15.6 только по отдельному заданию.
 
 ### 15.6 — Independent AgentSession
 

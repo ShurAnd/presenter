@@ -3360,6 +3360,61 @@ impl AgentShow {
                 presentator_visual_lab::report_window("video", 0);
             }
         }
+        let render = self.current.as_ref().map(|current| {
+            let stage_rect = evidence.monitor_rect.map(|(x, y, width, height)| {
+                presentator_visual_lab::Rect { x, y, width, height }
+            });
+            let mut render = presentator_visual_lab::RenderManifest {
+                engine: match current.kind {
+                    MaterialKind::PowerPoint => format!("{:?}", current.display_mode).to_ascii_lowercase(),
+                    MaterialKind::Pdf => "pdf".into(),
+                    MaterialKind::Image => "image".into(),
+                    MaterialKind::Video => "video".into(),
+                    MaterialKind::Audio => "audio".into(),
+                },
+                backend: (current.kind == MaterialKind::Pdf)
+                    .then(|| crate::load_main_config().pdf_engine),
+                material_sha256: current.file.sha256.clone(),
+                show_id: current.show_id,
+                generation: current.com_gen,
+                requested: stage_rect.and_then(|rect| rect.size()),
+                stage_rect,
+                ready: self.status.phase == PresentationPhase::Shown,
+                ..Default::default()
+            };
+            let frame = if current.is_raster() {
+                self.raster.as_ref().and_then(|raster| raster.frame()).map(|(page, frame, current_size)| {
+                    (Some(page as u32 + 1), frame, current_size)
+                })
+            } else if current.kind == MaterialKind::Pdf {
+                self.pdf.as_ref().and_then(|pdf| {
+                    render.requested = Some(pdf.requested_size());
+                    pdf.frame(current.com_gen).map(|(page, frame, current_size)| {
+                        (Some(page as u32 + 1), frame, current_size)
+                    })
+                })
+            } else if current.kind == MaterialKind::Image {
+                self.image.as_ref().and_then(agent_image::ImageRuntime::frame).cloned()
+                    .map(|frame| (Some(1), frame, true))
+            } else {
+                None
+            };
+            if let Some((page, frame, current_size)) = frame {
+                let (width, height) = (frame.size[0] as u32, frame.size[1] as u32);
+                render.decoded = Some((width, height));
+                render.content_rect = stage_rect.and_then(|rect| rect.content_rect(width, height, false));
+                render.rendered = if current.kind == MaterialKind::Pdf {
+                    Some((width, height))
+                } else {
+                    render.content_rect.map(|rect| (rect.width as u32, rect.height as u32))
+                };
+                render.page = page;
+                render.frame_id = frame.identity() as u64;
+                render.ready &= current_size;
+            }
+            render
+        });
+        presentator_visual_lab::report_render(render);
     }
 
     pub(crate) fn open_visual_lab_background(&mut self) {
@@ -5480,12 +5535,12 @@ impl AgentShow {
         let identity = self.current.as_ref().map(|current| {
             self.player_identity(current, current.operation_id)
         });
+        let rect = self.stage_target_rect();
         let Some(current) = self.current.as_mut() else { return };
         if current.closing || current.open_started {
             return;
         }
         let Some(path) = current.path.clone() else { return };
-        let rect = display::target_rect("");
         match agent_video::VideoRuntime::new(
             gen,
             &current.file.sha256,
@@ -5543,7 +5598,7 @@ impl AgentShow {
             return;
         };
         if presentator_visual_lab::is_active() {
-            runtime.set_target_rect(display::target_rect(""));
+            runtime.set_target_rect(self.stage_target_rect());
         }
         let events = runtime.poll();
         let runtime_status = runtime.status().clone();
@@ -6031,7 +6086,7 @@ impl AgentShow {
         let opened = current.opened;
         let phase = current.phase;
         let hwnd = current.hwnd;
-        let target = display::target_rect("");
+        let target = self.stage_target_rect();
         let stage_evidence = self.stage.evidence();
         let background_ready = self.stage_visible
             && self.stage_sent

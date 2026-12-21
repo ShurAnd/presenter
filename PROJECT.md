@@ -58,6 +58,14 @@ manifest содержит раздельные readiness, `PASS/RECOVERED/FAIL/U
 историю нарушений. Native Close проверяет состояние документа после `View.Exit` и не вызывает
 `Saved/Close` для подтверждённо закрытого документа; реальный зависший COM остаётся Unconfirmed.
 
+`run_visual_tests.ps1` запускает quick/render/lifecycle/full JSON-сценарии через Application API.
+Lab-only capture сохраняет PNG и render evidence с material/show/generation/page/frame identity;
+assertions дополняют видимость проверками содержимого, качества и generation. `results.json`,
+`summary.md` и `performance.json` сохраняют PASS/FAIL/RECOVERED/UNCONFIRMED/UNKNOWN/SKIP/NOT_TESTED.
+PDF/Image/Raster используют размер реального StageHost, а подготовка BGRA выполняет один
+асинхронный Lanczos3 resize с кэшем по кадру и геометрии. Production вне Visual Lab capture
+и лабораторную диагностику не выполняет.
+
 ### Classic и Legacy
 
 Classic — локальная функциональность Controller; `--mode classic` сохранён как alias.
@@ -247,8 +255,8 @@ Workspace содержит корневой binary `presentator` и libraries `c
   требуют приёмки владельца. Same-host Lab не заменяет её.
 - Fullscreen сохраняет риски первоначального фокуса; TopMost не гарантирует ввод.
 - Синхронный Media Foundation `ReadSample` может зависнуть без принудительной отмены.
-- PDF/Image подтверждаются нарисованной текстурой без аппаратного доказательства
-  отсутствия перекрытий. Внешние зависимости PPTX автоматически не переносятся.
+- Same-host Visual Lab проверяет фактический capture и offenders, но не заменяет аппаратную
+  приёмку независимых устройств и перекрытий. Внешние зависимости PPTX автоматически не переносятся.
 - Текущие дефекты, FAIL и отложенные решения перечислены в `docs/backlog.md`.
 
 ## Документация и сборка

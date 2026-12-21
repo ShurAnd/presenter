@@ -1,36 +1,42 @@
 use crate::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub(crate) struct AgentFrame {
+    id: usize,
     pub size: [usize; 2],
     pub rgba: Arc<Vec<u8>>,
 }
 
 impl AgentFrame {
-    pub(crate) fn from_color(image: egui::ColorImage) -> Self {
+    fn new(size: [usize; 2], rgba: Vec<u8>) -> Self {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
         Self {
-            size: image.size,
-            rgba: Arc::new(
-                image
-                    .pixels
-                    .iter()
-                    .flat_map(|color| color.to_array())
-                    .collect(),
-            ),
-        }
-    }
-
-    pub(crate) fn from_rgba(size: [usize; 2], rgba: Vec<u8>) -> Self {
-        Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             size,
             rgba: Arc::new(rgba),
         }
     }
 
+    pub(crate) fn from_color(image: egui::ColorImage) -> Self {
+        Self::new(
+            image.size,
+            image
+                .pixels
+                .iter()
+                .flat_map(|color| color.to_srgba_unmultiplied())
+                .collect(),
+        )
+    }
+
+    pub(crate) fn from_rgba(size: [usize; 2], rgba: Vec<u8>) -> Self {
+        Self::new(size, rgba)
+    }
+
     pub(crate) fn identity(&self) -> usize {
-        Arc::as_ptr(&self.rgba) as usize
+        self.id
     }
 }
 
@@ -41,6 +47,21 @@ pub(crate) struct AgentBackground {
     total: Duration,
     start: Instant,
     shown: usize,
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::AgentFrame;
+
+    #[test]
+    fn identity_is_unique_even_after_previous_frame_is_dropped() {
+        let first = AgentFrame::from_rgba([1, 1], vec![0, 0, 0, 255]);
+        let first_id = first.identity();
+        assert_eq!(first.clone().identity(), first_id);
+        drop(first);
+        let second = AgentFrame::from_rgba([1, 1], vec![0, 0, 0, 255]);
+        assert_ne!(second.identity(), first_id);
+    }
 }
 
 impl AgentBackground {

@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "suite": "render",
+  "continue_on_error": true,
+  "scenarios": [
+    {
+      "id": "pdf-render",
+      "steps": [
+        { "id": "ready", "type": "wait_ready" },
+        { "id": "add-pdf", "type": "add_material", "params": { "path": "tests/fixtures/3.0/pdf_10_slides.pdf", "name": "pdf" } },
+        { "id": "start-pdf", "type": "start", "params": { "material": "pdf" } },
+        { "id": "pdf-a1", "type": "capture", "params": { "name": "page-1", "participant": "agent-01", "assertion": { "kind": "non_blank", "min_render_size": [676, 478], "expected_page": 1, "require_full_viewport": true } } },
+        { "id": "pdf-a2", "type": "capture", "params": { "name": "page-1", "participant": "agent-02", "assertion": { "kind": "same", "compare_step": "pdf-a1", "min_render_size": [676, 478], "expected_page": 1, "require_full_viewport": true } } },
+        { "id": "pdf-a3", "type": "capture", "params": { "name": "page-1", "participant": "agent-03", "assertion": { "kind": "same", "compare_step": "pdf-a1", "min_render_size": [676, 478], "expected_page": 1, "require_full_viewport": true } } },
+        { "id": "next-2", "type": "next" },
+        { "id": "page-2", "type": "capture", "params": { "name": "page-2", "participant": "agent-01", "assertion": { "kind": "different", "compare_step": "pdf-a1", "expected_page": 2, "min_render_size": [676, 478] } } },
+        { "id": "next-3", "type": "next" },
+        { "id": "page-3", "type": "capture", "params": { "name": "page-3", "participant": "agent-01", "assertion": { "kind": "different", "compare_step": "page-2", "expected_page": 3, "min_render_size": [676, 478] } } },
+        { "id": "goto-1", "type": "go_to", "params": { "slide": 1 } },
+        { "id": "page-1-again", "type": "capture", "params": { "name": "page-1-again", "participant": "agent-01", "assertion": { "kind": "same", "compare_step": "pdf-a1", "expected_page": 1, "min_render_size": [676, 478] } } },
+        { "id": "expand", "type": "expand", "params": { "participant": "agent-01" }, "timeout_ms": 90000 },
+        { "id": "expanded-pdf", "type": "capture", "params": { "name": "expanded", "participant": "agent-01", "assertion": { "kind": "non_blank", "min_render_size": [1386, 980], "expected_page": 1, "require_full_viewport": true } } },
+        { "id": "restore", "type": "restore_layout", "timeout_ms": 90000 },
+        { "id": "restored-pdf", "type": "capture", "params": { "name": "restored", "participant": "agent-01", "assertion": { "kind": "same", "compare_step": "pdf-a1", "expected_page": 1, "min_render_size": [676, 478], "require_full_viewport": true } } },
+        { "id": "close", "type": "close", "timeout_ms": 60000 }
+      ]
+    },
+    {
+      "id": "image-render",
+      "steps": [
+        { "id": "add-image", "type": "add_material", "params": { "path": "tests/fixtures/3.0/image_1920x1080.png", "name": "image" } },
+        { "id": "start-image", "type": "start", "params": { "material": "image" } },
+        { "id": "image-a1", "type": "capture", "params": { "name": "image", "participant": "agent-01", "assertion": { "kind": "reference", "reference": "tests/fixtures/3.0/image_1920x1080.png", "min_render_size": [850, 478], "require_full_viewport": true } } },
+        { "id": "image-a2", "type": "capture", "params": { "name": "image", "participant": "agent-02", "assertion": { "kind": "same", "compare_step": "image-a1", "min_render_size": [850, 478] } } },
+        { "id": "image-a3", "type": "capture", "params": { "name": "image", "participant": "agent-03", "assertion": { "kind": "same", "compare_step": "image-a1", "min_render_size": [850, 478] } } },
+        { "id": "expand", "type": "expand", "params": { "participant": "agent-01" }, "timeout_ms": 90000 },
+        { "id": "expanded-image", "type": "capture", "params": { "name": "expanded", "participant": "agent-01", "assertion": { "kind": "reference", "reference": "tests/fixtures/3.0/image_1920x1080.png", "min_render_size": [1742, 980], "require_full_viewport": true } } },
+        { "id": "restore", "type": "restore_layout", "timeout_ms": 90000 },
+        { "id": "restored-image", "type": "capture", "params": { "name": "restored", "participant": "agent-01", "assertion": { "kind": "same", "compare_step": "image-a1", "min_render_size": [850, 478], "require_full_viewport": true } } },
+        { "id": "close", "type": "close", "timeout_ms": 60000 },
+        { "id": "background", "type": "capture", "params": { "name": "background", "participant": null, "assertion": { "kind": "reference", "reference": "assets/background.png", "cover": true } } }
+      ]
+    },
+    {
+      "id": "ppt-render",
+      "steps": [
+        { "id": "add-pptx", "type": "add_material", "params": { "path": "tests/fixtures/3.0/pptx_5_slides.pptx", "name": "pptx" }, "timeout_ms": 90000 },
+        { "id": "start-pptx", "type": "start", "params": { "material": "pptx" }, "timeout_ms": 90000 },
+        { "id": "pse", "type": "capture", "params": { "name": "slide-1", "participant": "agent-01", "assertion": { "kind": "non_blank" } } },
+        { "id": "native-1", "type": "capture", "params": { "name": "native-1", "participant": "agent-02", "assertion": { "kind": "non_blank" } } },
+        { "id": "observe-1", "type": "observe", "params": { "duration_ms": 300 } },
+        { "id": "native-2", "type": "capture", "params": { "name": "native-2", "participant": "agent-02", "assertion": { "kind": "same", "compare_step": "native-1", "max_mean_error": 2.0, "max_p99_error": 32.0, "min_detail_ratio": 0.75 } } },
+        { "id": "observe-2", "type": "observe", "params": { "duration_ms": 300 } },
+        { "id": "native-3", "type": "capture", "params": { "name": "native-3", "participant": "agent-02", "assertion": { "kind": "same", "compare_step": "native-1", "max_mean_error": 2.0, "max_p99_error": 32.0, "min_detail_ratio": 0.75 } } },
+        { "id": "raster", "type": "capture", "params": { "name": "raster", "participant": "agent-03", "assertion": { "kind": "non_blank" } } },
+        { "id": "next", "type": "next" },
+        { "id": "slide-2", "type": "capture", "params": { "name": "slide-2", "participant": "agent-01", "assertion": { "kind": "different", "compare_step": "pse" } } },
+        { "id": "goto-4", "type": "go_to", "params": { "slide": 4 } },
+        { "id": "slide-4", "type": "capture", "params": { "name": "slide-4", "participant": "agent-01", "assertion": { "kind": "different", "compare_step": "slide-2" } } },
+        { "id": "close", "type": "close", "timeout_ms": 60000 }
+      ]
+    }
+  ]
+}

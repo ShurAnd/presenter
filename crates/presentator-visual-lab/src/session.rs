@@ -46,6 +46,23 @@ pub struct WindowManifest {
     pub player: Option<NativePlayerManifest>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenderManifest {
+    pub engine: String,
+    pub backend: Option<String>,
+    pub material_sha256: String,
+    pub show_id: u64,
+    pub generation: u64,
+    pub requested: Option<(u32, u32)>,
+    pub decoded: Option<(u32, u32)>,
+    pub rendered: Option<(u32, u32)>,
+    pub stage_rect: Option<Rect>,
+    pub content_rect: Option<Rect>,
+    pub page: Option<u32>,
+    pub frame_id: u64,
+    pub ready: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParticipantManifest {
     pub schema: u32,
@@ -57,6 +74,8 @@ pub struct ParticipantManifest {
     pub engine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_player: Option<NativePlayerManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render: Option<RenderManifest>,
     pub process_state: String,
     pub connected: bool,
     pub frontend_ready: bool,
@@ -81,6 +100,7 @@ impl ParticipantManifest {
             agent_id: None,
             engine: participant.engine,
             native_player: None,
+            render: None,
             process_state: "starting".into(),
             connected: false,
             frontend_ready: false,

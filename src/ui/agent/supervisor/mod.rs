@@ -578,7 +578,12 @@ pub(crate) fn stage_host_probe() -> Result<String, String> {
         return Err(format!("StageHost coverage evidence incomplete: {initial:?}"));
     }
     let frame = AgentFrame::from_rgba([1, 1], vec![255, 0, 0, 255]);
-    let shown = stage.present(Some(frame), false, None, true, false)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut shown = stage.present(Some(frame.clone()), false, None, true, false)?;
+    while !shown.painted && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        shown = stage.present(Some(frame.clone()), false, None, true, false)?;
+    }
     if !shown.painted {
         return Err("StageHost не подтвердил кадр player".into());
     }
@@ -587,7 +592,7 @@ pub(crate) fn stage_host_probe() -> Result<String, String> {
         return Err("StageHost пересоздал окно или не восстановил фон".into());
     }
     stage.shutdown();
-    let stopped = supervisor.shutdown_and_wait(Duration::from_secs(1));
+    let stopped = supervisor.shutdown_and_wait(Duration::from_secs(45));
     if !stopped {
         return Err("StageHost/Supervisor shutdown не подтверждён".into());
     }

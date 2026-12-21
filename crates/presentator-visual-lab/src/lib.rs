@@ -1,5 +1,10 @@
+pub mod capture;
 pub mod geometry;
+pub mod report;
+pub mod runner;
+pub mod scenario;
 pub mod session;
+pub mod visual_assertions;
 pub mod window;
 
 #[cfg(windows)]
@@ -8,7 +13,7 @@ pub mod host;
 pub use geometry::{DisplayTarget, LabLayout, LabViewport, Rect};
 pub use session::{
     is_active, layout, participant_id, run_dir, viewport, viewport_rect, LabManifest, LabReadiness,
-    NativePlayerManifest, ParticipantManifest, WindowManifest,
+    NativePlayerManifest, ParticipantManifest, RenderManifest, WindowManifest,
 };
 pub use window::VisibilityReport;
 
@@ -55,6 +60,16 @@ pub fn report_native_player(player: Option<(u64, u64, bool)>) {
         manifest.native_player = player.map(|(show_id, generation, closing)| {
             session::NativePlayerManifest { show_id, generation, closing }
         });
+        Ok(())
+    });
+}
+
+pub fn report_render(render: Option<RenderManifest>) {
+    if !is_active() {
+        return;
+    }
+    let _ = session::update_manifest(|manifest| {
+        manifest.render = render;
         Ok(())
     });
 }

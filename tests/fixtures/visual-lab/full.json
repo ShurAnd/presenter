@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "suite": "full",
+  "continue_on_error": true,
+  "scenarios": [
+    {
+      "id": "video-motion",
+      "steps": [
+        { "id": "ready", "type": "wait_ready" },
+        { "id": "add-video", "type": "add_material", "params": { "path": "tests/fixtures/3.0/video_10s.mp4", "name": "video" } },
+        { "id": "start-video", "type": "start", "params": { "material": "video" }, "timeout_ms": 60000 },
+        { "id": "video-first", "type": "capture", "params": { "name": "first", "participant": "agent-01", "assertion": { "kind": "non_blank" } } },
+        { "id": "play", "type": "video", "params": { "control": "play" } },
+        { "id": "position", "type": "wait_video_position", "params": { "minimum_seconds": 0.3 } },
+        { "id": "video-second", "type": "capture", "params": { "name": "second", "participant": "agent-01", "assertion": { "kind": "motion", "compare_step": "video-first" } } },
+        { "id": "pause", "type": "video", "params": { "control": "pause" } },
+        { "id": "resume", "type": "video", "params": { "control": "resume" } },
+        { "id": "close", "type": "close", "timeout_ms": 60000 }
+      ]
+    },
+    {
+      "id": "static-churn",
+      "steps": [
+        { "id": "add-pptx", "type": "add_material", "params": { "path": "tests/fixtures/3.0/pptx_5_slides.pptx", "name": "pptx" }, "timeout_ms": 90000 },
+        { "id": "add-pdf", "type": "add_material", "params": { "path": "tests/fixtures/3.0/pdf_10_slides.pdf", "name": "pdf" } },
+        { "id": "add-image", "type": "add_material", "params": { "path": "tests/fixtures/3.0/image_1920x1080.png", "name": "image" } },
+        { "id": "start-01", "type": "start", "params": { "material": "pptx" }, "timeout_ms": 90000 },
+        { "id": "start-02", "type": "start", "params": { "material": "pdf" } },
+        { "id": "start-03", "type": "start", "params": { "material": "image" } },
+        { "id": "start-04", "type": "start", "params": { "material": "pptx" }, "timeout_ms": 90000 },
+        { "id": "start-05", "type": "start", "params": { "material": "pdf" } },
+        { "id": "start-06", "type": "start", "params": { "material": "image" } },
+        { "id": "start-07", "type": "start", "params": { "material": "pptx" }, "timeout_ms": 90000 },
+        { "id": "start-08", "type": "start", "params": { "material": "pdf" } },
+        { "id": "start-09", "type": "start", "params": { "material": "image" } },
+        { "id": "start-10", "type": "start", "params": { "material": "pptx" }, "timeout_ms": 90000 },
+        { "id": "start-11", "type": "start", "params": { "material": "pdf" } },
+        { "id": "start-12", "type": "start", "params": { "material": "image" } },
+        { "id": "start-13", "type": "start", "params": { "material": "pptx" }, "timeout_ms": 90000 },
+        { "id": "start-14", "type": "start", "params": { "material": "pdf" } },
+        { "id": "start-15", "type": "start", "params": { "material": "image" } },
+        { "id": "start-16", "type": "start", "params": { "material": "pptx" }, "timeout_ms": 90000 },
+        { "id": "start-17", "type": "start", "params": { "material": "pdf" } },
+        { "id": "start-18", "type": "start", "params": { "material": "image" } },
+        { "id": "start-19", "type": "start", "params": { "material": "pptx" }, "timeout_ms": 90000 },
+        { "id": "start-20", "type": "start", "params": { "material": "pdf" } },
+        { "id": "start-21", "type": "start", "params": { "material": "image" } },
+        { "id": "close", "type": "close", "timeout_ms": 60000 }
+      ]
+    },
+    {
+      "id": "negative-control",
+      "steps": [
+        { "id": "add-image", "type": "add_material", "params": { "path": "tests/fixtures/3.0/image_1920x1080.png", "name": "image" } },
+        { "id": "start-image", "type": "start", "params": { "material": "image" } },
+        { "id": "wrong-generation", "type": "capture", "params": { "name": "wrong-generation", "participant": "agent-01", "assertion": { "kind": "non_blank", "expected_generation": 999 } }, "required": false, "expect": "stale generation must be diagnosed, never accepted as visual PASS" },
+        { "id": "close", "type": "close", "timeout_ms": 60000 }
+      ]
+    }
+  ]
+}

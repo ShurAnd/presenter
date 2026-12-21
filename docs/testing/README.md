@@ -46,6 +46,21 @@ Fixtures являются входами и не перезаписываютс�
 компактные специализированные PPTX на 2–5 слайдов с крупными контрастными объектами;
 сложные случаи разделяются. Оригинальные материалы владельца не копируются в Git.
 
+## Visual Lab automation
+
+`tests/fixtures/visual-lab/` содержит quick/render/lifecycle/full JSON. Запуск:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite quick
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite render
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite lifecycle
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite full -Configuration Release
+```
+
+`-Scenario <id>` выбирает один сценарий, `-Build` выполняет одну сборку. Результаты и PNG не
+добавляются в Git. Обязательные FAIL/UNCONFIRMED/UNKNOWN/NOT_TESTED возвращают ненулевой код.
+Подробности capture, render evidence и Q01–Q18 — в `VISUAL_TEST_LAB.md`.
+
 ## Выходные результаты
 
 Runners самостоятельно создают `target/test-results/<scenario>/` или явно переданный
