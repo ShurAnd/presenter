@@ -167,6 +167,7 @@ impl LifecycleOwner {
             current: self.slot.current().cloned(),
             queued: self.slot.queued().cloned(),
             retired: self.slot.retired_len(),
+            retired_records: self.slot.retired().cloned().collect(),
         }
     }
 
@@ -204,4 +205,5 @@ pub(crate) struct LifecycleSnapshot {
     pub(crate) current: Option<PlayerRecord>,
     pub(crate) queued: Option<presentator_engine_api::PlayerIdentity>,
     pub(crate) retired: usize,
+    pub(crate) retired_records: Vec<PlayerRecord>,
 }

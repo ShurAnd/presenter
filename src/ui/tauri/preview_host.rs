@@ -187,6 +187,15 @@ fn run_preview_host(
 
         if let Some(item_id) = snapshot.raster.item_id.or(snapshot.raster.prepare_item) {
             raster.set_active_need(snapshot.raster.active_need);
+            if let Some((target_item, slide)) = snapshot
+                .raster
+                .recovery_target
+                .filter(|(target_item, _)| *target_item == item_id)
+            {
+                raster.set_recovery_target(target_item, slide);
+            } else {
+                raster.clear_recovery_target();
+            }
             raster.set_target_agents(
                 snapshot.raster.target_agents.clone(),
                 snapshot.raster.all_agents,

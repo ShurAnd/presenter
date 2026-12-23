@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 #[cfg(windows)]
 use presentator_visual_lab::host::{request_external_shutdown, run, HostOptions};
 use std::path::PathBuf;

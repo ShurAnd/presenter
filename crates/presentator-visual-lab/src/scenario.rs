@@ -53,6 +53,20 @@ pub enum Action {
     },
     Start {
         material: String,
+        #[serde(default)]
+        repeated: bool,
+    },
+    SwitchingStress {
+        transitions: u32,
+    },
+    Metrics {
+        checkpoint: String,
+    },
+    Flicker {
+        participant: String,
+        duration_ms: u64,
+        interval_ms: u64,
+        assertion: VisualSpec,
     },
     Close,
     Next,
@@ -78,6 +92,20 @@ pub enum Action {
     Reconnect {
         participant: String,
     },
+    DisconnectAgent {
+        participant: String,
+        #[serde(default)]
+        during: Option<String>,
+        #[serde(default)]
+        material: Option<String>,
+    },
+    RestoreAgentProcess {
+        participant: String,
+    },
+    SetAgentParticipation {
+        participant: String,
+        enabled: bool,
+    },
     Expand {
         participant: String,
     },
@@ -96,6 +124,9 @@ impl Action {
             Self::WaitReady => "wait_ready",
             Self::AddMaterial { .. } => "add_material",
             Self::Start { .. } => "start",
+            Self::SwitchingStress { .. } => "switching_stress",
+            Self::Metrics { .. } => "metrics",
+            Self::Flicker { .. } => "flicker",
             Self::Close => "close",
             Self::Next => "next",
             Self::Previous => "previous",
@@ -106,6 +137,9 @@ impl Action {
             Self::ForceReset { .. } => "force_reset",
             Self::Restore { .. } => "restore",
             Self::Reconnect { .. } => "reconnect",
+            Self::DisconnectAgent { .. } => "disconnect_agent",
+            Self::RestoreAgentProcess { .. } => "restore_agent_process",
+            Self::SetAgentParticipation { .. } => "set_agent_participation",
             Self::Expand { .. } => "expand",
             Self::RestoreLayout => "restore_layout",
             Self::Capture { .. } => "capture",
@@ -113,7 +147,14 @@ impl Action {
     }
 
     pub fn is_idempotent(&self) -> bool {
-        !matches!(self, Self::Next | Self::Previous | Self::Video { .. })
+        !matches!(
+            self,
+            Self::Next
+                | Self::Previous
+                | Self::Video { .. }
+                | Self::DisconnectAgent { .. }
+                | Self::RestoreAgentProcess { .. }
+        )
     }
 }
 
@@ -126,6 +167,13 @@ pub struct StepEvidence {
     pub screenshots: Vec<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RenderExpectation {
+    pub show_id: u64,
+    pub material_sha256: String,
+    pub generation: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct CaptureRequest {
     pub run_dir: PathBuf,
@@ -135,6 +183,8 @@ pub struct CaptureRequest {
     pub name: String,
     pub participant: Option<String>,
     pub assertion: Option<VisualSpec>,
+    pub expect_released: bool,
+    pub expectations: BTreeMap<String, RenderExpectation>,
 }
 
 #[derive(Clone, Debug)]
@@ -180,10 +230,27 @@ impl StepFailure {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct DiagnosticContext {
+    pub run_id: String,
+    pub scenario_id: String,
+    pub step_id: String,
+    pub expected: String,
+    pub actual: String,
+    pub elapsed_ms: u64,
+}
+
 pub trait ScenarioControl {
     fn wait_ready(&mut self, timeout: Duration) -> Result<StepEvidence, StepFailure>;
     fn execute(&mut self, action: &Action, timeout: Duration) -> Result<StepEvidence, StepFailure>;
     fn recover(&mut self, timeout: Duration) -> Result<StepEvidence, StepFailure>;
+    fn capture_expectations(
+        &mut self,
+        participant: Option<&str>,
+        expect_released: bool,
+    ) -> Result<BTreeMap<String, RenderExpectation>, StepFailure>;
+    fn diagnostics(&mut self, context: &DiagnosticContext) -> Result<serde_json::Value, String>;
+    fn record_flicker(&mut self, report: crate::report::FlickerReport);
     fn performance(&self) -> PerformanceReport;
 }
 
@@ -220,9 +287,36 @@ pub fn validate(file: &ScenarioFile) -> Result<(), String> {
                     scenario.id, step.id
                 ));
             }
-            if matches!(step.action, Action::Observe { duration_ms } if duration_ms > 5_000) {
+            if let Action::DisconnectAgent { during, material, .. } = &step.action {
+                let valid = match during.as_deref() {
+                    None | Some("shown") => material.is_none(),
+                    Some("close") => material.is_none(),
+                    Some("start" | "switch") => material.is_some(),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(format!(
+                        "{}:{}: disconnect_agent требует during shown/close без material или start/switch с material",
+                        scenario.id, step.id
+                    ));
+                }
+            }
+            if matches!(step.action, Action::Observe { duration_ms } if duration_ms > 10_000) {
                 return Err(format!(
-                    "{}:{}: observe duration_ms превышает 5000",
+                    "{}:{}: observe duration_ms превышает 10000",
+                    scenario.id, step.id
+                ));
+            }
+            if matches!(step.action, Action::SwitchingStress { transitions } if transitions != 100) {
+                return Err(format!(
+                    "{}:{}: switching-stress требует ровно 100 переходов",
+                    scenario.id, step.id
+                ));
+            }
+            if matches!(step.action, Action::Flicker { duration_ms, interval_ms, .. } if
+                !(250..=5_000).contains(&duration_ms) || !(50..=1_000).contains(&interval_ms)) {
+                return Err(format!(
+                    "{}:{}: flicker duration/interval вне допустимых границ",
                     scenario.id, step.id
                 ));
             }
@@ -237,6 +331,150 @@ pub fn validate(file: &ScenarioFile) -> Result<(), String> {
     Ok(())
 }
 
+pub fn expand(file: &ScenarioFile) -> Result<ScenarioFile, String> {
+    let mut expanded = file.clone();
+    for scenario in &mut expanded.scenarios {
+        let mut steps = Vec::new();
+        for step in scenario.steps.drain(..) {
+            let Action::SwitchingStress { transitions } = step.action else {
+                steps.push(step);
+                continue;
+            };
+            for index in 1..=transitions {
+                let material = ["pptx", "pdf", "image", "video"][(index - 1) as usize % 4];
+                let timeout_ms = match material {
+                    "pptx" => 90_000,
+                    "video" => 60_000,
+                    _ => 20_000,
+                };
+                steps.push(generated_step(
+                    format!("switch-{index:03}"),
+                    timeout_ms,
+                    Action::Start {
+                        material: material.into(),
+                        repeated: false,
+                    },
+                ));
+                if index % 10 == 0 {
+                    steps.push(generated_step(
+                        format!("repeat-{index:03}"),
+                        timeout_ms,
+                        Action::Start {
+                            material: material.into(),
+                            repeated: true,
+                        },
+                    ));
+                }
+                if index % 25 == 0 {
+                    steps.push(generated_step(
+                        format!("metrics-{index:03}"),
+                        20_000,
+                        Action::Metrics {
+                            checkpoint: format!("switch-{index}"),
+                        },
+                    ));
+                    let assertion = match material {
+                        "pptx" => VisualSpec {
+                            kind: crate::visual_assertions::VisualKind::Different,
+                            reference: Some("assets/background.png".into()),
+                            cover: true,
+                            expected_page: Some(1),
+                            ..VisualSpec::non_blank()
+                        },
+                        "pdf" => VisualSpec {
+                            expected_page: Some(1),
+                            min_render_fraction: Some((0.65, 0.90)),
+                            require_full_viewport: true,
+                            ..VisualSpec::non_blank()
+                        },
+                        "image" => VisualSpec {
+                            reference: Some("tests/fixtures/3.0/image_1920x1080.png".into()),
+                            min_render_fraction: Some((0.80, 0.90)),
+                            require_full_viewport: true,
+                            ..VisualSpec::reference("tests/fixtures/3.0/image_1920x1080.png", false)
+                        },
+                        _ => VisualSpec::non_blank(),
+                    };
+                    steps.push(generated_step(
+                        format!("capture-{index:03}"),
+                        20_000,
+                        Action::Capture {
+                            name: format!("checkpoint-{index}"),
+                            participant: Some("agent-01".into()),
+                            assertion: Some(assertion),
+                        },
+                    ));
+                }
+                if matches!(index, 25 | 77) {
+                    steps.push(generated_step(format!("next-{index}"), 20_000, Action::Next));
+                    steps.push(generated_step(format!("previous-{index}"), 20_000, Action::Previous));
+                    steps.push(generated_step(
+                        format!("goto-{index}"),
+                        20_000,
+                        Action::GoTo { slide: 1 },
+                    ));
+                }
+                if matches!(index, 50) {
+                    steps.push(generated_step(format!("next-{index}"), 20_000, Action::Next));
+                    steps.push(generated_step(
+                        format!("goto-{index}"),
+                        20_000,
+                        Action::GoTo { slide: 1 },
+                    ));
+                }
+                if index == 25 {
+                    steps.push(generated_step(
+                        "individual-reset-025".into(),
+                        60_000,
+                        Action::ForceReset {
+                            participant: Some("agent-02".into()),
+                        },
+                    ));
+                    steps.push(generated_step(
+                        "individual-restore-025".into(),
+                        90_000,
+                        Action::Restore {
+                            participant: Some("agent-02".into()),
+                        },
+                    ));
+                }
+                if index == 40 {
+                    steps.push(generated_step("close-040".into(), 60_000, Action::Close));
+                }
+                if index == 50 {
+                    steps.push(generated_step(
+                        "group-reset-050".into(),
+                        60_000,
+                        Action::ForceReset { participant: None },
+                    ));
+                }
+                if index == 60 {
+                    steps.push(generated_step(
+                        "reconnect-060".into(),
+                        60_000,
+                        Action::Reconnect {
+                            participant: "agent-01".into(),
+                        },
+                    ));
+                }
+            }
+        }
+        scenario.steps = steps;
+    }
+    validate(&expanded)?;
+    Ok(expanded)
+}
+
+fn generated_step(id: String, timeout_ms: u64, action: Action) -> Step {
+    Step {
+        id,
+        timeout_ms,
+        required: true,
+        expect: String::new(),
+        action,
+    }
+}
+
 pub fn load(path: &std::path::Path) -> Result<ScenarioFile, String> {
     let text =
         std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -244,4 +482,76 @@ pub fn load(path: &std::path::Path) -> Result<ScenarioFile, String> {
         serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))?;
     validate(&file)?;
     Ok(file)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_stress_expands_to_exactly_hundred_material_changes() {
+        let file = ScenarioFile {
+            schema: 1,
+            suite: "switching-stress".into(),
+            continue_on_error: false,
+            scenarios: vec![Scenario {
+                id: "stress".into(),
+                steps: vec![Step {
+                    id: "switches".into(),
+                    timeout_ms: 20_000,
+                    required: true,
+                    expect: String::new(),
+                    action: Action::SwitchingStress { transitions: 100 },
+                }],
+            }],
+        };
+        let expanded = expand(&file).unwrap();
+        let starts = expanded.scenarios[0]
+            .steps
+            .iter()
+            .filter(|step| matches!(
+                step.action,
+                Action::Start {
+                    repeated: false,
+                    ..
+                }
+            ))
+            .count();
+        assert_eq!(starts, 100);
+        assert_eq!(
+            expanded.scenarios[0]
+                .steps
+                .iter()
+                .filter(|step| matches!(step.action, Action::Metrics { .. }))
+                .count(),
+            4
+        );
+        assert!(expanded.scenarios[0].steps.len() <= 256);
+        let mut current = None;
+        for step in &expanded.scenarios[0].steps {
+            match &step.action {
+                Action::Start { material, .. } => current = Some(material.as_str()),
+                Action::Next | Action::Previous | Action::GoTo { .. } => {
+                    assert!(matches!(current, Some("pptx") | Some("pdf")), "{}: навигация не относится к {current:?}", step.id);
+                }
+                _ => {}
+            }
+        }
+        assert!(expanded.scenarios[0].steps.iter().any(|step| step.id == "next-77"));
+    }
+
+    #[test]
+    fn fault_injection_fixture_uses_bounded_explicit_actions() {
+        let file: ScenarioFile = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/visual-lab/fault-injection.json"
+        ))
+        .unwrap();
+        validate(&file).unwrap();
+        let steps = file.scenarios.iter().flat_map(|scenario| &scenario.steps);
+        assert_eq!(
+            steps.filter(|step| matches!(step.action, Action::DisconnectAgent { .. })).count(),
+            3
+        );
+    }
 }

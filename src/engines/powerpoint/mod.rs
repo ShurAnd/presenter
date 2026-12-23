@@ -6519,6 +6519,12 @@ mod bridge {
             let pid = self.ctx.pid.load(Ordering::SeqCst);
             self.pre_run_windows = super::process_window_snapshots(pid);
             let win = ss.obj("Run")?;
+            crate::jlog!(
+                "[PptRuntime] PPT_SHOW_CONFIGURATION gen={} windowed={windowed} show_type={:?} slides={}",
+                self.sid,
+                ss.int("ShowType").ok(),
+                self.total,
+            );
             if let Some((x, y, width, height)) = presentator_visual_lab::viewport_rect() {
                 let dpi = presentator_visual_lab::viewport().map_or(96, |viewport| viewport.dpi);
                 let points = |value: i32| (value as f64 * 72.0 / dpi as f64).round() as i32;

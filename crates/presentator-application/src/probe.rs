@@ -1821,6 +1821,47 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     .collect::<Vec<_>>()
             ));
         }
+        let mut raster = crate::raster::RasterService::default();
+        raster.update(&materials, &active_show, &active_preview);
+        if raster.snapshot().recovery_target.is_some() {
+            return Err("Raster Native-only группа не должна требовать активную цель".into());
+        }
+        let mut raster_show = crate::show::ShowService::default();
+        raster_show.start_with_modes(
+            78,
+            active_show.material.clone(),
+            vec![crate::show_coordinator::ParticipantSeed {
+                agent_id: "raster-target".into(),
+                session_id: 78,
+                show_id: 780,
+                slide_sync: true,
+                chairman_control: false,
+                raster_show: true,
+                chairman_ack: false,
+            }],
+            &std::collections::BTreeMap::from([(
+                "raster-target".into(),
+                presentator_core::material::DisplayMode::Raster,
+            )]),
+        );
+        let mut raster_show = raster_show.snapshot();
+        for participant in raster_show.participants.values_mut() {
+            participant.recovery = None;
+            participant.display_transition = None;
+        }
+        raster_show.playback.operator_observed = Some(crate::playback::PlaybackPosition {
+            slide: Some(2),
+            click: None,
+            click_count: None,
+        });
+        preview.update(&materials, &raster_show, &PlaybackLifecycleSnapshot::default());
+        raster.update(&materials, &raster_show, &preview.snapshot());
+        if raster.snapshot().recovery_target != Some((1, 1)) {
+            return Err(format!(
+                "Raster активная цель заменена preview: desired=1 recovery_target={:?}",
+                raster.snapshot().recovery_target
+            ));
+        }
         // Завершение показа возвращает выбранный preview B.
         preview.update(&materials, &ShowSnapshot::default(), &PlaybackLifecycleSnapshot::default());
         if preview.snapshot().mode != PreviewMode::Selected
@@ -2287,6 +2328,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             CommandReply::Accepted { .. } => {}
             other => return Err(format!("video recovery enable: {other:?}")),
         }
+        #[cfg(debug_assertions)]
         let video_recovery_enabled = handle.snapshot().recovery.enabled;
         match handle.submit(AppCommand::Show(ShowCommand::Start {
             group_id: 5555,

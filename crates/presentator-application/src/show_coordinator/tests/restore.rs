@@ -477,6 +477,36 @@ use super::*;
     }
 
     #[test]
+    fn image_restore_single_position_reaches_terminal_success() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        let image = FileMeta {
+            sha256: "i".repeat(64),
+            size: 42,
+            name: "image.png".into(),
+        };
+        c.start(1, image.clone(), vec![seed("a", 10)]);
+        let mut shown = status(10, 1, 1, 1);
+        shown.file = Some(image);
+        shown.current_slide = None;
+        shown.focus = PresentationFocus::NotApplicable;
+        c.on_status("a", &shown, now);
+        let mut id = 8200;
+        let plan = c
+            .restore_agent_at("a", now, &mut || {
+                id += 1;
+                id
+            })
+            .unwrap();
+        assert!(plan.commands.is_empty());
+        assert_eq!(
+            c.restore_result("a").unwrap().outcome,
+            RestoreOutcome::AlreadyHealthy
+        );
+        assert!(!c.restore_running());
+    }
+
+    #[test]
     fn excluded_agent_never_receives_restore_open() {
         let mut c = coordinator(true);
         let now = Instant::now();

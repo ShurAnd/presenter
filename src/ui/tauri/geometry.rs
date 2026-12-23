@@ -174,17 +174,10 @@ pub fn apply_visual_lab_window(window: &WebviewWindow, role: &str) {
         presentator_diagnostics::jlog!("[VisualLab] WINDOW_GEOMETRY_FAILED role={role} error={error}");
     }
     if let Ok(hwnd) = window.hwnd() {
-        let visible = role == "controller"
-            || (window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false));
-        let _ = presentator_visual_lab::window::place_window(hwnd.0 as isize, rect, visible);
-        presentator_visual_lab::report_window("main", hwnd.0 as isize);
-        if role != "controller" {
-            if window.is_visible().unwrap_or(false) {
-                presentator_visual_lab::report_window("pse", hwnd.0 as isize);
-            } else {
-                presentator_visual_lab::report_window("pse", 0);
-            }
+        if role == "controller" {
+            let _ = presentator_visual_lab::window::place_window(hwnd.0 as isize, rect, true);
         }
+        presentator_visual_lab::report_window("main", hwnd.0 as isize);
     }
 }
 

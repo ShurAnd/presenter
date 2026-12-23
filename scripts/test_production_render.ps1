@@ -29,6 +29,20 @@ public static class ProductionRenderWindow {
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
 }
 '@
+function Test-NativeForeground([IntPtr]$Hwnd, [uint32]$ProcessId, [string]$AgentProfile, [string]$ExpectedSha) {
+    $log = Join-Path $env:APPDATA "presenter\profiles\$AgentProfile\presentator.log"
+    if (-not (Test-Path -LiteralPath $log -PathType Leaf)) { return $false }
+    $records = @(Select-String -LiteralPath $log -Pattern 'PPT_WINDOW_IDENTITY_CONFIRMED gen=\d+ hwnd=0x([0-9a-f]+) pid=(\d+) file=([0-9a-f]{64})\.pptx' -AllMatches)
+    foreach ($record in $records) {
+        foreach ($match in $record.Matches) {
+            if ($match.Groups[3].Value -ne $ExpectedSha) { continue }
+            if ([uint32]::Parse($match.Groups[2].Value) -ne $ProcessId) { continue }
+            if ([Convert]::ToInt64($match.Groups[1].Value, 16) -ne $Hwnd.ToInt64()) { continue }
+            return $true
+        }
+    }
+    return $false
+}
 $env:PRESENTATOR_PROBE_FILE = $File
 $env:PRESENTATOR_PROBE_REAL_AGENTS = '1'
 $env:PRESENTATOR_PROBE_AGENT_COUNT = '1'
@@ -67,8 +81,14 @@ try {
     $foreground = [ProductionRenderWindow]::GetForegroundWindow()
     $foregroundPid = [uint32]::MaxValue
     [ProductionRenderWindow]::GetWindowThreadProcessId($foreground, [ref]$foregroundPid) | Out-Null
+    $nativeIdentity = $false
     if ($ids -notcontains $foregroundPid) {
-        $result = [pscustomobject]@{ status = 'UNKNOWN'; reason = "foreground belongs to PID $foregroundPid, expected owned PIDs $($ids -join ',')" }
+        $expectedSha = (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash.ToLowerInvariant()
+        $nativeIdentity = Test-NativeForeground $foreground $foregroundPid $agentProfile $expectedSha
+        if ($nativeIdentity) { $ids += $foregroundPid }
+    }
+    if ($ids -notcontains $foregroundPid) {
+        $result = [pscustomobject]@{ status = 'UNKNOWN'; reason = "foreground belongs to PID $foregroundPid, expected owned PIDs $($ids -join ','); native_identity_confirmed=$nativeIdentity" }
         $result | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $OutDir 'production-render.json') -Encoding UTF8
         throw "Production capture is unavailable: $($result.reason)"
     }
@@ -91,6 +111,7 @@ try {
         file = $File
         screenshot = $screenshot
         foreground_pid = $foregroundPid
+        native_identity_confirmed = $nativeIdentity
         controller_pid = $process.Id
         profile = $profile
     }

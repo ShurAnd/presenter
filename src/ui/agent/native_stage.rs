@@ -157,6 +157,14 @@ mod imp {
         FRAMES.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
+    fn target_size(rect: (i32, i32, i32, i32)) -> Option<(i32, i32)> {
+        (rect.2 > 0 && rect.3 > 0).then_some((rect.2, rect.3))
+    }
+
+    fn ltrb_to_xywh(rect: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+        (rect.0, rect.1, rect.2 - rect.0, rect.3 - rect.1)
+    }
+
     fn close_requested() -> &'static AtomicBool {
         static CLOSE: AtomicBool = AtomicBool::new(false);
         &CLOSE
@@ -170,6 +178,7 @@ mod imp {
         queued: Vec<NativeStageInput>,
         visible: bool,
         surface_size: (i32, i32),
+        target_rect: Option<(i32, i32, i32, i32)>,
         cover: bool,
         prepare: Option<PrepareWorker>,
     }
@@ -184,6 +193,7 @@ mod imp {
                 queued: Vec::new(),
                 visible: false,
                 surface_size: (0, 0),
+                target_rect: None,
                 cover: true,
                 prepare: None,
             }
@@ -238,6 +248,62 @@ mod imp {
             Ok(())
         }
 
+        pub(crate) fn set_target_rect(&mut self, rect: (i32, i32, i32, i32)) {
+            self.target_rect = Some(rect);
+        }
+
+        fn apply_target_rect(&mut self) {
+            let Some(target) = self.target_rect else { return };
+            if self.rect().map(ltrb_to_xywh) != Some(target) {
+                crate::display::fit_hwnd(self.hwnd(), target, 0);
+            }
+        }
+
+        fn actual_window_visible(&self) -> bool {
+            self.hwnd.0 as isize != 0
+                && unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() }
+        }
+
+        fn prepared_frame_available(&self) -> bool {
+            self.frame_id != 0
+                && surfaces()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(&(self.hwnd.0 as isize))
+                    .is_some_and(|surface| surface.frame_id == self.frame_id)
+        }
+
+        fn reveal(&mut self) {
+            unsafe {
+                if IsIconic(self.hwnd).as_bool() {
+                    let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                }
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+                let after = if presentator_visual_lab::is_active() { -2isize } else { -1isize };
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND(after as *mut _),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            self.visible = true;
+        }
+
+        fn show_prepared(&mut self) -> bool {
+            if !self.prepared_frame_available()
+                || self.actual_window_visible()
+                || presentator_visual_lab::viewport().is_some_and(|viewport| !viewport.visible)
+            {
+                return false;
+            }
+            self.reveal();
+            true
+        }
+
         pub(crate) fn poll_prepare(&mut self, overlay: Option<SceneOverlay>) -> Result<(), String> {
             if let Some((ready_id, prepared)) = self.prepare.as_ref().and_then(PrepareWorker::take_result) {
                 if ready_id == self.frame_id {
@@ -247,9 +313,19 @@ mod imp {
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
                         .insert(self.hwnd.0 as isize, surface);
+                    // Геометрия применяется только вместе с кадром нужного размера.
+                    self.apply_target_rect();
+                    self.show_prepared();
                     unsafe {
                         let _ = InvalidateRect(self.hwnd, None, false);
+                        let _ = UpdateWindow(self.hwnd);
                     }
+                    unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }
+                        .map_err(|error| format!("DwmFlush(StageHost prepared frame): {error}"))?;
+                    presentator_diagnostics::jlog!(
+                        "[StageHost] FRAME_GEOMETRY_COMMIT frame={ready_id} rect={:?}",
+                        self.target_rect
+                    );
                 }
             }
             Ok(())
@@ -265,7 +341,10 @@ mod imp {
             let mut client = RECT::default();
             unsafe { GetClientRect(self.hwnd, &mut client) }
                 .map_err(|error| format!("GetClientRect(Agent stage): {error}"))?;
-            let target_size = (client.right - client.left, client.bottom - client.top);
+            let target_size = self
+                .target_rect
+                .and_then(target_size)
+                .unwrap_or((client.right - client.left, client.bottom - client.top));
             self.poll_prepare(overlay.clone())?;
             let identity = frame.map_or(0, AgentFrame::identity);
             let overlay_changed = surfaces()
@@ -306,25 +385,16 @@ mod imp {
                     let _ = InvalidateRect(self.hwnd, None, false);
                 }
             }
-            if !self.visible {
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_SHOW);
-                    let after = if presentator_visual_lab::is_active() { -2isize } else { -1isize };
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        HWND(after as *mut _),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                }
-                self.visible = true;
+            if !geometry_changed {
+                self.apply_target_rect();
+            }
+            if self.show_prepared() {
                 unsafe {
                     let _ = InvalidateRect(self.hwnd, None, false);
                     let _ = UpdateWindow(self.hwnd);
                 }
+                unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }
+                    .map_err(|error| format!("DwmFlush(StageHost reveal): {error}"))?;
             }
             Ok(self.requested_painted())
         }
@@ -403,6 +473,15 @@ mod imp {
             self.visible = true;
             self.frame_id = 1;
             self.painted_id = 1;
+            surfaces().lock().unwrap_or_else(|error| error.into_inner()).insert(0, Surface {
+                frame_id: 1,
+                width: 1,
+                height: 1,
+                x: 0,
+                y: 0,
+                bgra: vec![0, 0, 0, 255],
+                overlay: None,
+            });
         }
 
         pub(crate) fn focus(&self) {
@@ -458,6 +537,7 @@ mod imp {
             self.source = 0;
             self.painted_id = 0;
             self.surface_size = (0, 0);
+            self.target_rect = None;
             painted_frames()
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -517,6 +597,7 @@ mod imp {
             }
             self.hwnd = HWND(std::ptr::null_mut());
             self.visible = false;
+            self.target_rect = None;
         }
     }
 
@@ -883,6 +964,15 @@ mod imp {
         use super::*;
 
         #[test]
+        fn frame_target_preserves_physical_xywh_and_nonzero_origin() {
+            assert_eq!(target_size((960, 60, 960, 478)), Some((960, 478)));
+            assert_eq!(target_size((0, 60, 1920, 980)), Some((1920, 980)));
+            assert_eq!(target_size((960, 60, 0, 478)), None);
+            assert_eq!(ltrb_to_xywh((0, 60, 1920, 1040)), (0, 60, 1920, 980));
+            assert_eq!(ltrb_to_xywh((960, 60, 1920, 538)), (960, 60, 960, 478));
+        }
+
+        #[test]
         fn bgra_stride_orientation_and_channels_are_preserved_at_one_to_one() {
             let frame = AgentFrame::from_rgba([2, 2], vec![
                 255, 0, 0, 255, 0, 255, 0, 255,
@@ -949,6 +1039,7 @@ impl NativeStage {
     pub(crate) fn poll_prepare(&mut self, _overlay: Option<SceneOverlay>) -> Result<(), String> {
         Ok(())
     }
+    pub(crate) fn set_target_rect(&mut self, _rect: (i32, i32, i32, i32)) {}
     pub(crate) fn present(
         &mut self,
         _frame: Option<&AgentFrame>,

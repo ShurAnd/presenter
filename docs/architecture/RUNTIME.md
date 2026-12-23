@@ -31,7 +31,10 @@ SHA-256 не является identity экземпляра. Повтор акт
 Новая operation во время Closing остаётся queued, а не исчезает как duplicate. Это относится и к
 повторному запуску того же SHA/engine после другого ShowId: bounded queue продвигается после release.
 События retiring A
-могут завершить только его release и не меняют B. Production запрещает несовместимый overlap и
+могут завершить только его release и не меняют B. Если во время reconnect/включения другой Agent уже
+продвинул общий intent, release A синхронизирует session/intent текущего recovery B без сброса фазы или
+open_attempts; stale intent не блокирует pump навсегда и не приводит к повторному старому Start.
+Production запрещает несовместимый overlap и
 ограничивает совместимый одним retiring backend; тестовая concurrent policy проверяет A→B→C→D.
 
 AgentShow сохраняет исходную physical identity ресурса до release; reconnect меняет только
@@ -89,6 +92,8 @@ bounded queue и один in-flight; медленный участник не б
 соответствующей цели не создаёт blind Next.
 
 Повторный Start активного не-closing материала и того же состава — no-op, включая Preparing.
+Auto rejoin использует scoped mode и авторитетное preference из ShowRuntime, а не UI projection default;
+поэтому Video/Image/PDF между PPTX не подменяют выбранный PSE/Raster/Native режим следующего PPTX.
 Start во время Close является новым intent и использует retirement прежней группы вместо
 ошибочного duplicate no-op. StartSelected с другим составом отклоняется или обрабатывается как явно новый intent
 по действующему контракту, но не принимается как эквивалентный повтор.

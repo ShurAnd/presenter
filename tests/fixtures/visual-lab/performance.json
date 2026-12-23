@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "suite": "performance",
+  "continue_on_error": false,
+  "scenarios": [
+    {
+      "id": "idle-performance",
+      "steps": [
+        { "id": "ready", "type": "wait_ready" },
+        { "id": "metrics-warm", "type": "metrics", "params": { "checkpoint": "warm" } },
+        { "id": "idle-1", "type": "observe", "params": { "duration_ms": 10000 } },
+        { "id": "metrics-idle-1", "type": "metrics", "params": { "checkpoint": "idle-1" } },
+        { "id": "idle-2", "type": "observe", "params": { "duration_ms": 10000 } },
+        { "id": "metrics-idle-2", "type": "metrics", "params": { "checkpoint": "idle-2" } },
+        { "id": "idle-3", "type": "observe", "params": { "duration_ms": 10000 } },
+        { "id": "metrics-idle-3", "type": "metrics", "params": { "checkpoint": "idle-3" } }
+      ]
+    }
+  ]
+}

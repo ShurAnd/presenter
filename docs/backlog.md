@@ -10,12 +10,15 @@
 |---|---|---|---|---|
 | OPS-001 | P0 | Operator/Runtime | Обеспечить восстановление при зависшем Application Runtime и WebView: независимый Emergency Controller и heartbeat; Runtime и сам in-process Supervisor остаются SPOF | OPEN |
 | PSE-001 | P0 | PSE lifecycle | Продолжить поиск intermittent PSE Open/Close Failed и `pse_close_timeout` на физических Agent; attach race исправлен, одиночные same-host серии проходят, длинная combined matrix иногда оставляет следующий Start queued | OPEN |
+| SWITCH-001 | P0 | Recovery/Visual Lab | `Video → reconnect → PPTX` (`switching-stress/switch-061`): `p1553-stress-r1` оставил PSE Agent в Preparing без нового Open; `p1553-stress-r2`/fault-r3 дали participant_count_mismatch на границе присоединения. Сохранять UNCONFIRMED до доказанного Start/Shown/release; не приравнивать успешный isolated replay к исправлению | OPEN |
 | QUEUE-002 | P2 | Engines/Queues | Ограничить PDF/Image/Raster/Video result channels с сохранением terminal release и latest-frame semantics | OPEN |
+| RES-001 | P1 | Resources/Switching | Исследовать устойчивый рост private bytes/handles в `switching-stress`: `p1553-stress-r5` показал private 649510912→3241381888 B к switch-100; `p1553-stress-r7` повторил рост 655454208→3441954816 B, после Reset 3074770688 B. Нужны per-PID allocation/cache attribution и повторяемая серия; малый working-set drift не считать доказательством утечки | OPEN |
 | FLEET-004 | P0 | Fleet Controller | Не останавливать весь Controller при критическом FleetEvent overflow; обеспечить per-Agent terminal buffers/resync и тест paused Runtime | OPEN |
 | ARCH-001 | P1 | Architecture v3 | Выполнять поэтапную миграцию по `architecture/ROADMAP_V3.md`; исходники, доказательства и границы отказов — `architecture/ARCHITECTURE_V3.md` | OPEN |
 | TEST-001 | P2 | Native diagnostics | Восстановить SHA-matching `Presentator_1421_coordinates.json` и `Presentator_143_media_coordinates.json`; в исходном дереве они отсутствовали, runners принимают явный `-CoordinatesFile` | BLOCKED |
 | PHYS-1447 | P0 | Приёмка №14.4.7 | На физических Agent проверить duplicate Start/Preparing, PSE↔Image, PDF→PPTX→Image, Close ошибок, оба Reset, Restore, Chairman и новый Start | OWNER PENDING |
 | FAULT-001 | P1 | Lifecycle | Выполнить физические серии отказов движков при переключении материалов; детерминированные Supervisor faults реализованы, навсегда зависший in-process COM/WebView требует process isolation | OPEN |
+| NATIVE-004 | P0 | Native/Startup | Расследовать intermittent первый Start: `p1553-lifecycle-r4`, `mixed-lifecycle/start-pptx` получил Failed после `Run` без подтверждённого slideshow HWND; PSE/Raster остались Shown, Native resource подтверждённо освобождён. Не принимать PPTFrameClass редактора и не повторять Start вслепую | OPEN |
 | SOAK-001 | P1 | Все подсистемы | Длительный soak PPT/PDF/Image/Video, open/close, reconnect и Reset с памятью, handles, очередями, звуком и отзывчивостью | OWNER PENDING |
 | PHYS-001 | P0 | Fleet/Agent | Провести приёмку нескольких физических Agent, реального Wi-Fi, Windows 10, DPI 125/150 % и нескольких мониторов | OWNER PENDING |
 | MEDIA-001 | P1 | Audio/Embedded media | Проверить слышимый звук, остаточный звук после Close/Stop и фактический per-device mute на каждом типе Agent | OWNER PENDING |
@@ -30,6 +33,7 @@
 | PSE-007 | P1 | PSE preparation | Восстановить навсегда зависший in-process analyzer через owned process в №15.12; deadline/panic/tombstones реализованы, Rust thread принудительно не завершается | OPEN |
 | NATIVE-001 | P1 | Native PowerPoint | Проверить быстрые Next/Previous, automatic phases, Previous с OnClick и Close во время recovery на физических Agent | OWNER PENDING |
 | NATIVE-002 | P1 | Native identity | Разрешить same-host `ambiguous_or_unconfirmed` при двух одинаковых `screenClass` HWND; не назначать HWND только по PID | OPEN |
+| NATIVE-005 | P1 | Native/Probe | Исследовать intermittent reconciliation после absolute recovery: `p1553-production-r4` имел observed target=2, но `requires_reconciliation=true`, `last_outcome=absolute_slide_recovery`; `p1553-production-r5` получил not_required и подтверждённый Close. Повторить production PPT probe без ослабления semantic guards | OPEN |
 | NATIVE-003 | P2 | Native triggers/media | Сложные triggers, произвольная групповая trigger sync и typed Chairman media/trigger input не поддержаны | LIMITED |
 | FLEET-001 | P1 | Fleet transfer | Проверить реальные большие файлы до 10 ГиБ, докачку при повторных обрывах, управление под нагрузкой и Wi-Fi latency | OWNER PENDING |
 | FLEET-002 | P1 | Fleet enrollment | Проверить `.fleet`/clipboard, ручное подтверждение, trust после restart и замену сертификата на физических устройствах | OWNER PENDING |
@@ -38,6 +42,7 @@
 | VINTEO-001 | P2 | Vinteo | Повторить текущую приёмку на реальном кодеке, включая reconnect, favorites и смену настроек; не выполнять команды активной конференции без разрешения | OWNER PENDING |
 | VINTEO-002 | P1 | Vinteo lifecycle | Разобрать 7 воспроизводимых FAIL остановки worker, freshness, смены адреса/устройства и сохранения настроек; дополнительный intermittent `unresolved_belongs_to_origin_not_login` требует race-диагностики, однократный PASS не закрывает проблему | FAIL |
 | TEST-003 | P2 | Test fixtures | Обновить 68 legacy tests к Application Runtime/текущим routes; задать file-transfer/platform capabilities в 7 Fleet fixtures и исправить длину RGBA в 1 image fixture; assertions и production contract не ослаблять | OPEN |
+| VIS-001 | P1 | Visual Lab environment | Получить три последовательных full PASS на свободном desktop/дополнительном мониторе: `p1553-full-f4/f6/f7` остановлены внешним Kimi Code PID 7284, HWND 0x103bc, `video-motion/video-first`; проверка перекрытия сохранена | OWNER PENDING |
 | INPUT-001 | P2 | Drag & Drop | Проверить реальные Explorer Drop в список/центр/Player, смешанные форматы, дубликаты и отсутствие autoplay | OWNER PENDING |
 | WINDOW-001 | P1 | Fullscreen/Focus | Проверить первоначальный фокус, клавиатуру, Z-order, скрытие курсора и отсутствие мелькания на физических мониторах | OWNER PENDING |
 | RASTER-001 | P2 | Raster/PDF/Image | Same-host Visual Lab проверяет capture/offenders автоматически; подтвердить отсутствие перекрытий и качество на физических устройствах/DPI | OWNER PENDING |

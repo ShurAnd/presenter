@@ -1208,6 +1208,10 @@ impl Drop for ControllerStartupCleanup {
 }
 
 impl ControllerState {
+    pub(crate) fn runtime_snapshot(&self) -> Arc<presentator_application::snapshot::ApplicationSnapshot> {
+        self.handle.snapshot()
+    }
+
     pub fn start(app: tauri::AppHandle) -> Result<Arc<Self>, String> {
         prepare_lab_controller_config()?;
         let mut cleanup = ControllerStartupCleanup::default();
@@ -1355,6 +1359,13 @@ impl ControllerState {
             .map(|agent| agent.profile.clone())
             .collect::<std::collections::HashSet<_>>();
         let requests = (1..=count)
+            .filter(|index| {
+                let profile = crate::storage::profile::lab_agent_profile_name(
+                    crate::storage::profile::name(),
+                    *index,
+                );
+                !running.contains(&profile)
+            })
             .map(|index| crate::fleet::lab::SpawnRequest {
                 index,
                 controller_profile: crate::storage::profile::name().map(str::to_string),
@@ -1386,6 +1397,77 @@ impl ControllerState {
         } else {
             Err(errors.join("; "))
         }
+    }
+
+    fn visual_lab_agent_profile(participant: &str) -> Result<(usize, String), String> {
+        let index = participant
+            .strip_prefix("agent-")
+            .and_then(|index| index.parse::<usize>().ok())
+            .filter(|index| (1..=3).contains(index))
+            .ok_or_else(|| format!("неизвестный Visual Lab participant: {participant}"))?;
+        Ok((
+            index,
+            crate::storage::profile::lab_agent_profile_name(crate::storage::profile::name(), index),
+        ))
+    }
+
+    pub fn disconnect_lab_agent(&self, participant: &str) -> Result<u32, String> {
+        if !presentator_visual_lab::is_active() {
+            return Err("fault injection доступен только внутри активной Visual Lab".into());
+        }
+        let (_, profile) = Self::visual_lab_agent_profile(participant)?;
+        let mut lab = self.lab.lock().unwrap_or_else(|error| error.into_inner());
+        let pid = lab
+            .agents()
+            .iter()
+            .find(|agent| agent.profile == profile && agent.running())
+            .map(|agent| agent.pid)
+            .ok_or_else(|| format!("{participant}: нет принадлежащего LabManager процесса"))?;
+        lab.terminate_pid(pid)?;
+        Ok(pid)
+    }
+
+    pub fn restore_lab_agent(&self, participant: &str, timeout: Duration) -> Result<(u32, u32), String> {
+        if !presentator_visual_lab::is_active() {
+            return Err("восстановление process fault доступно только внутри Visual Lab".into());
+        }
+        let (_, profile) = Self::visual_lab_agent_profile(participant)?;
+        let previous = self
+            .lab
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .agents()
+            .iter()
+            .find(|agent| agent.profile == profile)
+            .map(|agent| agent.pid)
+            .ok_or_else(|| format!("{participant}: прежний процесс не зарегистрирован"))?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let running = {
+                let mut lab = self.lab.lock().unwrap_or_else(|error| error.into_inner());
+                let _ = lab.poll();
+                lab.agents().iter().any(|agent| agent.profile == profile && agent.running())
+            };
+            if !running {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("{participant}: прежний процесс ещё не освобождён"));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let count = crate::storage::profile::cli().lab_agents.unwrap_or(0);
+        self.spawn_lab_agents(count)?;
+        let current = self
+            .lab
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .agents()
+            .iter()
+            .find(|agent| agent.profile == profile && agent.running())
+            .map(|agent| agent.pid)
+            .ok_or_else(|| format!("{participant}: новый процесс не зарегистрирован"))?;
+        Ok((previous, current))
     }
 
     fn shutdown_lab(&self) -> Vec<String> {

@@ -13,7 +13,8 @@ pub mod host;
 pub use geometry::{DisplayTarget, LabLayout, LabViewport, Rect};
 pub use session::{
     is_active, layout, participant_id, run_dir, viewport, viewport_rect, LabManifest, LabReadiness,
-    NativePlayerManifest, ParticipantManifest, RenderManifest, WindowManifest,
+    LifecycleManifest, NativePlayerManifest, ParticipantManifest, PlayerStateManifest, RenderManifest,
+    WindowManifest,
 };
 pub use window::VisibilityReport;
 
@@ -69,6 +70,34 @@ pub fn report_render(render: Option<RenderManifest>) {
         return;
     }
     let _ = session::update_manifest(|manifest| {
+        manifest.render = render;
+        Ok(())
+    });
+}
+
+pub fn report_player(lifecycle: LifecycleManifest, render: Option<RenderManifest>) {
+    if !is_active() {
+        return;
+    }
+    let _ = session::update_manifest(|manifest| {
+        let previous = manifest.lifecycle.clone();
+        let mut lifecycle = lifecycle;
+        let unchanged = previous.as_ref().is_some_and(|old| {
+            let mut old = old.clone();
+            let mut new = lifecycle.clone();
+            old.last_progress_at_ms = None;
+            new.last_progress_at_ms = None;
+            old == new
+        });
+        lifecycle.last_progress_at_ms = if unchanged {
+            previous.as_ref().and_then(|old| old.last_progress_at_ms)
+        } else {
+            Some(session::now_ms())
+        };
+        if lifecycle.last_successful_phase.is_none() {
+            lifecycle.last_successful_phase = previous.and_then(|old| old.last_successful_phase);
+        }
+        manifest.lifecycle = Some(lifecycle);
         manifest.render = render;
         Ok(())
     });

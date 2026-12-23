@@ -29,6 +29,7 @@ pub(crate) struct StageEvidence {
     pub(crate) background_attempted: bool,
     pub(crate) background_loading: bool,
     pub(crate) background_ready: bool,
+    pub(crate) current_frame_painted: bool,
     pub(crate) last_error: Option<String>,
 }
 
@@ -202,7 +203,7 @@ impl StageHost {
         self.monitor_rect = display::target_rect(&self.monitor);
         if let Some(rect) = self.monitor_rect {
             let extra_h = if presentator_visual_lab::is_active() { 0 } else { 1 };
-            display::fit_hwnd(self.native.hwnd(), rect, extra_h);
+            self.native.set_target_rect((rect.0, rect.1, rect.2, rect.3 + extra_h));
         }
     }
 
@@ -229,6 +230,7 @@ impl StageHost {
             self.evidence.background_painted = self.visible && !self.showing_material && !self.destroyed;
             self.evidence.background_visible = self.evidence.background_painted;
             self.evidence.occluded_by_peer = false;
+            self.evidence.current_frame_painted = self.visible && !self.destroyed;
             if self.visible && !self.destroyed {
                 self.evidence.frame_id = self.evidence.frame_id.max(1);
             }
@@ -239,7 +241,10 @@ impl StageHost {
         self.evidence.monitor_rect = self.monitor_rect;
         self.evidence.positioned = self.positioned();
         self.evidence.dpi = self.native.dpi();
-        self.evidence.background_painted = self.visible && !self.showing_material && self.native.is_painted();
+        self.evidence.current_frame_painted = self.native.requested_painted();
+        self.evidence.background_painted = self.visible
+            && !self.showing_material
+            && self.native.requested_painted();
         self.evidence.background_visible = self.evidence.background_painted
             && self.evidence.positioned
             && self.native.has_visibility_evidence();

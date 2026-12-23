@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "suite": "switching-stress",
+  "continue_on_error": false,
+  "scenarios": [
+    {
+      "id": "switching-stress",
+      "steps": [
+        { "id": "ready", "type": "wait_ready" },
+        { "id": "add-pptx", "type": "add_material", "params": { "path": "tests/fixtures/3.0/pptx_5_slides.pptx", "name": "pptx" }, "timeout_ms": 90000 },
+        { "id": "add-pdf", "type": "add_material", "params": { "path": "tests/fixtures/3.0/pdf_10_slides.pdf", "name": "pdf" } },
+        { "id": "add-image", "type": "add_material", "params": { "path": "tests/fixtures/3.0/image_1920x1080.png", "name": "image" } },
+        { "id": "add-video", "type": "add_material", "params": { "path": "tests/fixtures/3.0/video_10s.mp4", "name": "video" }, "timeout_ms": 60000 },
+        { "id": "metrics-warm", "type": "metrics", "params": { "checkpoint": "warm" } },
+        { "id": "switches-100", "type": "switching_stress", "params": { "transitions": 100 } },
+        { "id": "group-reset-final", "type": "force_reset", "params": { "participant": null }, "timeout_ms": 60000 },
+        { "id": "close-after-reset", "type": "close", "timeout_ms": 60000 },
+        { "id": "background-final", "type": "capture", "params": { "name": "background-final", "participant": null, "assertion": { "kind": "reference", "reference": "assets/background.png", "cover": true, "expect_released": true } } },
+        { "id": "metrics-final", "type": "metrics", "params": { "checkpoint": "final" } }
+      ]
+    }
+  ]
+}

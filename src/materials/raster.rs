@@ -855,6 +855,34 @@ mod tests {
     }
 
     #[test]
+    fn active_show_target_survives_preview_target_changes() {
+        let root = scratch("active-target");
+        let mut engine = PreviewEngine::new(PreviewCache::open(root.join("preview")).unwrap());
+        let mut manager = RasterPreparation::new(engine.cache().root());
+        let sha = "a".repeat(64);
+        engine.select_material(&sha, "a.pptx", root.join("a.pptx"));
+        let (generation, request_id) = match engine.tick().into_iter().next().unwrap() {
+            crate::materials::preview::PreviewAction::Open { generation, request_id, .. } => (generation, request_id),
+            other => panic!("ожидалось открытие: {other:?}"),
+        };
+        engine.on_open(generation, request_id, Ok((5, 16.0 / 9.0, 0.0)));
+        engine.set_target(2);
+        manager.set_active_need(true);
+        manager.set_recovery_target(7, 1);
+        manager.tick(Some(7), &mut engine, None);
+        assert!(manager.requested.contains(&engine.raster_key(1, RASTER_1920X1080_PNG).unwrap()));
+        manager.set_recovery_target(7, 4);
+        manager.tick(Some(7), &mut engine, None);
+        for slide in [3, 4, 5] {
+            let key = engine.raster_key(slide, RASTER_1920X1080_PNG).unwrap();
+            assert!(manager.requested.contains(&key), "активное окно потеряло слайд {slide}");
+        }
+        assert!(!manager.requested.contains(&engine.raster_key(1, RASTER_1920X1080_PNG).unwrap()));
+        manager.remove_item(7, &mut engine, None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn remove_item_cancels_only_preparation_and_releases_staging() {
         let root = scratch("remove");
         let preview_root = root.join("preview");

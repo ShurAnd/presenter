@@ -565,6 +565,9 @@ impl HostState {
             let Some(report) = reports.iter_mut().find(|report| {
                 report.participant_id == participant.participant_id && report.kind == "primary"
             }) else { continue };
+            if agent_owns_material_geometry(participant, window) {
+                continue;
+            }
             self.apply_primary_placement(participant, window, assigned.engine.as_deref(), report);
         }
     }
@@ -1093,19 +1096,40 @@ fn surface_state_allows_primary(minimized: bool) -> bool {
     !minimized
 }
 
+fn agent_owns_material_geometry(
+    participant: &ParticipantManifest,
+    window: &crate::session::WindowManifest,
+) -> bool {
+    window.kind == "stage" && participant.render.is_some()
+}
+
 pub(crate) fn primary_window(manifest: &ParticipantManifest) -> Option<&crate::session::WindowManifest> {
+    primary_window_with(manifest, |kind, hwnd| crate::window::inspect_window(kind, hwnd))
+}
+
+fn primary_window_with(
+    manifest: &ParticipantManifest,
+    inspect: impl Fn(&str, isize) -> Option<crate::session::WindowManifest>,
+) -> Option<&crate::session::WindowManifest> {
     if manifest.participant_id == "controller" {
         return manifest.windows.iter().find(|window| window.kind == "main");
     }
-    let preferred: &[&str] = match manifest.engine.as_deref() {
-        Some("native") => &["native", "video", "stage", "main"],
-        Some("pse") => &["video", "pse", "main", "stage"],
-        _ => &["video", "stage", "main"],
+    let active_pse = manifest.render.as_ref().is_some_and(|render| {
+        render.engine == "pse" && render.ready && render.show_id != 0 && render.generation != 0
+    });
+    let preferred: &[&str] = if active_pse {
+        &["pse"]
+    } else {
+        match manifest.engine.as_deref() {
+            Some("native") => &["native", "video", "stage", "main"],
+            Some("pse") => &["video", "pse", "main", "stage"],
+            _ => &["video", "stage", "main"],
+        }
     };
     for kind in preferred {
         if let Some(window) = manifest.windows.iter().find(|window| {
             window.kind == *kind
-                && crate::window::inspect_window("primary-observation", window.hwnd as isize)
+                && inspect(&window.kind, window.hwnd as isize)
                     .is_some_and(|actual| surface_state_allows_primary(actual.minimized))
                 && (window.kind != "main" || agent_main_is_actual_surface(window))
                 && (window.kind != "native"
@@ -1386,9 +1410,9 @@ fn wide(value: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_readiness, participant_state_allows_actions, should_reposition, surface_state_allows_primary};
+    use super::{agent_owns_material_geometry, compute_readiness, participant_state_allows_actions, primary_window_with, should_reposition, surface_state_allows_primary};
     use crate::geometry::{compute_layout, LabLayout, Rect};
-    use crate::session::ParticipantManifest;
+    use crate::session::{ParticipantManifest, RenderManifest, WindowManifest};
     use crate::window::{VisibilityReport, VisibilityStatus};
 
     #[test]
@@ -1437,6 +1461,7 @@ mod tests {
                 engine: assigned.engine.clone(),
                 native_player: None,
                 render: None,
+                lifecycle: None,
                 process_state: "running".into(),
                 connected: index > 0,
                 frontend_ready: true,
@@ -1472,6 +1497,76 @@ mod tests {
                 report
             })
             .collect()
+    }
+
+    #[test]
+    fn active_pse_never_falls_back_to_background_stage() {
+        let mut manifest = participants(&layout(1, None)).remove(1);
+        let rect = manifest.viewport.rect;
+        manifest.windows = vec![
+            WindowManifest {
+                kind: "main".into(),
+                hwnd: 101,
+                owner_pid: manifest.pid,
+                rect,
+                visible: true,
+                minimized: true,
+                topmost: false,
+                class: "Tauri Window".into(),
+                player: None,
+            },
+            WindowManifest {
+                kind: "pse".into(),
+                hwnd: 101,
+                owner_pid: manifest.pid,
+                rect,
+                visible: true,
+                minimized: true,
+                topmost: false,
+                class: "Tauri Window".into(),
+                player: None,
+            },
+            WindowManifest {
+                kind: "stage".into(),
+                hwnd: 102,
+                owner_pid: manifest.pid,
+                rect,
+                visible: true,
+                minimized: false,
+                topmost: false,
+                class: "PresentatorAgentNativeStage".into(),
+                player: None,
+            },
+        ];
+        let windows = manifest.windows.clone();
+        let inspect = |kind: &str, hwnd: isize| windows.iter().find(|window| window.hwnd == hwnd as i64 && window.kind == kind).cloned();
+        assert_eq!(primary_window_with(&manifest, inspect).map(|window| window.kind.as_str()), Some("stage"));
+        manifest.render = Some(RenderManifest {
+            engine: "pse".into(),
+            show_id: 10,
+            generation: 3,
+            ready: true,
+            ..Default::default()
+        });
+        let windows = manifest.windows.clone();
+        let inspect = |kind: &str, hwnd: isize| windows.iter().find(|window| window.hwnd == hwnd as i64 && window.kind == kind).cloned();
+        assert!(primary_window_with(&manifest, inspect).is_none());
+        manifest.windows[1].minimized = false;
+        let windows = manifest.windows.clone();
+        let inspect = |kind: &str, hwnd: isize| windows.iter().find(|window| window.hwnd == hwnd as i64 && window.kind == kind).cloned();
+        assert_eq!(primary_window_with(&manifest, inspect).map(|window| window.kind.as_str()), Some("pse"));
+    }
+
+    #[test]
+    fn material_stage_geometry_is_not_moved_before_prepare() {
+        let mut manifest = participants(&layout(1, None)).remove(1);
+        let window = WindowManifest {
+            kind: "stage".into(),
+            ..Default::default()
+        };
+        assert!(!agent_owns_material_geometry(&manifest, &window));
+        manifest.render = Some(RenderManifest::default());
+        assert!(agent_owns_material_geometry(&manifest, &window));
     }
 
     #[test]

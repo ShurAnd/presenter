@@ -87,6 +87,8 @@ if ([string]::IsNullOrWhiteSpace($RunId)) {
 $runDir = Join-Path $OutDir $RunId
 if (Test-Path -LiteralPath $runDir) { throw "Run directory already exists: $runDir" }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$stdoutPath = Join-Path $OutDir ".$RunId.stdout.log"
+$stderrPath = Join-Path $OutDir ".$RunId.stderr.log"
 
 $arguments = @(
     '--exe', $Exe,
@@ -103,7 +105,8 @@ Write-Host "Visual Lab EXE : $TestLabExe"
 Write-Host "Presentator   : $Exe"
 Write-Host "Agents        : $Agents ($($normalizedEngines -join ', '))"
 Write-Host "Run directory : $runDir"
-$lab = Start-Process -FilePath $TestLabExe -ArgumentList $arguments -PassThru
+$lab = Start-Process -FilePath $TestLabExe -ArgumentList $arguments -PassThru `
+    -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
 try {
     $manifestPath = Join-Path $runDir 'manifest.json'
     $deadline = (Get-Date).AddSeconds(75)
@@ -131,6 +134,9 @@ try {
         exit $lab.ExitCode
     }
 } catch {
+    $launchDiagnostics = (@($stdoutPath, $stderrPath) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | ForEach-Object {
+        "$_`n$(Get-Content -LiteralPath $_ -Raw -ErrorAction SilentlyContinue)"
+    }) -join "`n"
     if (Test-Path -LiteralPath $runDir -PathType Container) {
         & (Join-Path $PSScriptRoot 'stop_visual_lab.ps1') -RunDir $runDir -Wait -TimeoutSeconds 20
     }
@@ -138,5 +144,18 @@ try {
         $lab.Kill()
         $lab.WaitForExit(5000) | Out-Null
     }
+    if (-not [string]::IsNullOrWhiteSpace($launchDiagnostics)) {
+        throw "$($_.Exception.Message)`n$launchDiagnostics"
+    }
     throw
+} finally {
+    $runDirExists = Test-Path -LiteralPath $runDir -PathType Container
+    $logDir = if ($runDirExists) { $runDir } else { $OutDir }
+    $logPrefix = if ($runDirExists) { 'test-lab' } else { "$RunId.failed-launch" }
+    foreach ($stream in @('stdout', 'stderr')) {
+        $source = if ($stream -eq 'stdout') { $stdoutPath } else { $stderrPath }
+        if (Test-Path -LiteralPath $source -PathType Leaf) {
+            Move-Item -LiteralPath $source -Destination (Join-Path $logDir "$logPrefix.$stream.log") -Force
+        }
+    }
 }

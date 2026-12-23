@@ -22,6 +22,58 @@ impl OutcomeStatus {
             Self::Fail | Self::Unconfirmed | Self::Unknown | Self::NotTested
         )
     }
+
+    fn severity(self) -> u8 {
+        match self {
+            Self::Fail => 6,
+            Self::Unconfirmed => 5,
+            Self::Unknown => 4,
+            Self::NotTested => 3,
+            Self::Recovered => 2,
+            Self::Pass => 1,
+            Self::Skip => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultCategory {
+    #[default]
+    None,
+    Production,
+    TestInfrastructure,
+    ExternalInterference,
+    UnconfirmedOperation,
+    RecoveredViolation,
+    NotTested,
+}
+
+impl ResultCategory {
+    pub fn from_failure(status: OutcomeStatus, diagnostic: &str) -> Self {
+        if diagnostic.contains("CaptureUnavailable(offender)")
+            && ["hwnd=", "pid=", "class="]
+                .iter()
+                .all(|field| diagnostic.contains(field))
+        {
+            return Self::ExternalInterference;
+        }
+        match status {
+            OutcomeStatus::Unconfirmed => Self::UnconfirmedOperation,
+            OutcomeStatus::Unknown => Self::TestInfrastructure,
+            OutcomeStatus::Fail
+                if diagnostic.contains("missing_target")
+                    || diagnostic.contains("empty_assertions")
+                    || diagnostic.contains("empty_targets") =>
+            {
+                Self::TestInfrastructure
+            }
+            OutcomeStatus::Fail => Self::Production,
+            OutcomeStatus::NotTested => Self::NotTested,
+            OutcomeStatus::Recovered => Self::RecoveredViolation,
+            OutcomeStatus::Pass | OutcomeStatus::Skip => Self::None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -30,6 +82,10 @@ pub struct StepResult {
     pub action: String,
     pub expected: String,
     pub status: OutcomeStatus,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub category: ResultCategory,
     pub actual: String,
     pub elapsed_ms: u64,
     pub identities: BTreeMap<String, String>,
@@ -47,6 +103,89 @@ pub struct ScenarioResult {
     pub diagnostic: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OperationMetrics {
+    pub requested: u32,
+    pub completed: u32,
+    pub failed: u32,
+    pub unconfirmed: u32,
+    pub recovered: u32,
+    pub timeouts: u32,
+    pub samples_ms: Vec<u64>,
+    pub p50_ms: Option<u64>,
+    pub p95_ms: Option<u64>,
+    pub max_ms: Option<u64>,
+}
+
+impl OperationMetrics {
+    pub fn finish(&mut self) {
+        self.samples_ms.sort_unstable();
+        self.p50_ms = percentile(&self.samples_ms, 50);
+        self.p95_ms = percentile(&self.samples_ms, 95);
+        self.max_ms = self.samples_ms.last().copied();
+    }
+}
+
+fn percentile(samples: &[u64], percentile: usize) -> Option<u64> {
+    if samples.is_empty() {
+        return None;
+    }
+    Some(samples[(samples.len() - 1) * percentile / 100])
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProcessMetric {
+    pub role: String,
+    pub pid: u32,
+    pub parent_pid: Option<u32>,
+    pub attribution: String,
+    pub cpu_seconds_total: Option<f64>,
+    pub cpu_percent_one_core: Option<f64>,
+    pub private_memory_bytes: Option<u64>,
+    pub working_set_bytes: Option<u64>,
+    pub hwnd_count: Option<usize>,
+    pub handle_count: Option<u32>,
+    pub thread_count: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResourceSample {
+    pub checkpoint: String,
+    pub timestamp_ms: u64,
+    pub monotonic_elapsed_ms: u64,
+    pub processes: Vec<ProcessMetric>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FlickerReport {
+    pub step_id: String,
+    pub requested_duration_ms: u64,
+    pub actual_duration_ms: u64,
+    pub sample_count: u32,
+    pub mean_interval_ms: Option<f64>,
+    pub minimum_detectable_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StressReport {
+    pub start: OperationMetrics,
+    pub close: OperationMetrics,
+    pub reset: OperationMetrics,
+    pub repeated_commands: u32,
+    pub reconnects: u32,
+    pub process_restarts: u32,
+    pub resources: Vec<ResourceSample>,
+    pub flicker: Vec<FlickerReport>,
+}
+
+impl StressReport {
+    pub fn finish(&mut self) {
+        self.start.finish();
+        self.close.finish();
+        self.reset.finish();
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PerformanceReport {
     pub startup_ms: Option<u64>,
@@ -59,6 +198,51 @@ pub struct PerformanceReport {
     pub first_quality_frame_ms: Option<u64>,
     pub capture_ms: Option<u64>,
     pub visual_diff_ms: Option<u64>,
+    #[serde(default)]
+    pub stress: StressReport,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusCounts {
+    #[serde(rename = "PASS")]
+    pub pass: u32,
+    #[serde(rename = "FAIL")]
+    pub fail: u32,
+    #[serde(rename = "RECOVERED")]
+    pub recovered: u32,
+    #[serde(rename = "UNCONFIRMED")]
+    pub unconfirmed: u32,
+    #[serde(rename = "UNKNOWN")]
+    pub unknown: u32,
+    #[serde(rename = "SKIP")]
+    pub skip: u32,
+    #[serde(rename = "NOT_TESTED")]
+    pub not_tested: u32,
+}
+
+impl StatusCounts {
+    fn add(&mut self, status: OutcomeStatus) {
+        let value = match status {
+            OutcomeStatus::Pass => &mut self.pass,
+            OutcomeStatus::Fail => &mut self.fail,
+            OutcomeStatus::Recovered => &mut self.recovered,
+            OutcomeStatus::Unconfirmed => &mut self.unconfirmed,
+            OutcomeStatus::Unknown => &mut self.unknown,
+            OutcomeStatus::Skip => &mut self.skip,
+            OutcomeStatus::NotTested => &mut self.not_tested,
+        };
+        *value = value.saturating_add(1);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueCounts {
+    pub production: u32,
+    pub test_infrastructure: u32,
+    pub external_interference: u32,
+    pub unconfirmed_operations: u32,
+    pub recovered: u32,
+    pub required_not_tested: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,6 +258,12 @@ pub struct Results {
     pub repeated_actions: u32,
     pub timeouts: u32,
     pub waiting_ms: u64,
+    #[serde(default)]
+    pub counts: StatusCounts,
+    #[serde(default)]
+    pub issues: IssueCounts,
+    #[serde(default)]
+    pub diagnostic_packages: Vec<String>,
     pub scenarios: Vec<ScenarioResult>,
     pub performance: PerformanceReport,
 }
@@ -92,6 +282,9 @@ impl Results {
             repeated_actions: 0,
             timeouts: 0,
             waiting_ms: 0,
+            counts: StatusCounts::default(),
+            issues: IssueCounts::default(),
+            diagnostic_packages: Vec::new(),
             scenarios: Vec::new(),
             performance,
         }
@@ -100,54 +293,64 @@ impl Results {
     pub fn finish(&mut self, started: std::time::Instant) {
         self.finished_at_ms = now_ms();
         self.elapsed_ms = started.elapsed().as_millis() as u64;
-        self.timeouts = self
+        let steps: Vec<_> = self
             .scenarios
             .iter()
             .flat_map(|scenario| &scenario.steps)
+            .collect();
+        self.timeouts = steps
+            .iter()
             .filter(|step| step.status == OutcomeStatus::Unconfirmed)
             .count() as u32;
-        self.waiting_ms = self
-            .scenarios
-            .iter()
-            .flat_map(|scenario| &scenario.steps)
-            .map(|step| step.elapsed_ms)
-            .sum();
-        self.status = if self
-            .scenarios
-            .iter()
-            .flat_map(|scenario| &scenario.steps)
-            .any(|step| step.status == OutcomeStatus::Fail)
-        {
-            OutcomeStatus::Fail
-        } else if self
-            .scenarios
-            .iter()
-            .flat_map(|scenario| &scenario.steps)
-            .any(|step| {
-                matches!(
-                    step.status,
-                    OutcomeStatus::Unconfirmed | OutcomeStatus::Unknown | OutcomeStatus::NotTested
-                )
-            })
-        {
-            OutcomeStatus::Unknown
-        } else if self
-            .scenarios
-            .iter()
-            .any(|scenario| scenario.status == OutcomeStatus::Recovered)
-            || self
+        self.waiting_ms = steps.iter().map(|step| step.elapsed_ms).sum();
+        self.counts = StatusCounts::default();
+        self.issues = IssueCounts::default();
+        for step in steps {
+            self.counts.add(step.status);
+            match step.category {
+                ResultCategory::Production if step.status == OutcomeStatus::Fail => {
+                    self.issues.production = self.issues.production.saturating_add(1)
+                }
+                ResultCategory::TestInfrastructure
+                    if matches!(step.status, OutcomeStatus::Fail | OutcomeStatus::Unknown) =>
+                {
+                    self.issues.test_infrastructure =
+                        self.issues.test_infrastructure.saturating_add(1)
+                }
+                ResultCategory::ExternalInterference => {
+                    self.issues.external_interference =
+                        self.issues.external_interference.saturating_add(1)
+                }
+                ResultCategory::UnconfirmedOperation => {
+                    self.issues.unconfirmed_operations =
+                        self.issues.unconfirmed_operations.saturating_add(1)
+                }
+                ResultCategory::RecoveredViolation => {
+                    self.issues.recovered = self.issues.recovered.saturating_add(1)
+                }
+                _ => {}
+            }
+            if step.required && step.status == OutcomeStatus::NotTested {
+                self.issues.required_not_tested = self.issues.required_not_tested.saturating_add(1);
+            }
+        }
+        self.status = aggregate_status(
+            &self
                 .scenarios
                 .iter()
                 .flat_map(|scenario| &scenario.steps)
-                .any(|step| step.status == OutcomeStatus::Recovered)
-        {
-            OutcomeStatus::Recovered
-        } else if self.scenarios.is_empty() {
-            OutcomeStatus::NotTested
-        } else {
-            OutcomeStatus::Pass
-        };
+                .map(|step| step.status)
+                .collect::<Vec<_>>(),
+        );
     }
+}
+
+pub fn aggregate_status(steps: &[OutcomeStatus]) -> OutcomeStatus {
+    steps
+        .iter()
+        .copied()
+        .max_by_key(|status| status.severity())
+        .unwrap_or(OutcomeStatus::NotTested)
 }
 
 pub fn write_results(run_dir: &std::path::Path, results: &Results) -> Result<(), String> {
@@ -163,4 +366,96 @@ pub fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unconfirmed_is_not_hidden_by_unknown_and_all_counts_survive() {
+        let performance = PerformanceReport::default();
+        let mut results = Results::new("run".into(), "full".into(), performance);
+        for (status, category) in [
+            (OutcomeStatus::Unknown, ResultCategory::ExternalInterference),
+            (OutcomeStatus::Unconfirmed, ResultCategory::UnconfirmedOperation),
+            (OutcomeStatus::Recovered, ResultCategory::RecoveredViolation),
+            (OutcomeStatus::Pass, ResultCategory::None),
+            (OutcomeStatus::Skip, ResultCategory::None),
+        ] {
+            results.scenarios.push(ScenarioResult {
+                id: status.to_string(),
+                status,
+                elapsed_ms: 0,
+                steps: vec![StepResult {
+                    id: "step".into(),
+                    action: "test".into(),
+                    expected: "test".into(),
+                    status,
+                    required: true,
+                    category,
+                    actual: String::new(),
+                    elapsed_ms: 0,
+                    identities: BTreeMap::new(),
+                    diagnostic: None,
+                    screenshots: Vec::new(),
+                    visual_assertions: Vec::new(),
+                }],
+                diagnostic: None,
+            });
+        }
+        results.finish(std::time::Instant::now());
+        assert_eq!(results.status, OutcomeStatus::Unconfirmed);
+        assert_eq!(results.counts.pass, 1);
+        assert_eq!(results.counts.skip, 1);
+        assert_eq!(results.counts.recovered, 1);
+        assert_eq!(results.counts.unconfirmed, 1);
+        assert_eq!(results.counts.unknown, 1);
+        assert_eq!(results.issues.external_interference, 1);
+        assert_eq!(results.issues.unconfirmed_operations, 1);
+        assert_eq!(results.issues.recovered, 1);
+    }
+
+    #[test]
+    fn capture_without_hwnd_pid_class_is_not_external_interference() {
+        assert_eq!(
+            ResultCategory::from_failure(
+                OutcomeStatus::Unknown,
+                "CaptureUnavailable(offender): [window hidden or minimized]",
+            ),
+            ResultCategory::TestInfrastructure
+        );
+    }
+
+    #[test]
+    fn q33_recovered_remains_distinct_after_initial_violation() {
+        assert_eq!(
+            aggregate_status(&[OutcomeStatus::Fail, OutcomeStatus::Recovered]),
+            OutcomeStatus::Fail
+        );
+        assert_eq!(
+            aggregate_status(&[OutcomeStatus::Recovered, OutcomeStatus::Pass]),
+            OutcomeStatus::Recovered
+        );
+        assert!(!OutcomeStatus::Recovered.prevents_success());
+    }
+
+    #[test]
+    fn required_not_tested_and_fail_have_explicit_priority() {
+        assert_eq!(
+            aggregate_status(&[OutcomeStatus::Unknown, OutcomeStatus::NotTested]),
+            OutcomeStatus::Unknown
+        );
+        assert_eq!(
+            aggregate_status(&[OutcomeStatus::Unconfirmed, OutcomeStatus::Fail]),
+            OutcomeStatus::Fail
+        );
+        assert_eq!(aggregate_status(&[]), OutcomeStatus::NotTested);
+    }
+}
+
+impl std::fmt::Display for OutcomeStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{self:?}")
+    }
 }

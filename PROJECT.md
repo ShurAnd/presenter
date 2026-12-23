@@ -38,8 +38,9 @@ Agent подключается к Controller по WSS/TLS, регистриру�
 состояние, поддерживает reconnect, Restore, смену движка и возврат к native background.
 
 Production Agent использует Tauri/React для управления и Win32/native surfaces для
-сцены. PSE выполняется в WebView2, Native — через PowerPoint COM, Raster/PDF/Image —
-через подготовленные кадры, Video — через libmpv/MFPlay.
+сцены. PSE выполняется в WebView2; его Ready проходит через проверку фактически видимого
+собственного HWND и текущей identity. Native использует PowerPoint COM, Raster/PDF/Image —
+подготовленные кадры, Video — libmpv/MFPlay. Resize StageHost применяется вместе с готовым кадром.
 
 ### Visual Test Lab
 
@@ -61,7 +62,10 @@ manifest содержит раздельные readiness, `PASS/RECOVERED/FAIL/U
 `run_visual_tests.ps1` запускает quick/render/lifecycle/full JSON-сценарии через Application API.
 Lab-only capture сохраняет PNG и render evidence с material/show/generation/page/frame identity;
 assertions дополняют видимость проверками содержимого, качества и generation. `results.json`,
-`summary.md` и `performance.json` сохраняют PASS/FAIL/RECOVERED/UNCONFIRMED/UNKNOWN/SKIP/NOT_TESTED.
+`summary.md` и `performance.json` сохраняют PASS/FAIL/RECOVERED/UNCONFIRMED/UNKNOWN/SKIP/NOT_TESTED,
+их счётчики и раздельные production/infrastructure/external категории. `switching-stress` выполняет
+100 смен с identity/resource checkpoints, а performance suite — три повторяемых idle измерения.
+Diagnostics сохраняет per-Agent lifecycle и ограниченные failure captures с собственными deadlines.
 PDF/Image/Raster используют размер реального StageHost, а подготовка BGRA выполняет один
 асинхронный Lanczos3 resize с кэшем по кадру и геометрии. Production вне Visual Lab capture
 и лабораторную диагностику не выполняет.
@@ -118,7 +122,8 @@ Absolute recovery используется вместо replay устаревш�
 результат.
 
 Active StartSelected mode не перезаписывает next preference. Scoped rejoin сохраняет режим
-текущего показа; при новом Start планировщик учитывает авторитетное предпочтение Agent.
+текущего показа; при новом Start планировщик учитывает авторитетное предпочтение Agent. Auto rejoin
+вычисляет override/preference непосредственно в ShowRuntime и не принимает UI default Native за выбор.
 
 Все callbacks проверяются по session/group/show/material/generation/operation identity.
 Timeout не доказывает закрытие COM или worker. Смена роли ждёт подтверждённого shutdown;
@@ -154,7 +159,8 @@ Persistent Agent StageHost находится в том же Supervisor executio
 window/message pump, монитором/DPI, Z-order, видимостью, cursor policy и фоном. Скрытое окно
 создаётся при запуске Agent role, не пересоздаётся при смене материала и переживает Open ошибки,
 Close, Reset, reconnect и retiring workers. Безопасная непрозрачная заливка предшествует загрузке
-пользовательского фона; загрузка выполняется одним lazy bounded worker. Перед первым Open
+пользовательского фона; загрузка выполняется одним lazy bounded worker. BackgroundPainted относится
+только к запрошенному текущему кадру, а не к прежнему painted surface. Перед первым Open
 требуются StageCreated/Positioned/BackgroundPainted/BackgroundVisible, а первый reveal
 дополнительно синхронизируется с DWM composition через `DwmFlush`. PSE WebView раскрывается
 только после FirstFrame/Shown и скрывается под StageHost во время подготовки, Close и Reset.
@@ -162,7 +168,10 @@ Close, Reset, reconnect и retiring workers. Безопасная непрозр
 Production overlap ограничен одним active и одним retiring backend. Совместимые PDF/Image/Raster,
 PSE или Video переходы могут продолжаться при старом release; Native, повторный PSE и повторный
 Video ждут фактического освобождения конфликтующего ресурса. Неизвестные ресурсы сохраняются,
-а следующий Start после подтверждённого release использует тот же StageHost.
+а следующий Start после подтверждённого release использует тот же StageHost. Цель активного Raster
+показа берётся из ShowCoordinator, а не из запоздалого preview observation; timeout первого Raster
+кадра переводит Start в Failed и запускает подтверждаемое закрытие worker. Restore одиночного Image
+сравнивает `ShowPosition::Single` напрямую и получает терминальный результат после фактического Shown.
 
 Авторизованный Fleet ForceReset поступает в отдельный Supervisor mailbox до обычного Agent Runtime
 poll. Supervisor устанавливает scoped boundary, коалесцирует повторы без продления 3-секундного

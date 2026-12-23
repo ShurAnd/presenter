@@ -51,7 +51,8 @@ pub struct RasterSnapshot {
     pub prepare_generation: u64,
     /// Материал явного запроса подготовки (кнопка/офлайн-экспорт).
     pub prepare_item: Option<u64>,
-    /// Recovery target: материал и слайд, который нужно подготовить первым.
+    /// Фактическая цель активного Raster-показа, включая переход и recovery.
+    /// Она не зависит от позднего наблюдения позиции центрального preview.
     pub recovery_target: Option<(u64, u32)>,
 }
 
@@ -171,21 +172,7 @@ impl RasterService {
             (None, RasterPriority::Idle)
         };
         let recovery_target = active.and_then(|active| {
-            let recovering = active.participants.values().any(|participant| {
-                if participant.display_mode != presentator_core::material::DisplayMode::Raster {
-                    return false;
-                }
-                if participant.recovery.is_some() {
-                    return true;
-                }
-                !participant.locally_closed
-                    && participant.display_transition.as_ref().is_some_and(|transition| {
-                        transition.desired == presentator_core::material::DisplayMode::Raster
-                            && transition.phase
-                                != crate::show_coordinator::DisplayTransitionPhase::Failed
-                    })
-            });
-            if !recovering {
+            if !active_need {
                 return None;
             }
             let slide = active.target_slide.index()?;

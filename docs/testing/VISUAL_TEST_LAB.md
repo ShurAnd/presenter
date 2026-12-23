@@ -28,7 +28,8 @@ Production `presentator.exe` работает самостоятельно и н
   координаты не сохраняются в пользовательские настройки.
 - Host позиционирует только primary surface каждого участника. Служебный Agent main
   не восстанавливается из minimized состояния. Полосы управления имеют отдельный
-  TopMost region только вне content rect.
+  TopMost region только вне content rect. Для активного PDF/Image/Raster rect и подготовленный
+  кадр атомарно применяет владелец StageHost; Host не меняет его rect до завершения prepare.
 - Перед чтением участника Host проверяет schema/session/participant/PID/profile/engine и
   layout generation. Перед каждым воздействием на HWND заново проверяются IsWindow,
   фактический owner PID, published owner PID, class и player identity. Native допускает
@@ -46,7 +47,10 @@ BackgroundVisible проверяется фактическими HWND и дев
 `occluded_by_peer` допуск старого Fleet Lab в Visual Lab не используется.
 
 PSE остаётся production viewer в настоящем WebView2: borderless viewport вместо monitor
-fullscreen, без TopMost и без автоматического foreground захвата. Анимации, hyperlinks,
+fullscreen, без TopMost и без автоматического foreground захвата. После первого кадра Tauri
+восстанавливает собственный HWND и проверяет видимость/PID/class/rect до передачи Ready в Runtime.
+При активном PSE Lab выбирает только этот surface: minimized/missing viewer даёт явный
+CaptureUnavailable, а не захват StageHost с защитным фоном. Анимации, hyperlinks,
 triggers, embedded media, keyboard, Chairman и identity guards используют прежний код.
 Operator применяет WebView2 ZoomFactor, а `ooxml_probe_regions` дополнительно учитывает
 его при преобразовании DOM rect в физические координаты.
@@ -157,38 +161,83 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.p
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite render
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite lifecycle
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite full -Configuration Release
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite switching-stress -Configuration Release
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite performance -Configuration Release
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite fault-injection -Configuration Release
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite render -Scenario pdf-render
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_production_render.ps1 -File .\tests\fixtures\3.0\pdf_10_slides.pdf -RunId prod-pdf
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_production_render.ps1 -File .\tests\fixtures\3.0\image_1920x1080.png -RunId prod-image
 ```
 
-`quick`, `render`, `lifecycle` и `full` — JSON в `tests/fixtures/visual-lab/`. `-Build` выполняет
-одну сборку перед запуском; без него бинарники не пересобираются. `full` объединяет остальные
-наборы, добавляет Video motion, 21 переключение и negative control. Один Operator и три Agent
-используются для всех сценариев набора, с штатным recovery между независимыми сценариями.
+`quick`, `render`, `lifecycle`, `full`, `switching-stress` и `performance` — JSON в
+`tests/fixtures/visual-lab/`. `-Build` выполняет одну сборку перед запуском; без него бинарники
+не пересобираются. `full` объединяет quick/render/lifecycle, добавляет последовательности
+мерцания, Video motion, 21 переключение и negative control. `switching-stress` разворачивается
+в 100 отдельно отчитываемых переходов `PPTX → PDF → Image → Video` с повторами, навигацией,
+Close/Reset/Restore/reconnect и resource samples после warm-up и на шагах 25/50/75/100.
+`performance` выполняет три 10-секундных idle измерения после прогрева. `fault-injection`
+завершает только принадлежащий LabManager PID выбранного Agent во время Start/Close/смены материала,
+проверяет остальных участников, затем восстанавливает процесс через тот же LabManager и выполняет явный
+Restore. Действия доступны только внутри активной Visual Lab и не входят в Application API/Fleet Protocol.
+Один Operator и три Agent используются для всех сценариев набора, без перезапуска процессов между обычными шагами.
 
 Каждый шаг имеет уникальный ID, timeout, expected/actual, elapsed_ms, identities, диагностику и
 ссылки на PNG. Команды отправляются через существующий Application API; Next/Previous/MediaAction
 не повторяются после неопределённого результата. Ожидания используют snapshots и manifest с
-deadline, а не длинные фиксированные паузы. Обязательные `FAIL`, `UNCONFIRMED`, `UNKNOWN` и
+deadline, а не длинные фиксированные паузы. Shown требует точного active-набора ожидаемых AgentId и
+ненулевых ShowId, поэтому Shown прежнего материала не подтверждает частично присоединённую группу.
+Reconnect ждёт фактический `sync.stop_confirmed` перед StartFleet. Невалидный participant manifest
+сохраняется в отчёте с явным `failed` и причиной вместо исчезновения ожидаемого Agent. Обязательные `FAIL`, `UNCONFIRMED`, `UNKNOWN` и
 `NOT_TESTED` дают ненулевой exit code; `RECOVERED` сохраняется в истории.
 
-Capture выполняется через Win32 в PNG без потерь: общий layout, Operator, каждый Agent и фактический
-content rect. Metadata связывает run/scenario/step/participant, engine, material/show/generation,
+Capture выполняется через Win32 в PNG без потерь после `DwmFlush`: общий layout, Operator, каждый
+Agent и фактический content rect. Для активного показа требуется подтверждённый `render.ready`;
+у PDF/Image/Raster он дополнительно зависит от `stage_frame_painted` для текущего prepare ID после
+resize. Capture диагностика содержит expected/actual rect, а не только список offenders;
+`expect_released` отдельно требует отсутствия current/retired/queued/render, PSE release, нулевых pins
+и BackgroundPainted/BackgroundVisible именно у захваченного Agent, включая индивидуальный Reset.
+Metadata связывает run/scenario/step/participant, engine, material/show/generation,
 viewport, размеры и timestamp. Перед любым сохранением выполняется preflight всех областей: при
 перекрытии результат `UNKNOWN`, посторонние окна не попадают в review-файлы. Production вне Visual
 Lab capture не выполняет.
+
+При `FAIL`, `UNCONFIRMED`, `UNKNOWN` и `RECOVERED`, включая синтетический `__ready`, сохраняется
+`diagnostics/<scenario>/<step>.json` с последней
+командой, Controller playback, состоянием каждого Agent, identity, current/retired/queued, PSE lease,
+StageHost, pins, окнами и ограниченным journal tail. Отсутствующие сведения обозначаются
+`Unknown/Unavailable`; diagnostic collector и failure capture имеют отдельный 2-секундный deadline.
+При повторном успешном capture исходная ошибка сохраняется в `recovered_from`, а неудачные кадры
+получают bounded `attempt-N` имена. Собственный test-lab использует GUI subsystem и не создаёт
+ConsoleWindowClass; stdout/stderr сохраняются в `test-lab.stdout.log` и `test-lab.stderr.log`.
+Внешний offender получает не более 1 секунды на освобождение capture и классифицируется отдельно
+от production/видеодвижка.
 
 `test_production_render.ps1` проверяет обычный production fullscreen на одном настоящем Agent с
 изолированным профилем и существующим Fleet Lab. Он использует тот же production embedded probe,
 не Visual Lab, и завершается только после foreground/ownership проверки и подтверждённого Close.
 
-Visual assertions проверяют не только HWND/9 точек, но и ожидаемое содержимое, render size,
-generation/page, aspect ratio, основные цвета, угловые метки, детали, ориентацию, Background,
-совпадение статических Agent и движение Video. Эталон создаётся независимо от экранного capture;
+Visual assertions проверяют не только HWND/9 точек, но и ожидаемое содержимое, material/show/frame
+identity, generation/page, aspect ratio, основные цвета, угловые метки, детали, ориентацию,
+Background, совпадение статических Agent и движение Video. Число expected/checked Agent и assertions
+обязано совпадать; отсутствующий target или пустой assertion list не даёт PASS. PPTX дополнительно
+отличается от защитного Background и проверяет смену кадра. Размеры задаются долями фактического
+viewport/render target, без фиксированного 960×478. Эталон создаётся независимо от экранного capture;
 для Image используется строгий diff, для PSE/Native/Raster — допустимые различия рендеринга.
-G11–G24 проверяют XYWH/LTRB, origin, DPI, resize и stale generation; Q01–Q18 — заведомо
-повреждённые кадры и отсутствие ложных PASS.
+Generation каждого Agent связывается с его ShowId: после индивидуального Restore она может отличаться
+от локальной Controller engine generation. Lab сохраняет только актуальную пару ShowId/generation на
+Agent, обновляет её после подтверждённого Start/Restore и не присваивает удалённому player локальную
+generation Controller. Явные Q25/Q26 ожидания по-прежнему отклоняют старый ShowId/другую generation.
+G11–G24 проверяют XYWH/LTRB, origin, DPI, resize и stale generation; Q01–Q35 используют production
+capture/assertion/report paths для повреждённых кадров, identity, lifecycle и внешних помех.
+
+Flicker steps выполняют ограниченную по времени серию captures после подтверждённого Shown/Background,
+проверяя identity, содержимое, offenders, geometry и Z-order. `performance.json` сохраняет фактические
+интервалы и минимальную обнаруживаемую длительность; однокадровое мерцание короче интервала выборки
+не считается исключённым. Close и Reset отдельно требуют логического результата, отсутствия
+current/retired/queued, PSE release, нулевых pins и BackgroundPainted/BackgroundVisible. Failure JSON дополнительно
+содержит Controller `RecoveryState`/queued Open, фазу и operation/intent identity, текущий MaterialDto с per-Agent
+readiness и Sync metadata; доступ к внутреннему snapshot есть только у trusted Tauri Controller, Application API 1 и
+Fleet Protocol 4 не расширяются.
 
 ## Ограничения и отличия от production
 
@@ -209,7 +258,7 @@ G11–G24 проверяют XYWH/LTRB, origin, DPI, resize и stale generation;
 `cargo test --locked -p presentator-visual-lab --lib` покрывает stale/wrong manifests,
 owner PID и reused HWND, exited participant, Expand/Restore readiness, сохранение первого
 наблюдения, `RECOVERED`, запрет Show для closing player, собственное зависшее тестовое окно,
-G01–G10 и Q01–Q18. G11–G24 и чистые RGBA/BGRA/resize tests находятся в root binary;
+G01–G10 и Q01–Q35. G11–G24 и чистые RGBA/BGRA/resize tests находятся в root binary;
 PDFium и Hayro проверяются существующим PDF runtime suite.
 Native decision tests R12–R14 находятся в `engines::powerpoint::close_after_exit_tests`.
 Диагностический embedded probe принимает `PRESENTATOR_PROBE_REPEAT_GROUP_RESET=1` и

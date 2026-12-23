@@ -36,7 +36,7 @@
               "kind": "reference",
               "reference": "tests/fixtures/3.0/image_1920x1080.png",
               "cover": false,
-              "min_render_size": [850, 478],
+              "min_render_fraction": [0.80, 0.90],
               "require_full_viewport": true
             }
           }
@@ -50,7 +50,7 @@
             "assertion": {
               "kind": "same",
               "compare_step": "image-a1",
-              "min_render_size": [850, 478],
+              "min_render_fraction": [0.80, 0.90],
               "require_full_viewport": true
             }
           }
@@ -64,7 +64,7 @@
             "assertion": {
               "kind": "same",
               "compare_step": "image-a1",
-              "min_render_size": [850, 478],
+              "min_render_fraction": [0.80, 0.90],
               "require_full_viewport": true
             }
           }
@@ -79,7 +79,7 @@
             "participant": "agent-01",
             "assertion": {
               "kind": "non_blank",
-              "min_render_size": [676, 478],
+              "min_render_fraction": [0.65, 0.90],
               "expected_page": 1,
               "require_full_viewport": true
             }
@@ -94,7 +94,7 @@
             "assertion": {
               "kind": "same",
               "compare_step": "pdf-a1",
-              "min_render_size": [676, 478],
+              "min_render_fraction": [0.65, 0.90],
               "expected_page": 1,
               "require_full_viewport": true
             }
@@ -109,7 +109,7 @@
             "assertion": {
               "kind": "same",
               "compare_step": "pdf-a1",
-              "min_render_size": [676, 478],
+              "min_render_fraction": [0.65, 0.90],
               "expected_page": 1,
               "require_full_viewport": true
             }
@@ -117,9 +117,9 @@
         },
         { "id": "add-pptx", "type": "add_material", "params": { "path": "tests/fixtures/3.0/pptx_5_slides.pptx", "name": "pptx" }, "timeout_ms": 90000 },
         { "id": "start-pptx", "type": "start", "params": { "material": "pptx" }, "timeout_ms": 90000 },
-        { "id": "pptx-a1", "type": "capture", "params": { "name": "slide-1", "participant": "agent-01", "assertion": { "kind": "non_blank" } } },
-        { "id": "pptx-a2", "type": "capture", "params": { "name": "slide-1", "participant": "agent-02", "assertion": { "kind": "non_blank" } } },
-        { "id": "pptx-a3", "type": "capture", "params": { "name": "slide-1", "participant": "agent-03", "assertion": { "kind": "non_blank" } } },
+        { "id": "pptx-a1", "type": "capture", "params": { "name": "slide-1", "participant": "agent-01", "assertion": { "kind": "different", "reference": "assets/background.png", "cover": true, "expected_page": 1 } } },
+        { "id": "pptx-a2", "type": "capture", "params": { "name": "slide-1", "participant": "agent-02", "assertion": { "kind": "different", "reference": "assets/background.png", "cover": true, "expected_page": 1 } } },
+        { "id": "pptx-a3", "type": "capture", "params": { "name": "slide-1", "participant": "agent-03", "assertion": { "kind": "different", "reference": "assets/background.png", "cover": true, "expected_page": 1 } } },
         { "id": "close", "type": "close", "timeout_ms": 60000 },
         {
           "id": "closed-background",
@@ -133,7 +133,8 @@
               "cover": true,
               "max_mean_error": 5.0,
               "max_p99_error": 40.0,
-              "min_detail_ratio": 0.75
+              "min_detail_ratio": 0.75,
+              "expect_released": true
             }
           },
           "expect": "clean Background after Close"

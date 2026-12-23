@@ -28,6 +28,20 @@ impl AgentShow {
         )
     }
 
+    pub(super) fn video_surface_visible(&self) -> bool {
+        self.live_video_hwnd().is_some_and(|hwnd| {
+            presentator_visual_lab::window::inspect_window("video", hwnd).is_some_and(|actual| {
+                actual.owner_pid == std::process::id()
+                    && actual.class == "PresentatorVideo"
+                    && actual.visible
+                    && !actual.minimized
+                    && actual.rect.size().is_some()
+                    && presentator_visual_lab::window::coverage("agent", "video", hwnd, actual.rect)
+                        .fully_visible
+            })
+        })
+    }
+
     /// Удержать показ поверх обычных окон и убрать с экрана основное окно
     /// Agent. Проверки редкие (500 мс): при нормальном порядке ничего не
     /// отправляется, при нарушении — один SetWindowPos/ Minimize.

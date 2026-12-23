@@ -1,6 +1,70 @@
 use super::*;
 
     #[test]
+    fn late_video_release_after_reconnect_does_not_block_rejoined_pse_open() {
+        let mut c = ShowCoordinator::default();
+        let now = Instant::now();
+        c.start(60, video_file(), vec![seed("a", 600), seed("b", 601)]);
+        c.on_status("a", &video_status(600, presentator_fleet::protocol::VideoPhase::Ready, 1), now);
+        c.on_status("b", &video_status(601, presentator_fleet::protocol::VideoPhase::Ready, 1), now);
+        c.revoke_sessions();
+        c.authorize_session("a", 3);
+        let mut resumed = video_status(600, presentator_fleet::protocol::VideoPhase::Ready, 2);
+        resumed.session_id = 3;
+        c.on_status("a", &resumed, now);
+
+        let mut healthy = seed("c", 611);
+        healthy.session_id = 2;
+        c.start_with_modes(
+            61,
+            file(),
+            vec![healthy],
+            &BTreeMap::from([("c".into(), DisplayMode::Raster)]),
+        );
+        c.authorize_session("a", 3);
+        c.include_participant(
+            ParticipantSeed { session_id: 3, show_id: 610, ..seed("a", 610) },
+            DisplayMode::Pse,
+            now,
+        ).unwrap();
+        let mut operation = 9000;
+        let mut next = || { operation += 1; operation };
+        c.restore_agent_at("a", now, &mut next).unwrap();
+        c.authorize_session("b", 2);
+        c.include_participant(
+            ParticipantSeed { session_id: 2, show_id: 612, ..seed("b", 612) },
+            DisplayMode::Native,
+            now,
+        ).unwrap();
+        c.restore_agent_at("b", now, &mut next).unwrap();
+        assert_ne!(
+            c.active().unwrap().intent_seq,
+            c.active().unwrap().participants["a"].recovery.as_ref().unwrap().intent_seq,
+            "предусловие: Restore другого Agent изменил общий intent, recovery A сохранил прежний"
+        );
+
+        let mut released = idle_without_file(600, 0, 3);
+        released.session_id = 3;
+        c.on_status_reconciled("a", &released, now, &mut next);
+        let request = c.recovery_requests().into_iter().find(|request| request.agent_id == "a")
+            .expect("PSE Open нового материала ожидает готовности");
+        let open = c.recover_open(&request, now, &mut next);
+        assert_eq!(open.open.len(), 1, "старый Video Idle не должен блокировать новый Open");
+        assert_eq!(open.open[0].show_id, 610);
+        assert_eq!(open.open[0].display_mode, DisplayMode::Pse);
+        assert_eq!(open.open[0].file, file());
+        assert!(c.recovery_action_current(&open.open[0]));
+        let mut shown = status(610, 1, open.open[0].operation_id, 4);
+        shown.session_id = 3;
+        shown.display_mode = DisplayMode::Pse;
+        c.on_status_reconciled("a", &shown, now, &mut next);
+        assert!(c.active().unwrap().participants["a"].recovery.is_none());
+        assert!(c.active().unwrap().participants["c"].recovery.is_none());
+        let repeated = c.on_status_reconciled("a", &released, now, &mut next);
+        assert!(repeated.open.is_empty(), "старый Video не запускается повторно");
+    }
+
+    #[test]
     fn close_summary_separates_confirmed_closing_offline_and_failed() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();

@@ -17,14 +17,14 @@
         { "id": "reopen-pptx", "type": "start", "params": { "material": "pptx" }, "timeout_ms": 90000 },
         { "id": "repeat-pptx", "type": "start", "params": { "material": "pptx" }, "timeout_ms": 90000 },
         { "id": "start-pdf", "type": "start", "params": { "material": "pdf" } },
-        { "id": "pdf", "type": "capture", "params": { "name": "pdf", "participant": "agent-01", "assertion": { "kind": "non_blank", "min_render_size": [676, 478], "expected_page": 1 } } },
+        { "id": "pdf", "type": "capture", "params": { "name": "pdf", "participant": "agent-01", "assertion": { "kind": "non_blank", "min_render_fraction": [0.65, 0.90], "expected_page": 1 } } },
         { "id": "start-video", "type": "start", "params": { "material": "video" }, "timeout_ms": 60000 },
         { "id": "play", "type": "video", "params": { "control": "play" } },
         { "id": "position", "type": "wait_video_position", "params": { "minimum_seconds": 0.2 } },
         { "id": "pause", "type": "video", "params": { "control": "pause" } },
         { "id": "resume", "type": "video", "params": { "control": "resume" } },
         { "id": "close", "type": "close", "timeout_ms": 60000 },
-        { "id": "background", "type": "capture", "params": { "name": "background", "participant": null, "assertion": { "kind": "reference", "reference": "assets/background.png", "cover": true } } }
+        { "id": "background", "type": "capture", "params": { "name": "background", "participant": null, "assertion": { "kind": "reference", "reference": "assets/background.png", "cover": true, "expect_released": true } } }
       ]
     },
     {
@@ -33,11 +33,11 @@
         { "id": "add-image", "type": "add_material", "params": { "path": "tests/fixtures/3.0/image_1920x1080.png", "name": "image" } },
         { "id": "start-image", "type": "start", "params": { "material": "image" } },
         { "id": "individual-reset", "type": "force_reset", "params": { "participant": "agent-02" }, "timeout_ms": 60000 },
-        { "id": "reset-background", "type": "capture", "params": { "name": "reset-background", "participant": "agent-02", "assertion": { "kind": "reference", "reference": "assets/background.png", "cover": true } } },
+        { "id": "reset-background", "type": "capture", "params": { "name": "reset-background", "participant": "agent-02", "assertion": { "kind": "reference", "reference": "assets/background.png", "cover": true, "expect_released": true } } },
         { "id": "restore-agent", "type": "restore", "params": { "participant": "agent-02" }, "timeout_ms": 90000 },
         { "id": "restored-image", "type": "capture", "params": { "name": "restored-image", "participant": "agent-02", "assertion": { "kind": "reference", "reference": "tests/fixtures/3.0/image_1920x1080.png" } } },
         { "id": "group-reset", "type": "force_reset", "params": { "participant": null }, "timeout_ms": 60000 },
-        { "id": "group-background", "type": "capture", "params": { "name": "group-background", "participant": null, "assertion": { "kind": "reference", "reference": "assets/background.png", "cover": true } } }
+        { "id": "group-background", "type": "capture", "params": { "name": "group-background", "participant": null, "assertion": { "kind": "reference", "reference": "assets/background.png", "cover": true, "expect_released": true } } }
       ]
     },
     {
@@ -46,10 +46,10 @@
         { "id": "add-pdf", "type": "add_material", "params": { "path": "tests/fixtures/3.0/pdf_10_slides.pdf", "name": "pdf" } },
         { "id": "start-pdf", "type": "start", "params": { "material": "pdf" } },
         { "id": "reconnect", "type": "reconnect", "params": { "participant": "agent-01" }, "timeout_ms": 60000 },
-        { "id": "pdf-after-reconnect", "type": "capture", "params": { "name": "after-reconnect", "participant": "agent-01", "assertion": { "kind": "non_blank", "min_render_size": [676, 478], "expected_page": 1 } } },
+        { "id": "pdf-after-reconnect", "type": "capture", "params": { "name": "after-reconnect", "participant": "agent-01", "assertion": { "kind": "non_blank", "min_render_fraction": [0.65, 0.90], "expected_page": 1 } } },
         { "id": "close-1", "type": "close", "timeout_ms": 60000 },
         { "id": "close-2", "type": "close", "timeout_ms": 60000 },
-        { "id": "background", "type": "capture", "params": { "name": "background", "participant": null, "assertion": { "kind": "reference", "reference": "assets/background.png", "cover": true } } }
+        { "id": "background", "type": "capture", "params": { "name": "background", "participant": null, "assertion": { "kind": "reference", "reference": "assets/background.png", "cover": true, "expect_released": true } } }
       ]
     }
   ]

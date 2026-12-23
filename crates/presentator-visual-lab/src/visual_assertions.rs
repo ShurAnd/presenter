@@ -32,11 +32,22 @@ pub struct VisualSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_render_size: Option<(u32, u32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_render_fraction: Option<(f64, f64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_show_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_material_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_frame_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_page: Option<u32>,
     #[serde(default)]
     pub require_full_viewport: bool,
+    /// Дополнительно требует фактического release именно захваченного Agent.
+    #[serde(default)]
+    pub expect_released: bool,
     #[serde(default)]
     pub reference_is_capture: bool,
 }
@@ -52,9 +63,14 @@ impl VisualSpec {
             max_p99_error: None,
             min_detail_ratio: None,
             min_render_size: None,
+            min_render_fraction: None,
+            expected_show_id: None,
+            expected_material_sha256: None,
+            expected_frame_id: None,
             expected_generation: None,
             expected_page: None,
             require_full_viewport: false,
+            expect_released: false,
             reference_is_capture: false,
         }
     }
@@ -78,6 +94,10 @@ pub struct RenderEvidence {
     pub rendered: Option<(u32, u32)>,
     pub generation: Option<u64>,
     pub page: Option<u32>,
+    pub show_id: Option<u64>,
+    pub material_sha256: Option<String>,
+    pub frame_id: Option<u64>,
+    pub ready: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -115,6 +135,41 @@ impl VisualAssessment {
 }
 
 pub fn assess(frame: &RgbaImage, spec: &VisualSpec, render: &RenderEvidence) -> VisualAssessment {
+    if let Some(expected) = spec.expected_show_id {
+        if render.show_id != Some(expected) {
+            return VisualAssessment::fail(
+                "stale_show",
+                format!("show {:?}, ожидался {expected}", render.show_id),
+            );
+        }
+    }
+    if let Some(expected) = &spec.expected_material_sha256 {
+        if !render
+            .material_sha256
+            .as_ref()
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+        {
+            return VisualAssessment::fail("stale_material", "material SHA-256 не совпадает с активным Start");
+        }
+    }
+    if (spec.expected_show_id.is_some()
+        || spec.expected_material_sha256.is_some()
+        || spec.expected_generation.is_some())
+        && render.ready != Some(true)
+    {
+        return VisualAssessment::fail(
+            "render_not_ready",
+            format!("render identity существует, но фактическая готовность={:?}", render.ready),
+        );
+    }
+    if let Some(expected) = spec.expected_frame_id {
+        if render.frame_id != Some(expected) {
+            return VisualAssessment::fail(
+                "stale_frame",
+                format!("frame {:?}, ожидался {expected}", render.frame_id),
+            );
+        }
+    }
     if let Some((min_width, min_height)) = spec.min_render_size {
         let Some((width, height)) = render.rendered else {
             return VisualAssessment::fail(
@@ -126,6 +181,31 @@ pub fn assess(frame: &RgbaImage, spec: &VisualSpec, render: &RenderEvidence) -> 
             return VisualAssessment::fail(
                 "render_buffer_too_small",
                 format!("render buffer {width}x{height}, минимум {min_width}x{min_height}"),
+            );
+        }
+    }
+    if let Some((minimum_x, minimum_y)) = spec.min_render_fraction {
+        if !minimum_x.is_finite()
+            || !minimum_y.is_finite()
+            || !(0.0..=1.0).contains(&minimum_x)
+            || !(0.0..=1.0).contains(&minimum_y)
+            || minimum_x == 0.0
+            || minimum_y == 0.0
+        {
+            return VisualAssessment::fail("invalid_render_fraction", "доля render target должна быть в (0,1]");
+        }
+        let Some((width, height)) = render.rendered else {
+            return VisualAssessment::fail(
+                "render_size_unknown",
+                "размер render buffer не опубликован",
+            );
+        };
+        let actual_x = width as f64 / frame.width().max(1) as f64;
+        let actual_y = height as f64 / frame.height().max(1) as f64;
+        if actual_x + f64::EPSILON < minimum_x || actual_y + f64::EPSILON < minimum_y {
+            return VisualAssessment::fail(
+                "render_fraction_too_small",
+                format!("render fraction {actual_x:.3}x{actual_y:.3}, минимум {minimum_x:.3}x{minimum_y:.3}"),
             );
         }
     }
@@ -234,7 +314,7 @@ pub fn assess(frame: &RgbaImage, spec: &VisualSpec, render: &RenderEvidence) -> 
                     if metrics.changed_fraction < 0.002 || metrics.mean < 0.25 {
                         VisualAssessment::fail(
                             "previous_material",
-                            "кадр совпадает с предыдущим материалом",
+                            "кадр совпадает с предыдущим или запрещённым reference состоянием",
                         )
                     } else {
                         VisualAssessment::pass(
@@ -485,6 +565,10 @@ mod tests {
             rendered: Some((64, 36)),
             generation: Some(7),
             page: Some(1),
+            show_id: Some(10),
+            material_sha256: Some("a".repeat(64)),
+            frame_id: Some(70),
+            ready: Some(true),
         }
     }
 
@@ -510,6 +594,24 @@ mod tests {
         let _ = std::fs::remove_file(path);
         assert!(!result.passed, "{tag}: {result:?}");
         assert_eq!(result.code, code, "{tag}");
+    }
+
+    #[test]
+    fn current_render_without_ready_confirmation_is_rejected() {
+        let spec = VisualSpec {
+            expected_show_id: Some(10),
+            ..spec()
+        };
+        expect_fail(
+            "render-not-ready",
+            reference(),
+            spec,
+            RenderEvidence {
+                ready: Some(false),
+                ..evidence()
+            },
+            "render_not_ready",
+        );
     }
 
     #[test]
@@ -639,18 +741,77 @@ mod tests {
         expect_fail("q13", reference(), spec, evidence(), "stale_generation");
     }
 
-    #[test]
-    fn q14_missing_capture_cannot_be_success() {
-        let error = "CaptureUnavailable: no frame";
-        assert!(!error.is_empty());
-        let result = VisualAssessment::fail("capture_unavailable", error);
-        assert!(!result.passed);
+    fn background_instead_of_material(tag: &str) {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/background.png");
+        let background = image::open(&path).unwrap().to_rgba8();
+        let actual = prepare_reference(&background, 64, 36, true);
+        let spec = VisualSpec {
+            kind: VisualKind::Different,
+            reference: Some(path),
+            cover: true,
+            ..VisualSpec::non_blank()
+        };
+        let result = assess(&actual, &spec, &evidence());
+        assert!(!result.passed, "{tag}: {result:?}");
+        assert_eq!(result.code, "previous_material", "{tag}");
     }
 
     #[test]
-    fn q15_overlap_cannot_be_visual_pass() {
-        let result = VisualAssessment::fail("capture_occluded", "offender hwnd=42");
-        assert!(!result.passed);
+    fn q22_background_instead_of_raster_is_rejected() {
+        background_instead_of_material("q22");
+    }
+
+    #[test]
+    fn q23_background_instead_of_pse_is_rejected() {
+        background_instead_of_material("q23");
+    }
+
+    #[test]
+    fn q24_background_instead_of_native_is_rejected() {
+        background_instead_of_material("q24");
+    }
+
+    #[test]
+    fn q25_correct_frame_from_old_show_is_rejected() {
+        let mut spec = spec();
+        spec.expected_show_id = Some(11);
+        expect_fail("q25", reference(), spec, evidence(), "stale_show");
+    }
+
+    #[test]
+    fn q26_correct_frame_with_another_generation_is_rejected() {
+        let mut spec = spec();
+        spec.expected_generation = Some(8);
+        expect_fail("q26", reference(), spec, evidence(), "stale_generation");
+    }
+
+    #[test]
+    fn q27_correct_material_on_wrong_page_is_rejected() {
+        let mut spec = spec();
+        spec.expected_page = Some(2);
+        expect_fail("q27", reference(), spec, evidence(), "wrong_page");
+    }
+
+    #[test]
+    fn q30_stopped_video_does_not_pass_motion_assertion() {
+        let mut spec = spec();
+        spec.kind = VisualKind::Motion;
+        expect_fail("q30", reference(), spec, evidence(), "motion_missing");
+    }
+
+    #[test]
+    fn q31_reused_old_screenshot_is_rejected_by_frame_identity() {
+        let mut spec = spec();
+        spec.expected_frame_id = Some(71);
+        expect_fail("q31", reference(), spec, evidence(), "stale_frame");
+    }
+
+    #[test]
+    fn q32_stretched_16x16_frame_is_rejected_by_reference_path() {
+        let small = RgbaImage::from_pixel(16, 16, Rgba([20, 40, 90, 255]));
+        let actual = imageops::resize(&small, 64, 36, imageops::FilterType::Nearest);
+        expect_fail("q32", actual, spec(), evidence(), "visual_mismatch");
     }
 
     #[test]

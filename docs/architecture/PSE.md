@@ -48,20 +48,28 @@ bridge с player/generation/operation identity. Semantic outcome разделя�
 слайд и animation phase. Неизвестная фаза публикуется как Unknown/Limited.
 
 Attach, выдача pending и detach атомарны относительно текущего player. Повторный attach той же
-generation получает незавершённые Open/Close; старый detach не удаляет replacement. Получение
-одноразовой Next/Previous/Trigger/Media/LastViewed не доказывает исполнение: после замены player
-такая операция получает Failed/Unconfirmed и не replay-ится автоматически. Reset сохраняет lease
-до соответствующего Closed или честного terminal failure.
+generation получает незавершённые Open/Close; старый detach не удаляет replacement. Agent detach
+вызывается после фактического `engine.close()` и может завершить matching Close, включая ещё не
+выданный frontend Close, если React unmount произошёл до отдельного observation. Если Close приходит после detach, lease
+сохраняется до этого вызова и затем завершается без нового frontend. До первого attach viewer не
+создан, поэтому Close освобождает unclaimed Open без ожидания несуществующего callback. Во всех
+остальных случаях отсутствие callback остаётся Unconfirmed. Получение одноразовой
+Next/Previous/Trigger/Media/LastViewed не доказывает исполнение: после замены player такая операция
+получает Failed/Unconfirmed и не replay-ится автоматически. Reset сохраняет lease до соответствующего
+Closed или честного terminal failure.
 
 PSE Agent и PSE Controller имеют отдельные production adapters общего Player API. Они исполняют
 typed Next/Previous/GoTo/trigger/media/Rebind через существующие PseBridge/OoxmlHost; semantic
 step не приравнивается к Native ClickIndex, LastViewed и одноразовые действия не повторяются.
 
 На Agent persistent StageHost покрывает монитор до подготовки PSE. WebView2 остаётся скрытым во
-время Loading, Close, ошибки и Reset; fullscreen/focus включается только после Ready/Playing и
-отдельных FirstFrame/Shown evidence. При подготовке следующего материала обычное окно Agent не
-восстанавливается, поэтому промежуточный desktop/white WebView не должен появляться в управляемом
-переходе. Явный выход из показа восстанавливает обычное окно по прежней политике.
+время Loading, Close, ошибки и Reset. React формирует кадр, но `Ready/Playing` попадает в AgentShow
+только после проверки текущего lease и отсутствия Close. Tauri восстанавливает собственный HWND,
+включая прежде минимизированный viewer, проверяет `IsWindowVisible`, `IsIconic`, PID, class и rect;
+ошибка становится `Failed`, а не вечным Starting. Старый Ready не может активировать окно до этих
+identity checks и не изменяет следующий материал. При подготовке следующего материала обычное окно
+Agent не восстанавливается, поэтому промежуточный desktop/white WebView не должен появляться в
+управляемом переходе. Явный выход из показа восстанавливает обычное окно по прежней политике.
 
 Общий `PlayerSlot` получает generation/player identity ещё при принятии queued Open. PSE Accepted
 и preparation не считаются Opened; Ready/Playing дают действующие Opened/FirstFrame/Shown evidence,

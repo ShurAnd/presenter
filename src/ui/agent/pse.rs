@@ -93,6 +93,7 @@ pub enum PseEvent {
 struct State {
     lease: Option<Lease>,
     player: Option<String>,
+    detached: bool,
     operations: VecDeque<PendingOperation>,
     events: VecDeque<PseEvent>,
     activations: VecDeque<(String, String)>,
@@ -274,6 +275,7 @@ impl PseBridge {
             reset_requested: false,
         });
         state.player = None;
+        state.detached = false;
         state.activations.clear();
         state.operations.push_back(PendingOperation {
             operation: open_operation,
@@ -400,26 +402,35 @@ impl PseBridge {
     }
 
     pub fn close(&self, operation_id: u64, show_id: u64) -> Result<(), String> {
-        let generation = self.generation(show_id)?;
-        let material_sha256 = self.material_sha256(show_id)?;
-        self.enqueue(OoxmlPlayerOperation {
-            effect_id: operation_id.into(),
-            authority_epoch: 0.into(),
-            action: OoxmlPlayerAction::Close,
-            engine_generation: generation.into(),
-            group_id: show_id.into(),
-            show_id: show_id.into(),
-            from_group_id: None,
-            material_id: Some(show_id.into()),
-            material_sha256,
-            target_slide: None,
-            target_click: None,
-            suppress_auto_media: true,
-            trigger: None,
-            media: None,
-            media_control: None,
-            standalone: Some(false),
-        })
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.stopped {
+            return Err("PSE host остановлен".into());
+        }
+        let lease = state.lease.as_ref().filter(|lease| lease.show_id == show_id).cloned()
+            .ok_or_else(|| "PSE show identity не совпадает".to_string())?;
+        let operation = close_operation(operation_id, &lease);
+        let open_never_claimed = state.player.is_none()
+            && state.operations.iter().any(|pending| {
+                pending.operation.action == OoxmlPlayerAction::Open && pending.claimed_by.is_none()
+            });
+        if state.detached || open_never_claimed {
+            if state.player.is_some() || state.events.len() >= MAX_EVENTS {
+                return Err("PSE Close без frontend не имеет доказанного resource state или terminal queue заполнена".into());
+            }
+            // Detach отправляется только после фактического engine.close(). Если
+            // attach ещё не начался, viewer никогда не создавался.
+            state.operations.push_back(PendingOperation { operation: operation.clone(), claimed_by: None });
+            accept_observation(&mut state, closed_observation(self.instance_id, String::new(), &operation), true)
+                .map_err(|error| error.to_string())?;
+        } else {
+            if state.operations.len() >= MAX_OPERATIONS {
+                return Err("PSE operation queue заполнена".into());
+            }
+            state.operations.push_back(PendingOperation { operation, claimed_by: None });
+        }
+        drop(state);
+        self.wake();
+        Ok(())
     }
 
     pub fn mark_reset(&self, show_id: u64) -> bool {
@@ -443,7 +454,7 @@ impl PseBridge {
     }
 
     pub fn close_stale(&self, operation_id: u64, current_show_id: u64) -> Result<bool, String> {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.stopped {
             return Err("PSE host остановлен".into());
         }
@@ -453,41 +464,15 @@ impl PseBridge {
         if lease.show_id == current_show_id {
             return Ok(false);
         }
-        if state.operations.len() >= MAX_OPERATIONS {
-            return Err("PSE operation queue заполнена".into());
-        }
         let show_id = lease.show_id;
-        let generation = lease.generation;
-        let material_sha256 = lease.file.sha256.clone();
+        drop(state);
         presentator_diagnostics::jlog!(
             "[AgentPse] STALE_CLOSE_QUEUED operation={} stale_show={} current_show={}",
             operation_id,
             show_id,
             current_show_id
         );
-        state.operations.push_back(PendingOperation {
-            operation: OoxmlPlayerOperation {
-                effect_id: operation_id.into(),
-                authority_epoch: 0.into(),
-                action: OoxmlPlayerAction::Close,
-                engine_generation: generation.into(),
-                group_id: show_id.into(),
-                show_id: show_id.into(),
-                from_group_id: None,
-                material_id: Some(show_id.into()),
-                material_sha256,
-                target_slide: None,
-                target_click: None,
-                suppress_auto_media: true,
-                trigger: None,
-                media: None,
-                media_control: None,
-                standalone: Some(false),
-            },
-            claimed_by: None,
-        });
-        drop(state);
-        self.wake();
+        self.close(operation_id, show_id)?;
         Ok(true)
     }
 
@@ -534,6 +519,7 @@ impl PseBridge {
         let player = format!("agent-pse-{}-{}", self.instance_id, state.next_player);
         let operations = handoff_operations(&mut state, Some(&player))?;
         state.player = Some(player.clone());
+        state.detached = false;
         drop(state);
         self.wake();
         Ok(OoxmlPlayerSession {
@@ -570,83 +556,58 @@ impl PseBridge {
         self.validate_runtime(request.api_version, request.runtime_instance_id.to_u64())?;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         validate_attached_player(&state, &request.player_instance)?;
-        handoff_operations(&mut state, None)?;
-        state.player = None;
+        let close = state.lease.as_ref().and_then(|lease| {
+            state.operations.iter().position(|pending| {
+                pending.operation.action == OoxmlPlayerAction::Close
+                    && pending.operation.show_id.to_u64() == lease.show_id
+                    && pending.operation.engine_generation.to_u64() == lease.generation
+            })
+        });
+        if let Some(index) = close {
+            // Frontend вызывает detach после destroyViewer/engine.close. Только
+            // этот факт позволяет завершить Close без отдельного poll после unmount.
+            let operation = state.operations[index].operation.clone();
+            let previous_claim = state.operations[index].claimed_by.clone();
+            state.operations[index].claimed_by = Some(request.player_instance.clone());
+            let observation = closed_observation(self.instance_id, request.player_instance.clone(), &operation);
+            if let Err(error) = accept_observation(&mut state, observation, false) {
+                if let Some(pending) = state.operations.get_mut(index) {
+                    pending.claimed_by = previous_claim;
+                }
+                return Err(error);
+            }
+            presentator_diagnostics::jlog!(
+                "[AgentPse] DETACH_CLOSE player={} effect={} generation={}",
+                request.player_instance, operation.effect_id, operation.engine_generation
+            );
+        } else {
+            state.detached = true;
+            handoff_operations(&mut state, None)?;
+            state.player = None;
+        }
         drop(state);
         self.wake();
+        Ok(())
+    }
+
+    pub fn validate_presentation(&self, observation: &OoxmlPlayerObservation) -> ApiResult<()> {
+        if !matches!(observation.phase, OoxmlPlayerPhase::Ready | OoxmlPlayerPhase::Playing) {
+            return Err(ApiError::invalid("PSE surface evidence применимо только к Ready/Playing"));
+        }
+        self.validate_runtime(observation.api_version, observation.runtime_instance_id.to_u64())?;
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        validate_attached_player(&state, &observation.player_instance)?;
+        validate_lease_identity(&state, observation)?;
+        if state.operations.iter().any(|pending| pending.operation.action == OoxmlPlayerAction::Close) {
+            return Err(ApiError::new(ApiErrorCode::Cancelled, "PSE surface не активируется после запроса Close"));
+        }
         Ok(())
     }
 
     pub fn observe(&self, observation: OoxmlPlayerObservation) -> ApiResult<()> {
         self.validate_runtime(observation.api_version, observation.runtime_instance_id.to_u64())?;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        validate_attached_player(&state, &observation.player_instance)?;
-        let lease = state.lease.as_ref().ok_or_else(|| {
-            ApiError::new(ApiErrorCode::StaleIdentity, "PSE resource освобождён")
-        })?;
-        if lease.generation != observation.engine_generation.to_u64()
-            || lease.show_id != observation.group_id.to_u64()
-            || lease.show_id != observation.material_id.to_u64()
-            || !lease.file.sha256.eq_ignore_ascii_case(&observation.material_sha256)
-        {
-            return Err(ApiError::new(ApiErrorCode::StaleIdentity, "PSE observation identity не совпадает"));
-        }
-        if observation.error.as_ref().is_some_and(|error| error.len() > 2048) {
-            return Err(ApiError::invalid("PSE error превышает 2048 байт"));
-        }
-        let operation_index = validate_operation_claim(&state, &observation)?;
-        if state.events.len() >= MAX_EVENTS {
-            return Err(ApiError::busy("PSE observation queue заполнена"));
-        }
-        let closed = observation.phase == OoxmlPlayerPhase::Closed;
-        let ready = matches!(observation.phase, OoxmlPlayerPhase::Ready | OoxmlPlayerPhase::Playing);
-        if let Some(lease) = state.lease.as_mut() {
-            if let Some(slide) = observation.observed_slide {
-                lease.current_slide = Some(slide);
-            }
-            lease.current_step = observation.observed_step.or(lease.current_step);
-            lease.step_count = observation.step_count.or(lease.step_count);
-            lease.animation_running = observation.animation_running.or(lease.animation_running);
-            if let Some(media) = observation.media.as_ref() {
-                let Some(known) = lease.embedded_media.iter().find(|known| known.id == media.media).cloned() else {
-                    return Err(ApiError::invalid("PSE media observation не зарегистрирована в material metadata"));
-                };
-                let shape_id = i32::try_from(media.media.shape_id)
-                    .map_err(|_| ApiError::invalid("PSE media Shape.Id вне допустимого диапазона"))?;
-                let status = lease.media_status.entry(shape_id).or_insert_with(|| MediaObjectStatus {
-                    shape_id,
-                    name: format!("PSE media {shape_id}"),
-                    video: known.kind == presentator_core::interactive::EmbeddedMediaKind::Video,
-                    state: None,
-                    position: None,
-                    duration: None,
-                    muted: None,
-                    rect: [0.0; 4],
-                });
-                status.state = Some(match media.control {
-                    presentator_api::commands::MediaControlDto::Stop => MediaPlaybackState::Stopped,
-                    _ if media.playing => MediaPlaybackState::Playing,
-                    _ => MediaPlaybackState::Paused,
-                });
-                status.position = media.position_ms.map(|value| (value / 1000).min(u32::MAX as u64) as u32);
-                status.duration = media.duration_ms.map(|value| (value / 1000).min(u32::MAX as u64) as u32);
-                status.muted = media.muted.or(status.muted);
-            }
-        }
-        state.events.push_back(PseEvent::Observation(observation.clone()));
-        if let Some(index) = operation_index {
-            state.operations.remove(index);
-        } else if ready {
-            state.operations.retain(|pending| {
-                pending.operation.action != OoxmlPlayerAction::Open
-                    || pending.claimed_by.as_deref() != Some(observation.player_instance.as_str())
-            });
-        }
-        if closed {
-            state.lease = None;
-            state.player = None;
-            state.operations.clear();
-        }
+        accept_observation(&mut state, observation, false)?;
         drop(state);
         self.wake();
         Ok(())
@@ -951,6 +912,139 @@ impl PseBridge {
 
 }
 
+fn close_operation(operation_id: u64, lease: &Lease) -> OoxmlPlayerOperation {
+    OoxmlPlayerOperation {
+        effect_id: operation_id.into(),
+        authority_epoch: lease.authority_epoch.into(),
+        action: OoxmlPlayerAction::Close,
+        engine_generation: lease.generation.into(),
+        group_id: lease.show_id.into(),
+        show_id: lease.show_id.into(),
+        from_group_id: None,
+        material_id: Some(lease.show_id.into()),
+        material_sha256: lease.file.sha256.clone(),
+        target_slide: None,
+        target_click: None,
+        suppress_auto_media: true,
+        trigger: None,
+        media: None,
+        media_control: None,
+        standalone: Some(false),
+    }
+}
+
+fn closed_observation(instance_id: u64, player_instance: String, operation: &OoxmlPlayerOperation) -> OoxmlPlayerObservation {
+    OoxmlPlayerObservation {
+        api_version: presentator_api::APPLICATION_API_VERSION,
+        runtime_instance_id: instance_id.into(),
+        player_instance,
+        material_id: operation.material_id.clone().unwrap_or_else(|| operation.show_id.to_u64().into()),
+        material_sha256: operation.material_sha256.clone(),
+        engine_generation: operation.engine_generation.clone(),
+        group_id: operation.group_id.clone(),
+        authority_epoch: operation.authority_epoch.clone(),
+        effect_id: Some(operation.effect_id.clone()),
+        operation_outcome: Some(OoxmlOperationOutcome::Completed),
+        phase: OoxmlPlayerPhase::Closed,
+        observed_slide: None,
+        total_slides: None,
+        observed_step: None,
+        step_count: None,
+        animation_running: None,
+        navigation: None,
+        trigger: None,
+        media: None,
+        error: None,
+    }
+}
+
+fn validate_lease_identity(state: &State, observation: &OoxmlPlayerObservation) -> ApiResult<()> {
+    let lease = state.lease.as_ref().ok_or_else(|| {
+        ApiError::new(ApiErrorCode::StaleIdentity, "PSE resource освобождён")
+    })?;
+    if lease.generation != observation.engine_generation.to_u64()
+        || lease.show_id != observation.group_id.to_u64()
+        || lease.show_id != observation.material_id.to_u64()
+        || !lease.file.sha256.eq_ignore_ascii_case(&observation.material_sha256)
+    {
+        return Err(ApiError::new(ApiErrorCode::StaleIdentity, "PSE observation identity не совпадает"));
+    }
+    Ok(())
+}
+
+fn accept_observation(state: &mut State, observation: OoxmlPlayerObservation, trusted_close: bool) -> ApiResult<()> {
+    if trusted_close {
+        let open_never_claimed = state.player.is_none()
+            && state.operations.iter().any(|pending| {
+                pending.operation.action == OoxmlPlayerAction::Open && pending.claimed_by.is_none()
+            });
+        if (!state.detached && !open_never_claimed) || state.player.is_some() {
+            return Err(ApiError::new(ApiErrorCode::AccessDenied, "PSE trusted Close не принадлежит завершённому или не созданному viewer"));
+        }
+    } else {
+        validate_attached_player(state, &observation.player_instance)?;
+    }
+    validate_lease_identity(state, &observation)?;
+    if observation.error.as_ref().is_some_and(|error| error.len() > 2048) {
+        return Err(ApiError::invalid("PSE error превышает 2048 байт"));
+    }
+    let operation_index = validate_operation_claim(state, &observation, trusted_close)?;
+    if state.events.len() >= MAX_EVENTS {
+        return Err(ApiError::busy("PSE observation queue заполнена"));
+    }
+    let closed = observation.phase == OoxmlPlayerPhase::Closed;
+    let ready = matches!(observation.phase, OoxmlPlayerPhase::Ready | OoxmlPlayerPhase::Playing);
+    if let Some(lease) = state.lease.as_mut() {
+        if let Some(slide) = observation.observed_slide {
+            lease.current_slide = Some(slide);
+        }
+        lease.current_step = observation.observed_step.or(lease.current_step);
+        lease.step_count = observation.step_count.or(lease.step_count);
+        lease.animation_running = observation.animation_running.or(lease.animation_running);
+        if let Some(media) = observation.media.as_ref() {
+            let Some(known) = lease.embedded_media.iter().find(|known| known.id == media.media).cloned() else {
+                return Err(ApiError::invalid("PSE media observation не зарегистрирована в material metadata"));
+            };
+            let shape_id = i32::try_from(media.media.shape_id)
+                .map_err(|_| ApiError::invalid("PSE media Shape.Id вне допустимого диапазона"))?;
+            let status = lease.media_status.entry(shape_id).or_insert_with(|| MediaObjectStatus {
+                shape_id,
+                name: format!("PSE media {shape_id}"),
+                video: known.kind == presentator_core::interactive::EmbeddedMediaKind::Video,
+                state: None,
+                position: None,
+                duration: None,
+                muted: None,
+                rect: [0.0; 4],
+            });
+            status.state = Some(match media.control {
+                presentator_api::commands::MediaControlDto::Stop => MediaPlaybackState::Stopped,
+                _ if media.playing => MediaPlaybackState::Playing,
+                _ => MediaPlaybackState::Paused,
+            });
+            status.position = media.position_ms.map(|value| (value / 1000).min(u32::MAX as u64) as u32);
+            status.duration = media.duration_ms.map(|value| (value / 1000).min(u32::MAX as u64) as u32);
+            status.muted = media.muted.or(status.muted);
+        }
+    }
+    state.events.push_back(PseEvent::Observation(observation.clone()));
+    if let Some(index) = operation_index {
+        state.operations.remove(index);
+    } else if ready {
+        state.operations.retain(|pending| {
+            pending.operation.action != OoxmlPlayerAction::Open
+                || pending.claimed_by.as_deref() != Some(observation.player_instance.as_str())
+        });
+    }
+    if closed {
+        state.lease = None;
+        state.player = None;
+        state.detached = false;
+        state.operations.clear();
+    }
+    Ok(())
+}
+
 fn validate_attached_player(state: &State, player: &str) -> ApiResult<()> {
     if state.player.as_deref() != Some(player) {
         return Err(ApiError::new(ApiErrorCode::StaleIdentity, "PSE player не зарегистрирован"));
@@ -1054,7 +1148,7 @@ fn operation_failure(operation: OoxmlPlayerOperation, error: &str) -> OoxmlPlaye
     }
 }
 
-fn validate_operation_claim(state: &State, observation: &OoxmlPlayerObservation) -> ApiResult<Option<usize>> {
+fn validate_operation_claim(state: &State, observation: &OoxmlPlayerObservation, trusted_close: bool) -> ApiResult<Option<usize>> {
     let Some(effect_id) = observation.effect_id.as_ref() else {
         if observation.operation_outcome.is_some() {
             return Err(ApiError::invalid("PSE outcome без EffectId"));
@@ -1073,7 +1167,7 @@ fn validate_operation_claim(state: &State, observation: &OoxmlPlayerObservation)
         .position(|pending| pending.operation.effect_id == *effect_id)
         .ok_or_else(|| ApiError::stale("PSE operation уже завершена или отменена"))?;
     let pending = &state.operations[index];
-    if pending.claimed_by.as_deref() != Some(observation.player_instance.as_str()) {
+    if !trusted_close && pending.claimed_by.as_deref() != Some(observation.player_instance.as_str()) {
         return Err(ApiError::new(ApiErrorCode::AccessDenied, "PSE operation принадлежит другому player"));
     }
     let operation = &pending.operation;
@@ -1227,6 +1321,29 @@ mod tests {
             .unwrap();
         assert_eq!(bridge.drain_events().len(), 1);
         assert_eq!(bridge.diagnostics(), (1, 1, 0));
+    }
+
+    #[test]
+    fn ready_surface_requires_attached_current_player_and_no_close() {
+        let bridge = bridge();
+        open(&bridge);
+        let session = attach(&bridge, 4);
+        bridge
+            .validate_presentation(&observation(session.player_instance.clone(), 4, OoxmlPlayerPhase::Ready))
+            .unwrap();
+        let stale = observation(session.player_instance.clone(), 3, OoxmlPlayerPhase::Ready);
+        assert_eq!(
+            bridge.validate_presentation(&stale).unwrap_err().code,
+            ApiErrorCode::StaleIdentity
+        );
+        bridge.close(5, 2).unwrap();
+        assert_eq!(
+            bridge
+                .validate_presentation(&observation(session.player_instance, 4, OoxmlPlayerPhase::Ready))
+                .unwrap_err()
+                .code,
+            ApiErrorCode::Cancelled
+        );
     }
 
     #[test]
@@ -1427,6 +1544,88 @@ mod tests {
                         && observation.operation_outcome == Some(OoxmlOperationOutcome::Failed)
             )));
         }
+    }
+
+    #[test]
+    fn close_before_frontend_attach_releases_unclaimed_open() {
+        let bridge = bridge();
+        open(&bridge);
+
+        bridge.close(5, 2).unwrap();
+
+        assert_eq!(bridge.diagnostics(), (0, 0, 1));
+        assert!(bridge.drain_events().iter().any(|event| matches!(
+            event,
+            PseEvent::Observation(observation)
+                if observation.effect_id.as_ref().map(|id| id.to_u64()) == Some(5)
+                    && observation.phase == OoxmlPlayerPhase::Closed
+        )));
+    }
+
+    #[test]
+    fn detach_after_viewer_close_completes_unclaimed_pending_close() {
+        let bridge = bridge();
+        open(&bridge);
+        let session = attach(&bridge, 4);
+        bridge.close(5, 2).unwrap();
+
+        bridge.detach(OoxmlPlayerRequest {
+            api_version: 1,
+            runtime_instance_id: 42.into(),
+            player_instance: session.player_instance,
+        }).unwrap();
+
+        assert_eq!(bridge.diagnostics(), (0, 0, 1));
+        assert!(bridge.drain_events().iter().any(|event| matches!(
+            event,
+            PseEvent::Observation(observation)
+                if observation.effect_id.as_ref().map(|id| id.to_u64()) == Some(5)
+                    && observation.phase == OoxmlPlayerPhase::Closed
+                    && observation.operation_outcome == Some(OoxmlOperationOutcome::Completed)
+        )));
+    }
+
+    #[test]
+    fn close_after_viewer_detach_completes_without_another_frontend() {
+        let bridge = bridge();
+        open(&bridge);
+        let session = attach(&bridge, 4);
+        bridge.detach(OoxmlPlayerRequest {
+            api_version: 1,
+            runtime_instance_id: 42.into(),
+            player_instance: session.player_instance,
+        }).unwrap();
+
+        bridge.close(5, 2).unwrap();
+
+        assert_eq!(bridge.diagnostics(), (0, 0, 1));
+        assert!(bridge.drain_events().iter().any(|event| matches!(
+            event,
+            PseEvent::Observation(observation)
+                if observation.effect_id.as_ref().map(|id| id.to_u64()) == Some(5)
+                    && observation.phase == OoxmlPlayerPhase::Closed
+        )));
+    }
+
+    #[test]
+    fn stale_recovery_close_after_detach_uses_same_terminal_path() {
+        let bridge = bridge();
+        open(&bridge);
+        let session = attach(&bridge, 4);
+        bridge.detach(OoxmlPlayerRequest {
+            api_version: 1,
+            runtime_instance_id: 42.into(),
+            player_instance: session.player_instance,
+        }).unwrap();
+
+        assert_eq!(bridge.close_stale(9, 7), Ok(true));
+        assert_eq!(bridge.diagnostics(), (0, 0, 1));
+        assert!(bridge.drain_events().iter().any(|event| matches!(
+            event,
+            PseEvent::Observation(observation)
+                if observation.effect_id.as_ref().map(|id| id.to_u64()) == Some(9)
+                    && observation.phase == OoxmlPlayerPhase::Closed
+        )));
     }
 
     #[test]

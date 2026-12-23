@@ -34,6 +34,22 @@ impl ImageRuntime {
         Ok(Self { rx, worker: Some(worker), frame: None, error: None, size: None })
     }
 
+    #[cfg(test)]
+    fn new_with_decode_gate(gen: u64, path: PathBuf, max_side: u32, gate: Receiver<()>) -> Result<Self, String> {
+        let (tx, rx) = channel();
+        let worker = std::thread::Builder::new()
+            .name("agent-image-gated-test".into())
+            .spawn(move || {
+                let result = gate.recv_timeout(Duration::from_secs(2))
+                    .map_err(|error| format!("decode gate: {error}"))
+                    .and_then(|()| background::load_static_file(&path, max_side));
+                let _ = tx.send((gen, result));
+                true
+            })
+            .map_err(|error| format!("не удалось запустить загрузку изображения: {error}"))?;
+        Ok(Self { rx, worker: Some(worker), frame: None, error: None, size: None })
+    }
+
     pub(crate) fn poll(&mut self, gen: u64) -> Vec<ImageEvent> {
         let mut events = Vec::new();
         while let Ok((id, result)) = self.rx.try_recv() {
@@ -125,6 +141,26 @@ mod tests {
         let error = background::load_static_file(&path, 8192).unwrap_err();
         assert!(!error.is_empty(), "превышение лимита должно быть ошибкой");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn delayed_image_decode_is_pending_until_gate_and_releases_worker() {
+        let (gate_tx, gate_rx) = channel();
+        let mut runtime = ImageRuntime::new_with_decode_gate(12, png(), 4096, gate_rx).unwrap();
+        assert!(runtime.poll(12).is_empty());
+        assert!(runtime.frame().is_none());
+        gate_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut ready = false;
+        while Instant::now() < deadline && !ready {
+            ready = runtime.poll(12).iter().any(|event| matches!(event, ImageEvent::Ready));
+            if !ready {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(ready);
+        assert_eq!(runtime.size(), Some([1920, 1080]));
+        runtime.stop_async().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
     }
 
     #[test]

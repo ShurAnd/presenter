@@ -1,6 +1,6 @@
 use crate::geometry::{LabLayout, LabViewport, Rect};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -63,6 +63,70 @@ pub struct RenderManifest {
     pub ready: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayerStateManifest {
+    pub show_id: u64,
+    pub group_id: u64,
+    pub session_id: u64,
+    pub session_epoch: u64,
+    pub operation_id: u64,
+    pub generation: u64,
+    pub player: u64,
+    pub engine: String,
+    pub material_sha256: String,
+    pub phase: String,
+    pub resource: String,
+    pub operation_state: String,
+    pub closed: bool,
+    pub resource_released: bool,
+    pub background_painted: bool,
+    pub background_visible: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleManifest {
+    pub desired_state: Option<String>,
+    pub observed_state: Option<String>,
+    pub last_successful_phase: Option<String>,
+    pub last_progress_at_ms: Option<u64>,
+    pub session_id: Option<u64>,
+    pub session_epoch: Option<u64>,
+    pub operation_id: Option<u64>,
+    pub generation: Option<u64>,
+    pub engine: Option<String>,
+    pub material_sha256: Option<String>,
+    pub current: Option<PlayerStateManifest>,
+    pub retired: Vec<PlayerStateManifest>,
+    pub queued: Option<PlayerStateManifest>,
+    pub pse_lease: Option<bool>,
+    pub pse_pending_operations: Option<usize>,
+    pub stage_created: Option<bool>,
+    pub stage_positioned: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_frame_painted: Option<bool>,
+    pub background_painted: Option<bool>,
+    pub background_visible: Option<bool>,
+    pub background_ready: Option<bool>,
+    pub cache_pin_counts: BTreeMap<String, usize>,
+}
+
+pub fn lifecycle_release_confirmed(
+    lifecycle: Option<&LifecycleManifest>,
+    render_present: bool,
+) -> bool {
+    let Some(lifecycle) = lifecycle else {
+        return false;
+    };
+    lifecycle.current.is_none()
+        && lifecycle.retired.is_empty()
+        && lifecycle.queued.is_none()
+        && lifecycle.pse_lease == Some(false)
+        && lifecycle.cache_pin_counts.values().all(|pins| *pins == 0)
+        && lifecycle.background_painted == Some(true)
+        && lifecycle.background_visible == Some(true)
+        && !render_present
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParticipantManifest {
     pub schema: u32,
@@ -76,6 +140,8 @@ pub struct ParticipantManifest {
     pub native_player: Option<NativePlayerManifest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render: Option<RenderManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<LifecycleManifest>,
     pub process_state: String,
     pub connected: bool,
     pub frontend_ready: bool,
@@ -101,6 +167,7 @@ impl ParticipantManifest {
             engine: participant.engine,
             native_player: None,
             render: None,
+            lifecycle: None,
             process_state: "starting".into(),
             connected: false,
             frontend_ready: false,
@@ -327,12 +394,36 @@ pub fn read_participants(
     layout
         .participants
         .iter()
-        .filter_map(|participant| {
+        .map(|participant| {
             let path = participant_path(run_dir, &participant.participant_id);
-            let text = std::fs::read_to_string(path).ok()?;
-            let manifest: ParticipantManifest = serde_json::from_str(&text).ok()?;
-            validate_participant_manifest(&manifest, layout, expected_profiles).ok()?;
-            Some(manifest)
+            let (manifest, invalid) = match std::fs::read_to_string(&path) {
+                Ok(text) => match serde_json::from_str::<ParticipantManifest>(&text) {
+                    Ok(manifest) => {
+                        let error = validate_participant_manifest(&manifest, layout, expected_profiles).err();
+                        (Some(manifest), error)
+                    }
+                    Err(error) => (None, Some(format!("participant manifest JSON: {error}"))),
+                },
+                Err(error) => (None, Some(format!("{}: {error}", path.display()))),
+            };
+            let Some(mut manifest) = manifest else {
+                let mut manifest = ParticipantManifest::new(
+                    layout,
+                    &participant.participant_id,
+                    expected_profiles[&participant.participant_id].clone(),
+                ).expect("participant принадлежит layout");
+                manifest.process_state = "failed".into();
+                manifest.last_error = Some(format!("Unavailable: {}", invalid.unwrap_or_else(|| "Unknown".into())));
+                return manifest;
+            };
+            if let Some(error) = invalid {
+                manifest.process_state = "failed".into();
+                manifest.connected = false;
+                manifest.frontend_ready = false;
+                manifest.stage_ready = false;
+                manifest.last_error = Some(format!("manifest rejected: {error}"));
+            }
+            manifest
         })
         .collect()
 }
@@ -476,7 +567,7 @@ fn reload_layout() {
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
@@ -525,5 +616,39 @@ mod reliability_tests {
         let profiles = expected_participant_profiles(profile, &layout);
         let manifest = ParticipantManifest::new(&layout, "controller", profile.into()).unwrap();
         assert!(validate_participant_manifest(&manifest, &layout, &profiles).is_ok());
+    }
+
+    #[test]
+    fn invalid_participant_is_retained_with_explicit_failure() {
+        let layout = compute_layout(
+            "reliability",
+            7,
+            Rect::new(0, 0, 1920, 1080).unwrap(),
+            96,
+            1,
+            &["pse".to_string()],
+            None,
+        ).unwrap();
+        let profile = "lab-visual-reliability";
+        let profiles = expected_participant_profiles(profile, &layout);
+        let root = std::env::temp_dir().join(format!(
+            "presentator-invalid-manifest-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let mut manifest = ParticipantManifest::new(
+            &layout,
+            "agent-01",
+            profiles["agent-01"].clone(),
+        ).unwrap();
+        manifest.native_player = Some(NativePlayerManifest { show_id: 10, generation: 1, closing: false });
+        let text = serde_json::to_string(&manifest).unwrap();
+        write_atomic(&participant_path(&root, "agent-01"), text.as_bytes()).unwrap();
+        let records = read_participants(&root, &layout, &profiles);
+        assert_eq!(records.len(), 2, "ожидаемый Agent не должен исчезать из manifest");
+        let actual = records.iter().find(|entry| entry.participant_id == "agent-01").unwrap();
+        assert_eq!(actual.process_state, "failed");
+        assert!(actual.last_error.as_deref().is_some_and(|error| error.contains("Native player identity")));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -3322,6 +3322,51 @@ impl AgentShow {
         );
     }
 
+    fn lab_player_state(record: &presentator_engine_api::PlayerRecord) -> presentator_visual_lab::PlayerStateManifest {
+        let identity = record.identity();
+        let operation = record.operation();
+        let evidence = record.evidence();
+        presentator_visual_lab::PlayerStateManifest {
+            show_id: identity.show_id,
+            group_id: identity.scope.group_id,
+            session_id: identity.scope.session_id,
+            session_epoch: identity.scope.session_epoch,
+            operation_id: operation.id,
+            generation: identity.generation.0,
+            player: identity.player,
+            engine: format!("{:?}", identity.engine),
+            material_sha256: identity.material_sha256.clone(),
+            phase: format!("{:?}", record.phase()),
+            resource: format!("{:?}", record.resource()),
+            operation_state: format!("{:?}:accepted={}:unconfirmed={}", operation.kind, operation.accepted, operation.unconfirmed),
+            closed: evidence.closed,
+            resource_released: evidence.resource_released,
+            background_painted: evidence.background_painted,
+            background_visible: evidence.background_visible,
+        }
+    }
+
+    fn lab_queued_state(identity: &PlayerIdentity) -> presentator_visual_lab::PlayerStateManifest {
+        presentator_visual_lab::PlayerStateManifest {
+            show_id: identity.show_id,
+            group_id: identity.scope.group_id,
+            session_id: identity.scope.session_id,
+            session_epoch: identity.scope.session_epoch,
+            operation_id: identity.operation_id,
+            generation: identity.generation.0,
+            player: identity.player,
+            engine: format!("{:?}", identity.engine),
+            material_sha256: identity.material_sha256.clone(),
+            phase: "Queued".into(),
+            resource: "NotCreated".into(),
+            operation_state: "Pending".into(),
+            closed: false,
+            resource_released: false,
+            background_painted: false,
+            background_visible: false,
+        }
+    }
+
     pub(crate) fn report_visual_lab(&self) {
         if !presentator_visual_lab::is_active() {
             return;
@@ -3360,6 +3405,51 @@ impl AgentShow {
                 presentator_visual_lab::report_window("video", 0);
             }
         }
+        let players = self.players.lifecycle_snapshot();
+        let pse = self.pse.diagnostics();
+        let mut cache_pin_counts = BTreeMap::new();
+        if let Some(cache) = &self.cache {
+            let cache = cache.lock().unwrap_or_else(|error| error.into_inner());
+            for identity in players.current.iter().map(|record| record.identity())
+                .chain(players.retired_records.iter().map(|record| record.identity()))
+                .chain(players.queued.iter())
+            {
+                let sha = identity.material_sha256.clone();
+                cache_pin_counts.insert(sha.clone(), cache.pin_count(&sha));
+            }
+        }
+        let lifecycle = presentator_visual_lab::LifecycleManifest {
+            desired_state: Some(if self.current.is_some() {
+                "material".into()
+            } else if self.queued_open.is_some() {
+                "queued_material".into()
+            } else {
+                "background".into()
+            }),
+            observed_state: Some(format!("{:?}", self.status.phase)),
+            last_successful_phase: (self.status.phase == PresentationPhase::Shown).then(|| "shown".into()),
+            last_progress_at_ms: None,
+            session_id: (self.last_command_session != 0).then_some(self.last_command_session),
+            session_epoch: (self.last_command_session != 0).then_some(self.last_command_epoch),
+            operation_id: Some(self.status.operation_id),
+            generation: players.current.as_ref().map(|record| record.identity().generation.0)
+                .or_else(|| players.queued.as_ref().map(|identity| identity.generation.0)),
+            engine: players.current.as_ref().map(|record| format!("{:?}", record.identity().engine))
+                .or_else(|| players.queued.as_ref().map(|identity| format!("{:?}", identity.engine))),
+            material_sha256: self.status.file.as_ref().map(|file| file.sha256.clone()),
+            current: players.current.as_ref().map(Self::lab_player_state),
+            retired: players.retired_records.iter().map(Self::lab_player_state).collect(),
+            queued: players.queued.as_ref().map(Self::lab_queued_state),
+            pse_lease: Some(pse.0 != 0),
+            pse_pending_operations: Some(pse.2),
+            stage_created: Some(evidence.created),
+            stage_positioned: Some(evidence.positioned),
+            stage_frame_painted: Some(evidence.current_frame_painted),
+            background_painted: Some(evidence.background_painted),
+            background_visible: Some(evidence.background_visible),
+            background_ready: Some(evidence.background_ready),
+            cache_pin_counts,
+        };
         let render = self.current.as_ref().map(|current| {
             let stage_rect = evidence.monitor_rect.map(|(x, y, width, height)| {
                 presentator_visual_lab::Rect { x, y, width, height }
@@ -3379,12 +3469,13 @@ impl AgentShow {
                 generation: current.com_gen,
                 requested: stage_rect.and_then(|rect| rect.size()),
                 stage_rect,
+                page: self.status.current_slide,
                 ready: self.status.phase == PresentationPhase::Shown,
                 ..Default::default()
             };
             let frame = if current.is_raster() {
                 self.raster.as_ref().and_then(|raster| raster.frame()).map(|(page, frame, current_size)| {
-                    (Some(page as u32 + 1), frame, current_size)
+                    (Some(page as u32), frame, current_size)
                 })
             } else if current.kind == MaterialKind::Pdf {
                 self.pdf.as_ref().and_then(|pdf| {
@@ -3412,9 +3503,12 @@ impl AgentShow {
                 render.frame_id = frame.identity() as u64;
                 render.ready &= current_size;
             }
+            if matches!(current.kind, MaterialKind::Pdf | MaterialKind::Image) || current.is_raster() {
+                render.ready &= evidence.current_frame_painted;
+            }
             render
         });
-        presentator_visual_lab::report_render(render);
+        presentator_visual_lab::report_player(lifecycle, render);
     }
 
     pub(crate) fn open_visual_lab_background(&mut self) {
@@ -3432,23 +3526,27 @@ impl AgentShow {
     }
 
     fn prepare_stage_for_player(&mut self) -> Result<(), String> {
-        let result = self.stage.ensure_covered().and_then(|evidence| {
+        let result = self.stage.ensure_covered();
+        let video_visible = self.video_surface_visible();
+        let result = result.and_then(|evidence| {
+            let background_visible = evidence.background_visible
+                || (crate::storage::profile::is_lab()
+                    && !presentator_visual_lab::is_active()
+                    && evidence.occluded_by_peer);
             if evidence.created
                 && evidence.positioned
                 && evidence.background_painted
-                && (evidence.background_visible
-                    || (crate::storage::profile::is_lab()
-                        && !presentator_visual_lab::is_active()
-                        && evidence.occluded_by_peer))
+                && (background_visible || video_visible)
             {
                 Ok(())
             } else {
                 Err(format!(
-                    "StageHost не подтвердил защитное покрытие: created={} positioned={} painted={} visible={} occluded_by_peer={}",
+                    "StageHost не подтвердил защитное покрытие: created={} positioned={} painted={} visible={} video_visible={} occluded_by_peer={}",
                     evidence.created,
                     evidence.positioned,
                     evidence.background_painted,
-                    evidence.background_visible,
+                    background_visible,
+                    video_visible,
                     evidence.occluded_by_peer
                 ))
             }
@@ -3457,7 +3555,10 @@ impl AgentShow {
             Ok(()) => {
                 self.stage_visible = true;
                 self.stage_sent = true;
-                self.stage_top = Some(true);
+                self.stage_top = Some(!video_visible);
+                if video_visible {
+                    jlog!("[AgentShow] VIDEO_COVER_CONFIRMED before handoff");
+                }
                 Ok(())
             }
             Err(error) => {
@@ -6028,6 +6129,10 @@ impl AgentShow {
     }
 
     fn current_retirement_conflicts(&self) -> bool {
+        // Video сохраняет собственный HWND и порядок слоёв до подтверждённого release.
+        if self.finishing.as_ref().is_some_and(|finishing| finishing.kind == MaterialKind::Video) {
+            return true;
+        }
         let engine = |presentation: &AgentPresentation| {
             EngineKind::resolve(Some(presentation.kind), presentation.display_mode)
                 .unwrap_or(EngineKind::None)
@@ -6189,6 +6294,16 @@ impl AgentShow {
                 self.dirty = true;
             }
             LaunchStep::Fail(reason) => {
+                if matches!(phase, PptPhase::WaitingSlideshow(_)) {
+                    jlog!(
+                        "[AgentShow] NATIVE_SLIDESHOW_NOT_READY show={gen} hwnd={hwnd:#x} background_ready={} stage_created={} stage_positioned={} painted={} visible={}",
+                        background_ready,
+                        stage_evidence.created,
+                        stage_evidence.positioned,
+                        stage_evidence.background_painted,
+                        stage_evidence.background_visible,
+                    );
+                }
                 if phase == PptPhase::PreparingBackground {
                     jlog!(
                         "[AgentShow] BACKGROUND_READY_FAILED show={gen} elapsed_ms={} stage_visible={} stage_sent={} created={} positioned={} painted={} visible={} occluded_by_peer={}",
@@ -6236,11 +6351,13 @@ impl AgentShow {
                     "Raster: слайд {wait} не подготовлен за {} с; повторите синхронизацию",
                     RASTER_GOTO_TIMEOUT.as_secs()
                 );
-                if self.status.error.as_deref() != Some(text.as_str()) {
+                self.raster_wait_slide = None;
+                if self.status.phase == PresentationPhase::Starting {
+                    self.fail_current(text);
+                } else {
                     self.status.error = Some(text);
                     self.dirty = true;
                 }
-                self.raster_wait_slide = None;
             } else if now >= self.raster_retry_at {
                 if let Some(raster) = self.raster.as_mut() {
                     let _ = raster.request(wait);

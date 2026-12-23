@@ -266,6 +266,20 @@ impl LabManager {
         }
     }
 
+    /// Только визуальный fault-injection вызывает это для собственного Child.
+    /// Процесс не ищется по имени и чужие экземпляры не затрагиваются.
+    pub fn terminate_pid(&mut self, pid: u32) -> Result<(), String> {
+        let agent = self
+            .agents
+            .iter_mut()
+            .find(|agent| agent.pid == pid && agent.exit.is_none())
+            .ok_or_else(|| format!("лабораторный PID {pid} уже не принадлежит активному Agent"))?;
+        agent.child.kill().map_err(|error| format!("не удалось завершить лабораторный PID {pid}: {error}"))?;
+        agent.force_killed = true;
+        jlog!("[FleetLab] FLEET_LAB_FAULT_TERMINATE profile={} pid={pid}", agent.profile);
+        Ok(())
+    }
+
     /// Закрыть только процессы, созданные этим Controller. Не ждёт: GUI
     /// продолжает работать, `poll` завершит ожидание и при необходимости
     /// применит индивидуальный fallback.

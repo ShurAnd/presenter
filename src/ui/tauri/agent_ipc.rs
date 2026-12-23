@@ -161,10 +161,29 @@ pub fn agent_pse_detach(state: ManagedAgent<'_>, request: presentator_api::Ooxml
 #[tauri::command(rename_all = "camelCase")]
 pub fn agent_pse_observe(
     state: ManagedAgent<'_>,
+    window: tauri::WebviewWindow,
     observation: presentator_api::OoxmlPlayerObservation,
 ) -> ApiResult<()> {
+    let pse = state.agent()?.runtime.pse();
+    if matches!(
+        observation.phase,
+        presentator_api::OoxmlPlayerPhase::Ready | presentator_api::OoxmlPlayerPhase::Playing
+    ) {
+        pse.validate_presentation(&observation)?;
+        if let Err(error) = update_pse_stage(&state, &window, true) {
+            let mut failed = observation;
+            failed.phase = presentator_api::OoxmlPlayerPhase::Failed;
+            failed.error = Some(format!("PSE surface не видим: {error}"));
+            presentator_diagnostics::jlog!(
+                "[TauriAgent] PSE_SURFACE_FAILED show={} generation={} reason={error}",
+                failed.group_id,
+                failed.engine_generation
+            );
+            return pse.observe(failed);
+        }
+    }
     presentator_diagnostics::jlog!("[TauriAgent] PSE_OBSERVE phase={:?} effect={:?}", observation.phase, observation.effect_id);
-    state.agent()?.runtime.pse().observe(observation)
+    pse.observe(observation)
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -214,44 +233,95 @@ pub fn agent_pse_stage(
     window: tauri::WebviewWindow,
     active: bool,
 ) -> ApiResult<()> {
+    update_pse_stage(&state, &window, active)
+}
+
+fn pse_surface_visible(window: &presentator_visual_lab::WindowManifest) -> bool {
+    window.kind == "pse"
+        && window.hwnd != 0
+        && window.owner_pid == std::process::id()
+        && window.class == "Tauri Window"
+        && window.visible
+        && !window.minimized
+        && window.rect.size().is_some()
+}
+
+fn update_pse_stage(
+    state: &Arc<ShellState>,
+    window: &tauri::WebviewWindow,
+    active: bool,
+) -> ApiResult<()> {
     let protected = state.agent()?.runtime.stage_active();
     presentator_diagnostics::jlog!("[TauriAgent] PSE_STAGE active={active} protected={protected}");
+    let hwnd = window
+        .hwnd()
+        .map_err(|error| ApiError::new(ApiErrorCode::InternalError, error.to_string()))?
+        .0 as isize;
+    if let (true, Some(expected)) = (active, presentator_visual_lab::viewport_rect()) {
+        let expected = presentator_visual_lab::Rect {
+            x: expected.0,
+            y: expected.1,
+            width: expected.2,
+            height: expected.3,
+        };
+        if presentator_visual_lab::window::inspect_window("pse", hwnd)
+            .is_some_and(|actual| pse_surface_visible(&actual) && actual.rect == expected)
+        {
+            presentator_visual_lab::report_window("pse", hwnd);
+            return Ok(());
+        }
+    }
     if active && presentator_visual_lab::is_active() {
-        super::geometry::apply_visual_lab_window(&window, "agent");
+        super::geometry::apply_visual_lab_window(window, "agent");
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_RESTORE};
+            let _ = ShowWindow(HWND(hwnd as *mut _), SW_RESTORE);
+        }
         window
             .unminimize()
             .and_then(|_| window.show())
             .map_err(|error| ApiError::new(ApiErrorCode::InternalError, error.to_string()))?;
-        if let (Ok(hwnd), Some(rect)) = (window.hwnd(), presentator_visual_lab::viewport_rect()) {
+        if let Some(rect) = presentator_visual_lab::viewport_rect() {
             #[cfg(windows)]
             unsafe {
                 use windows::Win32::Foundation::HWND;
                 use windows::Win32::UI::WindowsAndMessaging::{
-                    SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+                    SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
                 };
                 let stage = crate::ppt::own_stage_window();
                 if stage != 0 {
-                    let _ = SetWindowPos(
+                    SetWindowPos(
                         HWND(stage as *mut _),
-                        HWND(hwnd.0 as *mut _),
+                        HWND(hwnd as *mut _),
                         0,
                         0,
                         0,
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
+                    )
+                    .map_err(|error| ApiError::new(ApiErrorCode::InternalError, error.to_string()))?;
                 }
+                SetWindowPos(
+                    HWND(hwnd as *mut _),
+                    HWND_TOP,
+                    rect.0,
+                    rect.1,
+                    rect.2,
+                    rect.3,
+                    SWP_NOACTIVATE,
+                )
+                .map_err(|error| ApiError::new(ApiErrorCode::InternalError, error.to_string()))?;
             }
-            let rect = presentator_visual_lab::Rect {
-                x: rect.0,
-                y: rect.1,
-                width: rect.2,
-                height: rect.3,
-            };
-            let _ = presentator_visual_lab::window::place_window(hwnd.0 as isize, rect, true);
-            presentator_visual_lab::report_window("pse", hwnd.0 as isize);
         }
     } else if active {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_RESTORE};
+            let _ = ShowWindow(HWND(hwnd as *mut _), SW_RESTORE);
+        }
         window
             .unminimize()
             .and_then(|_| window.show())
@@ -301,6 +371,36 @@ pub fn agent_pse_stage(
             .and_then(|_| window.show())
             .map_err(|error| ApiError::new(ApiErrorCode::InternalError, error.to_string()))?;
     }
+    if active {
+        #[cfg(windows)]
+        unsafe {
+            windows::Win32::Graphics::Dwm::DwmFlush()
+                .map_err(|error| ApiError::new(ApiErrorCode::InternalError, error.to_string()))?;
+        }
+        let actual = presentator_visual_lab::window::inspect_window("pse", hwnd);
+        if !actual.as_ref().is_some_and(pse_surface_visible) {
+            return Err(ApiError::new(
+                ApiErrorCode::NotReady,
+                format!("фактическое состояние HWND={hwnd:#x}: {actual:?}"),
+            ));
+        }
+        if let (Some(actual), Some(expected)) = (actual.as_ref(), presentator_visual_lab::viewport_rect()) {
+            let expected = presentator_visual_lab::Rect::new(expected.0, expected.1, expected.2, expected.3)
+                .map_err(|error| ApiError::new(ApiErrorCode::InvalidRequest, error))?;
+            if actual.rect != expected {
+                return Err(ApiError::new(
+                    ApiErrorCode::NotReady,
+                    format!("PSE surface rect={:?}, ожидается {expected:?}", actual.rect),
+                ));
+            }
+        }
+        presentator_visual_lab::report_window("pse", hwnd);
+        presentator_diagnostics::jlog!(
+            "[TauriAgent] PSE_SURFACE_READY hwnd={hwnd:#x} pid={} rect={:?}",
+            std::process::id(),
+            actual.as_ref().map(|window| window.rect)
+        );
+    }
     Ok(())
 }
 
@@ -309,4 +409,50 @@ fn join_error(error: impl std::fmt::Display) -> ApiError {
         ApiErrorCode::InternalError,
         format!("Agent IPC worker завершился: {error}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pse_surface_visible;
+    use presentator_visual_lab::{Rect, WindowManifest};
+
+    fn surface() -> WindowManifest {
+        WindowManifest {
+            kind: "pse".into(),
+            hwnd: 42,
+            owner_pid: std::process::id(),
+            class: "Tauri Window".into(),
+            visible: true,
+            rect: Rect::new(960, 60, 960, 478).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pse_surface_requires_visible_owned_window() {
+        assert!(pse_surface_visible(&surface()));
+        for (field, value) in [("visible", false), ("minimized", true)] {
+            let mut window = surface();
+            match field {
+                "visible" => window.visible = value,
+                "minimized" => window.minimized = value,
+                _ => unreachable!(),
+            }
+            assert!(!pse_surface_visible(&window), "{field}={value}");
+        }
+        let mut wrong_owner = surface();
+        wrong_owner.owner_pid += 1;
+        assert!(!pse_surface_visible(&wrong_owner));
+        let mut wrong_class = surface();
+        wrong_class.class = "PresentatorAgentNativeStage".into();
+        assert!(!pse_surface_visible(&wrong_class));
+        let mut empty = surface();
+        empty.rect = Rect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        assert!(!pse_surface_visible(&empty));
+    }
 }

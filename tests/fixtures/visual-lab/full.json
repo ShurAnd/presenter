@@ -4,6 +4,32 @@
   "continue_on_error": true,
   "scenarios": [
     {
+      "id": "flicker-transitions",
+      "steps": [
+        { "id": "add-pptx", "type": "add_material", "params": { "path": "tests/fixtures/3.0/pptx_5_slides.pptx", "name": "pptx" }, "timeout_ms": 90000 },
+        { "id": "add-pdf", "type": "add_material", "params": { "path": "tests/fixtures/3.0/pdf_10_slides.pdf", "name": "pdf" } },
+        { "id": "add-image", "type": "add_material", "params": { "path": "tests/fixtures/3.0/image_1920x1080.png", "name": "image" } },
+        { "id": "background-pse", "type": "start", "params": { "material": "pptx" }, "timeout_ms": 90000 },
+        { "id": "flicker-background-pse", "type": "flicker", "params": { "participant": "agent-01", "duration_ms": 1000, "interval_ms": 100, "assertion": { "kind": "different", "reference": "assets/background.png", "cover": true, "expected_page": 1 } } },
+        { "id": "flicker-background-native", "type": "flicker", "params": { "participant": "agent-02", "duration_ms": 1000, "interval_ms": 100, "assertion": { "kind": "different", "reference": "assets/background.png", "cover": true, "expected_page": 1 } } },
+        { "id": "flicker-background-raster", "type": "flicker", "params": { "participant": "agent-03", "duration_ms": 1000, "interval_ms": 100, "assertion": { "kind": "different", "reference": "assets/background.png", "cover": true, "expected_page": 1 } } },
+        { "id": "native-image", "type": "start", "params": { "material": "image" } },
+        { "id": "flicker-native-image", "type": "flicker", "params": { "participant": "agent-02", "duration_ms": 1000, "interval_ms": 100, "assertion": { "kind": "reference", "reference": "tests/fixtures/3.0/image_1920x1080.png", "min_render_fraction": [0.80, 0.90], "require_full_viewport": true } } },
+        { "id": "flicker-pse-image", "type": "flicker", "params": { "participant": "agent-01", "duration_ms": 1000, "interval_ms": 100, "assertion": { "kind": "reference", "reference": "tests/fixtures/3.0/image_1920x1080.png", "min_render_fraction": [0.80, 0.90], "require_full_viewport": true } } },
+        { "id": "image-native", "type": "start", "params": { "material": "pptx" }, "timeout_ms": 90000 },
+        { "id": "flicker-image-native", "type": "flicker", "params": { "participant": "agent-02", "duration_ms": 1000, "interval_ms": 100, "assertion": { "kind": "different", "reference": "assets/background.png", "cover": true, "expected_page": 1 } } },
+        { "id": "native-pdf", "type": "start", "params": { "material": "pdf" } },
+        { "id": "flicker-native-pdf", "type": "flicker", "params": { "participant": "agent-02", "duration_ms": 1000, "interval_ms": 100, "assertion": { "kind": "non_blank", "expected_page": 1, "min_render_fraction": [0.65, 0.90], "require_full_viewport": true } } },
+        { "id": "pdf-pse", "type": "start", "params": { "material": "pptx" }, "timeout_ms": 90000 },
+        { "id": "flicker-pdf-pse", "type": "flicker", "params": { "participant": "agent-01", "duration_ms": 1000, "interval_ms": 100, "assertion": { "kind": "different", "reference": "assets/background.png", "cover": true, "expected_page": 1 } } },
+        { "id": "close-background", "type": "close", "timeout_ms": 60000 },
+        { "id": "flicker-close-background", "type": "flicker", "params": { "participant": "agent-01", "duration_ms": 1000, "interval_ms": 100, "assertion": { "kind": "reference", "reference": "assets/background.png", "cover": true } } },
+        { "id": "reset-pse", "type": "start", "params": { "material": "pptx" }, "timeout_ms": 90000 },
+        { "id": "reset-background", "type": "force_reset", "params": { "participant": null }, "timeout_ms": 60000 },
+        { "id": "flicker-reset-background", "type": "flicker", "params": { "participant": "agent-01", "duration_ms": 1000, "interval_ms": 100, "assertion": { "kind": "reference", "reference": "assets/background.png", "cover": true } } }
+      ]
+    },
+    {
       "id": "video-motion",
       "steps": [
         { "id": "ready", "type": "wait_ready" },

@@ -279,6 +279,10 @@ impl PlayerSupervisorHandle {
         self.inner.shared.snapshot.lock().unwrap_or_else(|error| error.into_inner()).current.clone()
     }
 
+    pub(crate) fn lifecycle_snapshot(&self) -> LifecycleSnapshot {
+        self.inner.shared.snapshot.lock().unwrap_or_else(|error| error.into_inner()).clone()
+    }
+
     pub(crate) fn queued(&self) -> Option<PlayerIdentity> {
         self.inner.shared.snapshot.lock().unwrap_or_else(|error| error.into_inner()).queued.clone()
     }

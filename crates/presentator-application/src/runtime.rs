@@ -2312,7 +2312,7 @@ fn set_agent_show_enabled(
             .kind
             .ok_or_else(|| "активный материал не определён".to_string())?;
         let mode = if kind == presentator_core::material::MaterialKind::PowerPoint {
-            active.scoped_display_mode(agent_id, agent.preferred_display_mode)
+            runtime.show.scoped_display_mode_for(agent_id, agent.preferred_display_mode)
         } else {
             presentator_core::material::DisplayMode::Native
         };
@@ -2456,7 +2456,7 @@ fn reconcile_auto_participants(
             continue;
         }
         let mode = if kind == presentator_core::material::MaterialKind::PowerPoint {
-            snapshot.scoped_display_mode(&agent.agent_id, agent.preferred_display_mode)
+            runtime.show.scoped_display_mode_for(&agent.agent_id, agent.preferred_display_mode)
         } else {
             presentator_core::material::DisplayMode::Native
         };

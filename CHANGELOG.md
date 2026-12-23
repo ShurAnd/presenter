@@ -23,7 +23,8 @@
 - Close получил ограниченный lifecycle с Unconfirmed вместо бесконечного Closing.
   Старые PSE timeout/ACK/Failed и ошибки постановки Close изолированы от нового материала.
   PSE attach/pending/detach стали атомарными, Open/Close сохраняются при замене player, а
-  одноразовые действия не повторяются после неопределённого результата.
+  одноразовые действия не повторяются после неопределённого результата. Release прежнего материала
+  синхронизирует intent recovery после reconnect, не оставляя следующий PSE Open навсегда queued.
 - Application API 1 получил `force_reset_show` и `force_reset_agent_show`; Protocol 4
   сохранён и расширен capability-gated `PresentationCommand::ForceReset`.
 - Индивидуальный Reset отзывает только соответствующий показ/Chairman и подавляет
@@ -36,10 +37,14 @@
   проверяется также между командами ordinary batch, поэтому ожидающий Reset отменяет старый queued
   Start до его применения; debug queue probes используют подтверждение входа в DiagnosticHold.
 - Active StartSelected mode отделён от next preference и сохраняется при scoped rejoin;
+  auto rejoin после Video/Image/PDF использует авторитетное preference Agent вместо UI default Native;
   `--application-probe` обновлён для отключённого recovery prompt.
 - Chairman reconciliation допускает только абсолютную correction и не повторяет один outcome;
   OOXML→Native Restore с неизвестной animation phase сообщает `Unconfirmed`.
-- Native background остаётся под fullscreen PSE до готовности и при Close/Error.
+- Native background остаётся под fullscreen PSE до готовности и при Close/Error. PSE Shown требует
+  видимого HWND текущего lease после восстановления minimized viewer; StageHost применяет resize
+  вместе с подготовленным кадром, не показывая старый размер в новом viewport. Video handoff
+  учитывает фактически видимый Video surface и не запускает следующий engine до его release.
 - Файловый журнал переведён на bounded asynchronous writer с отдельными normal/critical
   очередями, batching, диагностикой потерь и ограниченным shutdown; Runtime/UI не ждут disk.
 - PSE interactive analysis выделен в generation-aware preparation worker с bounded queue,
@@ -99,6 +104,14 @@
   render evidence, визуальные assertions, отрицательные Q01–Q18 и geometry G11–G24.
   Исправлены XYWH/LTRB размер PDF, программное масштабирование Image/Background через bounded
   worker, Expand/Restore primary surface и мерцание Native из-за конкурирующего StageHost Z-order.
+- PSE Agent завершает matching Close после фактического frontend cleanup/detach, сохраняет lease до
+  позднего Close и освобождает никогда не присоединённый Open без ложного ожидания frontend.
+  Visual Lab получила per-Agent lifecycle diagnostics, точные status aggregation/counts, Q01–Q35,
+  bounded flicker captures, switching-stress на 100 смен и повторяемые process/performance samples.
+- Исправлены потеря активного Raster-слайда при смене preview target и вечный Starting после timeout;
+  Image Restore корректно завершается для `ShowPosition::Single`. StageHost BackgroundPainted требует
+  текущий painted frame, а Visual Lab синхронизирует DWM/render readiness и проверяет release каждого
+  Agent. Добавлены адресные process faults Start/Close/switch с восстановлением через LabManager.
 
 ### Fleet, PSE и воспроизведение
 

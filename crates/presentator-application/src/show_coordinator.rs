@@ -5458,23 +5458,17 @@ impl ShowCoordinator {
         for agent_id in started {
             let needs_action = {
                 let active = self.active.as_mut().expect("active checked");
+                let position_confirmed = restore_position_confirmed(
+                    active,
+                    active.participants.get(&agent_id).expect("participant checked"),
+                );
                 let participant = active.participants.get_mut(&agent_id).expect("participant checked");
                 if !participant.online {
                     continue;
                 }
                 if agent_id == LOCAL_TARGET {
-                    let step = if participant.animation_sync
-                        && participant.display_mode == DisplayMode::Native
-                    {
-                        active.target_click
-                    } else {
-                        None
-                    };
                     participant.phase != PresentationPhase::Shown
-                        || !active
-                            .target_slide
-                            .index()
-                            .is_some_and(|slide| participant.position_matches(slide, step))
+                        || !position_confirmed
                         || participant.last_status_error.is_some()
                 } else if let Some(recovery) = participant.recovery.as_mut() {
                     if recovery.phase == RecoveryPhase::Failed {
@@ -5509,17 +5503,7 @@ impl ShowCoordinator {
                         ));
                         true
                     } else {
-                        let step = if participant.animation_sync
-                            && participant.display_mode == DisplayMode::Native
-                        {
-                            active.target_click
-                        } else {
-                            None
-                        };
-                        !active
-                            .target_slide
-                            .index()
-                            .is_some_and(|slide| participant.position_matches(slide, step))
+                        !position_confirmed
                             || participant.pending.is_some()
                             || participant.inflight.is_some()
                             || participant.last_status_error.is_some()
@@ -10056,6 +10040,19 @@ impl ShowCoordinator {
         }
         if retired_release && participant.show_id != status.show_id && !active.closing {
             // Освобождение A не доказывает отсутствие B и не отменяет Open B.
+            // Recovery B получает текущий intent даже если другой Agent уже начал
+            // следующий Restore: прежний intent не должен навсегда блокировать pump.
+            if let Some(recovery) = participant.recovery.as_mut() {
+                if recovery.intent_seq != active.intent_seq {
+                    jlog!(
+                        "[ShowCoordinator] RECOVERY_INTENT_ADVANCED agent={agent_id} old={} new={} source=retired_release",
+                        recovery.intent_seq,
+                        active.intent_seq
+                    );
+                }
+                recovery.session_id = status.session_id;
+                recovery.intent_seq = active.intent_seq;
+            }
             self.finish_active_if_closed();
             return plan;
         }
@@ -11282,16 +11279,9 @@ fn ooxml_sync_participant_ready(
         && participant.last_status_error.is_none()
 }
 
-fn restore_participant_ready(active: &ActiveShow, participant: &Participant) -> bool {
-    participant.online
-        && participant.phase == PresentationPhase::Shown
-        && participant.actual_show_id == Some(participant.show_id)
-        && participant.actual_display_mode == Some(participant.display_mode)
-        && participant.actual_material.as_ref().is_some_and(|file| {
-            file.sha256.eq_ignore_ascii_case(&active.material.sha256)
-                && file.size == active.material.size
-        })
-        && active.target_slide.index().is_some_and(|slide| {
+fn restore_position_confirmed(active: &ActiveShow, participant: &Participant) -> bool {
+    match active.target_slide {
+        ShowPosition::Indexed(slide) => {
             let click = if participant.animation_sync
                 && participant.display_mode == DisplayMode::Native
             {
@@ -11304,7 +11294,22 @@ fn restore_participant_ready(active: &ActiveShow, participant: &Participant) -> 
                 None
             };
             participant.position_matches(slide, click)
+        }
+        ShowPosition::Single => participant.current_position == Some(ShowPosition::Single),
+        ShowPosition::NotApplicable => false,
+    }
+}
+
+fn restore_participant_ready(active: &ActiveShow, participant: &Participant) -> bool {
+    participant.online
+        && participant.phase == PresentationPhase::Shown
+        && participant.actual_show_id == Some(participant.show_id)
+        && participant.actual_display_mode == Some(participant.display_mode)
+        && participant.actual_material.as_ref().is_some_and(|file| {
+            file.sha256.eq_ignore_ascii_case(&active.material.sha256)
+                && file.size == active.material.size
         })
+        && restore_position_confirmed(active, participant)
         && participant.pending.is_none()
         && participant.inflight.is_none()
         && participant.recovery.is_none()

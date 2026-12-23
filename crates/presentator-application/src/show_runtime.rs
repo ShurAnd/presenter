@@ -1417,6 +1417,12 @@ impl ShowRuntime {
         self.dirty = true;
     }
 
+    pub fn scoped_display_mode_for(&self, agent_id: &str, preference: DisplayMode) -> DisplayMode {
+        self.service
+            .scoped_display_mode(agent_id)
+            .unwrap_or_else(|| self.next_display_mode_for(agent_id, preference))
+    }
+
     pub fn next_display_mode_for(&self, agent_id: &str, preference: DisplayMode) -> DisplayMode {
         self.service.next_display_mode_for(agent_id, preference)
     }
@@ -2668,6 +2674,44 @@ mod tests {
             runtime.next_display_mode_for("a", DisplayMode::Pse),
             DisplayMode::Pse,
             "авторитетный next preference сохраняет выбор Agent"
+        );
+        runtime.service.start_with_modes(
+            2,
+            FileMeta { sha256: "e".repeat(64), size: 2, name: "clip.mp4".into() },
+            vec![ParticipantSeed {
+                agent_id: "a".into(),
+                session_id: 1,
+                show_id: 20,
+                slide_sync: true,
+                chairman_control: true,
+                raster_show: true,
+                chairman_ack: true,
+            }],
+            &BTreeMap::new(),
+        );
+        runtime.service.start_with_modes(
+            3,
+            FileMeta { sha256: "a".repeat(64), size: 1, name: "deck.pptx".into() },
+            vec![ParticipantSeed {
+                agent_id: "b".into(),
+                session_id: 1,
+                show_id: 30,
+                slide_sync: true,
+                chairman_control: true,
+                raster_show: true,
+                chairman_ack: true,
+            }],
+            &BTreeMap::from([("b".into(), DisplayMode::Raster)]),
+        );
+        assert_eq!(
+            runtime.snapshot().scoped_display_mode("a", DisplayMode::Pse),
+            DisplayMode::Native,
+            "legacy UI projection сохраняет прежний default"
+        );
+        assert_eq!(
+            runtime.scoped_display_mode_for("a", DisplayMode::Pse),
+            DisplayMode::Pse,
+            "auto rejoin после Video использует авторитетное preference Agent"
         );
     }
 

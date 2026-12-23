@@ -37,15 +37,29 @@ pub fn capture(request: &CaptureRequest) -> Result<CaptureOutcome, StepFailure> 
     let profiles = crate::session::expected_participant_profiles(&controller.profile, &layout);
     let participants = crate::session::read_participants(&request.run_dir, &layout, &profiles);
     let selected = request.participant.as_deref();
+    let targets: Vec<_> = layout
+        .participants
+        .iter()
+        .filter(|participant| {
+            participant.viewport.visible
+                && selected.is_none_or(|selected| selected == participant.participant_id)
+        })
+        .collect();
+    if let Some(selected) = selected {
+        validate_capture_target(selected, targets.is_empty())?;
+    }
+    let expected_participants = targets.len();
+    let expected_assertions = targets
+        .iter()
+        .filter(|participant| participant.participant_id != "controller")
+        .count();
+    validate_capture_plan(expected_participants, expected_assertions)?;
     let mut evidence = StepEvidence {
         actual: "visible screen capture".into(),
         ..Default::default()
     };
     let mut assessments = Vec::new();
-    for assigned in layout.participants.iter().filter(|participant| {
-        participant.viewport.visible
-            && selected.is_none_or(|selected| selected == participant.participant_id)
-    }) {
+    for assigned in targets.iter().copied() {
         let participant = participants
             .iter()
             .find(|participant| participant.participant_id == assigned.participant_id)
@@ -68,12 +82,7 @@ pub fn capture(request: &CaptureRequest) -> Result<CaptureOutcome, StepFailure> 
             assigned.viewport.rect,
         );
         if !report.fully_visible {
-            return Err(StepFailure {
-                status: OutcomeStatus::Unknown,
-                diagnostic: format!("CaptureUnavailable(offender): {:?}", report.offenders),
-                evidence,
-                assessments,
-            });
+            return Err(coverage_failure(&report));
         }
         let _ = content_rect(window.hwnd as isize, assigned.viewport.rect)?;
     }
@@ -103,10 +112,7 @@ pub fn capture(request: &CaptureRequest) -> Result<CaptureOutcome, StepFailure> 
             .screenshots
             .push(relative_path(&request.run_dir, &path));
     }
-    for assigned in layout.participants.iter().filter(|participant| {
-        participant.viewport.visible
-            && selected.is_none_or(|selected| selected == participant.participant_id)
-    }) {
+    for assigned in targets.iter().copied() {
         let participant = participants
             .iter()
             .find(|participant| participant.participant_id == assigned.participant_id)
@@ -123,6 +129,22 @@ pub fn capture(request: &CaptureRequest) -> Result<CaptureOutcome, StepFailure> 
             ))
         })?;
         let viewport = assigned.viewport.rect;
+        if request.expect_released
+            && assigned.participant_id != "controller"
+            && !crate::session::lifecycle_release_confirmed(
+                participant.lifecycle.as_ref(),
+                participant.render.is_some(),
+            )
+        {
+            return Err(StepFailure::unconfirmed(format!(
+                "release_unconfirmed: {} current={} retired={} queued={} render={}",
+                assigned.participant_id,
+                participant.lifecycle.as_ref().is_some_and(|state| state.current.is_some()),
+                participant.lifecycle.as_ref().map_or("Unknown".into(), |state| state.retired.len().to_string()),
+                participant.lifecycle.as_ref().is_some_and(|state| state.queued.is_some()),
+                participant.render.is_some(),
+            )));
+        }
         let report = crate::window::coverage(
             &assigned.participant_id,
             "capture",
@@ -130,12 +152,7 @@ pub fn capture(request: &CaptureRequest) -> Result<CaptureOutcome, StepFailure> 
             viewport,
         );
         if !report.fully_visible {
-            return Err(StepFailure {
-                status: OutcomeStatus::Unknown,
-                diagnostic: format!("CaptureUnavailable(offender): {:?}", report.offenders),
-                evidence,
-                assessments,
-            });
+            return Err(coverage_failure(&report));
         }
         let rect = content_rect(window.hwnd as isize, viewport)?;
         let frame = capture_checked(
@@ -215,10 +232,16 @@ pub fn capture(request: &CaptureRequest) -> Result<CaptureOutcome, StepFailure> 
             }
         }
         if assigned.participant_id != "controller" {
-            let spec = request
+            let mut spec = request
                 .assertion
                 .clone()
                 .unwrap_or_else(VisualSpec::non_blank);
+            if let Some(expected) = request.expectations.get(&assigned.participant_id) {
+                spec.expected_show_id.get_or_insert(expected.show_id);
+                spec.expected_material_sha256
+                    .get_or_insert(expected.material_sha256.clone());
+                spec.expected_generation.get_or_insert(expected.generation);
+            }
             let render = participant
                 .render
                 .as_ref()
@@ -227,6 +250,10 @@ pub fn capture(request: &CaptureRequest) -> Result<CaptureOutcome, StepFailure> 
                     rendered: render.rendered,
                     generation: Some(render.generation),
                     page: render.page,
+                    show_id: Some(render.show_id),
+                    material_sha256: Some(render.material_sha256.clone()),
+                    frame_id: Some(render.frame_id),
+                    ready: Some(render.ready),
                 })
                 .unwrap_or_default();
             let diff_started = std::time::Instant::now();
@@ -246,6 +273,25 @@ pub fn capture(request: &CaptureRequest) -> Result<CaptureOutcome, StepFailure> 
         "capture_total_ms".into(),
         started.elapsed().as_millis().to_string(),
     );
+    evidence.identities.insert(
+        "expected_participants".into(),
+        expected_participants.to_string(),
+    );
+    evidence
+        .identities
+        .insert("checked_participants".into(), targets.len().to_string());
+    evidence
+        .identities
+        .insert("expected_assertions".into(), expected_assertions.to_string());
+    evidence
+        .identities
+        .insert("checked_assertions".into(), assessments.len().to_string());
+    validate_capture_counts(
+        expected_participants,
+        targets.len(),
+        expected_assertions,
+        assessments.len(),
+    )?;
     if let Some(failed) = assessments.iter().find(|assessment| !assessment.passed) {
         let status = if matches!(
             failed.code.as_str(),
@@ -266,6 +312,71 @@ pub fn capture(request: &CaptureRequest) -> Result<CaptureOutcome, StepFailure> 
         evidence,
         assessments,
     })
+}
+
+pub fn coverage_failure(report: &crate::window::VisibilityReport) -> StepFailure {
+    StepFailure {
+        status: OutcomeStatus::Unknown,
+        diagnostic: format!(
+            "CaptureUnavailable(offender): participant={} status={:?} visible={}/{} window_present={} window_visible={} positioned={} expected={:?} actual={:?} reason={} offenders={:?}",
+            report.participant_id,
+            report.status,
+            report.visible_points,
+            report.total_points,
+            report.window_present,
+            report.window_visible,
+            report.positioned,
+            report.expected,
+            report.actual,
+            report.reason.as_deref().unwrap_or("Unknown"),
+            report.offenders,
+        ),
+        evidence: StepEvidence::default(),
+        assessments: Vec::new(),
+    }
+}
+
+pub fn validate_capture_target(selected: &str, missing: bool) -> Result<(), StepFailure> {
+    if missing {
+        return Err(StepFailure::fail(format!(
+            "missing_target: {selected}; expected Agent отсутствует в текущей layout"
+        )));
+    }
+    Ok(())
+}
+
+pub fn validate_capture_plan(
+    expected_participants: usize,
+    expected_assertions: usize,
+) -> Result<(), StepFailure> {
+    if expected_participants == 0 {
+        return Err(StepFailure::fail("empty_targets: capture не имеет ожидаемых участников"));
+    }
+    if expected_assertions == 0 {
+        return Err(StepFailure::fail(
+            "empty_assertions: обязательный capture не имеет Agent assertions",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_capture_counts(
+    expected_participants: usize,
+    actual_participants: usize,
+    expected_assertions: usize,
+    actual_assertions: usize,
+) -> Result<(), StepFailure> {
+    if expected_participants != actual_participants {
+        return Err(StepFailure::fail(format!(
+            "participant_count_mismatch: expected={expected_participants} actual={actual_participants}"
+        )));
+    }
+    if expected_assertions != actual_assertions {
+        return Err(StepFailure::fail(format!(
+            "assertion_count_mismatch: expected={expected_assertions} actual={actual_assertions}"
+        )));
+    }
+    Ok(())
 }
 
 fn capture_path(request: &CaptureRequest, suffix: &str) -> PathBuf {
@@ -408,6 +519,8 @@ fn capture_screen(rect: Rect, width: u32, height: u32) -> Result<RgbaImage, Stri
         SRCCOPY,
     };
     unsafe {
+        windows::Win32::Graphics::Dwm::DwmFlush()
+            .map_err(|error| format!("DwmFlush(capture): {error}"))?;
         let screen = GetDC(None);
         if screen.0.is_null() {
             return Err("GetDC returned null".into());
@@ -478,5 +591,135 @@ fn capture_screen(rect: Rect, width: u32, height: u32) -> Result<RgbaImage, Stri
         }
         RgbaImage::from_raw(width, height, rgba)
             .ok_or_else(|| "RGBA capture stride mismatch".into())
+    }
+}
+
+
+#[cfg(test)]
+mod negative_controls {
+    use super::*;
+    use crate::session::{LifecycleManifest, PlayerStateManifest};
+
+    fn request(run_dir: PathBuf) -> CaptureRequest {
+        CaptureRequest {
+            run_dir,
+            run_id: "negative".into(),
+            scenario_id: "capture".into(),
+            step_id: "q14".into(),
+            name: "missing".into(),
+            participant: None,
+            assertion: None,
+            expect_released: false,
+            expectations: Default::default(),
+        }
+    }
+
+    fn released_lifecycle() -> LifecycleManifest {
+        LifecycleManifest {
+            pse_lease: Some(false),
+            background_painted: Some(true),
+            background_visible: Some(true),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn q14_missing_capture_uses_production_capture_path() {
+        let run_dir = std::env::temp_dir().join(format!(
+            "presentator-q14-missing-{}-{}",
+            std::process::id(),
+            crate::report::now_ms()
+        ));
+        let failure = capture(&request(run_dir)).unwrap_err();
+        assert_eq!(failure.status, OutcomeStatus::Unknown);
+        assert!(failure.diagnostic.contains("CaptureUnavailable(layout)"));
+    }
+
+    #[test]
+    fn q15_overlap_uses_production_coverage_failure() {
+        let mut report = crate::window::VisibilityReport::unavailable(
+            "agent-01",
+            "capture",
+            Rect::new(0, 0, 64, 36).unwrap(),
+            "overlap".into(),
+        );
+        report.offenders = vec!["hwnd=0x42 pid=42 class=ConsoleWindowClass".into()];
+        let failure = coverage_failure(&report);
+        assert_eq!(failure.status, OutcomeStatus::Unknown);
+        assert!(failure.diagnostic.contains("ConsoleWindowClass"));
+    }
+
+    #[test]
+    fn q19_missing_agent_is_rejected() {
+        assert!(validate_capture_target("agent-02", true).is_err());
+    }
+
+    #[test]
+    fn q20_empty_targets_are_rejected() {
+        assert_eq!(
+            validate_capture_plan(0, 1).unwrap_err().diagnostic,
+            "empty_targets: capture не имеет ожидаемых участников"
+        );
+    }
+
+    #[test]
+    fn q21_empty_required_assertions_are_rejected() {
+        assert!(validate_capture_plan(1, 0)
+            .unwrap_err()
+            .diagnostic
+            .contains("empty_assertions"));
+    }
+
+    #[test]
+    fn q28_false_idle_with_live_player_is_not_release() {
+        let lifecycle = LifecycleManifest {
+            current: Some(PlayerStateManifest::default()),
+            ..released_lifecycle()
+        };
+        assert!(!crate::session::lifecycle_release_confirmed(
+            Some(&lifecycle),
+            false
+        ));
+    }
+
+    #[test]
+    fn q29_background_painted_does_not_override_occlusion() {
+        let lifecycle = released_lifecycle();
+        assert!(crate::session::lifecycle_release_confirmed(
+            Some(&lifecycle),
+            false
+        ));
+        let mut report = crate::window::VisibilityReport::unavailable(
+            "agent-01",
+            "capture",
+            Rect::new(0, 0, 64, 36).unwrap(),
+            "occluded".into(),
+        );
+        report.actual = Some(Rect::new(0, 0, 96, 54).unwrap());
+        let failure = coverage_failure(&report);
+        assert_eq!(failure.status, OutcomeStatus::Unknown);
+        assert!(failure.diagnostic.contains("participant=agent-01"));
+        assert!(failure.diagnostic.contains("reason=occluded"));
+        assert!(failure.diagnostic.contains("width: 64, height: 36"));
+        assert!(failure.diagnostic.contains("width: 96, height: 54"));
+    }
+
+    #[test]
+    fn q34_missing_release_confirmation_is_not_idle_success() {
+        let lifecycle = LifecycleManifest {
+            retired: vec![PlayerStateManifest::default()],
+            ..released_lifecycle()
+        };
+        assert!(!crate::session::lifecycle_release_confirmed(
+            Some(&lifecycle),
+            false
+        ));
+    }
+
+    #[test]
+    fn q35_expected_and_actual_agent_counts_must_match() {
+        assert!(validate_capture_counts(3, 2, 3, 3).is_err());
+        assert!(validate_capture_counts(3, 3, 3, 2).is_err());
+        assert!(validate_capture_counts(3, 3, 3, 3).is_ok());
     }
 }
