@@ -539,6 +539,7 @@ export function buildViewerChrome(
 		presentationToolbar,
 		regions,
 		dispose() {
+			presentationToolbar.dispose();
 			stopNotesHeight();
 			stopChromeState();
 		},
@@ -561,8 +562,8 @@ export function buildViewerChrome(
 		},
 		setPresenting(presenting) {
 			root.classList.toggle('pptxv-presenting', presenting);
-			// The bar owns a 1s timer and two document listeners; both are armed
-			// only for the duration of the show.
+			// The bar owns an auto-hide timer and a document mousemove listener;
+			// both are armed only for the duration of the show.
 			presentationToolbar.setPresenting(presenting);
 		},
 		setQuickAccessPosition(position) {

@@ -40,6 +40,7 @@ export class OoxmlAdapter {
 
   private host: HTMLElement | null = null;
   private viewer: PptxViewerInstance | null = null;
+  private cleanupError: Error | null = null;
   private generation = 0;
   private pendingLoad: PendingLoad | null = null;
   private stateTimer: number | null = null;
@@ -407,17 +408,33 @@ export class OoxmlAdapter {
       this.scheduleStateRefresh();
     } catch (error) {
       this.settleLoad(error instanceof Error ? error : new Error(String(error)));
-      if (this.viewer === viewer) this.destroyViewer();
+      let cleanupFailure = this.cleanupError;
+      if (viewer === null) {
+        cleanupFailure ??= new Error('OOXML viewer constructor did not return an instance; release unconfirmed');
+      }
+      if (this.viewer === viewer) {
+        try {
+          this.destroyViewer();
+        } catch (cause) {
+          cleanupFailure = cause instanceof Error ? cause : new Error(String(cause));
+        }
+      }
       const cancelled = error instanceof LoadCancelled || (error as Error)?.name === 'CancelledError';
       this.state.loaded = false;
       this.state.loading = false;
-      this.state.phase = cancelled ? 'closed' : 'error';
-      this.state.lastAction = cancelled
-        ? 'closed'
-        : error instanceof Error
-          ? error.message
-          : String(error);
+      this.state.phase = cancelled && !cleanupFailure ? 'closed' : 'error';
+      this.state.lastAction = cleanupFailure
+        ? `error: ${cleanupFailure.message}`
+        : cancelled
+          ? 'closed'
+          : error instanceof Error
+            ? error.message
+            : String(error);
       this.emit();
+      if (cleanupFailure) {
+        const original = error instanceof Error ? error.message : String(error);
+        throw new Error(`${original}; PSE cleanup: ${cleanupFailure.message}`);
+      }
       throw error;
     }
   }
@@ -429,8 +446,17 @@ export class OoxmlAdapter {
       this.stateTimer = null;
     }
     this.settleLoad(new LoadCancelled());
-    this.destroyViewer();
-    this.host?.replaceChildren();
+    let failure = this.cleanupError;
+    try {
+      this.destroyViewer();
+    } catch (error) {
+      failure = error instanceof Error ? error : new Error(String(error));
+    }
+    try {
+      this.host?.replaceChildren();
+    } catch (error) {
+      failure ??= error instanceof Error ? error : new Error(String(error));
+    }
     this.interactions = null;
     this.interactiveRegions = [];
     this.interactiveTriggers = [];
@@ -445,15 +471,19 @@ export class OoxmlAdapter {
       slideCount: 0,
       stepIndex: 0,
       stepCount: null,
-      phase: 'closed',
+      phase: failure ? 'error' : 'closed',
       animationRunning: false,
       isComplete: true,
       isAtEnd: true,
       presenting: false,
-      lastAction: 'closed',
+      lastAction: failure ? `error: ${failure.message}` : 'closed',
       media: [],
     };
+    if (failure) {
+      this.cleanupError = failure;
+    }
     this.emit();
+    if (failure) throw failure;
   }
 
   async nextStep(): Promise<ActionOutcome> {
@@ -647,23 +677,29 @@ export class OoxmlAdapter {
     }
   }
 
-  private stopMedia(): void {
+  private stopMedia(): Error | null {
     const players = new Set(this.trackedMedia);
     if (this.host) {
       for (const player of this.host.querySelectorAll<HTMLMediaElement>('video,audio')) {
         players.add(player);
       }
     }
+    let failure: Error | null = null;
     for (const player of players) {
       try {
         player.pause();
+      } catch (error) {
+        failure ??= error instanceof Error ? error : new Error(String(error));
+      }
+      try {
         player.currentTime = 0;
-      } catch {
-        // A detached or not-yet-seekable element is already releasing its resource.
+      } catch (error) {
+        failure ??= error instanceof Error ? error : new Error(String(error));
       }
     }
     this.trackedMedia.clear();
     this.lastMediaSignature = '';
+    return failure;
   }
 
   private async runAction(action: 'next' | 'previous' | 'complete'): Promise<ActionOutcome> {
@@ -824,14 +860,21 @@ export class OoxmlAdapter {
   }
 
   private destroyViewer(): void {
-    this.stopMedia();
+    const mediaError = this.stopMedia();
     const viewer = this.viewer;
     this.viewer = null;
-    if (!viewer) return;
-    try {
-      viewer.destroy();
-    } catch {
-      // A partially constructed viewer may already have released its DOM.
+    let destroyError: Error | null = null;
+    if (viewer) {
+      try {
+        viewer.destroy();
+      } catch (error) {
+        destroyError = error instanceof Error ? error : new Error(String(error));
+      }
+    }
+    const failure = destroyError ?? mediaError;
+    if (failure) {
+      this.cleanupError = failure;
+      throw failure;
     }
   }
 

@@ -11,12 +11,20 @@
         { "id": "add-pdf", "type": "add_material", "params": { "path": "tests/fixtures/3.0/pdf_10_slides.pdf", "name": "pdf" } },
         { "id": "add-image", "type": "add_material", "params": { "path": "tests/fixtures/3.0/image_1920x1080.png", "name": "image" } },
         { "id": "add-video", "type": "add_material", "params": { "path": "tests/fixtures/3.0/video_10s.mp4", "name": "video" }, "timeout_ms": 60000 },
-        { "id": "metrics-warm", "type": "metrics", "params": { "checkpoint": "warm" } },
+        { "id": "metrics-initial", "type": "metrics", "params": { "checkpoint": "initial" } },
         { "id": "switches-100", "type": "switching_stress", "params": { "transitions": 100 } },
         { "id": "group-reset-final", "type": "force_reset", "params": { "participant": null }, "timeout_ms": 60000 },
         { "id": "close-after-reset", "type": "close", "timeout_ms": 60000 },
         { "id": "background-final", "type": "capture", "params": { "name": "background-final", "participant": null, "assertion": { "kind": "reference", "reference": "assets/background.png", "cover": true, "expect_released": true } } },
-        { "id": "metrics-final", "type": "metrics", "params": { "checkpoint": "final" } }
+        { "id": "metrics-final", "type": "metrics", "params": { "checkpoint": "final" } },
+        { "id": "idle-30-1", "type": "observe", "params": { "duration_ms": 10000 } },
+        { "id": "idle-30-2", "type": "observe", "params": { "duration_ms": 10000 } },
+        { "id": "idle-30-3", "type": "observe", "params": { "duration_ms": 10000 } },
+        { "id": "metrics-idle-30", "type": "metrics", "params": { "checkpoint": "idle-30s" } },
+        { "id": "idle-60-1", "type": "observe", "params": { "duration_ms": 10000 } },
+        { "id": "idle-60-2", "type": "observe", "params": { "duration_ms": 10000 } },
+        { "id": "idle-60-3", "type": "observe", "params": { "duration_ms": 10000 } },
+        { "id": "metrics-idle-60", "type": "metrics", "params": { "checkpoint": "idle-60s" } }
       ]
     }
   ]

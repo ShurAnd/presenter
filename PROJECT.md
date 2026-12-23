@@ -206,7 +206,14 @@ EventSeq/EventGap, bounded queues и повторную синхронизаци
 Production GUI — Tauri 2, React, TypeScript и WebView2. Release встраивает
 `frontend/dist` через custom protocol. `StageHost` исполняет локальные effects,
 `PreviewHost` — preview/thumbnails, `OfflineHost` — пакеты оригинальных материалов. Preview bytes
-передаются как resources с ограниченным lifecycle и освобождением Blob URL.
+передаются как resources с ограниченным lifecycle и освобождением Blob URL. Headless PreviewHost
+забирает и освобождает `TexturesDelta` каждую итерацию: RGBA старых поколений не накапливаются,
+а полезные disk cache и ограниченные texture metadata сохраняются.
+PSE detach получает фактический cleanup result: Closed/Released допускается только после успешного
+destroy/media cleanup; ошибка сохраняет lease и возвращает Failed/Unconfirmed. Agent синхронно
+скрывает PSE surface после identity check и до освобождения lease.
+При уничтожении PSE `ViewerChrome.dispose()` освобождает presentation toolbar: его `dispose()`
+снимает `document.mousemove` и auto-hide timer, не удерживая старое поколение WebView2.
 Agent имеет отдельный Runtime/API 1; смена роли использует общий `ShellState`.
 
 ## Fleet, синхронизация и форматы

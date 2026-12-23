@@ -176,9 +176,12 @@ pub struct OoxmlMediaProbe {
 struct State {
     leases: BTreeMap<u64, Lease>,
     retired: BTreeMap<u64, Lease>,
-    /// Viewer уже уничтожен frontend cleanup, но application Close ещё не
-    /// доставлен. Reattach снимает эту отметку до исполнения новых operations.
+    /// Viewer подтверждённо уничтожен frontend cleanup, но application Close
+    /// ещё не доставлен. Reattach снимает эту отметку до новых operations.
     detached: BTreeSet<u64>,
+    /// Cleanup завершился ошибкой: attachment можно снять, но resource release
+    /// остаётся неподтверждённым и не превращается в Closed.
+    cleanup_unconfirmed: BTreeMap<u64, String>,
     players: BTreeMap<String, Player>,
     operations: VecDeque<PendingOperation>,
     outbound: OutboundQueue,
@@ -397,6 +400,7 @@ impl OoxmlHost {
                     interactive_triggers,
                     embedded_media,
                 };
+                state.cleanup_unconfirmed.remove(generation);
                 state.leases.insert(*generation, lease);
                 OoxmlPlayerOperation {
                     effect_id: (*id).into(),
@@ -640,7 +644,11 @@ impl OoxmlHost {
         Ok(claim_operations(&mut state, &request.player_instance))
     }
 
-    pub fn detach(&self, request: OoxmlPlayerRequest) -> ApiResult<()> {
+    pub fn detach(
+        &self,
+        request: OoxmlPlayerRequest,
+        cleanup: Option<presentator_api::OoxmlPlayerCleanup>,
+    ) -> ApiResult<()> {
         validate_version(
             request.api_version,
             request.runtime_instance_id.to_u64(),
@@ -649,7 +657,7 @@ impl OoxmlHost {
         let current_authority = self.handle.snapshot().show.playback.authority_epoch;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         validate_player_in_state(&state, &request.player_instance)?;
-        detach_player(&mut state, &request, current_authority)?;
+        detach_player(&mut state, &request, current_authority, cleanup)?;
         drop(state);
         self.flush();
         Ok(())
@@ -1380,6 +1388,21 @@ fn apply_close(state: &mut State, id: u64, generation: u64) -> Result<(), String
     state.operations.retain(|pending| {
         pending.operation.engine_generation.to_u64() != generation
     });
+    if let Some(error) = state.cleanup_unconfirmed.get(&generation).cloned() {
+        state.pending_close = Some(CloseIntent {
+            generation,
+            cancelled,
+            waiters: VecDeque::from([id]),
+            physical_effect_id: None,
+            terminal: Some(CloseTerminal {
+                status: EffectStatus::Failed,
+                error: Some(format!("OOXML resource release не подтверждён: {error}")),
+                observation: None,
+            }),
+        });
+        promote_close_intent(state);
+        return Ok(());
+    }
     let viewer_closed = open_never_claimed
         || (state.detached.remove(&generation)
             && lease.as_ref().is_some_and(|lease| {
@@ -1388,8 +1411,8 @@ fn apply_close(state: &mut State, id: u64, generation: u64) -> Result<(), String
                 })
             }));
     let physical_effect_id = if viewer_closed {
-        // detach вызывается только после engine.close/destroyViewer. Если Close
-        // пришёл позже detach, повторный player для него не требуется.
+        // Отметка detached выставляется только по явному cleanup Released.
+        // Close после такого detach не требует повторного frontend player.
         retire_lease(state, generation);
         None
     } else {
@@ -1462,6 +1485,7 @@ fn detach_player(
     state: &mut State,
     request: &OoxmlPlayerRequest,
     current_authority: u64,
+    cleanup: Option<presentator_api::OoxmlPlayerCleanup>,
 ) -> ApiResult<()> {
     let player_instance = request.player_instance.as_str();
     let generation = state.players.get(player_instance).map(|player| player.lease.generation);
@@ -1475,16 +1499,26 @@ fn detach_player(
                 && pending.operation.effect_id.to_u64() == effect_id
         })
     });
-    if let Some(index) = close {
-        // Frontend вызывает detach только после destroyViewer/engine.close.
-        // Поэтому исчезнувший WebView player может подтвердить именно уже
-        // запрошенный Close, но обычный detach для reload сохраняет lease.
+    if let Some(index) = close.filter(|_| cleanup.is_some()) {
         let operation = state.operations[index].operation.clone();
         let material_id = operation
             .material_id
             .ok_or_else(|| ApiError::invalid("OOXML Close без MaterialId"))?;
         let previous_claim = state.operations[index].claimed_by.clone();
         state.operations[index].claimed_by = Some(player_instance.to_string());
+        let (phase, outcome, error) = match &cleanup {
+            Some(presentator_api::OoxmlPlayerCleanup::Released) => (
+                OoxmlPlayerPhase::Closed,
+                OoxmlOperationOutcome::Completed,
+                None,
+            ),
+            Some(presentator_api::OoxmlPlayerCleanup::Failed { error }) => (
+                OoxmlPlayerPhase::Failed,
+                OoxmlOperationOutcome::Failed,
+                Some(bounded_cleanup_error(error)),
+            ),
+            None => unreachable!("close filtered by cleanup evidence"),
+        };
         let observation = OoxmlPlayerObservation {
             api_version: request.api_version,
             runtime_instance_id: request.runtime_instance_id.clone(),
@@ -1495,8 +1529,8 @@ fn detach_player(
             group_id: operation.group_id,
             authority_epoch: operation.authority_epoch,
             effect_id: Some(operation.effect_id.clone()),
-            operation_outcome: Some(OoxmlOperationOutcome::Completed),
-            phase: OoxmlPlayerPhase::Closed,
+            operation_outcome: Some(outcome),
+            phase,
             observed_slide: None,
             total_slides: None,
             observed_step: None,
@@ -1505,7 +1539,7 @@ fn detach_player(
             navigation: None,
             trigger: None,
             media: None,
-            error: None,
+            error,
         };
         if let Err(error) = accept_observation(state, observation, current_authority) {
             if let Some(pending) = state.operations.get_mut(index) {
@@ -1514,23 +1548,55 @@ fn detach_player(
             return Err(error);
         }
         presentator_diagnostics::jlog!(
-            "[TauriOoxml] LIFECYCLE_DETACH_CLOSE player={} effect={} generation={}",
+            "[TauriOoxml] LIFECYCLE_DETACH_CLOSE player={} effect={} generation={} outcome={:?}",
             player_instance,
             operation.effect_id,
-            operation.engine_generation
+            operation.engine_generation,
+            outcome
         );
     }
     if let Some(generation) = generation.filter(|generation| state.leases.contains_key(generation)) {
-        state.detached.insert(generation);
-        while state.detached.len() > 128 {
-            if let Some(oldest) = state.detached.iter().next().copied() {
-                state.detached.remove(&oldest);
+        match &cleanup {
+            Some(presentator_api::OoxmlPlayerCleanup::Released) => {
+                state.cleanup_unconfirmed.remove(&generation);
+                state.detached.insert(generation);
+                while state.detached.len() > 128 {
+                    if let Some(oldest) = state.detached.iter().next().copied() {
+                        state.detached.remove(&oldest);
+                    }
+                }
+            }
+            Some(presentator_api::OoxmlPlayerCleanup::Failed { error }) => {
+                state.detached.remove(&generation);
+                state
+                    .cleanup_unconfirmed
+                    .insert(generation, bounded_cleanup_error(error));
+                while state.cleanup_unconfirmed.len() > 128 {
+                    if let Some(oldest) = state.cleanup_unconfirmed.keys().next().copied() {
+                        state.cleanup_unconfirmed.remove(&oldest);
+                    }
+                }
+            }
+            None => {
+                state.detached.remove(&generation);
             }
         }
     }
     handoff_operations(state, None)?;
     state.players.remove(player_instance);
     Ok(())
+}
+
+fn bounded_cleanup_error(error: &str) -> String {
+    let mut bounded = error.to_string();
+    if bounded.len() > 2048 {
+        let mut boundary = 2048;
+        while !bounded.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        bounded.truncate(boundary);
+    }
+    bounded
 }
 
 fn accept_observation(
@@ -1913,6 +1979,8 @@ fn flush_outbound(
 
 fn retire_lease(state: &mut State, generation: u64) {
     if let Some(lease) = state.leases.remove(&generation) {
+        state.cleanup_unconfirmed.remove(&generation);
+        state.detached.remove(&generation);
         state.retired.insert(generation, lease);
         while state.retired.len() > 128 {
             if let Some(oldest) = state.retired.keys().next().copied() {
@@ -2446,7 +2514,13 @@ mod tests {
         apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
         state.operations[0].operation.authority_epoch = 9.into();
 
-        detach_player(&mut state, &player_request(), 12).unwrap();
+        detach_player(
+            &mut state,
+            &player_request(),
+            12,
+            Some(presentator_api::OoxmlPlayerCleanup::Released),
+        )
+        .unwrap();
 
         assert!(state.leases.is_empty());
         assert!(state.players.is_empty());
@@ -2465,7 +2539,7 @@ mod tests {
     fn ordinary_detach_preserves_lease_for_reattach() {
         let mut state = state_with_player();
 
-        detach_player(&mut state, &player_request(), 3).unwrap();
+        detach_player(&mut state, &player_request(), 3, None).unwrap();
 
         assert!(state.players.is_empty());
         assert_eq!(state.leases.len(), 1);
@@ -2476,7 +2550,13 @@ mod tests {
     #[test]
     fn close_after_viewer_detach_completes_without_requiring_a_player() {
         let mut state = state_with_player();
-        detach_player(&mut state, &player_request(), 3).unwrap();
+        detach_player(
+            &mut state,
+            &player_request(),
+            3,
+            Some(presentator_api::OoxmlPlayerCleanup::Released),
+        )
+        .unwrap();
         assert!(state.detached.contains(&GENERATION));
 
         apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
@@ -2487,6 +2567,67 @@ mod tests {
         assert!(state.pending_close.is_none());
         assert_eq!(results(&state), vec![(CLOSE_ID, GENERATION, EffectStatus::Completed)]);
         assert!(state.retired.contains_key(&GENERATION));
+    }
+
+    #[test]
+    fn failed_cleanup_fails_close_without_releasing_lease() {
+        let mut state = state_with_player();
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+        state.operations[0].operation.authority_epoch = 9.into();
+
+        detach_player(
+            &mut state,
+            &player_request(),
+            12,
+            Some(presentator_api::OoxmlPlayerCleanup::Failed {
+                error: "viewer.destroy failed".into(),
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(state.leases.len(), 1);
+        assert!(!state.retired.contains_key(&GENERATION));
+        assert!(state.cleanup_unconfirmed.contains_key(&GENERATION));
+        assert_eq!(results(&state), vec![(CLOSE_ID, GENERATION, EffectStatus::Failed)]);
+        assert!(state.outbound.critical.iter().any(|command| matches!(
+            command,
+            AppCommand::Show(ShowCommand::LocalEngine(observation))
+                if observation.phase == PlaybackPhase::Failed
+                    && observation.generation == EngineGeneration(GENERATION)
+        )));
+    }
+
+    #[test]
+    fn close_after_failed_cleanup_does_not_synthesize_resource_release() {
+        let mut state = state_with_player();
+        detach_player(
+            &mut state,
+            &player_request(),
+            3,
+            Some(presentator_api::OoxmlPlayerCleanup::Failed {
+                error: "media cleanup failed".into(),
+            }),
+        )
+        .unwrap();
+
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+
+        assert_eq!(state.leases.len(), 1);
+        assert!(!state.retired.contains_key(&GENERATION));
+        assert_eq!(results(&state), vec![(CLOSE_ID, GENERATION, EffectStatus::Failed)]);
+    }
+
+    #[test]
+    fn detach_without_cleanup_evidence_does_not_complete_close() {
+        let mut state = state_with_player();
+        apply_close(&mut state, CLOSE_ID, GENERATION).unwrap();
+
+        detach_player(&mut state, &player_request(), 3, None).unwrap();
+
+        assert_eq!(state.leases.len(), 1);
+        assert!(state.pending_close.is_some());
+        assert_eq!(state.operations.len(), 1);
+        assert!(results(&state).is_empty());
     }
 
     #[test]

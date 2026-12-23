@@ -179,8 +179,9 @@ pub fn ooxml_player_pending(
 pub fn ooxml_player_detach(
     state: ManagedState<'_>,
     request: OoxmlPlayerRequest,
+    cleanup: Option<presentator_api::OoxmlPlayerCleanup>,
 ) -> ApiResult<()> {
-    state.controller()?.ooxml.detach(request)
+    state.controller()?.ooxml.detach(request, cleanup)
 }
 
 #[tauri::command(rename_all = "camelCase")]

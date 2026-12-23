@@ -106,6 +106,17 @@ impl MetricSampler {
             timestamp_ms: presentator_visual_lab::report::now_ms(),
             monotonic_elapsed_ms: started.elapsed().as_millis() as u64,
             processes: selected.into_values().collect(),
+            lifecycles: manifest
+                .participants
+                .iter()
+                .filter_map(|participant| {
+                    participant
+                        .lifecycle
+                        .clone()
+                        .map(|lifecycle| (participant.participant_id.clone(), lifecycle))
+                })
+                .collect(),
+            preview: super::preview_host::resource_diagnostics(),
         })
     }
 
@@ -169,7 +180,9 @@ fn fill_process_metric(
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
     };
     use windows::Win32::System::Threading::{
-        GetProcessHandleCount, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetGuiResources, GetProcessHandleCount, GetProcessTimes, OpenProcess,
+        QueryFullProcessImageNameW, GR_GDIOBJECTS, GR_USEROBJECTS,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     metric.parent_pid = processes
         .iter()
@@ -188,6 +201,11 @@ fn fill_process_metric(
             let ticks = |value: FILETIME| {
                 ((value.dwHighDateTime as u64) << 32) | value.dwLowDateTime as u64
             };
+            metric.creation_time_ms = Some(
+                ticks(creation)
+                    .saturating_sub(116_444_736_000_000_000)
+                    / 10_000,
+            );
             let total = (ticks(kernel) + ticks(user)) as f64 / 10_000_000.0;
             metric.cpu_seconds_total = Some(total);
             if let Some((previous_total, at)) = previous {
@@ -215,6 +233,23 @@ fn fill_process_metric(
         if GetProcessHandleCount(process, &mut handles).is_ok() {
             metric.handle_count = Some(handles);
         }
+        metric.gdi_object_count = Some(GetGuiResources(process, GR_GDIOBJECTS));
+        metric.user_object_count = Some(GetGuiResources(process, GR_USEROBJECTS));
+        let mut image_name = [0u16; 260];
+        let mut image_len = image_name.len() as u32;
+        if QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(image_name.as_mut_ptr()),
+            &mut image_len,
+        )
+        .is_ok()
+        {
+            let path = String::from_utf16_lossy(&image_name[..image_len as usize]);
+            metric.process_name = Path::new(&path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
+        }
         let _ = CloseHandle(process);
     }
     metric.hwnd_count = Some(presentator_visual_lab::window::enumerate_pid_windows(metric.pid).len());
@@ -222,6 +257,16 @@ fn fill_process_metric(
         .iter()
         .find(|(pid, _)| *pid == metric.pid)
         .and_then(|_| thread_count(metric.pid));
+    classify_shared_webview(metric);
+}
+
+fn classify_shared_webview(metric: &mut ProcessMetric) {
+    if metric.role.ends_with(":child")
+        && metric.process_name.as_deref() == Some("msedgewebview2.exe")
+    {
+        metric.role = "shared:webview2".into();
+        metric.attribution.push_str("; not_uniquely_attributable_to_one_participant");
+    }
 }
 
 #[cfg(windows)]
@@ -249,5 +294,24 @@ fn thread_count(pid: u32) -> Option<u32> {
         }
         let _ = CloseHandle(snapshot);
         Some(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webview_descendants_are_not_charged_to_controller_or_one_agent() {
+        let mut metric = base_metric("controller:child", 10, "descendant_of=1");
+        metric.process_name = Some("msedgewebview2.exe".into());
+        classify_shared_webview(&mut metric);
+        assert_eq!(metric.role, "shared:webview2");
+        assert!(metric.attribution.contains("not_uniquely_attributable"));
+
+        let mut rust = base_metric("agent-01:child", 11, "descendant_of=2");
+        rust.process_name = Some("presentator.exe".into());
+        classify_shared_webview(&mut rust);
+        assert_eq!(rust.role, "agent-01:child");
     }
 }

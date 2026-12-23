@@ -12,7 +12,6 @@
 | PSE-001 | P0 | PSE lifecycle | Продолжить поиск intermittent PSE Open/Close Failed и `pse_close_timeout` на физических Agent; attach race исправлен, одиночные same-host серии проходят, длинная combined matrix иногда оставляет следующий Start queued | OPEN |
 | SWITCH-001 | P0 | Recovery/Visual Lab | `Video → reconnect → PPTX` (`switching-stress/switch-061`): `p1553-stress-r1` оставил PSE Agent в Preparing без нового Open; `p1553-stress-r2`/fault-r3 дали participant_count_mismatch на границе присоединения. Сохранять UNCONFIRMED до доказанного Start/Shown/release; не приравнивать успешный isolated replay к исправлению | OPEN |
 | QUEUE-002 | P2 | Engines/Queues | Ограничить PDF/Image/Video result channels с сохранением terminal release и latest-frame semantics | OPEN |
-| RES-001 | P1 | Resources/Switching | Исследовать устойчивый рост private bytes/handles в `switching-stress`: `p1553-stress-r5` показал private 649510912→3241381888 B к switch-100; `p1553-stress-r7` повторил рост 655454208→3441954816 B, после Reset 3074770688 B. Нужны per-PID allocation/cache attribution и повторяемая серия; малый working-set drift не считать доказательством утечки | OPEN |
 | FLEET-004 | P0 | Fleet Controller | Не останавливать весь Controller при критическом FleetEvent overflow; обеспечить per-Agent terminal buffers/resync и тест paused Runtime | OPEN |
 | ARCH-001 | P1 | Architecture v3 | Выполнять поэтапную миграцию по `architecture/ROADMAP_V3.md`; исходники, доказательства и границы отказов — `architecture/ARCHITECTURE_V3.md` | OPEN |
 | TEST-001 | P2 | Native diagnostics | Восстановить SHA-matching `Presentator_1421_coordinates.json` и `Presentator_143_media_coordinates.json`; в исходном дереве они отсутствовали, runners принимают явный `-CoordinatesFile` | BLOCKED |
@@ -54,10 +53,6 @@
 | BUILD-002 | P3 | Distribution | Рассмотреть установщик и обновление только отдельным заданием; текущая поставка — один EXE | OPEN |
 | BUILD-003 | P3 | Cross-platform checks | Выполнить доступные non-Windows checks нейтральных crates; production приложение остаётся Windows | OPEN |
 | OOXML-001 | P2 | Vendored viewer | При обновлении upstream контролируемо перенести patches, пересобрать dist/locales и повторить PSE matrix | OPEN |
-
-## №15.5.5 — память и подтверждение PSE release
-
-RES-001 остаётся открытым. Дополнительно проверить достоверность подтверждения освобождения PSE: `engine.close().finally()` выполняет `ooxmlDetach`, а `viewer.destroy()` может подавлять ошибку. Нужен отдельный evidence проверки фактического release; в рамках удаления Raster эта проблема не исследуется.
 
 ## Правила ведения
 

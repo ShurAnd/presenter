@@ -14,6 +14,13 @@
 - Сохранённые настройки Raster идемпотентно мигрируют в PSE; остальные настройки, Native, Application API 1 и Fleet Protocol 4 сохранены. Старые Raster-команды диагностируемо отклоняются, новые offline-пакеты содержат только оригинальные материалы.
 - Visual Test Lab по умолчанию запускает PSE, Native и второй независимый PSE; добавлен сценарий `dual-pse`, 100-переходный switching-stress сохранён.
 
+### Стабильность памяти и PSE release
+
+- Устранено накопление полноразмерных RGBA preview в headless Tauri `PreviewHost`: pending `TexturesDelta` забирается и освобождается каждую итерацию, дисковый кэш и texture LRU сохранены. Добавлен fail-first regression на повторные preview generations.
+- PSE detach больше не подтверждает release через `finally`: frontend передаёт фактический cleanup result, ошибки destroy/media/constructor оставляют lease и дают Failed/Unconfirmed. Успешный React cleanup завершает matching Close ровно один раз; Application API 1 и identity guards сохранены. Agent синхронно скрывает PSE surface после identity check и до освобождения lease.
+- Устранено удержание завершённых PSE поколений через `document.mousemove`: chrome cleanup теперь вызывает `presentationToolbar.dispose()`, снимая listener и auto-hide timer. Добавлены fail-first regression через production `buildViewerChrome` и сопровождаемый vendored patch с обновлённым dist.
+- Visual Lab собирает process creation/name, GDI/USER counters и lifecycle snapshots, поддерживает Preview-only серии и согласованный StageHost primary после Reset; switching-stress дополнен initial/warm/switch-10 и idle-30/60 замерами.
+
 ### Обслуживание репозитория
 
 - Удалены накопленные review/evidence-артефакты и изолированный OOXML prototype.

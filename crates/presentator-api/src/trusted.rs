@@ -541,6 +541,15 @@ pub struct OoxmlPlayerRequest {
     pub player_instance: String,
 }
 
+/// Результат физического cleanup конкретного frontend player. Это отдельный
+/// аргумент внутреннего detach IPC, а не новое поле Application API v1 request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum OoxmlPlayerCleanup {
+    Released,
+    Failed { error: String },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OoxmlPlayerObservation {

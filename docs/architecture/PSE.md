@@ -48,15 +48,26 @@ bridge с player/generation/operation identity. Semantic outcome разделя�
 слайд и animation phase. Неизвестная фаза публикуется как Unknown/Limited.
 
 Attach, выдача pending и detach атомарны относительно текущего player. Повторный attach той же
-generation получает незавершённые Open/Close; старый detach не удаляет replacement. Agent detach
-вызывается после фактического `engine.close()` и может завершить matching Close, включая ещё не
-выданный frontend Close, если React unmount произошёл до отдельного observation. Если Close приходит после detach, lease
-сохраняется до этого вызова и затем завершается без нового frontend. До первого attach viewer не
-создан, поэтому Close освобождает unclaimed Open без ожидания несуществующего callback. Во всех
-остальных случаях отсутствие callback остаётся Unconfirmed. Получение одноразовой
-Next/Previous/Trigger/Media/LastViewed не доказывает исполнение: после замены player такая операция
-получает Failed/Unconfirmed и не replay-ится автоматически. Reset сохраняет lease до соответствующего
-Closed или честного terminal failure.
+generation получает незавершённые Open/Close; старый detach не удаляет replacement. Внутренний
+Tauri detach IPC дополнительно принимает результат физического cleanup отдельным аргументом,
+не меняя Application API 1 и поля `OoxmlPlayerRequest`: `released` сообщается только после
+resolved `engine.close()`, включая `viewer.destroy()` и media cleanup. Такой detach завершает
+matching Close, включая ещё не выданный frontend Close после React unmount; Close после успешного
+detach освобождает lease ровно один раз без нового frontend. На Agent `Closed` и успешный
+cleanup detach синхронно скрывают PSE HWND до освобождения lease; identity проверяется до этого
+действия, а ошибка скрытия оставляет Close неподтверждённым. Обычный detach без evidence не
+завершает Close и допускает handoff на reattach.
+
+Исключение destroy/media cleanup либо отказ `engine.close()` передаётся как `failed` с диагностикой:
+attachment снимается, но lease и физическое ownership сохраняются, Close получает Failed/Unconfirmed,
+а Closed/ResourceReleased не синтезируется. Исключение конструктора до возврата viewer instance также
+считается неподтверждённым cleanup. До вызова конструктора unclaimed Open закрывается без ожидания
+несуществующего callback. `ViewerChrome.dispose()` вызывает `presentationToolbar.dispose()`:
+document mousemove и auto-hide timer освобождаются вместе с chrome, поэтому persistent document
+не сохраняет container завершённого viewer. Патч и пересобранный dist находятся в vendored viewer.
+Получение одноразовой Next/Previous/Trigger/Media/LastViewed не доказывает
+исполнение: после замены player такая операция получает Failed/Unconfirmed и не replay-ится
+автоматически. Reset сохраняет lease до соответствующего Closed или честного terminal failure.
 
 PSE Agent и PSE Controller имеют отдельные production adapters общего Player API. Они исполняют
 typed Next/Previous/GoTo/trigger/media/Rebind через существующие PseBridge/OoxmlHost; semantic

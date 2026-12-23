@@ -20,7 +20,7 @@ type OoxmlTransport = Pick<ApplicationClient,
   | 'ooxmlResourceBytes'
 >;
 import { OoxmlAdapter } from './adapter';
-import { attachOoxmlPlayer, errorMessage, isCancellation, isStaleObservationError, observationFor } from './lifecycle';
+import { attachOoxmlPlayer, detachOoxmlAfterCleanup, errorMessage, isCancellation, isStaleObservationError, observationFor } from './lifecycle';
 import { performOoxmlOperation } from './navigation';
 import { loadOoxmlBytes } from './resources';
 import type {
@@ -67,7 +67,10 @@ export function OoxmlPlayer({
   authorityRef.current = playback.authority_epoch;
 
   useEffect(() => {
-    if (playback.phase === 'closing') void adapter.current?.close();
+    const engine = adapter.current;
+    if (playback.phase === 'closing' && engine) {
+      void engine.close().catch((cause) => setError(errorMessage(cause)));
+    }
   }, [playback.phase]);
 
   useEffect(() => {
@@ -77,6 +80,7 @@ export function OoxmlPlayer({
     let isPresented = false;
     let session: OoxmlPlayerSession | null = null;
     let openPromise: Promise<void>;
+    let cleanupPromise: Promise<void> | null = null;
     const mountStartedAt = performance.now();
     void transport.ooxmlLifecycle('mount', playback.engine_generation).catch(() => {});
     const engine = new OoxmlAdapter();
@@ -216,15 +220,36 @@ export function OoxmlPlayer({
         void report(current.animationRunning ? 'playing' : 'ready');
       }
     });
+    const cleanup = (): Promise<void> => {
+      if (cleanupPromise) return cleanupPromise;
+      const playerInstance = session?.player_instance;
+      if (!playerInstance) return Promise.resolve();
+      cleanupPromise = detachOoxmlAfterCleanup(engine, transport, playerInstance).catch((cause) => {
+        void transport.ooxmlLifecycle(
+          `detach_failed:${errorMessage(cause).slice(0, 512)}`,
+          identity.generation,
+        ).catch(() => {});
+      });
+      return cleanupPromise;
+    };
 
     const execute = async (operation: OoxmlPlayerOperation) => {
       if (!alive || closed || !session) return;
       session.authority_epoch = operation.authority_epoch ?? authorityRef.current;
       session.show_id = operation.show_id ?? session.show_id;
       if (operation.action === 'close') {
-        await engine.close();
-        closed = true;
-        await report('closed', { effectId: operation.effect_id, outcome: 'completed' });
+        try {
+          await engine.close();
+          closed = true;
+          await report('closed', { effectId: operation.effect_id, outcome: 'completed' });
+        } catch (cause) {
+          closed = true;
+          await report('failed', {
+            effectId: operation.effect_id,
+            outcome: 'failed',
+            error: errorMessage(cause),
+          });
+        }
         return;
       }
       try {
@@ -267,8 +292,16 @@ export function OoxmlPlayer({
           session.show_id = close.show_id ?? session.show_id;
         }
         closed = true;
-        await engine.close();
-        await report('closed', { effectId: close.effect_id, outcome: 'completed' });
+        try {
+          await engine.close();
+          await report('closed', { effectId: close.effect_id, outcome: 'completed' });
+        } catch (cause) {
+          await report('failed', {
+            effectId: close.effect_id,
+            outcome: 'failed',
+            error: errorMessage(cause),
+          });
+        }
         return;
       }
       for (const operation of operations) await execute(operation);
@@ -279,7 +312,7 @@ export function OoxmlPlayer({
         session = await attachOoxmlPlayer(transport, identity, () => alive && !closed);
         void transport.ooxmlLifecycle(`attached:${Math.round(performance.now() - mountStartedAt)}ms`, identity.generation).catch(() => {});
         if (!alive) {
-          await transport.ooxmlDetach(session.player_instance).catch(() => {});
+          await cleanup();
           return;
         }
         openPromise = (async () => {
@@ -359,10 +392,7 @@ export function OoxmlPlayer({
       engine.onInteractiveTrigger = null;
       engine.onMediaInteraction = null;
       engine.onProbeRegions = null;
-      const playerInstance = session?.player_instance;
-      void engine.close().finally(() => {
-        if (playerInstance) void transport.ooxmlDetach(playerInstance).catch(() => {});
-      });
+      void cleanup();
       if (adapter.current === engine) adapter.current = null;
     };
   }, [playback.material_id, playback.material_sha256, playback.engine_generation, runtimeInstanceId]);

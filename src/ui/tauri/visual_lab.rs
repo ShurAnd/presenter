@@ -257,6 +257,24 @@ impl VisualScenarioAdapter {
         Ok(true)
     }
 
+    fn manifest_background_ready(&self, participant: Option<&str>) -> Result<bool, StepFailure> {
+        let manifest = self.manifest()?;
+        let participants: Vec<_> = manifest
+            .participants
+            .iter()
+            .filter(|entry| entry.agent_id.is_some())
+            .filter(|entry| participant.is_none_or(|selected| selected == entry.participant_id))
+            .collect();
+        if participants.is_empty()
+            || (participant.is_none() && participants.len() != self.expected_agents)
+        {
+            return Ok(false);
+        }
+        Ok(participants
+            .into_iter()
+            .all(|entry| presentator_visual_lab::host::background_primary_ready(entry)))
+    }
+
     fn render_expectations(
         &self,
         participant: Option<&str>,
@@ -546,6 +564,14 @@ impl VisualScenarioAdapter {
                 Err(_) => None,
             },
         )?;
+        self.wait(
+            deadline.saturating_duration_since(Instant::now()),
+            "Reset primary StageHost manifest",
+            |_| match self.manifest_background_ready(None) {
+                Ok(true) => Some(()),
+                Ok(false) | Err(_) => None,
+            },
+        )?;
         self.wait_manifest_ready(deadline.saturating_duration_since(Instant::now()))?;
         Ok(())
     }
@@ -778,6 +804,14 @@ impl VisualScenarioAdapter {
                         Ok(true) => Some(()),
                         Ok(false) => None,
                         Err(_) => None,
+                    },
+                )?;
+                self.wait(
+                    deadline.saturating_duration_since(Instant::now()),
+                    "individual Reset primary StageHost manifest",
+                    |_| match self.manifest_background_ready(Some(participant)) {
+                        Ok(true) => Some(()),
+                        Ok(false) | Err(_) => None,
                     },
                 )?;
             }
@@ -1128,6 +1162,24 @@ impl ScenarioControl for VisualScenarioAdapter {
                         .saturating_add(1);
                 }
                 result
+            }
+            Action::Preview { material } => {
+                let material_id = self.material(material)?;
+                self.submit(UserCommand::SelectPreviewMaterial {
+                    material_id: Some(material_id.clone()),
+                    slide: None,
+                })?;
+                self.wait(timeout, "static Preview without StartShow", move |snapshot| {
+                    (snapshot.active_show.is_none()
+                        && snapshot.preview.target_material_id.as_ref() == Some(&material_id)
+                        && snapshot.preview.ready
+                        && snapshot.preview.resource.is_some())
+                    .then_some(())
+                })?;
+                Ok(StepEvidence {
+                    actual: format!("{material} Preview selected without StartShow"),
+                    ..Default::default()
+                })
             }
             Action::Close => {
                 let started = Instant::now();

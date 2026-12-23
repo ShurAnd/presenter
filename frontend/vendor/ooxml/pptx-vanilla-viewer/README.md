@@ -28,6 +28,8 @@ vendored source. Word/Excel/Visio engine не включается.
    без повторного запуска media/triggers.
 5. `0005-upstream-advance-main-sequence.patch` — upstream fix последней active animation;
    production frontend применяет эквивалент через собственный source-level adapter.
+6. `0006-chrome-presentation-toolbar-dispose.patch` — освобождение document mousemove,
+   auto-hide timer и toolbar при уничтожении chrome.
 
 ## Пересборка
 

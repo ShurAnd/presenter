@@ -170,13 +170,17 @@ export class ApplicationClient {
     });
   }
 
-  async ooxmlDetach(playerInstance: string): Promise<void> {
+  async ooxmlDetach(
+    playerInstance: string,
+    cleanup?: import('./players/ooxml/types').OoxmlPlayerCleanupResult,
+  ): Promise<void> {
     await invoke('ooxml_player_detach', {
       request: {
         api_version: API_VERSION,
         runtime_instance_id: await this.runtimeInstance(),
         player_instance: playerInstance,
       },
+      cleanup,
     });
   }
 

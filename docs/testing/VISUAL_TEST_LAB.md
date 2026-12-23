@@ -175,7 +175,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_production_re
 не пересобираются. `full` объединяет quick/render/lifecycle, добавляет последовательности
 мерцания, Video motion, 21 переключение и negative control. `switching-stress` разворачивается
 в 100 отдельно отчитываемых переходов `PPTX → PDF → Image → Video` с повторами, навигацией,
-Close/Reset/Restore/reconnect и resource samples после warm-up и на шагах 25/50/75/100.
+Close/Reset/Restore/reconnect и resource samples на initial, после первого полного цикла,
+шагах 10/25/50/75/100, после Reset и через 30/60 секунд простоя. Действие `preview` меняет
+только `SelectPreviewMaterial` и не создаёт Show/players, что позволяет изолировать Controller preview.
 `dual-pse` использует двух независимых PSE и Native: сравнивает кадр PSE, выполняет навигацию,
 индивидуальный Reset/Restore, reconnect второго PSE, PPTX→PDF→Image→PPTX, Group Reset и release.
 Для короткой серии используется `-Suite switching-stress -Transitions 20`; сохранённый сценарий
@@ -238,8 +240,21 @@ capture/assertion/report paths для повреждённых кадров, ide
 Flicker steps выполняют ограниченную по времени серию captures после подтверждённого Shown/Background,
 проверяя identity, содержимое, offenders, geometry и Z-order. `performance.json` сохраняет фактические
 интервалы и минимальную обнаруживаемую длительность; однокадровое мерцание короче интервала выборки
-не считается исключённым. Close и Reset отдельно требуют логического результата, отсутствия
-current/retired/queued, PSE release, нулевых pins и BackgroundPainted/BackgroundVisible. Failure JSON дополнительно
+не считается исключённым. Resource samples содержат PID/parent, creation time, process name,
+Private Bytes, Working Set, handles, GDI/USER objects, HWND, threads, CPU и `lifecycles` каждого участника:
+current/retired/queued, PSE lease/pending operations, cache pin counts и background evidence;
+недоступные поля не заменяются нулями. Общий WebView2 browser/renderer tree выделяется в
+`shared:webview2`: его процессы учитываются по одному PID и не приписываются Controller или одному Agent,
+поскольку надёжного per-participant владельца у общего `EBWebView` нет. `preview` дополнительно
+содержит textures, учётные LRU bytes, фактические pending delta bytes, cumulative released bytes и
+число известных workers PreviewHost; учётный размер texture entries не выдаётся за живой RGBA buffer.
+Для адресной heap-диагностики `PRESENTATOR_VISUAL_LAB_CDP_PORT=<port>` вместе со scenario включает
+WebView2 CDP только в Lab; production defaults и autoplay/feature flags сохраняются.
+Close и Reset отдельно требуют логического результата, отсутствия
+current/retired/queued, PSE release, нулевых pins и BackgroundPainted/BackgroundVisible. Перед capture
+дополнительно ждут согласованный LabManifest: отсутствие active render, видимый StageHost и скрытые
+прежние PSE/Native windows, поэтому устаревший primary HWND не выбирается после индивидуального Reset.
+Failure JSON дополнительно
 содержит Controller `RecoveryState`/queued Open, фазу и operation/intent identity, текущий MaterialDto с per-Agent
 readiness и Sync metadata; доступ к внутреннему snapshot есть только у trusted Tauri Controller, Application API 1 и
 Fleet Protocol 4 не расширяются.

@@ -122,13 +122,17 @@ export class AgentClient {
     });
   }
 
-  async ooxmlDetach(playerInstance: string): Promise<void> {
+  async ooxmlDetach(
+    playerInstance: string,
+    cleanup?: import('./players/ooxml/types').OoxmlPlayerCleanupResult,
+  ): Promise<void> {
     await invoke('agent_pse_detach', {
       request: {
         api_version: 1,
         runtime_instance_id: this.pseRuntime(),
         player_instance: playerInstance,
       },
+      cleanup,
     });
   }
 

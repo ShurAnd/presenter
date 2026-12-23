@@ -1,5 +1,5 @@
 import { API_VERSION, type ApplicationClient } from '../../api';
-import type { AdapterState, OoxmlOperationOutcome, OoxmlPlayerObservation, OoxmlPlayerPhase, OoxmlPlayerSession, SemanticNavigationObservation } from './types';
+import type { AdapterState, OoxmlOperationOutcome, OoxmlPlayerCleanupResult, OoxmlPlayerObservation, OoxmlPlayerPhase, OoxmlPlayerSession, SemanticNavigationObservation } from './types';
 
 export async function attachOoxmlPlayer(
   client: Pick<ApplicationClient, 'ooxmlAttach'>,
@@ -68,6 +68,21 @@ export function observationFor(
         }
       : {}),
   };
+}
+
+export async function detachOoxmlAfterCleanup(
+  engine: { close: () => Promise<void> },
+  transport: Pick<ApplicationClient, 'ooxmlDetach'>,
+  playerInstance: string,
+): Promise<void> {
+  let cleanup: OoxmlPlayerCleanupResult;
+  try {
+    await engine.close();
+    cleanup = { result: 'released' };
+  } catch (cause) {
+    cleanup = { result: 'failed', error: errorMessage(cause).slice(0, 2048) };
+  }
+  await transport.ooxmlDetach(playerInstance, cleanup);
 }
 
 export function errorMessage(error: unknown): string {

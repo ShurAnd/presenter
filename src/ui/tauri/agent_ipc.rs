@@ -154,8 +154,18 @@ pub fn agent_pse_pending(
 }
 
 #[tauri::command(rename_all = "camelCase")]
-pub fn agent_pse_detach(state: ManagedAgent<'_>, request: presentator_api::OoxmlPlayerRequest) -> ApiResult<()> {
-    state.agent()?.runtime.pse().detach(request)
+pub fn agent_pse_detach(
+    state: ManagedAgent<'_>,
+    window: tauri::WebviewWindow,
+    request: presentator_api::OoxmlPlayerRequest,
+    cleanup: Option<presentator_api::OoxmlPlayerCleanup>,
+) -> ApiResult<()> {
+    let pse = state.agent()?.runtime.pse();
+    if matches!(cleanup, Some(presentator_api::OoxmlPlayerCleanup::Released)) {
+        pse.validate_player_request(&request)?;
+        update_pse_stage(&state, &window, false)?;
+    }
+    pse.detach_with_cleanup(request, cleanup)
 }
 
 #[tauri::command(rename_all = "camelCase")]
@@ -165,6 +175,10 @@ pub fn agent_pse_observe(
     observation: presentator_api::OoxmlPlayerObservation,
 ) -> ApiResult<()> {
     let pse = state.agent()?.runtime.pse();
+    if observation.phase == presentator_api::OoxmlPlayerPhase::Closed {
+        pse.validate_player_observation(&observation)?;
+        update_pse_stage(&state, &window, false)?;
+    }
     if matches!(
         observation.phase,
         presentator_api::OoxmlPlayerPhase::Ready | presentator_api::OoxmlPlayerPhase::Playing

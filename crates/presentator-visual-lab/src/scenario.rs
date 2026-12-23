@@ -56,6 +56,9 @@ pub enum Action {
         #[serde(default)]
         repeated: bool,
     },
+    Preview {
+        material: String,
+    },
     SwitchingStress {
         transitions: u32,
     },
@@ -124,6 +127,7 @@ impl Action {
             Self::WaitReady => "wait_ready",
             Self::AddMaterial { .. } => "add_material",
             Self::Start { .. } => "start",
+            Self::Preview { .. } => "preview",
             Self::SwitchingStress { .. } => "switching_stress",
             Self::Metrics { .. } => "metrics",
             Self::Flicker { .. } => "flicker",
@@ -355,6 +359,15 @@ pub fn expand(file: &ScenarioFile) -> Result<ScenarioFile, String> {
                         repeated: false,
                     },
                 ));
+                if index == 4 {
+                    steps.push(generated_step(
+                        "metrics-warm".into(),
+                        20_000,
+                        Action::Metrics {
+                            checkpoint: "warm".into(),
+                        },
+                    ));
+                }
                 if index % 10 == 0 {
                     steps.push(generated_step(
                         format!("repeat-{index:03}"),
@@ -365,7 +378,7 @@ pub fn expand(file: &ScenarioFile) -> Result<ScenarioFile, String> {
                         },
                     ));
                 }
-                if index % 25 == 0 {
+                if index == 10 || index % 25 == 0 {
                     steps.push(generated_step(
                         format!("metrics-{index:03}"),
                         20_000,
@@ -373,6 +386,7 @@ pub fn expand(file: &ScenarioFile) -> Result<ScenarioFile, String> {
                             checkpoint: format!("switch-{index}"),
                         },
                     ));
+                    if index % 25 == 0 {
                     let assertion = match material {
                         "pptx" => VisualSpec {
                             kind: crate::visual_assertions::VisualKind::Different,
@@ -404,6 +418,7 @@ pub fn expand(file: &ScenarioFile) -> Result<ScenarioFile, String> {
                             assertion: Some(assertion),
                         },
                     ));
+                    }
                 }
                 if matches!(index, 25 | 77) {
                     steps.push(generated_step(format!("next-{index}"), 20_000, Action::Next));
@@ -525,7 +540,7 @@ mod tests {
                 .iter()
                 .filter(|step| matches!(step.action, Action::Metrics { .. }))
                 .count(),
-            4
+            6
         );
         assert!(expanded.scenarios[0].steps.len() <= 256);
         let mut current = None;

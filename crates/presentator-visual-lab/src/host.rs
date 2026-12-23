@@ -1143,6 +1143,22 @@ fn primary_window_with(
     None
 }
 
+pub fn background_primary_ready(manifest: &ParticipantManifest) -> bool {
+    let lifecycle_ready = manifest.lifecycle.as_ref().is_some_and(|lifecycle| {
+        lifecycle.background_painted == Some(true)
+            && lifecycle.background_visible == Some(true)
+    });
+    let stage_visible = manifest.windows.iter().any(|window| {
+        window.kind == "stage" && window.visible && !window.minimized
+    });
+    let stale_player_visible = manifest.windows.iter().any(|window| {
+        matches!(window.kind.as_str(), "pse" | "native")
+            && window.visible
+            && !window.minimized
+    });
+    manifest.render.is_none() && lifecycle_ready && stage_visible && !stale_player_visible
+}
+
 fn process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -1410,9 +1426,9 @@ fn wide(value: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_owns_material_geometry, compute_readiness, participant_state_allows_actions, primary_window_with, should_reposition, surface_state_allows_primary};
+    use super::{agent_owns_material_geometry, background_primary_ready, compute_readiness, participant_state_allows_actions, primary_window_with, should_reposition, surface_state_allows_primary};
     use crate::geometry::{compute_layout, LabLayout, Rect};
-    use crate::session::{ParticipantManifest, RenderManifest, WindowManifest};
+    use crate::session::{LifecycleManifest, ParticipantManifest, RenderManifest, WindowManifest};
     use crate::window::{VisibilityReport, VisibilityStatus};
 
     #[test]
@@ -1555,6 +1571,33 @@ mod tests {
         let windows = manifest.windows.clone();
         let inspect = |kind: &str, hwnd: isize| windows.iter().find(|window| window.hwnd == hwnd as i64 && window.kind == kind).cloned();
         assert_eq!(primary_window_with(&manifest, inspect).map(|window| window.kind.as_str()), Some("pse"));
+    }
+
+    #[test]
+    fn background_primary_rejects_stale_pse_until_stage_manifest_is_current() {
+        let mut manifest = participants(&layout(1, None)).remove(1);
+        manifest.lifecycle = Some(LifecycleManifest {
+            background_painted: Some(true),
+            background_visible: Some(true),
+            ..Default::default()
+        });
+        manifest.windows = vec![
+            WindowManifest {
+                kind: "stage".into(),
+                visible: true,
+                ..Default::default()
+            },
+            WindowManifest {
+                kind: "pse".into(),
+                visible: true,
+                ..Default::default()
+            },
+        ];
+        assert!(!background_primary_ready(&manifest));
+        manifest.windows[1].minimized = true;
+        assert!(background_primary_ready(&manifest));
+        manifest.render = Some(RenderManifest::default());
+        assert!(!background_primary_ready(&manifest));
     }
 
     #[test]

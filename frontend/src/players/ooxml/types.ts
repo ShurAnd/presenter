@@ -17,6 +17,9 @@ export type OoxmlPlayerPhase =
   | 'closed'
   | 'failed';
 export type OoxmlOperationOutcome = 'completed' | 'failed' | 'cancelled' | 'busy';
+export type OoxmlPlayerCleanupResult =
+  | { result: 'released' }
+  | { result: 'failed'; error: string };
 export type OoxmlCapability = 'supported' | 'partial' | 'unsupported' | 'not_verified';
 
 export interface OoxmlCapabilities {

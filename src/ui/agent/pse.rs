@@ -1,6 +1,6 @@
 use presentator_api::{
     ApiError, ApiErrorCode, ApiResult, OoxmlCapabilities, OoxmlInteractionResult,
-    OoxmlInteractionStatus, OoxmlOperationOutcome, OoxmlPlayerAction, OoxmlPlayerAttachRequest, OoxmlPlayerObservation,
+    OoxmlInteractionStatus, OoxmlOperationOutcome, OoxmlPlayerAction, OoxmlPlayerAttachRequest, OoxmlPlayerCleanup, OoxmlPlayerObservation,
     OoxmlPlayerOperation, OoxmlPlayerPhase, OoxmlPlayerRequest, OoxmlPlayerSession,
     OoxmlPlayerTriggerRequest, OoxmlPlayerInteractionRequest, OoxmlPlayerMediaRequest,
     OoxmlResourceRequest,
@@ -94,6 +94,7 @@ struct State {
     lease: Option<Lease>,
     player: Option<String>,
     detached: bool,
+    cleanup_unconfirmed: Option<String>,
     operations: VecDeque<PendingOperation>,
     events: VecDeque<PseEvent>,
     activations: VecDeque<(String, String)>,
@@ -276,6 +277,7 @@ impl PseBridge {
         });
         state.player = None;
         state.detached = false;
+        state.cleanup_unconfirmed = None;
         state.activations.clear();
         state.operations.push_back(PendingOperation {
             operation: open_operation,
@@ -413,14 +415,21 @@ impl PseBridge {
             && state.operations.iter().any(|pending| {
                 pending.operation.action == OoxmlPlayerAction::Open && pending.claimed_by.is_none()
             });
-        if state.detached || open_never_claimed {
+        let cleanup_error = state.cleanup_unconfirmed.clone();
+        if state.detached || open_never_claimed || cleanup_error.is_some() {
             if state.player.is_some() || state.events.len() >= MAX_EVENTS {
                 return Err("PSE Close без frontend не имеет доказанного resource state или terminal queue заполнена".into());
             }
-            // Detach отправляется только после фактического engine.close(). Если
-            // attach ещё не начался, viewer никогда не создавался.
+            // Released detach подтверждает уничтожение viewer. Unclaimed Open
+            // означает, что viewer ещё не создавался. Ошибка cleanup даёт Failed.
             state.operations.push_back(PendingOperation { operation: operation.clone(), claimed_by: None });
-            accept_observation(&mut state, closed_observation(self.instance_id, String::new(), &operation), true)
+            let mut observation = closed_observation(self.instance_id, String::new(), &operation);
+            if let Some(error) = cleanup_error {
+                observation.phase = OoxmlPlayerPhase::Failed;
+                observation.operation_outcome = Some(OoxmlOperationOutcome::Failed);
+                observation.error = Some(format!("PSE resource release не подтверждён: {error}"));
+            }
+            accept_observation(&mut state, observation, true)
                 .map_err(|error| error.to_string())?;
         } else {
             if state.operations.len() >= MAX_OPERATIONS {
@@ -537,6 +546,19 @@ impl PseBridge {
         })
     }
 
+    pub fn validate_player_request(&self, request: &OoxmlPlayerRequest) -> ApiResult<()> {
+        self.validate_runtime(request.api_version, request.runtime_instance_id.to_u64())?;
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        validate_attached_player(&state, &request.player_instance)
+    }
+
+    pub fn validate_player_observation(&self, observation: &OoxmlPlayerObservation) -> ApiResult<()> {
+        self.validate_runtime(observation.api_version, observation.runtime_instance_id.to_u64())?;
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        validate_attached_player(&state, &observation.player_instance)?;
+        validate_lease_identity(&state, observation)
+    }
+
     pub fn pending(&self, request: OoxmlPlayerRequest) -> ApiResult<Vec<OoxmlPlayerOperation>> {
         self.validate_runtime(request.api_version, request.runtime_instance_id.to_u64())?;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -552,7 +574,11 @@ impl PseBridge {
         Ok(claim_operations(&mut state))
     }
 
-    pub fn detach(&self, request: OoxmlPlayerRequest) -> ApiResult<()> {
+    pub fn detach_with_cleanup(
+        &self,
+        request: OoxmlPlayerRequest,
+        cleanup: Option<OoxmlPlayerCleanup>,
+    ) -> ApiResult<()> {
         self.validate_runtime(request.api_version, request.runtime_instance_id.to_u64())?;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         validate_attached_player(&state, &request.player_instance)?;
@@ -563,13 +589,16 @@ impl PseBridge {
                     && pending.operation.engine_generation.to_u64() == lease.generation
             })
         });
-        if let Some(index) = close {
-            // Frontend вызывает detach после destroyViewer/engine.close. Только
-            // этот факт позволяет завершить Close без отдельного poll после unmount.
+        if let Some(index) = close.filter(|_| cleanup.is_some()) {
             let operation = state.operations[index].operation.clone();
             let previous_claim = state.operations[index].claimed_by.clone();
             state.operations[index].claimed_by = Some(request.player_instance.clone());
-            let observation = closed_observation(self.instance_id, request.player_instance.clone(), &operation);
+            let mut observation = closed_observation(self.instance_id, request.player_instance.clone(), &operation);
+            if let Some(OoxmlPlayerCleanup::Failed { error }) = &cleanup {
+                observation.phase = OoxmlPlayerPhase::Failed;
+                observation.operation_outcome = Some(OoxmlOperationOutcome::Failed);
+                observation.error = Some(bounded_cleanup_error(error));
+            }
             if let Err(error) = accept_observation(&mut state, observation, false) {
                 if let Some(pending) = state.operations.get_mut(index) {
                     pending.claimed_by = previous_claim;
@@ -577,14 +606,30 @@ impl PseBridge {
                 return Err(error);
             }
             presentator_diagnostics::jlog!(
-                "[AgentPse] DETACH_CLOSE player={} effect={} generation={}",
-                request.player_instance, operation.effect_id, operation.engine_generation
+                "[AgentPse] DETACH_CLOSE player={} effect={} generation={} released={}",
+                request.player_instance,
+                operation.effect_id,
+                operation.engine_generation,
+                matches!(cleanup, Some(OoxmlPlayerCleanup::Released))
             );
-        } else {
-            state.detached = true;
-            handoff_operations(&mut state, None)?;
-            state.player = None;
         }
+        if state.lease.is_some() {
+            match &cleanup {
+                Some(OoxmlPlayerCleanup::Released) => {
+                    state.detached = true;
+                    state.cleanup_unconfirmed = None;
+                }
+                Some(OoxmlPlayerCleanup::Failed { error }) => {
+                    state.detached = false;
+                    state.cleanup_unconfirmed = Some(bounded_cleanup_error(error));
+                }
+                None => {
+                    state.detached = false;
+                }
+            }
+        }
+        handoff_operations(&mut state, None)?;
+        state.player = None;
         drop(state);
         self.wake();
         Ok(())
@@ -958,6 +1003,18 @@ fn closed_observation(instance_id: u64, player_instance: String, operation: &Oox
     }
 }
 
+fn bounded_cleanup_error(error: &str) -> String {
+    let mut bounded = error.to_string();
+    if bounded.len() > 2048 {
+        let mut boundary = 2048;
+        while !bounded.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        bounded.truncate(boundary);
+    }
+    bounded
+}
+
 fn validate_lease_identity(state: &State, observation: &OoxmlPlayerObservation) -> ApiResult<()> {
     let lease = state.lease.as_ref().ok_or_else(|| {
         ApiError::new(ApiErrorCode::StaleIdentity, "PSE resource освобождён")
@@ -978,7 +1035,10 @@ fn accept_observation(state: &mut State, observation: OoxmlPlayerObservation, tr
             && state.operations.iter().any(|pending| {
                 pending.operation.action == OoxmlPlayerAction::Open && pending.claimed_by.is_none()
             });
-        if (!state.detached && !open_never_claimed) || state.player.is_some() {
+        let cleanup_failed = state.cleanup_unconfirmed.is_some()
+            && observation.phase == OoxmlPlayerPhase::Failed
+            && observation.operation_outcome == Some(OoxmlOperationOutcome::Failed);
+        if (!state.detached && !open_never_claimed && !cleanup_failed) || state.player.is_some() {
             return Err(ApiError::new(ApiErrorCode::AccessDenied, "PSE trusted Close не принадлежит завершённому или не созданному viewer"));
         }
     } else {
@@ -1040,6 +1100,7 @@ fn accept_observation(state: &mut State, observation: OoxmlPlayerObservation, tr
         state.lease = None;
         state.player = None;
         state.detached = false;
+        state.cleanup_unconfirmed = None;
         state.operations.clear();
     }
     Ok(())
@@ -1371,6 +1432,25 @@ mod tests {
     }
 
     #[test]
+    fn close_observation_identity_is_checked_before_surface_release() {
+        let bridge = bridge();
+        open(&bridge);
+        let session = attach(&bridge, 4);
+        bridge.close(5, 2).unwrap();
+        let mut closed = observation(session.player_instance, 4, OoxmlPlayerPhase::Closed);
+        closed.effect_id = Some(5.into());
+        closed.operation_outcome = Some(OoxmlOperationOutcome::Completed);
+        bridge.validate_player_observation(&closed).unwrap();
+        closed.engine_generation = 99.into();
+        assert!(bridge.validate_player_observation(&closed).is_err());
+        assert!(bridge.validate_player_request(&OoxmlPlayerRequest {
+            api_version: 1,
+            runtime_instance_id: 42.into(),
+            player_instance: "stale-player".into(),
+        }).is_err());
+    }
+
+    #[test]
     fn reopen_waits_for_closed_and_rejects_stale_player() {
         let bridge = bridge();
         open(&bridge);
@@ -1421,7 +1501,7 @@ mod tests {
             player_instance: first.player_instance,
         };
         assert!(bridge.pending(stale_request.clone()).is_err());
-        assert!(bridge.detach(stale_request).is_err());
+        assert!(bridge.detach_with_cleanup(stale_request, None).is_err());
         bridge
             .observe(observation(second.player_instance, 4, OoxmlPlayerPhase::Ready))
             .unwrap();
@@ -1457,11 +1537,11 @@ mod tests {
         let bridge = bridge();
         open(&bridge);
         let first = attach(&bridge, 4);
-        bridge.detach(OoxmlPlayerRequest {
+        bridge.detach_with_cleanup(OoxmlPlayerRequest {
             api_version: 1,
             runtime_instance_id: 42.into(),
             player_instance: first.player_instance,
-        }).unwrap();
+        }, None).unwrap();
         let second = attach(&bridge, 4);
         assert_eq!(second.operations.len(), 1);
         assert_eq!(second.operations[0].action, OoxmlPlayerAction::Open);
@@ -1569,11 +1649,11 @@ mod tests {
         let session = attach(&bridge, 4);
         bridge.close(5, 2).unwrap();
 
-        bridge.detach(OoxmlPlayerRequest {
+        bridge.detach_with_cleanup(OoxmlPlayerRequest {
             api_version: 1,
             runtime_instance_id: 42.into(),
             player_instance: session.player_instance,
-        }).unwrap();
+        }, Some(OoxmlPlayerCleanup::Released)).unwrap();
 
         assert_eq!(bridge.diagnostics(), (0, 0, 1));
         assert!(bridge.drain_events().iter().any(|event| matches!(
@@ -1590,11 +1670,11 @@ mod tests {
         let bridge = bridge();
         open(&bridge);
         let session = attach(&bridge, 4);
-        bridge.detach(OoxmlPlayerRequest {
+        bridge.detach_with_cleanup(OoxmlPlayerRequest {
             api_version: 1,
             runtime_instance_id: 42.into(),
             player_instance: session.player_instance,
-        }).unwrap();
+        }, Some(OoxmlPlayerCleanup::Released)).unwrap();
 
         bridge.close(5, 2).unwrap();
 
@@ -1612,11 +1692,11 @@ mod tests {
         let bridge = bridge();
         open(&bridge);
         let session = attach(&bridge, 4);
-        bridge.detach(OoxmlPlayerRequest {
+        bridge.detach_with_cleanup(OoxmlPlayerRequest {
             api_version: 1,
             runtime_instance_id: 42.into(),
             player_instance: session.player_instance,
-        }).unwrap();
+        }, Some(OoxmlPlayerCleanup::Released)).unwrap();
 
         assert_eq!(bridge.close_stale(9, 7), Ok(true));
         assert_eq!(bridge.diagnostics(), (0, 0, 1));
@@ -1626,6 +1706,94 @@ mod tests {
                 if observation.effect_id.as_ref().map(|id| id.to_u64()) == Some(9)
                     && observation.phase == OoxmlPlayerPhase::Closed
         )));
+    }
+
+    #[test]
+    fn failed_cleanup_never_synthesizes_closed_or_releases_lease() {
+        let bridge = bridge();
+        open(&bridge);
+        let session = attach(&bridge, 4);
+        bridge.close(5, 2).unwrap();
+
+        bridge.detach_with_cleanup(OoxmlPlayerRequest {
+            api_version: 1,
+            runtime_instance_id: 42.into(),
+            player_instance: session.player_instance,
+        }, Some(OoxmlPlayerCleanup::Failed {
+            error: "viewer.destroy failed".into(),
+        })).unwrap();
+
+        assert_eq!(bridge.diagnostics().0, 1, "unconfirmed resource must retain its lease");
+        let events = bridge.drain_events();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            PseEvent::Observation(observation)
+                if observation.effect_id.as_ref().map(|id| id.to_u64()) == Some(5)
+                    && observation.phase == OoxmlPlayerPhase::Failed
+                    && observation.operation_outcome == Some(OoxmlOperationOutcome::Failed)
+                    && observation.error.as_deref().is_some_and(|error| error.contains("viewer.destroy"))
+        )));
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            PseEvent::Observation(observation)
+                if observation.phase == OoxmlPlayerPhase::Closed
+                    && observation.operation_outcome == Some(OoxmlOperationOutcome::Completed)
+        )));
+        assert!(open_with_identity(&bridge, 6, 5).is_err());
+    }
+
+    #[test]
+    fn close_after_failed_cleanup_returns_failure_instead_of_release() {
+        let bridge = bridge();
+        open(&bridge);
+        let session = attach(&bridge, 4);
+        bridge.detach_with_cleanup(OoxmlPlayerRequest {
+            api_version: 1,
+            runtime_instance_id: 42.into(),
+            player_instance: session.player_instance,
+        }, Some(OoxmlPlayerCleanup::Failed {
+            error: "media cleanup failed".into(),
+        })).unwrap();
+
+        bridge.close(5, 2).unwrap();
+
+        assert_eq!(bridge.diagnostics().0, 1);
+        let events = bridge.drain_events();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            PseEvent::Observation(observation)
+                if observation.effect_id.as_ref().map(|id| id.to_u64()) == Some(5)
+                    && observation.phase == OoxmlPlayerPhase::Failed
+                    && observation.operation_outcome == Some(OoxmlOperationOutcome::Failed)
+        )));
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            PseEvent::Observation(observation) if observation.phase == OoxmlPlayerPhase::Closed
+        )));
+    }
+
+    #[test]
+    fn detach_without_cleanup_evidence_keeps_close_pending_for_reattach() {
+        let bridge = bridge();
+        open(&bridge);
+        let first = attach(&bridge, 4);
+        bridge.close(5, 2).unwrap();
+
+        bridge.detach_with_cleanup(OoxmlPlayerRequest {
+            api_version: 1,
+            runtime_instance_id: 42.into(),
+            player_instance: first.player_instance,
+        }, None).unwrap();
+
+        assert_eq!(bridge.diagnostics(), (1, 0, 2));
+        assert!(bridge.drain_events().is_empty());
+        let second = attach(&bridge, 4);
+        assert!(second.operations.iter().any(|operation| operation.action == OoxmlPlayerAction::Close));
+        let mut closed = observation(second.player_instance, 4, OoxmlPlayerPhase::Closed);
+        closed.effect_id = Some(5.into());
+        closed.operation_outcome = Some(OoxmlOperationOutcome::Completed);
+        bridge.observe(closed).unwrap();
+        assert_eq!(bridge.diagnostics().0, 0);
     }
 
     #[test]

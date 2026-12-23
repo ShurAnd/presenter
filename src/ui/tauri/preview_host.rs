@@ -5,7 +5,7 @@
 //! the authoritative owner of target/priority/intent.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,6 +23,27 @@ use crate::materials::thumbnails::{
     prepared_count, ThumbnailManifest, ThumbnailStore,
 };
 
+static HOST_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TEXTURES: AtomicUsize = AtomicUsize::new(0);
+static TEXTURE_BYTES: AtomicUsize = AtomicUsize::new(0);
+static PENDING_DELTA_IMAGES: AtomicUsize = AtomicUsize::new(0);
+static PENDING_DELTA_BYTES: AtomicUsize = AtomicUsize::new(0);
+static RELEASED_DELTA_IMAGES: AtomicUsize = AtomicUsize::new(0);
+static RELEASED_DELTA_BYTES: AtomicUsize = AtomicUsize::new(0);
+static KNOWN_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn resource_diagnostics() -> Option<presentator_visual_lab::report::PreviewResourceSample> {
+    HOST_ACTIVE.load(Ordering::Relaxed).then(|| presentator_visual_lab::report::PreviewResourceSample {
+        textures: TEXTURES.load(Ordering::Relaxed),
+        texture_bytes_accounted: TEXTURE_BYTES.load(Ordering::Relaxed) as u64,
+        pending_delta_images: PENDING_DELTA_IMAGES.load(Ordering::Relaxed),
+        pending_delta_bytes: PENDING_DELTA_BYTES.load(Ordering::Relaxed) as u64,
+        released_delta_images_total: RELEASED_DELTA_IMAGES.load(Ordering::Relaxed) as u64,
+        released_delta_bytes_total: RELEASED_DELTA_BYTES.load(Ordering::Relaxed) as u64,
+        known_workers: KNOWN_WORKERS.load(Ordering::Relaxed),
+    })
+}
+
 pub struct PreviewHost {
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -39,7 +60,15 @@ impl PreviewHost {
         let join = std::thread::Builder::new()
             .name("tauri-preview-host".into())
             .spawn(move || {
+                HOST_ACTIVE.store(true, Ordering::Relaxed);
+                KNOWN_WORKERS.store(1, Ordering::Relaxed);
                 run_preview_host(handle, ppt, ppt_events, thread_stop);
+                HOST_ACTIVE.store(false, Ordering::Relaxed);
+                KNOWN_WORKERS.store(0, Ordering::Relaxed);
+                TEXTURES.store(0, Ordering::Relaxed);
+                TEXTURE_BYTES.store(0, Ordering::Relaxed);
+                PENDING_DELTA_IMAGES.store(0, Ordering::Relaxed);
+                PENDING_DELTA_BYTES.store(0, Ordering::Relaxed);
             })
             .map_err(|error| format!("preview host thread: {error}"))?;
         Ok(Self { stop, join: Some(join) })
@@ -179,6 +208,14 @@ fn run_preview_host(
 
         let actions = engine.tick();
         dispatch_actions(&ppt, &mut engine, &mut worker, &mut pdf, &ctx, actions);
+        drain_headless_texture_delta(&ctx);
+        let stats = engine.stats();
+        TEXTURES.store(stats.textures, Ordering::Relaxed);
+        TEXTURE_BYTES.store(stats.texture_bytes, Ordering::Relaxed);
+        KNOWN_WORKERS.store(
+            1 + usize::from(worker.is_alive()) + usize::from(video_thumb.is_alive()),
+            Ordering::Relaxed,
+        );
 
         if let Some(item_id) = preview.material_id.filter(|_| {
             preview.ready && !preview.sha256.is_empty() && preview.kind != Some(MaterialKind::Audio)
@@ -740,5 +777,53 @@ fn material_kind_name(kind: MaterialKind) -> &'static str {
         MaterialKind::Image => "image",
         MaterialKind::Video => "video",
         MaterialKind::Audio => "audio",
+    }
+}
+
+fn drain_headless_texture_delta(ctx: &eframe::egui::Context) {
+    // У headless host нет painter: ownership RGBA заканчивается после взятия delta,
+    // а живые TextureHandle продолжают хранить только metadata до своего eviction.
+    let delta = ctx.tex_manager().write().take_delta();
+    let images = delta.set.len();
+    let bytes = delta.set.iter().fold(0usize, |total, (_, delta)| {
+        let [width, height] = delta.image.size();
+        total.saturating_add(
+            width
+                .saturating_mul(height)
+                .saturating_mul(delta.image.bytes_per_pixel()),
+        )
+    });
+    RELEASED_DELTA_IMAGES.fetch_add(images, Ordering::Relaxed);
+    RELEASED_DELTA_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    PENDING_DELTA_IMAGES.store(0, Ordering::Relaxed);
+    PENDING_DELTA_BYTES.store(0, Ordering::Relaxed);
+    drop(delta);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn headless_texture_delta_releases_cleared_images() {
+        let ctx = eframe::egui::Context::default();
+        for index in 0..3 {
+            let image = eframe::egui::ColorImage::from_rgba_unmultiplied(
+                [4, 4],
+                &[index * 40; 4 * 4 * 4],
+            );
+            drop(ctx.load_texture(
+                format!("headless-preview-{index}"),
+                image,
+                eframe::egui::TextureOptions::LINEAR,
+            ));
+        }
+
+        super::drain_headless_texture_delta(&ctx);
+
+        let delta = ctx.tex_manager().write().take_delta();
+        assert!(delta.set.is_empty(), "{} RGBA buffers retained", delta.set.len());
+        assert!(delta.free.is_empty(), "{} deferred frees retained", delta.free.len());
+        assert!(ctx.tex_manager().read().allocated().all(|(_, metadata)| {
+            !metadata.name.starts_with("headless-preview-")
+        }));
     }
 }

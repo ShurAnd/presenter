@@ -1,0 +1,21 @@
+diff --git a/src/viewer/ui/chrome.ts b/src/viewer/ui/chrome.ts
+--- a/src/viewer/ui/chrome.ts
++++ b/src/viewer/ui/chrome.ts
+@@ -538,6 +538,7 @@
+ 		presentationToolbar,
+ 		regions,
+ 		dispose() {
++			presentationToolbar.dispose();
+ 			stopNotesHeight();
+ 			stopChromeState();
+ 		},
+@@ -561,8 +562,8 @@
+ 		setPresenting(presenting) {
+ 			root.classList.toggle('pptxv-presenting', presenting);
+-			// The bar owns a 1s timer and two document listeners; both are armed
+-			// only for the duration of the show.
++			// The bar owns an auto-hide timer and a document mousemove listener;
++			// both are armed only for the duration of the show.
+ 			presentationToolbar.setPresenting(presenting);
+ 		},
+ 		setQuickAccessPosition(position) {

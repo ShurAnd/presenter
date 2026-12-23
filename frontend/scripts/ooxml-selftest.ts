@@ -11,7 +11,7 @@ Object.defineProperty(globalThis, 'sessionStorage', {
   },
 });
 const { makeOoxmlResourceRef } = await import('../src/players/ooxml/resources');
-const { attachOoxmlPlayer, observationFor } = await import('../src/players/ooxml/lifecycle');
+const { attachOoxmlPlayer, detachOoxmlAfterCleanup, observationFor } = await import('../src/players/ooxml/lifecycle');
 const { performOoxmlOperation } = await import('../src/players/ooxml/navigation');
 
 const playback = {
@@ -188,4 +188,131 @@ await assert.rejects(attachOoxmlPlayer({
   materialSha256: playback.material_sha256,
 }, () => true, 0), { code: 'stale_identity' });
 assert.equal(expiredAttempts, 1);
-console.log('OOXML_SELFTEST OK identities=js_safe resource=stable unknown_step_count=omitted semantic=before_after last_viewed_auto_media_suppressed=scoped attach_retry=bounded');
+
+const successfulCleanup: string[] = [];
+await detachOoxmlAfterCleanup({
+  close: async () => { successfulCleanup.push('close'); },
+}, {
+  ooxmlDetach: async (playerInstance, cleanup) => {
+    successfulCleanup.push(`detach:${playerInstance}:${cleanup?.result}`);
+  },
+}, 'player-success');
+assert.deepEqual(successfulCleanup, ['close', 'detach:player-success:released']);
+
+const failedCleanup: Array<{ player: string; cleanup: unknown }> = [];
+await detachOoxmlAfterCleanup({
+  close: async () => { throw new Error('viewer.destroy failed'); },
+}, {
+  ooxmlDetach: async (playerInstance, cleanup) => {
+    failedCleanup.push({ player: playerInstance, cleanup });
+  },
+}, 'player-failed');
+assert.equal(failedCleanup.length, 1);
+assert.deepEqual(failedCleanup[0], {
+  player: 'player-failed',
+  cleanup: { result: 'failed', error: 'viewer.destroy failed' },
+});
+
+const { OoxmlAdapter } = await import('../src/players/ooxml/adapter');
+const adapter = new OoxmlAdapter();
+const adapterInternals = adapter as unknown as {
+  viewer: { destroy: () => void } | null;
+  host: {
+    querySelectorAll: () => unknown[];
+    replaceChildren: () => void;
+  } | null;
+};
+adapterInternals.host = {
+  querySelectorAll: () => [],
+  replaceChildren: () => {},
+};
+adapterInternals.viewer = {
+  destroy: () => { throw new Error('viewer.destroy direct failure'); },
+};
+await assert.rejects(adapter.close(), /viewer\.destroy direct failure/);
+await assert.rejects(adapter.close(), /viewer\.destroy direct failure/);
+
+const noopHandler: unknown = new Proxy(() => undefined, { get: () => noopHandler });
+const makeElement = (owner?: unknown): HTMLElement => {
+  const target: Record<PropertyKey, unknown> = {
+    children: [],
+    dataset: {},
+    style: { setProperty: () => undefined },
+    classList: { add: () => undefined, remove: () => undefined, toggle: () => undefined, contains: () => false },
+    parentElement: null,
+    parentNode: null,
+    isConnected: false,
+  };
+  return new Proxy(target, {
+    get: (object, key) => {
+      if (key in object) return object[key];
+      if (key === 'ownerDocument') return owner ?? null;
+      if (key === 'appendChild' || key === 'insertBefore') return (child: unknown) => {
+        (object.children as unknown[]).push(child);
+        return child;
+      };
+      if (key === 'append') return (...children: unknown[]) => {
+        (object.children as unknown[]).push(...children);
+      };
+      if (key === 'replaceChildren') return (...children: unknown[]) => {
+        object.children = children;
+      };
+      if (key === 'querySelector') return () => makeElement(owner);
+      if (key === 'querySelectorAll') return () => [];
+      if (key === 'closest') return () => null;
+      if (key === 'getBoundingClientRect') return () => ({ x: 0, y: 0, top: 0, left: 0, width: 0, height: 0, right: 0, bottom: 0 });
+      if (key === 'getAttribute') return () => null;
+      if (key === 'hasAttribute') return () => false;
+      return () => undefined;
+    },
+  }) as unknown as HTMLElement;
+};
+Object.defineProperties(globalThis, {
+  window: { configurable: true, value: { setTimeout, clearTimeout } },
+  MutationObserver: { configurable: true, value: class { observe() {} disconnect() {} } },
+  ResizeObserver: { configurable: true, value: class { observe() {} disconnect() {} } },
+});
+const documentMouseMove = new Set<EventListener>();
+const documentDouble: Record<PropertyKey, unknown> = {
+  createElement: () => makeElement(documentDouble),
+  createElementNS: () => makeElement(documentDouble),
+  createTextNode: () => makeElement(documentDouble),
+  createComment: () => makeElement(documentDouble),
+  createDocumentFragment: () => makeElement(documentDouble),
+  addEventListener: (type: string, listener: EventListener) => {
+    if (type === 'mousemove') documentMouseMove.add(listener);
+  },
+  removeEventListener: (type: string, listener: EventListener) => {
+    if (type === 'mousemove') documentMouseMove.delete(listener);
+  },
+  fullscreenElement: null,
+};
+documentDouble.head = makeElement(documentDouble);
+documentDouble.body = makeElement(documentDouble);
+documentDouble.documentElement = makeElement(documentDouble);
+const { buildViewerChrome } = await import('../vendor/ooxml/pptx-vanilla-viewer/src/viewer/ui/chrome');
+const chromeOptions = new Proxy({
+  showToolbar: false,
+  showThumbnails: false,
+  showInspector: false,
+  showFormatToolbar: false,
+  showCompatibilityToasts: false,
+  showNotes: false,
+  editable: false,
+  regions: undefined,
+  hiddenActions: undefined,
+  ribbonHandlers: noopHandler,
+  presentationToolbarHandlers: {},
+}, {
+  get: (target, key) => key in target ? target[key as keyof typeof target] : noopHandler,
+});
+const chrome = buildViewerChrome(
+  documentDouble as unknown as Document,
+  ((key: string) => key) as Parameters<typeof buildViewerChrome>[1],
+  chromeOptions as Parameters<typeof buildViewerChrome>[2],
+);
+chrome.setPresenting(true);
+assert.equal(documentMouseMove.size, 1);
+chrome.dispose();
+assert.equal(documentMouseMove.size, 0, 'ViewerChrome.dispose оставил document.mousemove');
+console.log('OOXML_SELFTEST OK identities=js_safe resource=stable unknown_step_count=omitted semantic=before_after last_viewed_auto_media_suppressed=scoped attach_retry=bounded cleanup_release=evidence destroy_exception=unconfirmed chrome_toolbar_release=confirmed');

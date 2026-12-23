@@ -146,6 +146,25 @@ pub struct ProcessMetric {
     pub hwnd_count: Option<usize>,
     pub handle_count: Option<u32>,
     pub thread_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_time_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gdi_object_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_object_count: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PreviewResourceSample {
+    pub textures: usize,
+    pub texture_bytes_accounted: u64,
+    pub pending_delta_images: usize,
+    pub pending_delta_bytes: u64,
+    pub released_delta_images_total: u64,
+    pub released_delta_bytes_total: u64,
+    pub known_workers: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -154,6 +173,10 @@ pub struct ResourceSample {
     pub timestamp_ms: u64,
     pub monotonic_elapsed_ms: u64,
     pub processes: Vec<ProcessMetric>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lifecycles: BTreeMap<String, crate::session::LifecycleManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<PreviewResourceSample>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

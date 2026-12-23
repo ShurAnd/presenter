@@ -11,6 +11,25 @@ use tauri::{Manager, RunEvent, WindowEvent};
 pub use super::shell::ShellState;
 
 pub fn run(mode: presentator_core::AppMode) -> Result<(), String> {
+    let mut context = tauri::generate_context!();
+    if presentator_visual_lab::is_active()
+        || std::env::var_os("PRESENTATOR_VISUAL_LAB_SCENARIO").is_some()
+    {
+        if let Some(port) = std::env::var_os("PRESENTATOR_VISUAL_LAB_CDP_PORT") {
+            let port = port
+                .to_string_lossy()
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port != 0)
+                .ok_or_else(|| "PRESENTATOR_VISUAL_LAB_CDP_PORT должен быть ненулевым TCP port".to_string())?;
+            presentator_diagnostics::jlog!("[Tauri] VISUAL_LAB_CDP_CONFIGURED port={port}");
+            for window in &mut context.config_mut().app.windows {
+                window.additional_browser_args = Some(format!(
+                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required --remote-debugging-port={port}"
+                ));
+            }
+        }
+    }
     let builder = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             super::ipc::api_version,
@@ -177,7 +196,7 @@ pub fn run(mode: presentator_core::AppMode) -> Result<(), String> {
                 _ => {}
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .map_err(|error| format!("Tauri build: {error}"))?;
     builder.run(|app, event| {
         if let RunEvent::ExitRequested { api, .. } = event {
