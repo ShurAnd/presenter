@@ -23,7 +23,7 @@ Controller владеет материалами, аудио, мероприят
 воспроизводить PPTX/PDF/video/image в центральной области, выбирать Agent,
 запускать и закрывать показ, выполнять Next/Previous/GoTo и видеооперации,
 синхронизировать и восстанавливать участников. Доступны фон, часы, таймер,
-Native/PSE/Raster по устройству, Shared Chairman, Selective Sync, Force Finish и
+Native/PSE по устройству, Shared Chairman, Selective Sync, Force Finish и
 аварийный ForceReset группы или отдельного Agent.
 
 Controller не становится удалённым участником Fleet. Локальный показ без Agent
@@ -39,8 +39,8 @@ Agent подключается к Controller по WSS/TLS, регистриру�
 
 Production Agent использует Tauri/React для управления и Win32/native surfaces для
 сцены. PSE выполняется в WebView2; его Ready проходит через проверку фактически видимого
-собственного HWND и текущей identity. Native использует PowerPoint COM, Raster/PDF/Image —
-подготовленные кадры, Video — libmpv/MFPlay. Resize StageHost применяется вместе с готовым кадром.
+собственного HWND и текущей identity. Native использует PowerPoint COM, PDF/Image — подготовленные кадры,
+Video — libmpv/MFPlay. Resize StageHost применяется вместе с готовым кадром.
 
 ### Visual Test Lab
 
@@ -59,14 +59,15 @@ manifest содержит раздельные readiness, `PASS/RECOVERED/FAIL/U
 историю нарушений. Native Close проверяет состояние документа после `View.Exit` и не вызывает
 `Saved/Close` для подтверждённо закрытого документа; реальный зависший COM остаётся Unconfirmed.
 
-`run_visual_tests.ps1` запускает quick/render/lifecycle/full JSON-сценарии через Application API.
+`run_visual_tests.ps1` запускает quick/dual-pse/render/lifecycle/full JSON-сценарии через Application API;
+стандартный состав — PSE, Native, PSE.
 Lab-only capture сохраняет PNG и render evidence с material/show/generation/page/frame identity;
 assertions дополняют видимость проверками содержимого, качества и generation. `results.json`,
 `summary.md` и `performance.json` сохраняют PASS/FAIL/RECOVERED/UNCONFIRMED/UNKNOWN/SKIP/NOT_TESTED,
 их счётчики и раздельные production/infrastructure/external категории. `switching-stress` выполняет
 100 смен с identity/resource checkpoints, а performance suite — три повторяемых idle измерения.
 Diagnostics сохраняет per-Agent lifecycle и ограниченные failure captures с собственными deadlines.
-PDF/Image/Raster используют размер реального StageHost, а подготовка BGRA выполняет один
+PDF/Image используют размер реального StageHost, а подготовка BGRA выполняет один
 асинхронный Lanczos3 resize с кэшем по кадру и геометрии. Production вне Visual Lab capture
 и лабораторную диагностику не выполняет.
 
@@ -80,8 +81,8 @@ Classic — локальная функциональность Controller; `--m
 
 | Материал | Controller | Agent |
 |---|---|---|
-| PPTX/PPSX | PSE в центральной области Tauri | PSE, Native PowerPoint или Raster PNG |
-| PPT/PPS | Native PowerPoint diagnostic/legacy route | Native PowerPoint или Raster |
+| PPTX/PPSX | PSE в центральной области Tauri | PSE (по умолчанию) или Native PowerPoint |
+| PPT/PPS | Native PowerPoint diagnostic/legacy route | Native PowerPoint |
 | PDF | PDFium или Hayro | PDFium/Hayro |
 | PNG/JPEG/BMP/GIF/WebP | Встроенный decoder/renderer | Встроенный renderer; animated — первый кадр |
 | Видео | libmpv/MFPlay | libmpv/MFPlay, групповые controls и Seek |
@@ -94,8 +95,8 @@ dist и лицензиями в `frontend/vendor/ooxml/`. Поддерживаю
 
 Native сохраняет PowerPoint-анимации и поддерживаемые embedded media. Соответствие
 semantic step и Native ClickIndex устанавливается только по подтверждённым observations;
-неизвестная фаза остаётся UNKNOWN/LIMITED. Raster передаёт только слайды и не имитирует
-анимации, triggers или media playback.
+неизвестная фаза остаётся UNKNOWN/LIMITED. PSE и Native не выполняют автоматический
+fallback друг в друга; отсутствие PowerPoint диагностируется только для Native.
 
 PDFium 7881 встраивается в EXE; Hayro остаётся альтернативным renderer. Изображения
 декодируются `image`. Видео и embedded media имеют identity материала/поколения;
@@ -104,12 +105,12 @@ Stop, Close и поздние callbacks не должны влиять на сл
 ## Runtime и жизненный цикл
 
 `presentator-application` содержит единственный Application Runtime. Прикладные
-владельцы разделены на Material/Event, Playback, Show, Preview, Raster, Sync, Offline,
+владельцы разделены на Material/Event, Playback, Show, Preview, Sync, Offline,
 Audio, Scene и Vinteo services. GUI отправляет команды и читает snapshots/events,
 но не владеет COM, Fleet, файлами или показом.
 
 `ShowCoordinator` — единственный владелец активной группы, desired/observed position,
-участников, retired runtimes, Native/PSE/Raster, Chairman, recovery и Restore.
+участников, retired runtimes, Native/PSE, Chairman, recovery и Restore.
 Локальный FIFO и per-Agent bounded queues отделяют быстрый ввод от медленных устройств.
 Absolute recovery используется вместо replay устаревших relative actions.
 
@@ -146,7 +147,7 @@ PlayerSlot выбирает queued Start, adapter хранит только со
 одним cache pin на каждый принятый Open, включая отказы и отмены.
 
 `presentator-engine-api` дополняет PlayerSlot typed `PlayerRequest`/`PlayerCommand`, capabilities,
-receipts и registry. Production execution разделён на adapters Image, PDF, Raster, Video,
+receipts и registry. Production execution разделён на adapters Image, PDF, Video,
 Native PowerPoint, PSE Agent и PSE Controller. `EngineKind::resolve` строго различает
 MaterialKind, DisplayMode и выбранный backend; недопустимые сочетания получают явную ошибку.
 Adapter подтверждает только постановку ограниченного задания, completion приходит отдельным
@@ -165,12 +166,11 @@ Close, Reset, reconnect и retiring workers. Безопасная непрозр
 дополнительно синхронизируется с DWM composition через `DwmFlush`. PSE WebView раскрывается
 только после FirstFrame/Shown и скрывается под StageHost во время подготовки, Close и Reset.
 
-Production overlap ограничен одним active и одним retiring backend. Совместимые PDF/Image/Raster,
+Production overlap ограничен одним active и одним retiring backend. Совместимые PDF/Image,
 PSE или Video переходы могут продолжаться при старом release; Native, повторный PSE и повторный
 Video ждут фактического освобождения конфликтующего ресурса. Неизвестные ресурсы сохраняются,
-а следующий Start после подтверждённого release использует тот же StageHost. Цель активного Raster
-показа берётся из ShowCoordinator, а не из запоздалого preview observation; timeout первого Raster
-кадра переводит Start в Failed и запускает подтверждаемое закрытие worker. Restore одиночного Image
+а следующий Start после подтверждённого release использует тот же StageHost. Цель показа берётся
+из ShowCoordinator, а не из запоздалого preview observation. Restore одиночного Image
 сравнивает `ShowPosition::Single` напрямую и получает терминальный результат после фактического Shown.
 
 Авторизованный Fleet ForceReset поступает в отдельный Supervisor mailbox до обычного Agent Runtime
@@ -205,7 +205,7 @@ EventSeq/EventGap, bounded queues и повторную синхронизаци
 
 Production GUI — Tauri 2, React, TypeScript и WebView2. Release встраивает
 `frontend/dist` через custom protocol. `StageHost` исполняет локальные effects,
-`PreviewHost` — preview/thumbnails/Raster, `OfflineHost` — пакеты. Preview bytes
+`PreviewHost` — preview/thumbnails, `OfflineHost` — пакеты оригинальных материалов. Preview bytes
 передаются как resources с ограниченным lifecycle и освобождением Blob URL.
 Agent имеет отдельный Runtime/API 1; смена роли использует общий `ShellState`.
 

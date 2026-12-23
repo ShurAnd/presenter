@@ -12,7 +12,6 @@ pub enum EngineKind {
     Image,
     Video,
     Audio,
-    Raster,
     /// Только внутренняя точка расширения Player API; не является MaterialKind.
     Html,
 }
@@ -43,7 +42,6 @@ impl EngineKind {
         match (kind, mode) {
             (Some(MaterialKind::PowerPoint), DisplayMode::Native) => Ok(Self::NativePowerPoint),
             (Some(MaterialKind::PowerPoint), DisplayMode::Pse) => Ok(Self::OoxmlPowerPoint),
-            (Some(MaterialKind::PowerPoint), DisplayMode::Raster) => Ok(Self::Raster),
             (Some(MaterialKind::Pdf), DisplayMode::Native) => Ok(Self::Pdf),
             (Some(MaterialKind::Image), DisplayMode::Native) => Ok(Self::Image),
             (Some(MaterialKind::Video), DisplayMode::Native) => Ok(Self::Video),
@@ -65,7 +63,6 @@ impl EngineKind {
             Self::Image => "image",
             Self::Video => "video",
             Self::Audio => "audio",
-            Self::Raster => "raster",
             Self::Html => "html",
         }
     }
@@ -114,14 +111,6 @@ impl EngineKind {
                 navigation: true,
                 absolute_slide: true,
                 sequential_navigation: true,
-                supported_recovery: RecoveryCapability::AbsolutePosition,
-                ..presented
-            },
-            Self::Raster => PlayerCapabilities {
-                navigation: true,
-                absolute_slide: true,
-                sequential_navigation: true,
-                raster: true,
                 supported_recovery: RecoveryCapability::AbsolutePosition,
                 ..presented
             },
@@ -175,7 +164,6 @@ pub struct PlayerCapabilities {
     pub first_frame_observation: bool,
     pub confirmed_release: bool,
     pub supported_recovery: RecoveryCapability,
-    pub raster: bool,
 }
 
 pub type EngineCapabilities = PlayerCapabilities;
@@ -337,12 +325,11 @@ mod tests {
     #[test]
     fn material_display_engine_resolution_is_complete_and_unambiguous() {
         for material in MaterialKind::ALL {
-            for mode in [DisplayMode::Native, DisplayMode::Pse, DisplayMode::Raster] {
+            for mode in [DisplayMode::Native, DisplayMode::Pse] {
                 let resolved = EngineKind::resolve(Some(material), mode);
                 let expected = match (material, mode) {
                     (MaterialKind::PowerPoint, DisplayMode::Native) => Some(EngineKind::NativePowerPoint),
                     (MaterialKind::PowerPoint, DisplayMode::Pse) => Some(EngineKind::OoxmlPowerPoint),
-                    (MaterialKind::PowerPoint, DisplayMode::Raster) => Some(EngineKind::Raster),
                     (MaterialKind::Pdf, DisplayMode::Native) => Some(EngineKind::Pdf),
                     (MaterialKind::Image, DisplayMode::Native) => Some(EngineKind::Image),
                     (MaterialKind::Video, DisplayMode::Native) => Some(EngineKind::Video),
@@ -353,7 +340,7 @@ mod tests {
             }
         }
         assert_eq!(EngineKind::resolve(None, DisplayMode::Native), Ok(EngineKind::None));
-        for mode in [DisplayMode::Pse, DisplayMode::Raster] {
+        for mode in [DisplayMode::Pse] {
             assert!(EngineKind::resolve(None, mode).is_err());
         }
         assert_ne!(

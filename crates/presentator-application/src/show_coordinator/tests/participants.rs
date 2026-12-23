@@ -20,13 +20,13 @@ use super::*;
     }
 
     #[test]
-    fn native_status_cannot_claim_raster_participant_is_synchronized() {
+    fn native_status_cannot_claim_second_pse_participant_is_synchronized() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
-        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Pse);
         c.on_status("a", &status(10, 1, 0, 1), now);
         let participant = &c.active().unwrap().participants["a"];
-        assert_eq!(participant.display_mode, DisplayMode::Raster);
+        assert_eq!(participant.display_mode, DisplayMode::Pse);
         assert_eq!(participant.actual_display_mode, Some(DisplayMode::Native));
         assert_eq!(participant.state(1), SlideSyncState::OutOfSync);
         assert!(participant.error.is_some());
@@ -43,10 +43,10 @@ use super::*;
             &BTreeMap::from([("a".to_string(), DisplayMode::Native)]),
         );
         c.on_status("a", &status(10, 1, 1, 1), now);
-        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        c.request_display_mode("a", DisplayMode::Pse, now).unwrap();
         assert_eq!(
             c.active().unwrap().participants["a"].display_mode,
-            DisplayMode::Raster
+            DisplayMode::Pse
         );
         assert_eq!(
             c.next_display_mode("a"),
@@ -64,18 +64,18 @@ use super::*;
             1,
             file(),
             vec![seed("b", 20)],
-            &BTreeMap::from([("b".to_string(), DisplayMode::Raster)]),
+            &BTreeMap::from([("b".to_string(), DisplayMode::Pse)]),
         );
-        assert_eq!(c.active().unwrap().participants["b"].display_mode, DisplayMode::Raster);
+        assert_eq!(c.active().unwrap().participants["b"].display_mode, DisplayMode::Pse);
         assert_eq!(c.next_display_mode("b"), DisplayMode::Native);
         c.exclude_participant("b");
         c.retired.remove(&("b".into(), 20));
         let snapshot = crate::show::ShowSnapshot::from_coordinator(&c);
         assert_eq!(snapshot.next_display_mode("b"), DisplayMode::Native);
         let mode = snapshot.scoped_display_mode("b", DisplayMode::Native);
-        assert_eq!(mode, DisplayMode::Raster);
+        assert_eq!(mode, DisplayMode::Pse);
         c.include_participant(seed("b", 21), mode, now).unwrap();
-        assert_eq!(c.active().unwrap().participants["b"].display_mode, DisplayMode::Raster);
+        assert_eq!(c.active().unwrap().participants["b"].display_mode, DisplayMode::Pse);
         assert_eq!(c.next_display_mode("b"), DisplayMode::Native);
     }
 
@@ -84,24 +84,24 @@ use super::*;
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.set_next_display_mode("a", DisplayMode::Native);
-        c.set_next_display_mode("b", DisplayMode::Raster);
+        c.set_next_display_mode("b", DisplayMode::Pse);
         c.start_with_modes(
             1,
             file(),
             vec![seed("a", 10), seed("b", 20)],
             &BTreeMap::from([
                 ("a".to_string(), DisplayMode::Native),
-                ("b".to_string(), DisplayMode::Raster),
+                ("b".to_string(), DisplayMode::Pse),
             ]),
         );
         assert_eq!(c.next_display_mode("a"), DisplayMode::Native);
-        assert_eq!(c.next_display_mode("b"), DisplayMode::Raster);
+        assert_eq!(c.next_display_mode("b"), DisplayMode::Pse);
         c.exclude_participant("b");
         c.retired.remove(&("b".into(), 20));
-        assert_eq!(crate::show::ShowSnapshot::from_coordinator(&c).next_display_mode("b"), DisplayMode::Raster);
+        assert_eq!(crate::show::ShowSnapshot::from_coordinator(&c).next_display_mode("b"), DisplayMode::Pse);
         let mode = crate::show::ShowSnapshot::from_coordinator(&c).next_display_mode("b");
         c.include_participant(seed("b", 21), mode, now).unwrap();
-        assert_eq!(c.active().unwrap().participants["b"].display_mode, DisplayMode::Raster);
+        assert_eq!(c.active().unwrap().participants["b"].display_mode, DisplayMode::Pse);
         c.exclude_participant("a");
         let mode = c.next_display_mode("a");
         c.include_participant(seed("a", 22), mode, now).unwrap();
@@ -109,7 +109,7 @@ use super::*;
     }
 
     #[test]
-    fn native_to_raster_transition_closes_old_then_opens_new_runtime_at_target() {
+    fn native_to_second_pse_transition_closes_old_then_opens_new_runtime_at_target() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_modes(
@@ -121,7 +121,7 @@ use super::*;
         c.on_status("a", &status(10, 1, 0, 1), now);
         let mut id = 300;
         let mut next = || { id += 1; id };
-        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        c.request_display_mode("a", DisplayMode::Pse, now).unwrap();
         // Новая цель приходит во время подготовки и должна попасть в Open.
         c.go_to(3, now, &mut next).unwrap();
         assert!(c.active().unwrap().participants["a"].display_transition.is_some());
@@ -134,7 +134,7 @@ use super::*;
         assert_eq!(plan.transition_open.len(), 1);
         let open = &plan.transition_open[0];
         assert_ne!(open.show_id, 10, "новый runtime получает отдельную идентичность");
-        assert_eq!(open.display_mode, DisplayMode::Raster);
+        assert_eq!(open.display_mode, DisplayMode::Pse);
         assert_eq!(open.slide, Some(3), "Open получает последнюю цель группы");
         assert_eq!(c.active().unwrap().participants["a"].display_transition.as_ref().unwrap().phase, DisplayTransitionPhase::OpeningNew);
         let new_show = open.show_id;
@@ -145,12 +145,12 @@ use super::*;
         let late_plan = c.on_status_reconciled("a", &late, now, &mut next);
         assert!(late_plan.transition_open.is_empty() && late_plan.commands.is_empty());
 
-        let mut shown = raster_status(new_show, 3, open_operation, 4);
+        let mut shown = second_pse_status(new_show, 3, open_operation, 4);
         shown.session_id = 1;
         let shown_plan = c.on_status_reconciled("a", &shown, now, &mut next);
         assert!(shown_plan.commands.is_empty());
         let participant = &c.active().unwrap().participants["a"];
-        assert_eq!(participant.actual_display_mode, Some(DisplayMode::Raster));
+        assert_eq!(participant.actual_display_mode, Some(DisplayMode::Pse));
         assert_eq!(participant.current_position, position(3));
         assert!(participant.display_transition.is_none(), "переход завершён на актуальной цели");
         assert_eq!(participant.state(3), SlideSyncState::Synchronized);
@@ -169,20 +169,20 @@ use super::*;
         c.on_status("a", &status(10, 1, 0, 1), now);
         let mut id = 500;
         let mut next = || { id += 1; id };
-        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        c.request_display_mode("a", DisplayMode::Pse, now).unwrap();
         let close = c.begin_transition_close("a", now, &mut next).unwrap().unwrap();
         let mut idle = idle_without_file(10, close.operation_id, 2);
         idle.session_id = 1;
         let plan = c.on_status_reconciled("a", &idle, now, &mut next);
         let open = plan.transition_open[0].clone();
         c.go_to(5, now, &mut next).unwrap();
-        let mut shown = raster_status(open.show_id, 1, open.operation_id, 3);
+        let mut shown = second_pse_status(open.show_id, 1, open.operation_id, 3);
         shown.session_id = 1;
         c.on_status_reconciled("a", &shown, now, &mut next);
         let plan = c.sync_transition_targets(now, &mut next);
         assert_eq!(plan.commands.len(), 1);
         assert_eq!(plan.commands[0].position, ShowPosition::Indexed(5));
-        let mut confirmed = raster_status(open.show_id, 5, plan.commands[0].operation_id, 4);
+        let mut confirmed = second_pse_status(open.show_id, 5, plan.commands[0].operation_id, 4);
         confirmed.session_id = 1;
         c.on_status_reconciled("a", &confirmed, now, &mut next);
         let participant = &c.active().unwrap().participants["a"];
@@ -198,9 +198,9 @@ use super::*;
             1,
             file(),
             vec![seed("a", 10)],
-            &BTreeMap::from([("a".to_string(), DisplayMode::Raster)]),
+            &BTreeMap::from([("a".to_string(), DisplayMode::Pse)]),
         );
-        c.on_status("a", &raster_status(10, 1, 0, 1), now);
+        c.on_status("a", &second_pse_status(10, 1, 0, 1), now);
         c.request_display_mode("a", DisplayMode::Native, now).unwrap();
         let plan = c.close_active();
         assert_eq!(plan.close.len(), 1);
@@ -214,7 +214,7 @@ use super::*;
             &BTreeMap::from([("a".to_string(), DisplayMode::Native)]),
         );
         c.on_status("a", &status(10, 1, 0, 1), now);
-        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        c.request_display_mode("a", DisplayMode::Pse, now).unwrap();
         c.start(2, other_file(), vec![seed("a", 20)]);
         assert_eq!(c.active().unwrap().material, other_file());
         assert!(c.active().unwrap().participants["a"].display_transition.is_none());
@@ -234,7 +234,7 @@ use super::*;
         let mut id = 800;
         let mut next = || { id += 1; id };
         c.go_to(2, now, &mut next).unwrap();
-        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        c.request_display_mode("a", DisplayMode::Pse, now).unwrap();
         let close = c.begin_transition_close("a", now, &mut next).unwrap().unwrap();
         c.expire_transitions(now + DISPLAY_SWITCH_TIMEOUT + Duration::from_secs(1));
         let mut late_idle = idle_without_file(10, close.operation_id, 2);
@@ -244,12 +244,12 @@ use super::*;
             c.active().unwrap().participants["a"].display_transition.as_ref().unwrap().phase,
             DisplayTransitionPhase::Failed
         );
-        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        c.request_display_mode("a", DisplayMode::Pse, now).unwrap();
         let open = c
             .begin_transition_open("a", now, &mut next)
             .unwrap()
             .expect("после закрытого старого runtime сразу открывается новый");
-        assert_eq!(open.display_mode, DisplayMode::Raster);
+        assert_eq!(open.display_mode, DisplayMode::Pse);
         assert_eq!(open.slide, Some(2));
     }
 
@@ -266,22 +266,22 @@ use super::*;
         c.on_status("a", &status(10, 1, 0, 1), now);
         let mut id = 900;
         let mut next = || { id += 1; id };
-        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        c.request_display_mode("a", DisplayMode::Pse, now).unwrap();
         let close = c.begin_transition_close("a", now, &mut next).unwrap().unwrap();
         let mut idle = idle_without_file(10, close.operation_id, 2);
         idle.session_id = 1;
         let plan = c.on_status_reconciled("a", &idle, now, &mut next);
-        let raster_open = plan.transition_open[0].clone();
-        assert_eq!(raster_open.display_mode, DisplayMode::Raster);
-        // Пока Raster открывается, оператор вернул Native.
+        let second_pse_open = plan.transition_open[0].clone();
+        assert_eq!(second_pse_open.display_mode, DisplayMode::Pse);
+        // Пока PSE открывается, оператор вернул Native.
         c.request_display_mode("a", DisplayMode::Native, now).unwrap();
         let transition = c.active().unwrap().participants["a"]
             .display_transition
             .as_ref()
             .unwrap();
         assert_eq!(transition.phase, DisplayTransitionPhase::OpeningNew);
-        assert_eq!(transition.open_operation, raster_open.operation_id);
-        let mut shown = raster_status(raster_open.show_id, 1, raster_open.operation_id, 3);
+        assert_eq!(transition.open_operation, second_pse_open.operation_id);
+        let mut shown = second_pse_status(second_pse_open.show_id, 1, second_pse_open.operation_id, 3);
         shown.session_id = 1;
         c.on_status_reconciled("a", &shown, now, &mut next);
         let participant = &c.active().unwrap().participants["a"];
@@ -289,11 +289,11 @@ use super::*;
         assert_eq!(
             participant.display_transition.as_ref().unwrap().phase,
             DisplayTransitionPhase::Preparing,
-            "открывшийся Raster будет закрыт перед Native"
+            "открывшийся PSE будет закрыт перед Native"
         );
         let close = c.begin_transition_close("a", now, &mut next).unwrap().unwrap();
-        assert_eq!(close.show_id, raster_open.show_id);
-        let mut idle = idle_without_file(raster_open.show_id, close.operation_id, 4);
+        assert_eq!(close.show_id, second_pse_open.show_id);
+        let mut idle = idle_without_file(second_pse_open.show_id, close.operation_id, 4);
         idle.session_id = 1;
         let plan = c.on_status_reconciled("a", &idle, now, &mut next);
         assert_eq!(plan.transition_open.len(), 1);
@@ -313,14 +313,14 @@ use super::*;
         c.on_status("a", &status(10, 1, 0, 1), now);
         let mut id = 1000;
         let mut next = || { id += 1; id };
-        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        c.request_display_mode("a", DisplayMode::Pse, now).unwrap();
         let close = c.begin_transition_close("a", now, &mut next).unwrap().unwrap();
         let mut idle = idle_without_file(10, close.operation_id, 2);
         idle.session_id = 1;
         let plan = c.on_status_reconciled("a", &idle, now, &mut next);
         let open = plan.transition_open[0].clone();
-        assert_eq!(open.display_mode, DisplayMode::Raster);
-        // Agent сообщает, что открыл Native, хотя запрашивался Raster.
+        assert_eq!(open.display_mode, DisplayMode::Pse);
+        // Agent сообщает, что открыл Native, хотя запрашивался PSE.
         let mut wrong = status(open.show_id, 1, open.operation_id, 3);
         wrong.session_id = 1;
         let plan = c.on_status_reconciled("a", &wrong, now, &mut next);
@@ -328,7 +328,7 @@ use super::*;
         let participant = &c.active().unwrap().participants["a"];
         let transition = participant.display_transition.as_ref().unwrap();
         assert_eq!(transition.phase, DisplayTransitionPhase::Failed);
-        assert_eq!(participant.display_mode, DisplayMode::Raster);
+        assert_eq!(participant.display_mode, DisplayMode::Pse);
         assert_eq!(participant.actual_display_mode, Some(DisplayMode::Native));
         assert!(transition.error.is_some());
         assert_eq!(transition.open_operation, open.operation_id);
@@ -709,7 +709,7 @@ use super::*;
     fn manual_sync_reconciles_wrong_display_mode() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
-        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Pse);
         c.on_status("a", &status(10, 2, 0, 1), now);
         let mut id = 2300;
         let mut next = || { id += 1; id };
@@ -721,7 +721,7 @@ use super::*;
         let plan = c.synchronize(now, &mut next).unwrap();
         assert!(plan.commands.is_empty(), "перед переключением режима GoTo не отправляется");
         let transition = c.active().unwrap().participants["a"].display_transition.clone().unwrap();
-        assert_eq!(transition.desired, DisplayMode::Raster);
+        assert_eq!(transition.desired, DisplayMode::Pse);
         assert_eq!(transition.phase, DisplayTransitionPhase::Preparing);
     }
 
@@ -775,20 +775,20 @@ use super::*;
     }
 
     #[test]
-    fn native_and_raster_keep_assigned_modes() {
+    fn native_and_second_pse_keep_assigned_modes() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
-        let modes = BTreeMap::from([("a".into(), DisplayMode::Native), ("b".into(), DisplayMode::Raster)]);
+        let modes = BTreeMap::from([("a".into(), DisplayMode::Native), ("b".into(), DisplayMode::Pse)]);
         c.start_with_modes(1, file(), vec![seed("a", 10), seed("b", 20)], &modes);
         c.on_status("a", &status(10, 1, 0, 1), now);
-        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        c.on_status("b", &second_pse_status(20, 1, 0, 1), now);
         let mut id = 8150;
         let mut next = || { id += 1; id };
         let plan = c.restore_all(now, &mut next).unwrap();
         assert!(plan.commands.is_empty(), "исправные показы не перенавигаются");
         assert!(plan.open.is_empty());
         assert_eq!(c.active().unwrap().participants["a"].display_mode, DisplayMode::Native);
-        assert_eq!(c.active().unwrap().participants["b"].display_mode, DisplayMode::Raster);
+        assert_eq!(c.active().unwrap().participants["b"].display_mode, DisplayMode::Pse);
         assert_eq!(c.restore_result("a").unwrap().outcome, RestoreOutcome::AlreadyHealthy);
         assert_eq!(c.restore_result("b").unwrap().outcome, RestoreOutcome::AlreadyHealthy);
         assert!(c.recovery_requests().is_empty());
@@ -806,7 +806,6 @@ use super::*;
                 show_id: 30,
                 slide_sync: true,
                 chairman_control: false,
-                raster_show: false,
                 chairman_ack: false,
             }],
         );

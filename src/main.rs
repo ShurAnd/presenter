@@ -10,13 +10,13 @@ mod diagnostics;
 pub(crate) use diagnostics::{health, journal};
 pub(crate) use presentator_diagnostics::jlog;
 mod engines;
-pub(crate) use engines::image::{agent as agent_image, background, raster as agent_raster};
+pub(crate) use engines::image::{agent as agent_image, background};
 pub(crate) use engines::pdf::{agent as agent_pdf, preview as pdf_preview, render};
 pub(crate) use engines::powerpoint as ppt;
 pub(crate) use engines::video::{self, agent as agent_video};
 mod fleet;
 mod materials;
-pub(crate) use materials::{material_prep, pptx_analysis, pptx_analysis_app, preview, raster, thumbnails, video_thumb};
+pub(crate) use materials::{material_prep, pptx_analysis, pptx_analysis_app, preview, thumbnails, video_thumb};
 mod network;
 pub(crate) use network::net;
 mod platform;
@@ -884,8 +884,6 @@ struct App {
     thumbnail_store: Option<thumbnails::ThumbnailStore>,
     /// Ограниченная очередь предварительной подготовки.
     thumb_prep: material_prep::ThumbnailPrep,
-    /// Подготовка и публикация производных PNG для Fleet (7.IMG.2).
-    raster: raster::RasterPreparation,
     /// 6.9: офлайн-пакеты материалов.
     offline: fleet::offline::ExportUi,
     pdf_preview: pdf_preview::PdfPreview,
@@ -914,7 +912,6 @@ struct App {
     /// Последнее отправленное наблюдение thumbnail cache / standalone slide.
     preview_cache_reported: Option<(u64, String, u32)>,
     preview_slide_reported: Option<(u64, String, u64, u32)>,
-    raster_prepare_generation_reported: u64,
     /// Поколение application-owned offline export, к которому относятся
     /// progress/finished от платформенного worker'а.
     offline_export_generation: u64,
@@ -1089,7 +1086,6 @@ impl App {
                 (cache, Some(error))
             }
         };
-        let raster = raster::RasterPreparation::new(preview_cache.root());
         let preview = preview::PreviewEngine::new(preview_cache);
         let thumbnail_store = match thumbnails::ThumbnailStore::open_at(
             profile::data_dir().join("cache").join("thumbnails").join("v1"),
@@ -1292,7 +1288,6 @@ impl App {
             material_identity: thumbnails::MaterialIdentityBook::default(),
             thumbnail_store,
             thumb_prep: material_prep::ThumbnailPrep::default(),
-            raster,
             offline: fleet::offline::ExportUi::default(),
             pdf_preview,
             image_preview_generations: HashSet::new(),
@@ -1308,7 +1303,6 @@ impl App {
             preview_selected: None,
             preview_cache_reported: None,
             preview_slide_reported: None,
-            raster_prepare_generation_reported: 0,
             offline_export_generation: 0,
             pending_offline_export: None,
             preview_lab_auto: false,

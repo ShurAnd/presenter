@@ -13,8 +13,6 @@ export interface Commands {
   retry_material_preparation: { material_id: string };
   cancel_material_preparation: { material_id: string };
   select_preview_material: { material_id: string | null; slide?: number };
-  prepare_raster: { material_id: string };
-  cancel_raster_preparation: void;
   new_event: void;
   open_event: { path: string; fallback_path: string | null };
   save_event: void;
@@ -40,8 +38,8 @@ export interface Commands {
   continue_recovery: { finish: boolean };
   set_target_selected: { agent_id: string; selected: boolean };
   select_all_targets: { agent_ids: string[]; selected: boolean };
-  set_display_mode: { agent_id: string; mode: 'native' | 'pse' | 'raster'; active: boolean };
-  set_forced_display_mode: { mode: 'native' | 'pse' | 'raster' | null };
+  set_display_mode: { agent_id: string; mode: 'native' | 'pse'; active: boolean };
+  set_forced_display_mode: { mode: 'native' | 'pse' | null };
   video_control: {
     agent_id: string | null;
     control:
@@ -80,18 +78,10 @@ export interface Commands {
   stop_sync: void;
   retry_sync: void;
   set_sync_limits: { limits: Limits };
-  recheck_raster: {
-    agent_id: string;
-    material_key: string;
-    profile: string;
-    export_version: number;
-    slide: number;
-  };
   offline_export: {
     destination: string;
     material_ids: string[];
     include_original: boolean;
-    include_raster: boolean;
   };
   cancel_offline_export: { generation: string | null };
   vinteo_connect: void;

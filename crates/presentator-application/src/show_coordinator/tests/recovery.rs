@@ -1,11 +1,11 @@
 use super::*;
 
     #[test]
-    fn raster_recovery_opens_latest_target_in_raster_mode() {
+    fn second_pse_recovery_opens_latest_target_in_second_pse_mode() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
-        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
-        c.on_status("a", &raster_status(10, 1, 0, 1), now);
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Pse);
+        c.on_status("a", &second_pse_status(10, 1, 0, 1), now);
         let mut id = 300;
         let mut next = || { id += 1; id };
         c.go_to(4, now, &mut next).unwrap();
@@ -16,13 +16,13 @@ use super::*;
         recovery.phase = RecoveryPhase::WaitingMaterial;
         participant.recovery = Some(recovery);
 
-        let request = c.recovery_requests().pop().expect("Raster waiting material");
-        assert_eq!(request.display_mode, DisplayMode::Raster);
+        let request = c.recovery_requests().pop().expect("PSE waiting material");
+        assert_eq!(request.display_mode, DisplayMode::Pse);
         assert_eq!(request.slide, Some(4));
         let open = c.recover_open(&request, now, &mut next);
-        assert_eq!(open.open.len(), 1, "Raster восстанавливается через OpenRaster");
+        assert_eq!(open.open.len(), 1, "PSE восстанавливается через OpenPSE");
         let command = &open.open[0];
-        assert_eq!(command.display_mode, DisplayMode::Raster);
+        assert_eq!(command.display_mode, DisplayMode::Pse);
         assert_eq!(command.slide, Some(4), "используется последняя цель оператора");
         assert_eq!(command.total_slides, Some(10));
         assert!(c.active().unwrap().participants["a"].recovery.is_some());
@@ -130,27 +130,27 @@ use super::*;
     }
 
     #[test]
-    fn raster_return_after_escape_uses_open_raster() {
+    fn second_pse_return_after_escape_uses_open_second_pse() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
-        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
-        c.on_status("a", &raster_status(10, 2, 0, 1), now);
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Pse);
+        c.on_status("a", &second_pse_status(10, 2, 0, 1), now);
         let mut id = 2200;
         let mut next = || { id += 1; id };
         c.go_to(2, now, &mut next).unwrap();
         c.on_status("a", &idle_without_file(10, 500, 2), now);
         assert!(c.active().unwrap().participants["a"].locally_closed);
         let state = c.return_state("a").expect("return state");
-        assert_eq!(state.display_mode, DisplayMode::Raster);
+        assert_eq!(state.display_mode, DisplayMode::Pse);
         assert_eq!(state.phase, ShowReturnPhase::Ready);
         c.restore_agent("a").unwrap();
-        let request = c.recovery_requests().pop().expect("Raster return");
-        assert_eq!(request.display_mode, DisplayMode::Raster);
+        let request = c.recovery_requests().pop().expect("PSE return");
+        assert_eq!(request.display_mode, DisplayMode::Pse);
         assert_eq!(request.slide, Some(2));
         let open = c.recover_open(&request, now, &mut next);
         assert_eq!(open.open.len(), 1);
-        assert_eq!(open.open[0].display_mode, DisplayMode::Raster);
-        let shown = raster_status(10, 2, open.open[0].operation_id, 3);
+        assert_eq!(open.open[0].display_mode, DisplayMode::Pse);
+        let shown = second_pse_status(10, 2, open.open[0].operation_id, 3);
         c.on_status_reconciled("a", &shown, now, &mut next);
         let participant = &c.active().unwrap().participants["a"];
         assert!(!participant.locally_closed);
@@ -161,8 +161,8 @@ use super::*;
     fn mode_and_target_changes_during_recovery_use_latest_intent() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
-        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
-        c.on_status("a", &raster_status(10, 2, 0, 1), now);
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Pse);
+        c.on_status("a", &second_pse_status(10, 2, 0, 1), now);
         let mut id = 2600;
         let mut next = || { id += 1; id };
         c.on_offline("a", 1);
@@ -187,8 +187,8 @@ use super::*;
     fn unconfirmed_recovery_shown_is_ignored() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
-        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
-        c.on_status("a", &raster_status(10, 2, 0, 1), now);
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Pse);
+        c.on_status("a", &second_pse_status(10, 2, 0, 1), now);
         let mut id = 2950;
         let mut next = || { id += 1; id };
         c.go_to(2, now, &mut next).unwrap();
@@ -199,7 +199,7 @@ use super::*;
         c.on_status_reconciled("a", &initial, now, &mut next);
         let request = c.recovery_requests().pop().unwrap();
         let open = c.recover_open(&request, now, &mut next);
-        let mut shown = raster_status(10, 2, open.open[0].operation_id, 2);
+        let mut shown = second_pse_status(10, 2, open.open[0].operation_id, 2);
         shown.session_id = 2;
         shown.confirmed = false;
         c.on_status_reconciled("a", &shown, now, &mut next);
@@ -212,11 +212,11 @@ use super::*;
     }
 
     #[test]
-    fn material_change_cancels_sent_raster_recovery_open() {
+    fn material_change_cancels_sent_second_pse_recovery_open() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
-        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
-        c.on_status("a", &raster_status(10, 2, 0, 1), now);
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Pse);
+        c.on_status("a", &second_pse_status(10, 2, 0, 1), now);
         let mut id = 3000;
         let mut next = || { id += 1; id };
         c.go_to(3, now, &mut next).unwrap();
@@ -236,7 +236,7 @@ use super::*;
         );
         assert!(replacement.close.iter().any(|command| {
             command.agent_id == "a" && command.show_id == 10 && command.session_id == 2
-        }), "поздний Raster Open получает Close");
+        }), "поздний PSE Open получает Close");
         assert!(c.recover_open(&request, now, &mut next).open.is_empty());
     }
 

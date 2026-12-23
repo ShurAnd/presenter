@@ -44,7 +44,7 @@
   platform handles, Fleet handles и trusted effects не открывать JavaScript.
 - Активная группа одна. Controller не является демонстрационным Agent; standalone playback —
   внутренний контракт, а не отдельный пользовательский режим.
-- Production `.pptx/.ppsx` использует PSE; Native PowerPoint, Raster, COM export,
+- Production `.pptx/.ppsx` использует PSE по умолчанию; Native PowerPoint, COM export,
   PDFium/Hayro, libmpv/MFPlay, локальное аудио и Legacy сохраняются.
 - Команды и события проверяют session/show/group/material/generation/operation identity.
   Запоздалые события не должны менять новый показ.

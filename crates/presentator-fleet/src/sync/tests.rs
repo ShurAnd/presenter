@@ -4,6 +4,8 @@ use super::*;
     use sha2::{Digest, Sha256};
     use std::time::Duration;
 
+    static TRANSFER_SOURCE_GUARD: Mutex<()> = Mutex::new(());
+
     fn unique_prefix() -> String {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let ms = std::time::SystemTime::now()
@@ -89,7 +91,7 @@ use super::*;
         agent_id: &str,
         session_id: u64,
         file_transfer: bool,
-        raster_slides: bool,
+        resume_transfer: bool,
     ) -> (
         tokio::sync::mpsc::Receiver<ControllerToAgent>,
         tokio::sync::mpsc::Receiver<SessionData>,
@@ -103,8 +105,7 @@ use super::*;
             agent_id: agent_id.into(),
             session_id,
             file_transfer,
-            raster_slides,
-            resume_transfer: true,
+            resume_transfer,
             io: SessionIo { ctrl: ctrl_tx, data: data_tx, cancel: cancel_tx, reset: reset_tx, session_id },
         });
         (ctrl_rx, data_rx, cancel_rx)
@@ -160,7 +161,6 @@ use super::*;
             agent_id: agent_id.into(),
             session_id,
             file_transfer: true,
-            raster_slides: true,
             resume_transfer: false,
             io: SessionIo { ctrl: ctrl_tx, data: data_tx, cancel: cancel_tx, reset: reset_tx, session_id },
         });
@@ -181,13 +181,11 @@ use super::*;
                 let _ = wake_tx.send(());
             }),
             materials: Vec::new(),
-            raster_tasks: Vec::new(),
             agents: HashMap::new(),
             offline_known: HashMap::new(),
             next_transfer: 1,
             max_parallel: MAX_ACTIVE_TRANSFERS,
             bandwidth: Arc::new(BandwidthLimiter::new(0)),
-            raster_turn: false,
             hash_tx: None,
             hash_join: None,
             stop: stop.clone(),
@@ -234,12 +232,10 @@ use super::*;
         AgentConn {
             session_id: io.session_id,
             capable: true,
-            raster_capable: false,
             resume_capable: true,
             io,
             files: HashMap::new(),
             known: HashSet::new(),
-            raster_files: HashMap::new(),
             active: None,
             cancelling: None,
         }
@@ -249,7 +245,7 @@ use super::*;
         transfer_id: u64,
         key: &str,
         sha: &str,
-        path: PathBuf,
+        _path: PathBuf,
         size: u64,
     ) -> (Active, Receiver<Decision>) {
         let (decision, decision_rx) = channel();
@@ -259,8 +255,6 @@ use super::*;
                 key: key.into(),
                 sha: sha.into(),
                 size,
-                path,
-                raster: None,
                 cancel: Arc::new(AtomicBool::new(false)),
                 decision,
                 deadline: Instant::now() + TRANSFER_TIMEOUT,
@@ -438,7 +432,7 @@ use super::*;
             },
             Input::AgentOnline {
                 agent_id: "a".into(), session_id: 7, file_transfer: true,
-                raster_slides: false, resume_transfer: true, io,
+                resume_transfer: true, io,
             },
             Input::AgentOffline { agent_id: "a".into(), session_id: 7 },
             Input::AgentRemoved { agent_id: "a".into() },
@@ -545,7 +539,7 @@ use super::*;
         });
         manager.agents.insert("a".into(), old_agent);
         let (new_io, _ctrl, _data, _cancel, mut new_reset) = test_io(2);
-        manager.agent_online("a".into(), 2, true, false, true, new_io);
+        manager.agent_online("a".into(), 2, true, true, new_io);
         manager.response("a", 1, TransferResponse::Failed {
             transfer_id: 81,
             reason: "late old ack".into(),
@@ -557,6 +551,7 @@ use super::*;
 
     #[test]
     fn blocked_reader_retires_without_stopping_other_agents() {
+        let _source_guard = TRANSFER_SOURCE_GUARD.lock().unwrap_or_else(|error| error.into_inner());
         struct BlockingReader {
             started: Arc<AtomicBool>,
             release: Arc<Mutex<Receiver<()>>>,
@@ -622,7 +617,6 @@ use super::*;
                 path,
                 7,
                 mtime_ms,
-                None,
                 decision_rx,
                 worker_cancel,
                 worker_sync,
@@ -644,7 +638,6 @@ use super::*;
             agent_id: "b".into(),
             session_id: 2,
             file_transfer: true,
-            raster_slides: false,
             resume_transfer: true,
             io: io_b,
         }).unwrap();
@@ -745,7 +738,6 @@ use super::*;
             agent_id: "b".into(),
             session_id: 2,
             file_transfer: true,
-            raster_slides: false,
             resume_transfer: true,
             io: io_b,
         }).unwrap();
@@ -772,6 +764,7 @@ use super::*;
 
     #[test]
     fn stop_confirmation_waits_for_blocked_transfer_worker() {
+        let _source_guard = TRANSFER_SOURCE_GUARD.lock().unwrap_or_else(|error| error.into_inner());
         struct BlockingReader {
             started: Arc<AtomicBool>,
             release: Arc<Mutex<Receiver<()>>>,

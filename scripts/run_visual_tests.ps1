@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 param(
-    [ValidateSet('quick', 'render', 'lifecycle', 'full', 'switching-stress', 'performance', 'fault-injection')]
+    [ValidateSet('quick', 'dual-pse', 'render', 'lifecycle', 'full', 'switching-stress', 'performance', 'fault-injection')]
     [string]$Suite = 'quick',
 
     [ValidateSet('Debug', 'Release')]
@@ -9,7 +9,8 @@ param(
     [string]$Scenario = '',
     [string]$RunId = '',
     [string]$Monitor = '',
-    [string[]]$Engines = @('PSE', 'Native', 'Raster'),
+    [string[]]$Engines = @('PSE', 'Native', 'PSE'),
+    [int]$Transitions = 0,
     [switch]$Build
 )
 
@@ -33,6 +34,24 @@ if ($Suite -eq 'full') {
 }
 $Engines = @($Engines | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 if ($Engines.Count -lt 1 -or $Engines.Count -gt 3) { throw 'Engines must contain 1..3 values.' }
+if ($Transitions -ne 0) {
+    if ($Transitions -lt 1 -or $Transitions -gt 100) { throw 'Transitions must be in 1..100.' }
+    $document = Get-Content -LiteralPath $scenarioPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $changed = $false
+    foreach ($item in $document.scenarios) {
+        foreach ($step in $item.steps) {
+            if ($step.type -eq 'switching_stress') {
+                $step.params.transitions = $Transitions
+                $changed = $true
+            }
+        }
+    }
+    if (-not $changed) { throw "Suite '$Suite' has no switching_stress action." }
+    $inputDir = Join-Path $root 'target\test-results\visual-lab\.inputs'
+    New-Item -ItemType Directory -Force -Path $inputDir | Out-Null
+    $scenarioPath = Join-Path $inputDir "$Suite-$Transitions-$([guid]::NewGuid().ToString('N')).json"
+    [IO.File]::WriteAllText($scenarioPath, ($document | ConvertTo-Json -Depth 30), [Text.UTF8Encoding]::new($false))
+}
 if ($Scenario) {
     $document = Get-Content -LiteralPath $scenarioPath -Raw -Encoding UTF8 | ConvertFrom-Json
     $selected = @($document.scenarios | Where-Object { $_.id -eq $Scenario })

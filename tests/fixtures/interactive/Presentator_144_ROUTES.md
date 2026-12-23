@@ -2,7 +2,7 @@
 
 Стартовый HEAD: `fb6ec182b6b22406b351db1da769005e6a4de356`.
 В каждом блоке фиксировать номер слайда, persistent slide ID, generation,
-фактическое состояние Operator и Native, Raster position, semantic outcome,
+фактическое состояние Operator, Native и PSE, semantic outcome,
 ссылку на trace/screenshot. Использовать текущие EXE и раздельные test profiles.
 PASS означает реальный результат, не только ACK. Не повторять весь набор после
 каждого исправления: только упавший блок и соседний затронутый smoke.
@@ -37,8 +37,8 @@ PASS означает реальный результат, не только ACK
 
 1. MENU_TRIGGER → 5. Target A/B скрыты. TriggerA: A видим, B скрыт.
    TriggerB: оба видимы. Slide=5, главный ClickIndex не меняется. На Native
-   использовать только scoped executor и фактическую visual observation; на
-   Raster статическое отображение, не требовать интерактивного эффекта.
+   использовать только scoped executor и фактическую visual observation; на PSE
+   проверять поддерживаемый typed trigger route без выдумывания результата.
 2. Повторный вход (закрыть/открыть или абсолютный переход по reference) и повтор
    A/B. Проверить назначение Chairman не отозвано Operator trigger action.
 3. Отдельно на slide 5 воспроизвести known main-sequence dummy через Next.
@@ -72,7 +72,8 @@ PASS означает реальный результат, не только ACK
    state/position и (когда доступно) ручным слуховым наблюдением. В №14.3 владелец
    слышал звук; это не доказывает каждый Agent. Не требовать WASAPI instrumentation.
 5. При активном Native Chairman выполнить media action Operator; роль сохранена.
-   Native COM Player.State/position; Raster не получает media dispatch. Никакого
+   Native COM Player.State/position; PSE получает media dispatch только при
+   подтверждённой capability. Никакого
    требования одинакового playhead/кадра и drift correction.
 6. Во время playing выполнить Close, reopen, смену материала на reference Clean
    Navigation, возврат к основному. Старые media и leases освобождены, нет replay.
@@ -99,7 +100,7 @@ PASS означает реальный результат, не только ACK
 
 ## R5 — Fleet recovery и повторные циклы (P0)
 
-Использовать один current Controller, один Native и один Raster в локальном lab,
+Использовать один current Controller, один Native и один PSE в локальном lab,
 где возможно; реальные устройства — отдельный №14.5. На 3/5/8 проверить show on/off,
 reconnect и RestoreDevice/All в доступном объёме. Отключённый Agent не должен
 получать активные действия. При возврате — текущая абсолютная позиция и честный
@@ -115,7 +116,7 @@ Unknown для невосстановимой визуальной фазы. С�
 
 ## Матрица результатов
 
-| Route | OOXML | Native | Chairman | Raster | Evidence | Причина/фикс |
+| Route | OOXML | Native | Chairman | PSE | Evidence | Причина/фикс |
 |---|---|---|---|---|---|---|
 | R0 clean/Close | | | | | | |
 | R1 sequence/fade | | | | | | |

@@ -153,97 +153,6 @@ use super::*;
     }
 
     #[test]
-    fn raster_constructor_failure_releases_new_pin() {
-        let (events, _rx) = std::sync::mpsc::sync_channel(8);
-        let agent = fleet::agent::start(
-            fleet::AgentSettings::default(),
-            String::new(),
-            events,
-            Arc::new(|| {}),
-            Arc::new(presentator_platform_windows::DpapiSecretProtector),
-            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
-            Default::default(),
-        );
-        agent.stop();
-        let (mut show, cache, root) = cache_show("raster_failed");
-        let material = file("deck.pptx", 'a');
-        assert!(show.pin_file(&material));
-        let spec = RasterOpenSpec {
-            profile: "unsupported".into(),
-            export_version: RASTER_EXPORT_VERSION,
-            initial_slide: 1,
-            total: Some(1),
-            resolver: agent.raster_resolver(),
-        };
-        show.begin_raster_open_with_generation(
-            1,
-            1,
-            10,
-            material.clone(),
-            spec,
-            dummy_resolve(),
-            true,
-        );
-        assert_eq!(pin_count(&cache, &material), 0);
-        assert!(show.current.is_none() && show.players.current().is_none());
-        assert_eq!(show.status.phase, PresentationPhase::Failed);
-        assert!(show.stage_visible && show.stage.evidence().background_visible);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn raster_initial_wait_timeout_is_terminal_and_releases_worker() {
-        let (events, _rx) = std::sync::mpsc::sync_channel(8);
-        let agent = fleet::agent::start(
-            fleet::AgentSettings::default(),
-            String::new(),
-            events,
-            Arc::new(|| {}),
-            Arc::new(presentator_platform_windows::DpapiSecretProtector),
-            Arc::new(presentator_platform_windows::WindowsFileLockProvider),
-            Default::default(),
-        );
-        let (mut show, cache, root) = cache_show("raster_wait_timeout");
-        let material = file("deck.pptx", 'a');
-        assert!(show.pin_file(&material));
-        show.begin_raster_open_with_generation(
-            1,
-            1,
-            10,
-            material.clone(),
-            RasterOpenSpec {
-                profile: crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
-                export_version: RASTER_EXPORT_VERSION,
-                initial_slide: 1,
-                total: Some(3),
-                resolver: agent.raster_resolver(),
-            },
-            dummy_resolve(),
-            true,
-        );
-        show.raster_wait_deadline = Instant::now() - Duration::from_millis(1);
-        show.tick_raster();
-        assert_eq!(show.status.phase, PresentationPhase::Failed);
-        let release = show.finishing.as_mut().and_then(|current| current.raster_release.take());
-        release
-            .expect("ожидание Raster должно запустить подтверждаемое закрытие")
-            .recv_timeout(Duration::from_secs(2))
-            .expect("Raster worker не завершился");
-        let (released_tx, released_rx) = channel();
-        released_tx.send(()).unwrap();
-        show.finishing.as_mut().unwrap().raster_release = Some(released_rx);
-        show.poll_raster_release();
-        assert!(show.finishing.is_none());
-        assert!(show.current.is_none() && show.raster.is_none());
-        assert!(show.players.current().is_none());
-        assert_eq!(show.players.retired_len(), 0);
-        assert_eq!(pin_count(&cache, &material), 0);
-        assert!(show.status.error.as_deref().unwrap_or("").contains("слайд 1"));
-        agent.stop();
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn inconsistent_queued_context_is_failed_and_unpinned_without_promotion() {
         let (mut show, cache, root) = cache_show("queued_mismatch");
         let a = file("a.pptx", 'a');
@@ -1494,7 +1403,6 @@ use super::*;
             file: file("b.pptx", 'b'),
             resolve: dummy_resolve(),
             pinned: false,
-            raster: None,
         });
         show.close(300, 20);
         let released = show.take_released();
@@ -1663,7 +1571,7 @@ use super::*;
         show.status.show_id = 20;
         show.status.file = Some(file("photo.jpg", 'b'));
         show.status.phase = PresentationPhase::Shown;
-        show.status.display_mode = DisplayMode::Raster;
+        show.status.display_mode = DisplayMode::Pse;
         show.status.current_slide = Some(1);
         let before = show.status.clone();
         show.close_finishing();

@@ -11,7 +11,7 @@
 - Рабочая ветка — `v3.2`; контекст между компьютерами переносится через Git.
 - Не менять версию 3.2.0, Fleet Protocol 4, `.fleet` 2 и `.presentatorpack` 1
   без отдельного согласования.
-- Сохранять Controller, Agent, Classic, Native/Raster, операторский PowerPoint,
+- Сохранять Controller, Agent, Classic, Native/PSE, операторский PowerPoint,
   Fleet, Vinteo, CLI/lab, конфигурации и ShutdownBarrier.
 - Не начинать следующий пакет Architecture v2 без отдельного задания.
 - Полный `cargo test`, Clippy, audit, Release и физические стенды не запускать

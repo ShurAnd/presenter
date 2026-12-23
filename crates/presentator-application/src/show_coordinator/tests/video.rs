@@ -811,8 +811,8 @@ fn media_readiness_deadline_and_transport_rejection_do_not_retry() {
 }
 
 #[test]
-fn media_readiness_native_pse_and_raster_are_independent() {
-    for second_mode in [DisplayMode::Pse, DisplayMode::Raster] {
+fn media_readiness_native_pse_and_second_pse_are_independent() {
+    for second_mode in [DisplayMode::Pse, DisplayMode::Pse] {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_modes(

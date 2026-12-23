@@ -53,8 +53,6 @@ pub struct MaterialRecord {
     pub sha256: Option<String>,
     pub size: Option<u64>,
     pub native_ready: bool,
-    pub raster_ready: bool,
-    pub raster_slides: u32,
     pub transfer: TransferStatus,
     pub transfer_progress: u8,
     pub transfer_error: Option<String>,
@@ -206,8 +204,6 @@ impl MaterialService {
             sha256: None,
             size: None,
             native_ready,
-            raster_ready: false,
-            raster_slides: 0,
             transfer: TransferStatus::Missing,
             transfer_progress: 0,
             transfer_error: None,
@@ -547,33 +543,6 @@ impl MaterialService {
         }
     }
 
-    pub fn update_raster(
-        &mut self,
-        id: MaterialId,
-        sha256: &str,
-        ready: bool,
-        slides: u32,
-    ) -> bool {
-        let Some(record) = self.record_mut(id) else {
-            return false;
-        };
-        if record
-            .sha256
-            .as_deref()
-            .is_some_and(|current| !current.eq_ignore_ascii_case(sha256))
-        {
-            return false;
-        }
-        if record.raster_ready == ready && record.raster_slides == slides {
-            return false;
-        }
-        record.raster_ready = ready;
-        record.raster_slides = slides;
-        record.revision = record.revision.saturating_add(1);
-        self.touch();
-        true
-    }
-
     pub fn update_agent_readiness(
         &mut self,
         id: MaterialId,
@@ -649,8 +618,6 @@ impl MaterialService {
                 size: record.size,
                 hash_generation: record.hash_generation,
                 native_ready: record.native_ready,
-                raster_ready: record.raster_ready,
-                raster_slides: record.raster_slides,
                 transfer: record.transfer,
                 transfer_progress: record.transfer_progress,
                 transfer_error: record.transfer_error.clone(),

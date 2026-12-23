@@ -61,11 +61,6 @@ impl AgentShow {
                 pending.push(done);
             }
         }
-        if let Some(mut raster) = self.raster.take() {
-            if let Some(done) = raster.stop_async() {
-                pending.push(done);
-            }
-        }
         if let Some(video) = self.video.take() {
             if let Some(done) = video.stop_async() {
                 pending.push(done);
@@ -76,9 +71,6 @@ impl AgentShow {
                 pending.push(done);
             }
             if let Some(done) = presentation.as_mut().and_then(|presentation| presentation.image_release.take()) {
-                pending.push(done);
-            }
-            if let Some(done) = presentation.as_mut().and_then(|presentation| presentation.raster_release.take()) {
                 pending.push(done);
             }
             if let Some(done) = presentation.as_mut().and_then(|presentation| presentation.video_release.take()) {

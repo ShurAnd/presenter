@@ -28,8 +28,6 @@ pub const THUMB_SIZE: PreviewSize = PreviewSize {
     width: 320,
     height: 180,
 };
-pub const RASTER_EXPORT_VERSION: u32 = 1;
-
 /// Ограничение очереди незапущенных запросов.
 pub const MAX_QUEUE: usize = 64;
 /// Ограничение одновременно загруженных текстур.
@@ -103,29 +101,6 @@ impl PreviewImageFormat {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum PreviewPurpose {
-    Operator,
-    Raster,
-}
-
-/// Профиль полноразмерного экспорта. Новые профили добавляются константами,
-/// поэтому идентификатор и схема остаются частью ключа кэша.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RasterProfile {
-    pub id: &'static str,
-    pub bounds: PreviewSize,
-    pub format: PreviewImageFormat,
-    pub version: u32,
-}
-
-pub const RASTER_1920X1080_PNG: RasterProfile = RasterProfile {
-    id: "raster-1920x1080",
-    bounds: LARGE_SIZE,
-    format: PreviewImageFormat::Png,
-    version: RASTER_EXPORT_VERSION,
-};
-
 /// Идентичность изображения: исходник, слайд, назначение, профиль размера,
 /// формат и версия схемы. Старый конструктор сохраняет JPEG-пути предпросмотра.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -134,8 +109,6 @@ pub struct PreviewKey {
     pub slide: u32,
     pub size: PreviewSize,
     pub version: u32,
-    pub purpose: PreviewPurpose,
-    pub profile: &'static str,
     pub format: PreviewImageFormat,
 }
 
@@ -146,45 +119,15 @@ impl PreviewKey {
             slide: slide.max(1),
             size,
             version,
-            purpose: PreviewPurpose::Operator,
-            profile: "operator-preview",
             format: PreviewImageFormat::Jpeg,
         }
     }
 
-    pub fn for_raster(sha256: &str, slide: u32, profile: RasterProfile) -> Self {
-        Self {
-            sha256: normalize_sha(sha256),
-            slide: slide.max(1),
-            size: profile.bounds,
-            version: profile.version,
-            purpose: PreviewPurpose::Raster,
-            profile: profile.id,
-            format: profile.format,
-        }
-    }
-
-    pub fn is_raster(&self) -> bool {
-        self.purpose == PreviewPurpose::Raster
-    }
-
     /// Имя файла не содержит путей и не зависит от платформы.
     pub fn cache_stem(&self) -> String {
-        if !self.is_raster() {
-            return format!(
-                "{}-s{:05}-{}x{}-v{}",
-                self.sha256, self.slide, self.size.width, self.size.height, self.version
-            );
-        }
         format!(
-            "{}-s{:05}-{}-{}x{}-{}-v{}",
-            self.sha256,
-            self.slide,
-            self.profile,
-            self.size.width,
-            self.size.height,
-            self.format.extension(),
-            self.version
+            "{}-s{:05}-{}x{}-v{}",
+            self.sha256, self.slide, self.size.width, self.size.height, self.version
         )
     }
 }
@@ -199,21 +142,6 @@ pub fn cache_path_for(root: &std::path::Path, key: &PreviewKey) -> PathBuf {
         key.cache_stem(),
         key.format.extension()
     ))
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RasterImageMetadata {
-    pub sha256: String,
-    pub slide: u32,
-    pub total_slides: u32,
-    pub width: u32,
-    pub height: u32,
-    pub path: PathBuf,
-    pub image_sha256: String,
-    pub file_size: u64,
-    /// Отпечаток файла в конце проверки SHA-256; staging создаётся только
-    /// для того же неизменённого файла.
-    pub modified: SystemTime,
 }
 
 /// Проверенный SHA-256 либо детерминированное имя для тестового/неполного
@@ -311,15 +239,6 @@ pub enum PreviewAction {
         request_id: u64,
         key: PreviewKey,
         path: PathBuf,
-    },
-    /// Полностью проверить PNG и вычислить метаданные без создания текстуры.
-    VerifyRaster {
-        generation: u64,
-        request_id: u64,
-        key: PreviewKey,
-        path: PathBuf,
-        expected_size: (u32, u32),
-        total_slides: u32,
     },
 }
 
@@ -873,62 +792,6 @@ pub fn decode_preview_image(path: &Path, bounds: PreviewSize) -> Result<ImageBuf
         rgba.as_raw().len()
     );
     ImageBuffer::rgba_straight(width, height, rgba.into_raw()).map_err(|error| error.to_string())
-}
-
-pub fn verify_raster_image(
-    key: &PreviewKey,
-    path: &Path,
-    expected_size: (u32, u32),
-    total_slides: u32,
-    cancel: &AtomicBool,
-) -> Result<RasterImageMetadata, String> {
-    let before = source_fingerprint(path)
-        .ok_or_else(|| "полноразмерное изображение недоступно".to_string())?;
-    if !snapshot_is_regular_file(path) {
-        return Err("полноразмерное изображение не является обычным файлом".into());
-    }
-    let reader = image::ImageReader::open(path)
-        .map_err(|e| format!("не удалось открыть экспортированное изображение: {e}"))?
-        .with_guessed_format()
-        .map_err(|e| format!("не удалось определить формат изображения: {e}"))?;
-    let expected_format = match key.format {
-        PreviewImageFormat::Jpeg => image::ImageFormat::Jpeg,
-        PreviewImageFormat::Png => image::ImageFormat::Png,
-    };
-    if reader.format() != Some(expected_format) {
-        return Err(format!(
-            "формат изображения не совпадает с профилем {}",
-            key.format.extension()
-        ));
-    }
-    let decoded = reader
-        .decode()
-        .map_err(|e| format!("не удалось полностью прочитать изображение: {e}"))?;
-    let (width, height) = (decoded.width(), decoded.height());
-    if !preview_dimensions_allowed(width, height) {
-        return Err(format!("недопустимый размер изображения {width}x{height}"));
-    }
-    if (width, height) != expected_size {
-        return Err(format!(
-            "размер изображения {width}x{height} не совпадает с ожидаемым {}x{}",
-            expected_size.0, expected_size.1
-        ));
-    }
-    let image_sha256 = sha256_file_cancellable(path, cancel)?;
-    if source_fingerprint(path) != Some(before) {
-        return Err("изображение изменилось во время проверки".into());
-    }
-    Ok(RasterImageMetadata {
-        sha256: key.sha256.clone(),
-        slide: key.slide,
-        total_slides: total_slides.max(1),
-        width,
-        height,
-        path: path.to_path_buf(),
-        image_sha256,
-        file_size: before.0,
-        modified: before.1,
-    })
 }
 
 pub fn preview_dimensions_allowed(width: u32, height: u32) -> bool {

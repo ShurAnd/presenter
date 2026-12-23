@@ -37,9 +37,6 @@ const LOCAL_NAVIGATION_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_NAVIGATION_HISTORY: usize = 64;
 const MAX_INTERACTIVE_INTENT_HISTORY: usize = 128;
 const SLIDE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
-/// Передача PNG может занимать больше времени, чем COM-переход. Ожидание не
-/// считается завершённым переходом и завершается ошибкой только по тайм-ауту.
-const RASTER_CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 /// Подготовка PNG до управляемого переключения режима.
 const DISPLAY_PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Закрытие/открытие runtime при переключении режима.
@@ -308,9 +305,6 @@ pub struct RecoveryState {
     /// Idle с тем же show_id после такой потери означает отсутствующий runtime,
     /// а не намеренный локальный Escape.
     pub resume_transition: bool,
-    /// Для Raster перед первым Open выполняется одна проверка фактического PNG
-    /// на Agent через существующий Fleet Transfer.
-    pub asset_rechecked: bool,
     /// Состояние восстановлено после перезапуска Controller. Позволяет один раз
     /// согласовать неизвестный runtime или выдать новому runtime новый show_id.
     pub restored: bool
@@ -328,7 +322,6 @@ impl RecoveryState {
             retry_at: None,
             error: None,
             resume_transition: false,
-            asset_rechecked: false,
             restored: false
         }
     }
@@ -388,8 +381,6 @@ pub struct ParticipantSeed {
     pub show_id: u64,
     pub slide_sync: bool,
     pub chairman_control: bool,
-    /// Agent поддерживает удалённый RasterRuntime.
-    pub raster_show: bool,
     /// Agent подтверждает применение полномочий.
     pub chairman_ack: bool
 }
@@ -430,8 +421,6 @@ pub struct Participant {
     pub slide_sync: bool,
     /// Agent поддерживает право самостоятельной навигации председателя.
     pub chairman_control: bool,
-    /// Agent поддерживает удалённый RasterRuntime.
-    pub raster_show: bool,
     /// Agent подтверждает применение полномочий.
     pub chairman_ack: bool,
     pub interactive_intent: bool,
@@ -445,11 +434,11 @@ pub struct Participant {
     /// Agent принимает абсолютную групповую перемотку видео.
     pub video_seek: bool,
     /// Способ показа, выбранный для этого участника. Удалённые участники могут
-    /// использовать Native, PSE или Raster; локальный Controller использует PSE.
+    /// использовать Native или PSE; локальный Controller использует PSE.
     pub display_mode: DisplayMode,
     /// Фактический способ из последнего подтверждённого статуса Agent.
     pub actual_display_mode: Option<DisplayMode>,
-    /// Управляемый переход Native ↔ Raster конкретного участника.
+    /// Управляемый переход Native ↔ PSE конкретного участника.
     pub display_transition: Option<DisplayTransition>,
     pub online: bool,
     pub phase: PresentationPhase,
@@ -461,7 +450,7 @@ pub struct Participant {
     pub current_semantic_step: Option<i32>,
     pub current_semantic_step_count: Option<i32>,
     pub current_semantic_animation_running: Option<bool>,
-    /// Agent поддерживает GoToClick/ClickIndex. Raster и старые Agent — false.
+    /// Agent поддерживает GoToClick/ClickIndex. Старые Agent — false.
     pub animation_sync: bool,
     /// Подтверждённые соответствия OOXML semantic step и Native ClickIndex
     /// для этого участника и материала. Числовые индексы движков не отождествляются.
@@ -514,7 +503,6 @@ impl Participant {
             chairman_control: seed.chairman_control,
             chairman_video: false,
             video_seek: false,
-            raster_show: seed.raster_show,
             chairman_ack: seed.chairman_ack,
             interactive_intent: false,
             chairman_explicit_input: false,
@@ -718,7 +706,6 @@ impl Participant {
         let click_target = target_click.filter(|_| {
             self.animation_sync
                 && self.display_mode == DisplayMode::Native
-                && self.actual_display_mode != Some(DisplayMode::Raster)
         });
         let slide_ok = self.current_position == Some(ShowPosition::Indexed(slide));
         let click_ok = match click_target {
@@ -769,7 +756,7 @@ pub struct ShowCommand {
     /// NotApplicable - Close; Indexed - абсолютный переход PowerPoint/PDF.
     pub position: ShowPosition,
     /// 6.7.2: абсолютный шаг анимации Native PowerPoint. `None` — обычный
-    /// GoToSlide (Raster, старый Agent, PDF или шаг неизвестен).
+    /// GoToSlide (PSE, старый Agent, PDF или шаг неизвестен).
     pub click_index: Option<i32>,
     /// 7.6.4.4: абсолютное восстановление шага без последовательных Next.
     /// Отправляется только Agent с подтверждённой capability.
@@ -787,7 +774,7 @@ pub struct OpenCommand {
     pub intent_seq: u64,
     pub file: FileMeta,
     pub display_mode: DisplayMode,
-    /// Начальная позиция Raster-команды; для Native задаётся последующим GoTo.
+    /// Опциональная начальная позиция; для Native задаётся последующим GoTo.
     pub slide: Option<u32>,
     pub total_slides: Option<u32>
 }
@@ -1354,7 +1341,6 @@ fn confirmed_animation_step(participant: &Participant) -> Option<i32> {
     match participant.display_mode {
         DisplayMode::Native => participant.current_click,
         DisplayMode::Pse => participant.current_semantic_step,
-        DisplayMode::Raster => None,
     }
 }
 
@@ -2320,13 +2306,11 @@ impl ShowCoordinator {
                         step: match participant.display_mode {
                             DisplayMode::Native => participant.current_click,
                             DisplayMode::Pse => participant.current_semantic_step,
-                            DisplayMode::Raster => None,
-                        },
+                                            },
                         step_count: match participant.display_mode {
                             DisplayMode::Native => participant.current_click_count,
                             DisplayMode::Pse => participant.current_semantic_step_count,
-                            DisplayMode::Raster => None,
-                        },
+                                            },
                         animation_running: (participant.display_mode == DisplayMode::Pse)
                             .then_some(participant.current_semantic_animation_running)
                             .flatten(),
@@ -2429,7 +2413,7 @@ impl ShowCoordinator {
     }
 
     /// Начать автоматическую подготовку председателя. Кандидат может сейчас
-    /// быть в Raster: режимы переключаются существующими переходами 7.IMG.4.
+    /// использовать PSE или Native: режимы переключаются существующими переходами.
     /// `Ok(false)` означает, что это устройство уже действует как председатель.
     pub fn begin_chairman_transfer(&mut self, agent_id: &str, now: Instant) -> Result<bool, String> {
         let (session_id, requires_ack, modes, kind) = {
@@ -2521,8 +2505,8 @@ impl ShowCoordinator {
             }) {
                 return Ok(false);
             }
-            // PSE имеет собственный typed Chairman executor. Raster не получает
-            // полномочия; существующий Native participant не перезапускается.
+            // PSE имеет собственный typed Chairman executor; существующий
+            // Native participant не перезапускается.
             let modes: Vec<(String, DisplayMode)> = if kind == MaterialKind::PowerPoint
                 && !matches!(participant.display_mode, DisplayMode::Native | DisplayMode::Pse)
             {
@@ -2923,7 +2907,7 @@ impl ShowCoordinator {
     }
 
     fn chairman_others_ready(&self, transfer: &ChairmanTransfer) -> Result<(), String> {
-        // Остальные устройства больше не обязаны переходить в Raster.
+        // Остальные устройства сохраняют назначенные им движки.
         // Они сохраняют собственные режимы и не блокируют подготовку
         // председателя; их состояние отображается отдельно.
         let _ = transfer;
@@ -3545,7 +3529,7 @@ impl ShowCoordinator {
     /// Вернуть Agent в активный показ после явного включения политики.
     /// Open не отправляется здесь: participant получает recovery WaitingMaterial,
     /// и существующий recovery pump применит актуальный материал, SHA-256,
-    /// актуальную позицию и Native/Raster mode.
+    /// актуальную позицию и Native/PSE mode.
     pub fn include_participant(
         &mut self,
         seed: ParticipantSeed,
@@ -4629,7 +4613,6 @@ impl ShowCoordinator {
             show_id,
             slide_sync: true,
             chairman_control: false,
-            raster_show: false,
             chairman_ack: false
         };
         let mut participant = Participant::new(seed, DisplayMode::Native);
@@ -4649,14 +4632,12 @@ impl ShowCoordinator {
         agent_id: &str,
         slide_sync: bool,
         chairman_control: bool,
-        raster_show: bool,
         chairman_ack: bool
     ) {
         if let Some(active) = self.active.as_mut() {
             if let Some(participant) = active.participants.get_mut(agent_id) {
                 participant.slide_sync = slide_sync;
                 participant.chairman_control = chairman_control;
-                participant.raster_show = raster_show;
                 participant.chairman_ack = chairman_ack;
             }
         }
@@ -4676,7 +4657,6 @@ impl ShowCoordinator {
             &record.agent_id,
             record.capabilities.slide_sync,
             record.capabilities.supports_chairman_control_for(mode),
-            record.capabilities.supports_raster_show(),
             record.capabilities.supports_chairman_ack_for(mode),
         );
         self.update_video_chairman_capability(
@@ -4709,8 +4689,8 @@ impl ShowCoordinator {
 
     /// Отдельное capability председателя видео согласуется независимо от
     /// PowerPoint chairman_control.
-    /// 6.7.2: подтверждённая возможность GoToClick/ClickIndex. Raster не
-    /// получает её даже при наличии capability у Agent.
+    /// 6.7.2: подтверждённая возможность GoToClick/ClickIndex вычисляется
+    /// отдельно для Native и PSE по capability Agent.
     pub fn update_slide_animation_capability(&mut self, agent_id: &str, supported: bool) {
         if let Some(participant) = self
             .active
@@ -4821,18 +4801,8 @@ impl ShowCoordinator {
             if agent_id == LOCAL_TARGET {
                 return Err("локальный Controller всегда использует Native".into());
             }
-            if mode == DisplayMode::Raster && active.kind != Some(MaterialKind::PowerPoint) {
-                return Err("Raster доступен только для PowerPoint".into());
-            }
-            let participant = active
-                .participants
-                .get(agent_id)
-                .ok_or("Agent не участвует в активном мероприятии")?;
-            if mode == DisplayMode::Raster && !participant.slide_sync {
-                return Err("Agent не поддерживает абсолютную навигацию Raster".into());
-            }
-            if mode == DisplayMode::Raster && !participant.raster_show {
-                return Err("Agent не поддерживает RasterRuntime".into());
+            if !mode.applies_to(active.kind) {
+                return Err("выбранный движок не поддерживает этот материал".into());
             }
         }
         if let Some(transfer) = self.chairman_transfer.as_ref() {
@@ -4842,17 +4812,6 @@ impl ShowCoordinator {
             {
                 return Err("кандидат в председатели должен оставаться Native".into());
             }
-        }
-        if mode == DisplayMode::Raster
-            && self
-                .chairman
-                .as_ref()
-                .is_some_and(|chairman| chairman.agent_id == agent_id)
-        {
-            return Err(
-                "председатель PowerPoint всегда работает в Native; сначала отзовите полномочия"
-                    .into()
-            );
         }
         // Режим активного показа и режим следующего запуска хранятся отдельно:
         // временное переключение во время мероприятия не меняет конфигурацию
@@ -4875,7 +4834,6 @@ impl ShowCoordinator {
             participant.pending = None;
             participant.inflight = None;
             recovery.intent_seq = active.intent_seq;
-            recovery.asset_rechecked = false;
             recovery.error = None;
             if recovery.phase == RecoveryPhase::Failed {
                 recovery.phase = RecoveryPhase::WaitingMaterial;
@@ -5055,7 +5013,7 @@ impl ShowCoordinator {
             intent_seq,
             file: material,
             display_mode: desired,
-            slide: (desired == DisplayMode::Raster).then_some(target.unwrap_or(1)),
+            slide: target.filter(|_| desired == DisplayMode::Pse),
             total_slides: total
         }))
     }
@@ -5172,11 +5130,7 @@ impl ShowCoordinator {
             participant.pending = None;
             participant.inflight = None;
             let operation_id = next_operation();
-            let timeout = if transition.desired == DisplayMode::Raster {
-                RASTER_CONFIRM_TIMEOUT
-            } else {
-                SLIDE_CONFIRM_TIMEOUT
-            };
+            let timeout = SLIDE_CONFIRM_TIMEOUT;
             participant.pending = Some(PendingSlide {
                 operation_id,
                 target_slide: target,
@@ -5368,8 +5322,7 @@ impl ShowCoordinator {
         if participant.display_transition.is_some() {
             return Err("Переключение режима ещё не завершено".into());
         }
-        // Возврат использует тот же RecoveryState и назначенный display_mode:
-        // для Raster UI отправит OpenRaster, Native остаётся Native.
+        // Возврат использует тот же RecoveryState и назначенный display_mode.
         begin_return(participant, intent_seq);
         Ok(NavigationPlan::default())
     }
@@ -5900,7 +5853,7 @@ impl ShowCoordinator {
                 Some((RestoreOutcome::Impossible, detail))
             } else if let Some(transition) = participant.display_transition.as_ref().filter(|transition| transition.phase == DisplayTransitionPhase::Failed) {
                 let detail = transition.error.clone().or_else(|| participant.error.clone())
-                    .unwrap_or_else(|| "не удалось восстановить назначенный режим Native/Raster".into());
+                    .unwrap_or_else(|| "не удалось восстановить назначенный режим Native/PSE".into());
                 Some((RestoreOutcome::Unconfirmed, detail))
             } else if operation.ooxml_sync && operation.intent_seq != active.intent_seq {
                 Some((
@@ -6021,7 +5974,7 @@ impl ShowCoordinator {
 
     /// Достоверная общая позиция обычных анимаций Native PowerPoint.
     /// Возвращается только если все онлайн-Native участники поддерживают
-    /// GoToClick и согласованы между собой. Raster не участвует.
+    /// GoToClick и согласованы между собой. PSE имеет отдельную semantic позицию.
     /// 6.7.4: согласованное состояние шага анимации для операторской
     /// навигации. Целевой шаг важнее временного отставания подтверждений:
     /// быстрые Next/Previous не должны превращаться в переход по слайду.
@@ -6039,7 +5992,6 @@ impl ShowCoordinator {
                 continue;
             }
             if participant.display_mode != DisplayMode::Native
-                || participant.actual_display_mode == Some(DisplayMode::Raster)
                 || !participant.animation_sync
             {
                 continue;
@@ -6242,7 +6194,7 @@ impl ShowCoordinator {
 
     /// Доступность ◀/▶ для активной группы по тому же состоянию, которое
     /// используют `next`/`prev`. Native PowerPoint учитывает шаг анимации;
-    /// Raster и PDF сохраняют обычные границы слайдов. Целевой шаг важнее
+    /// PSE и PDF сохраняют обычные границы слайдов. Целевой шаг важнее
     /// временного отставания подтверждений, поэтому быстрые нажатия не
     /// пропускают анимации. Назначенный председатель не блокирует оператора;
     /// закрытие по-прежнему блокирует новые навигационные намерения.
@@ -8191,11 +8143,7 @@ impl ShowCoordinator {
                 continue;
             }
             if let Some(recovery) = participant.recovery.as_mut() {
-                if participant.display_mode == DisplayMode::Raster
-                    && recovery.phase == RecoveryPhase::WaitingMaterial
-                {
-                    // Ручная синхронизация повторно проверяет PNG через Transfer.
-                    recovery.asset_rechecked = false;
+                if recovery.phase == RecoveryPhase::WaitingMaterial {
                     recovery.retry_at = None;
                     recovery.error = None;
                     participant.error = None;
@@ -8210,8 +8158,7 @@ impl ShowCoordinator {
                     recovery.operation_id = None;
                     recovery.retry_at = None;
                     recovery.error = None;
-                    recovery.asset_rechecked = false;
-                    participant.pending = None;
+                            participant.pending = None;
                     participant.inflight = None;
                     participant.error = None;
                 }
@@ -8355,8 +8302,7 @@ impl ShowCoordinator {
                 && participant.inflight.is_none()
                 && !participant.native_navigation.requires_reconciliation
                 && !participant.native_navigation.visual_phase_unknown;
-            let already_confirmed = confirmed
-                && (participant.display_mode == DisplayMode::Raster || target_click.is_some());
+            let already_confirmed = confirmed && target_click.is_some();
             if already_confirmed {
                 let limited = animation_running == Some(true)
                     && participant.display_mode == DisplayMode::Native;
@@ -8384,41 +8330,21 @@ impl ShowCoordinator {
                 continue;
             }
             let actual_slide = participant.current_position.and_then(ShowPosition::index).unwrap_or(0);
-            let command = if participant.display_mode == DisplayMode::Raster {
-                cancel_queued_native_actions(active, Some(&agent_id), now);
-                let participant = active.participants.get_mut(&agent_id).expect("participant checked");
-                let operation_id = next_operation();
-                participant.pending = Some(PendingSlide {
-                    operation_id,
-                    target_slide: slide,
-                    target_click: None,
-                    absolute_click: false,
-                    sent: false,
-                    accepted: false,
-                    deadline: now + RASTER_CONFIRM_TIMEOUT,
-                    error: None,
-                    force: true,
-                });
-                participant.native_navigation.last_outcome = Some("manual_absolute_sync_queued".into());
-                send_pending(participant, &mut plan);
+            let command = queue_absolute_slide_recovery(
+                active,
+                &agent_id,
+                actual_slide,
+                now,
+                next_operation,
+            )
+            .is_some_and(|command| {
+                plan.commands.push(command);
                 true
-            } else {
-                queue_absolute_slide_recovery(
-                    active,
-                    &agent_id,
-                    actual_slide,
-                    now,
-                    next_operation,
-                )
-                .is_some_and(|command| {
-                    plan.commands.push(command);
-                    true
-                }) || active.participants.get(&agent_id).is_some_and(|participant| {
-                    participant.pending.as_ref().is_some_and(|pending| {
-                        pending.target_slide == slide && pending.target_click == target_click
-                    })
+            }) || active.participants.get(&agent_id).is_some_and(|participant| {
+                participant.pending.as_ref().is_some_and(|pending| {
+                    pending.target_slide == slide && pending.target_click == target_click
                 })
-            };
+            });
             if command {
                 queued += 1;
             }
@@ -8508,11 +8434,7 @@ impl ShowCoordinator {
                 continue;
             };
             let operation_id = next_operation();
-            let timeout = if participant.display_mode == DisplayMode::Raster {
-                RASTER_CONFIRM_TIMEOUT
-            } else {
-                SLIDE_CONFIRM_TIMEOUT
-            };
+            let timeout = SLIDE_CONFIRM_TIMEOUT;
             participant.pending = Some(PendingSlide {
                 operation_id,
                 target_slide: number,
@@ -8727,11 +8649,7 @@ impl ShowCoordinator {
                 continue;
             }
             let operation_id = next_operation();
-            let timeout = if participant.display_mode == DisplayMode::Raster {
-                RASTER_CONFIRM_TIMEOUT
-            } else {
-                SLIDE_CONFIRM_TIMEOUT
-            };
+            let timeout = SLIDE_CONFIRM_TIMEOUT;
             participant.pending = Some(PendingSlide {
                 operation_id,
                 target_slide: number,
@@ -9219,7 +9137,6 @@ impl ShowCoordinator {
 
     /// 6.6.4: телеметрия локального операторского PowerPoint после явного
     /// действия обновляет цель группы без обратной команды Native-участникам.
-    /// Raster переключается только при фактической смене слайда.
     pub fn observe_local_native_position(
         &mut self,
         slide: u32,
@@ -9261,6 +9178,60 @@ impl ShowCoordinator {
         active.operator_observed_at = Some(now);
         active.local_ooxml = true;
         Ok(())
+    }
+
+    fn sync_pse_after_native_observation(
+        active: &mut ActiveShow,
+        slide: u32,
+        now: Instant,
+        next_operation: &mut dyn FnMut() -> u64,
+    ) -> Vec<SlideCommand> {
+        let mut commands = Vec::new();
+        let material_sha = active.material.sha256.clone();
+        for participant in active.participants.values_mut() {
+            if !participant.online
+                || participant.display_mode != DisplayMode::Pse
+                || participant.phase != PresentationPhase::Shown
+                || participant.actual_show_id != Some(participant.show_id)
+                || participant.locally_closed
+                || participant.current_position == Some(ShowPosition::Indexed(slide))
+                || participant.pending.as_ref().is_some_and(|pending| {
+                    pending.target_slide == slide && pending.error.is_none()
+                })
+                || participant.actual_material.as_ref().is_some_and(|file| {
+                    !file.sha256.eq_ignore_ascii_case(&material_sha)
+                })
+            {
+                continue;
+            }
+            let operation_id = next_operation();
+            participant.pending = Some(PendingSlide {
+                operation_id,
+                target_slide: slide,
+                target_click: None,
+                absolute_click: false,
+                sent: false,
+                accepted: false,
+                deadline: now + SLIDE_CONFIRM_TIMEOUT,
+                error: None,
+                force: false,
+            });
+            mark_inflight(participant);
+            commands.push(SlideCommand {
+                agent_id: participant.agent_id.clone(),
+                session_id: participant.session_id,
+                show_id: participant.show_id,
+                operation_id,
+                position: ShowPosition::Indexed(slide),
+                click_index: None,
+                absolute_click: false,
+            });
+            jlog!(
+                "[ShowCoordinator] NATIVE_NAV_RECOVERY pse={} slide={slide} operation={operation_id}",
+                participant.agent_id
+            );
+        }
+        commands
     }
 
     fn observe_local_position_inner(
@@ -9306,54 +9277,12 @@ impl ShowCoordinator {
             active.intent_seq = active.intent_seq.saturating_add(1);
         }
         let mut plan = NavigationPlan::default();
-        let material_sha = active.material.sha256.clone();
-        for participant in active.participants.values_mut() {
-            if !participant.online
-                || participant.display_mode != DisplayMode::Raster
-                || participant.phase != PresentationPhase::Shown
-                || participant.actual_show_id != Some(participant.show_id)
-                || participant.locally_closed
-                || participant.current_position == Some(ShowPosition::Indexed(slide))
-                || participant.pending.as_ref().is_some_and(|pending| {
-                    pending.target_slide == slide && pending.error.is_none()
-                })
-            {
-                continue;
-            }
-            if participant
-                .actual_material
-                .as_ref()
-                .is_some_and(|file| !file.sha256.eq_ignore_ascii_case(&material_sha))
-            {
-                continue;
-            }
-            let operation_id = next_operation();
-            participant.pending = Some(PendingSlide {
-                operation_id,
-                target_slide: slide,
-                target_click: None,
-                absolute_click: false,
-                sent: false,
-                accepted: false,
-                deadline: now + RASTER_CONFIRM_TIMEOUT,
-                error: None,
-                force: false
-            });
-            mark_inflight(participant);
-            plan.commands.push(SlideCommand {
-                agent_id: participant.agent_id.clone(),
-                session_id: participant.session_id,
-                show_id: participant.show_id,
-                operation_id,
-                position: ShowPosition::Indexed(slide),
-                click_index: None,
-                absolute_click: false
-            });
-            jlog!(
-                "[ShowCoordinator] NATIVE_NAV_RECOVERY source=local raster={} slide={slide} operation={operation_id}",
-                participant.agent_id
-            );
-        }
+        plan.commands.extend(Self::sync_pse_after_native_observation(
+            active,
+            slide,
+            now,
+            next_operation,
+        ));
         Ok(plan)
     }
 
@@ -9605,60 +9534,13 @@ impl ShowCoordinator {
                 );
             }
         }
-        // Старое подтверждение не имеет права двигать Raster назад. Raster
-        // синхронизируется только с актуальной application target.
-        if active.target_slide != ShowPosition::Indexed(slide) {
-            return plan;
-        }
-        {
-            let material_sha = active.material.sha256.clone();
-            for participant in active.participants.values_mut() {
-                if !participant.online
-                    || participant.display_mode != DisplayMode::Raster
-                    || participant.phase != PresentationPhase::Shown
-                    || participant.actual_show_id != Some(participant.show_id)
-                    || participant.locally_closed
-                    || participant.current_position == Some(ShowPosition::Indexed(slide))
-                    || participant.pending.as_ref().is_some_and(|pending| {
-                        pending.target_slide == slide && pending.error.is_none()
-                    })
-                {
-                    continue;
-                }
-                if participant
-                    .actual_material
-                    .as_ref()
-                    .is_some_and(|file| !file.sha256.eq_ignore_ascii_case(&material_sha))
-                {
-                    continue;
-                }
-                let operation_id = next_operation();
-                participant.pending = Some(PendingSlide {
-                    operation_id,
-                    target_slide: slide,
-                    target_click: None,
-                    absolute_click: false,
-                    sent: false,
-                    accepted: false,
-                    deadline: now + RASTER_CONFIRM_TIMEOUT,
-                    error: None,
-                    force: false
-                });
-                mark_inflight(participant);
-                plan.commands.push(SlideCommand {
-                    agent_id: participant.agent_id.clone(),
-                    session_id: participant.session_id,
-                    show_id: participant.show_id,
-                    operation_id,
-                    position: ShowPosition::Indexed(slide),
-                    click_index: None,
-                    absolute_click: false
-                });
-                jlog!(
-                    "[ShowCoordinator] NATIVE_NAV_RECOVERY authority={agent_id} raster={} slide={slide} operation={operation_id}",
-                    participant.agent_id
-                );
-            }
+        if active.target_slide == ShowPosition::Indexed(slide) {
+            plan.commands.extend(Self::sync_pse_after_native_observation(
+                active,
+                slide,
+                now,
+                next_operation,
+            ));
         }
         plan
     }
@@ -9877,8 +9759,7 @@ impl ShowCoordinator {
                 intent_seq,
                 file: material,
                 display_mode: transition.desired,
-                slide: (transition.desired == DisplayMode::Raster)
-                    .then_some(target.unwrap_or(1)),
+                slide: target.filter(|_| transition.desired == DisplayMode::Pse),
                 total_slides: total
             });
             jlog!(
@@ -10186,8 +10067,7 @@ impl ShowCoordinator {
                     recovery.operation_id = None;
                     recovery.retry_at = None;
                     recovery.error = None;
-                    recovery.asset_rechecked = false;
-                }
+                        }
                 jlog!("[ShowCoordinator] RECOVERY_RESUME_AFTER_IDLE agent={agent_id}");
                 return plan;
             }
@@ -10243,11 +10123,7 @@ impl ShowCoordinator {
                         && participant.pending.is_none()
                     {
                         let operation_id = next_operation();
-                        let timeout = if participant.display_mode == DisplayMode::Raster {
-                            RASTER_CONFIRM_TIMEOUT
-                        } else {
-                            SLIDE_CONFIRM_TIMEOUT
-                        };
+                        let timeout = SLIDE_CONFIRM_TIMEOUT;
                         participant.pending = Some(PendingSlide {
                             operation_id,
                             target_slide: number,
@@ -10309,11 +10185,7 @@ impl ShowCoordinator {
                                 || participant.inflight.is_some())
                         {
                             let operation_id = next_operation();
-                            let timeout = if participant.display_mode == DisplayMode::Raster {
-                                RASTER_CONFIRM_TIMEOUT
-                            } else {
-                                SLIDE_CONFIRM_TIMEOUT
-                            };
+                            let timeout = SLIDE_CONFIRM_TIMEOUT;
                             participant.pending = Some(PendingSlide {
                                 operation_id,
                                 target_slide: number,
@@ -10510,7 +10382,7 @@ impl ShowCoordinator {
         if active.closing {
             return Vec::new();
         }
-        let target = active.target_slide.index().unwrap_or(1);
+        let target = active.target_slide.index();
         active.participants.values().filter(|participant| {
             participant.online
                 && participant.recovery.as_ref().is_some_and(|recovery| recovery.phase == RecoveryPhase::WaitingMaterial)
@@ -10522,43 +10394,9 @@ impl ShowCoordinator {
             intent_seq: active.intent_seq,
             file: active.material.clone(),
             display_mode: participant.display_mode,
-            slide: (participant.display_mode == DisplayMode::Raster).then_some(target),
-            total_slides: (participant.display_mode == DisplayMode::Raster).then_some(active.total_slides).flatten()
+            slide: target.filter(|_| participant.display_mode == DisplayMode::Pse),
+            total_slides: active.total_slides
         }).collect()
-    }
-
-    /// Одноразовая проверка точного целевого PNG для Raster-recovery. UI
-    /// передаёт запрос существующему Fleet Transfer; сам координатор не
-    /// создаёт второй канал передачи.
-    pub fn recovery_asset_request(&mut self, agent_id: &str) -> Option<OpenCommand> {
-        let active = self.active.as_mut()?;
-        if active.closing {
-            return None;
-        }
-        let target = active.target_slide.index().unwrap_or(1);
-        let total = active.total_slides;
-        let material = active.material.clone();
-        let intent_seq = active.intent_seq;
-        let participant = active.participants.get_mut(agent_id)?;
-        if !participant.online || participant.display_mode != DisplayMode::Raster {
-            return None;
-        }
-        let recovery = participant.recovery.as_mut()?;
-        if recovery.phase != RecoveryPhase::WaitingMaterial || recovery.asset_rechecked {
-            return None;
-        }
-        recovery.asset_rechecked = true;
-        Some(OpenCommand {
-            agent_id: participant.agent_id.clone(),
-            session_id: participant.session_id,
-            show_id: participant.show_id,
-            operation_id: 0,
-            intent_seq,
-            file: material,
-            display_mode: DisplayMode::Raster,
-            slide: Some(target),
-            total_slides: total
-        })
     }
 
     /// Показать причину ожидания материала, не запуская второй Open.
@@ -10609,16 +10447,6 @@ impl ShowCoordinator {
             }
             return plan;
         }
-        if request.display_mode == DisplayMode::Raster
-            && (!participant.slide_sync || target.is_none())
-        {
-            recovery.phase = RecoveryPhase::Failed;
-            recovery.operation_id = None;
-            recovery.retry_at = None;
-            recovery.error = Some("Raster недоступен без абсолютной навигации или целевой позиции".into());
-            participant.error = recovery.error.clone();
-            return plan;
-        }
         let operation_id = next_operation();
         recovery.phase = RecoveryPhase::Opening;
         recovery.operation_id = Some(operation_id);
@@ -10627,12 +10455,8 @@ impl ShowCoordinator {
         recovery.error = None;
         let mut command = request.clone();
         command.operation_id = operation_id;
-        // Цель могла измениться после создания запроса: OpenRaster должен
-        // сразу использовать последнюю позицию оператора.
-        if request.display_mode == DisplayMode::Raster {
-            command.slide = Some(target.unwrap_or(1));
-            command.total_slides = total;
-        }
+        command.slide = target.filter(|_| request.display_mode == DisplayMode::Pse);
+        command.total_slides = total;
         plan.open.push(command);
         plan
     }
@@ -10803,7 +10627,6 @@ impl ShowCoordinator {
         if let Some(recovery) = participant.recovery.as_mut() {
             recovery.operation_id = None;
             recovery.error = Some(error);
-            recovery.asset_rechecked = false;
             if recovery.open_attempts < MAX_RECOVERY_OPENS {
                 recovery.phase = RecoveryPhase::WaitingMaterial;
                 recovery.retry_at = Some(Instant::now() + RECOVERY_RETRY_DELAY);

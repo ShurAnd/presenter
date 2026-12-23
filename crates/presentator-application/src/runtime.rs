@@ -758,28 +758,6 @@ impl Drop for ApplicationHandle {
     }
 }
 
-/// Платформенная Raster-подготовка публикует производные PNG через
-/// существующий application-owned sync worker. Второй handle не создаётся.
-impl super::raster::RasterSyncPort for ApplicationHandle {
-    fn raster_snapshot(&self) -> presentator_fleet::sync::Snapshot {
-        self.sync_snapshot().snapshot.unwrap_or_default()
-    }
-
-    fn set_raster_tasks(&self, sources: Vec<presentator_fleet::sync::RasterSource>) -> Result<(), String> {
-        let Some(sender) = self.sync_sender() else {
-            return Err("Fleet sync worker не запущен".into());
-        };
-        sender
-            .try_send(presentator_fleet::sync::Input::SetRasterTasks(sources))
-            .map_err(|error| {
-                presentator_diagnostics::jlog_critical!(
-                    "[Application] RASTER_SYNC_TASKS_DEFERRED reason={error}"
-                );
-                format!("sync input недоступен: {error}")
-            })
-    }
-}
-
 /// Прикладной desired set и наблюдения sync worker'а применяются в потоке
 /// runtime. GUI не публикует материалы и не вычисляет readiness.
 fn sync_tick(runtime: &mut RuntimeState) {
@@ -807,8 +785,6 @@ fn refresh_preview(runtime: &mut RuntimeState) {
     let show = runtime.show.snapshot();
     let playback = runtime.playback.snapshot();
     runtime.preview.update(&materials, &show, &playback);
-    let preview = runtime.preview.snapshot();
-    runtime.raster.update(&materials, &show, &preview);
 }
 
 fn prepare_selected_pse(runtime: &mut RuntimeState, material_id: u64) {
@@ -950,7 +926,6 @@ struct RuntimeState {
     last_pse_prepare: Option<(u64, u64)>,
     audio: super::audio::AudioService,
     preview: super::preview::PreviewService,
-    raster: super::raster::RasterService,
     offline_export: super::offline::OfflineExportService,
     vinteo: super::vinteo::VinteoService,
     scene: super::scene::SceneService,
@@ -985,7 +960,6 @@ impl RuntimeState {
             participation: self.participation.snapshot(),
             audio: self.audio.snapshot(),
             preview: self.preview.snapshot(),
-            raster: self.raster.snapshot(),
             offline_export: self.offline_export.snapshot(),
             vinteo: self.vinteo.snapshot(),
             scene: self.scene.snapshot(),
@@ -1090,7 +1064,6 @@ fn run_runtime(
         last_pse_prepare: None,
         audio,
         preview: super::preview::PreviewService::default(),
-        raster: super::raster::RasterService::default(),
         offline_export: super::offline::OfflineExportService::default(),
         vinteo,
         scene: super::scene::SceneService::default(),
@@ -1206,10 +1179,7 @@ fn run_runtime(
                     let chairman = runtime.show.tick(now, &registry);
                     sync_chairman_ooxml(&mut runtime.playback, &mut runtime.show, chairman, now);
                     let (materials, _) = runtime.materials.snapshot();
-                    let sync = runtime.sync.snapshot();
-                    runtime
-                        .show
-                        .pump_recovery(now, &registry, &materials, &sync);
+                    runtime.show.pump_recovery(now, &registry, &materials);
                     if runtime.show.snapshot().active().is_none() {
                         if let Some(material_id) = runtime.pending_local_start.take() {
                             let _ = start_local_standalone(&mut runtime, material_id);
@@ -1321,7 +1291,6 @@ fn run_runtime(
         let audio_dirty = runtime.audio.take_dirty();
         let sync_dirty = runtime.sync.take_dirty();
         let preview_dirty = runtime.preview.take_dirty();
-        let raster_dirty = runtime.raster.take_dirty();
         let offline_dirty = runtime.offline_export.take_dirty();
         let vinteo_dirty = runtime.vinteo.take_dirty();
         let scene_dirty = runtime.scene.take_dirty();
@@ -1337,7 +1306,6 @@ fn run_runtime(
                 ("audio", audio_dirty),
                 ("sync", sync_dirty),
                 ("preview", preview_dirty),
-                ("raster", raster_dirty),
                 ("offline", offline_dirty),
                 ("vinteo", vinteo_dirty),
                 ("scene", scene_dirty),
@@ -1356,7 +1324,6 @@ fn run_runtime(
             || audio_dirty
             || sync_dirty
             || preview_dirty
-            || raster_dirty
             || offline_dirty
             || vinteo_dirty
             || scene_dirty
@@ -1388,7 +1355,6 @@ fn run_runtime(
     let audio_shutdown = runtime.audio.shutdown();
     let sync_shutdown = runtime.sync.shutdown();
     let preview_requests_cancelled = runtime.preview.shutdown();
-    let raster_plan_cancelled = runtime.raster.shutdown();
     let offline_export_state = runtime.offline_export.shutdown();
     runtime.vinteo.begin_shutdown();
     let scene_shutdown = runtime.scene.shutdown();
@@ -1412,7 +1378,6 @@ fn run_runtime(
         audio: audio_shutdown,
         sync: sync_shutdown,
         preview_requests_cancelled,
-        raster_plan_cancelled,
         offline_export_state,
         vinteo: vinteo_shutdown,
         scene: scene_shutdown,
@@ -1753,8 +1718,7 @@ fn handle_input(
             let audio_dirty = runtime.audio.take_dirty();
             let sync_dirty = runtime.sync.take_dirty();
             let preview_dirty = runtime.preview.take_dirty();
-            let raster_dirty = runtime.raster.take_dirty();
-            let offline_dirty = runtime.offline_export.take_dirty();
+                let offline_dirty = runtime.offline_export.take_dirty();
             let vinteo_dirty = runtime.vinteo.take_dirty();
             let scene_dirty = runtime.scene.take_dirty();
             let material_dirty = runtime.materials.take_dirty();
@@ -1765,8 +1729,7 @@ fn handle_input(
                 || audio_dirty
                 || sync_dirty
                 || preview_dirty
-                || raster_dirty
-                || offline_dirty
+                    || offline_dirty
                 || vinteo_dirty
                 || scene_dirty
                 || material_dirty
@@ -2126,7 +2089,6 @@ fn plan_selected_start(
     let show = runtime.show.snapshot();
     let mut seeds = Vec::new();
     let mut selected_modes = std::collections::BTreeMap::new();
-    let mut raster_unsupported = 0usize;
     let mut video_unsupported = 0usize;
     let mut native_unsupported = 0usize;
     let mut pse_unsupported = 0usize;
@@ -2151,10 +2113,10 @@ fn plan_selected_start(
         let existing_offline = !online && show.active().is_some_and(|active| {
             active.participants.contains_key(&agent_id)
         });
-        let supported = match mode {
-            presentator_core::material::DisplayMode::Raster => agent.capabilities.supports_raster_show(),
-            presentator_core::material::DisplayMode::Pse => agent.capabilities.supports_pse(),
-            presentator_core::material::DisplayMode::Native => agent.capabilities.supports_remote_show(kind),
+        let supported = if mode == presentator_core::material::DisplayMode::Pse {
+            agent.capabilities.supports_pse()
+        } else {
+            agent.capabilities.supports_remote_show(kind)
         };
         if !supported {
             if let Some(forced) = show.forced_display_mode.filter(|_| kind == presentator_core::material::MaterialKind::PowerPoint) {
@@ -2162,15 +2124,11 @@ fn plan_selected_start(
                 runtime.participation.note_error(&agent_id, error.clone());
                 return Err(error);
             }
-            if mode == presentator_core::material::DisplayMode::Raster {
-                raster_unsupported += 1;
-            } else if mode == presentator_core::material::DisplayMode::Pse {
+            if mode == presentator_core::material::DisplayMode::Pse {
                 pse_unsupported += 1;
             } else if kind == presentator_core::material::MaterialKind::Video {
                 video_unsupported += 1;
-            } else if kind == presentator_core::material::MaterialKind::PowerPoint
-                && agent.capabilities.supports_raster_show()
-            {
+            } else if kind == presentator_core::material::MaterialKind::PowerPoint {
                 native_unsupported += 1;
             }
             continue;
@@ -2204,7 +2162,6 @@ fn plan_selected_start(
             show_id: super::show::next_presentation_id(),
             slide_sync: agent.capabilities.slide_sync,
             chairman_control: agent.capabilities.supports_chairman_control_for(mode),
-            raster_show: agent.capabilities.supports_raster_show(),
             chairman_ack: agent.capabilities.supports_chairman_ack_for(mode),
         });
         selected_modes.insert(agent_id, mode);
@@ -2212,23 +2169,13 @@ fn plan_selected_start(
     if seeds.is_empty() {
         return Err(if video_unsupported > 0 {
             "ни одно выбранное устройство не поддерживает удалённое видео".into()
-        } else if raster_unsupported > 0 {
-            "ни одно выбранное устройство не поддерживает выбранный режим Raster".into()
         } else if pse_unsupported > 0 {
             "PSE недоступен на выбранных устройствах; скрытый fallback не выполняется".into()
         } else if native_unsupported > 0 {
-            "Native PowerPoint недоступен; выберите режим Raster".into()
+            "Native PowerPoint недоступен на выбранных устройствах; выберите PSE".into()
         } else {
             "ни одно выбранное устройство не готово к показу".into()
         });
-    }
-    if selected_modes
-        .values()
-        .any(|mode| *mode == presentator_core::material::DisplayMode::Raster)
-    {
-        runtime
-            .raster
-            .handle(super::raster::RasterCommand::PrepareItem(material_id));
     }
     Ok(ShowCommand::Start {
         group_id: super::show::next_presentation_id(),
@@ -2316,10 +2263,10 @@ fn set_agent_show_enabled(
         } else {
             presentator_core::material::DisplayMode::Native
         };
-        let supported = match mode {
-            presentator_core::material::DisplayMode::Raster => agent.capabilities.supports_raster_show(),
-            presentator_core::material::DisplayMode::Pse => agent.capabilities.supports_pse(),
-            presentator_core::material::DisplayMode::Native => agent.capabilities.supports_remote_show(kind),
+        let supported = if mode == presentator_core::material::DisplayMode::Pse {
+            agent.capabilities.supports_pse()
+        } else {
+            agent.capabilities.supports_remote_show(kind)
         };
         if !supported {
             let error = format!(
@@ -2339,7 +2286,6 @@ fn set_agent_show_enabled(
             show_id: super::show::next_presentation_id(),
             slide_sync: agent.capabilities.slide_sync,
             chairman_control: agent.capabilities.supports_chairman_control_for(mode),
-            raster_show: agent.capabilities.supports_raster_show(),
             chairman_ack: agent.capabilities.supports_chairman_ack_for(mode),
         };
         presentator_diagnostics::jlog!(
@@ -2460,10 +2406,10 @@ fn reconcile_auto_participants(
         } else {
             presentator_core::material::DisplayMode::Native
         };
-        let supported = match mode {
-            presentator_core::material::DisplayMode::Raster => agent.capabilities.supports_raster_show(),
-            presentator_core::material::DisplayMode::Pse => agent.capabilities.supports_pse(),
-            presentator_core::material::DisplayMode::Native => agent.capabilities.supports_remote_show(kind),
+        let supported = if mode == presentator_core::material::DisplayMode::Pse {
+            agent.capabilities.supports_pse()
+        } else {
+            agent.capabilities.supports_remote_show(kind)
         };
         if !supported {
             runtime.participation.note_error(
@@ -2478,7 +2424,6 @@ fn reconcile_auto_participants(
             show_id: super::show::next_presentation_id(),
             slide_sync: agent.capabilities.slide_sync,
             chairman_control: agent.capabilities.supports_chairman_control_for(mode),
-            raster_show: agent.capabilities.supports_raster_show(),
             chairman_ack: agent.capabilities.supports_chairman_ack_for(mode),
         };
         match runtime
@@ -4119,16 +4064,6 @@ fn handle_command(
             if let Some(id) = selected {
                 prepare_selected_pse(runtime, id);
             }
-            CommandReply::Accepted { operation: None }
-        }
-        AppCommand::Raster(command) => {
-            if let super::raster::RasterCommand::PrepareItem(id) = command {
-                // Raster preparation uses the same PreviewEngine material
-                // selection; selecting only in the legacy GUI is insufficient.
-                runtime.preview.handle(super::preview::PreviewCommand::SelectMaterial(Some(id)));
-            }
-            runtime.raster.handle(command);
-            refresh_preview(runtime);
             CommandReply::Accepted { operation: None }
         }
         AppCommand::OfflineExport(command) => {

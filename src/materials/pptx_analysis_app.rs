@@ -760,7 +760,7 @@ fn show_analysis(ui: &mut egui::Ui, analysis: &PptxAnalysis) {
     } else if !analysis.external_dependencies.is_empty() {
         "Связанные материалы автоматически не передаются на Agent; проверьте их доступность на каждом устройстве"
     } else {
-        "Native выбран по умолчанию; Raster назначается вручную. Структурный анализ не гарантирует полную визуальную идентичность режимов"
+        "PSE выбран по умолчанию; Native назначается вручную. Структурный анализ не гарантирует полную визуальную идентичность движков"
     };
     ui.label(RichText::new(recommendation).size(10.0).color(ui_muted()));
 }

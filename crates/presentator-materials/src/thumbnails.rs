@@ -177,7 +177,7 @@ pub fn prepared_count(cache: &mut PreviewCache, sha256: &str, expected: u32) -> 
 }
 
 /// Удалить из preview-cache все миниатюры указанного SHA-256. Полноразмерные
-/// Raster PNG не затрагиваются: у них другой профиль ключа/расширение.
+/// Посторонние PNG не затрагиваются: у них другой профиль ключа/расширение.
 pub fn remove_preview_thumbnails(
     cache: &mut PreviewCache,
     sha256: &str,
@@ -228,7 +228,7 @@ pub fn remove_preview_thumbnails(
 }
 
 /// Узнать SHA-256 из строгого имени миниатюры Presentator:
-/// `<64 hex>-s00001-320x180-v2.jpg`. Raster PNG и прочие файлы не совпадают.
+/// `<64 hex>-s00001-320x180-v2.jpg`. Посторонние PNG не совпадают с этим ключом.
 pub fn thumbnail_sha_from_name(name: &str) -> Option<String> {
     let stem = name.strip_suffix(".jpg")?;
     let (sha, rest) = stem.split_once("-s")?;

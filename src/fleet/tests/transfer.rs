@@ -317,7 +317,6 @@ fn offline_pack_import_is_reused_by_network_without_content_transfer() {
                 offline::ExportMaterial { name: "deck.pptx".into(), path: deck.clone() },
                 offline::ExportMaterial { name: "handout.pdf".into(), path: pdf.clone() },
             ],
-            raster: Vec::new(),
             warnings: Vec::new(),
         },
         &cancel,

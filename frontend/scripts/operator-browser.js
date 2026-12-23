@@ -40,8 +40,6 @@
     sha256: String(i).repeat(64),
     agents: {},
     transfer: { status: i === 4 ? 'transferring' : 'ready', progress: 47 },
-    raster_ready: true,
-    raster_slides: 15,
   }));
   Object.assign(s.fleet, { server_running: true, server_address: 'localhost' });
   Object.assign(s.sync, { active: true, lifecycle: 'running', active_transfers: 1 });
@@ -54,7 +52,7 @@
       show_enabled: i !== 3,
       actual_state_known: i !== 3,
       showing: i !== 3,
-      actual_display_mode: i === 3 ? undefined : i === 1 ? 'raster' : 'native',
+      actual_display_mode: i === 3 ? undefined : i === 1 ? 'pse' : 'native',
       current_slide: i === 3 ? undefined : 7,
       restore_available: true,
     }),

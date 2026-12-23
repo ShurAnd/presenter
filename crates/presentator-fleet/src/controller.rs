@@ -507,28 +507,6 @@ impl ControllerHandle {
         self.send_presentation(targets, PresentationCommand::Open { operation_id, show_id, file, display_mode })
     }
 
-    pub fn open_raster_presentation(
-        &self,
-        targets: Vec<(String, u64)>,
-        operation_id: u64,
-        show_id: u64,
-        file: FileMeta,
-        slide: u32,
-        total_slides: u32,
-        profile: String,
-        export_version: u32,
-    ) -> Result<(), String> {
-        self.send_presentation(targets, PresentationCommand::OpenRaster {
-            operation_id,
-            show_id,
-            file,
-            slide,
-            total_slides,
-            profile,
-            export_version,
-        })
-    }
-
     pub fn prepare_pse(&self, targets: Vec<(String, u64)>, file: FileMeta) -> Result<(), String> {
         self.send_presentation(targets, PresentationCommand::PsePrepare { operation_id: 0, file })
     }
@@ -2035,7 +2013,7 @@ fn handle_presentation_request(
                 ..
             }
         );
-        let raster_open = command.display_mode() == DisplayMode::Raster;
+        let raster_open = matches!(command, PresentationCommand::OpenRaster { .. });
         let pse_prepare = matches!(command, PresentationCommand::PsePrepare { .. });
         let force_reset = matches!(command, PresentationCommand::ForceReset { .. });
         let open_kind = match &command {
@@ -2054,7 +2032,7 @@ fn handle_presentation_request(
                     rec.capabilities.remote_show
                 })
                     && (!pse_prepare || rec.capabilities.pse)
-                    && (!raster_open || rec.capabilities.supports_raster_show())
+                    && !raster_open
                     && open_kind.as_ref().is_none_or(|kind| {
                         kind.is_some_and(|kind| rec.capabilities.supports_remote_show(kind))
                     })
@@ -2075,7 +2053,7 @@ fn handle_presentation_request(
             Some("устройство офлайн; команда не сохранена для будущей сессии".to_string())
         } else if !supported {
             Some(if raster_open {
-                "эта сборка Agent не поддерживает удалённый показ изображений слайдов".into()
+                "Raster удалён; Controller отправляет только PSE и Native".into()
             } else if open_kind.is_some() {
                 "эта сборка Agent не поддерживает удалённый показ этого формата".into()
             } else if needs_embedded_media {
@@ -2654,7 +2632,6 @@ async fn session_loop(
             agent_id: hello.agent_id.clone(),
             session_id: session,
             file_transfer: hello.capabilities.file_transfer,
-            raster_slides: hello.capabilities.raster_slides,
             resume_transfer: hello.capabilities.resume_transfer,
             io: super::sync::SessionIo {
                 ctrl: out_tx,

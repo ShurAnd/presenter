@@ -251,7 +251,7 @@ impl HostState {
             };
             FontHandle(font)
         });
-        for (id, text) in [(ID_START, "Запуск"), (ID_STOP, "Стоп"), (ID_RESTART, "Перезапуск"), (ID_GRID, "2×2")] {
+        for (id, text) in [(ID_START, "Запуск"), (ID_STOP, "Стоп"), (ID_RESTART, "Перезапуск"), (ID_GRID, "2x2")] {
             let button = child_window("BUTTON", text, WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_PUSHBUTTON as u32), host, id)?;
             if id == ID_GRID {
                 self.grid_button = button.0 as isize;
@@ -983,8 +983,8 @@ fn validate_options(options: &HostOptions) -> Result<(), String> {
         return Err("Engines должен содержать по одному движку на каждого Agent".into());
     }
     for engine in &options.engines {
-        if !matches!(engine.to_ascii_lowercase().as_str(), "pse" | "native" | "raster") {
-            return Err(format!("движок {engine:?} не поддерживается Visual Lab: допустимы PSE, Native, Raster"));
+        if !matches!(engine.to_ascii_lowercase().as_str(), "pse" | "native") {
+            return Err(format!("движок {engine:?} не поддерживается Visual Lab: допустимы PSE, Native"));
         }
     }
     Ok(())
@@ -1440,7 +1440,7 @@ mod tests {
             Rect::new(0, 0, 1920, 1080).unwrap(),
             96,
             3,
-            &["pse".into(), "native".into(), "raster".into()],
+            &["pse".into(), "native".into(), "pse".into()],
             expanded,
         )
         .unwrap()

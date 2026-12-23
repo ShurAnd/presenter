@@ -72,102 +72,6 @@ use super::*;
     }
 
     #[test]
-    fn raster_export_returns_verified_metadata_without_texture() {
-        let mut engine = test_engine("raster-metadata");
-        open(&mut engine, &sha('a'), 3);
-        let key = engine.request_raster_slide(1).unwrap();
-        only_raster_requests(&mut engine);
-        assert_eq!(engine.request_raster_slide(1), Some(key.clone()));
-        assert_eq!(engine.requests.len(), 1, "одинаковые запросы объединены");
-        export_raster_and_ready(&mut engine);
-        let metadata = engine.raster_image(&key).unwrap();
-        assert_eq!(metadata.sha256, sha('a'));
-        assert_eq!((metadata.slide, metadata.total_slides), (1, 3));
-        assert_eq!((metadata.width, metadata.height), (1920, 1080));
-        assert_eq!(metadata.path.extension().unwrap(), "png");
-        assert_eq!(
-            metadata.file_size,
-            std::fs::metadata(&metadata.path).unwrap().len()
-        );
-        assert_eq!(
-            metadata.image_sha256,
-            crate::fleet::transfer::sha256_file_cancellable(
-                &metadata.path,
-                &AtomicBool::new(false),
-            )
-            .unwrap()
-        );
-        assert_eq!(engine.state(&key), PreviewState::Ready);
-        assert_eq!(engine.texture_count(), 0);
-        assert!(engine
-            .raster_image(&engine.current_key().unwrap())
-            .is_none());
-    }
-
-    #[test]
-    fn stale_or_canceled_raster_results_are_not_published() {
-        let mut engine = test_engine("raster-stale");
-        open(&mut engine, &sha('a'), 3);
-        engine.request_raster_slide(1).unwrap();
-        only_raster_requests(&mut engine);
-        let (generation, request_id, key, path) = next_export(&mut engine);
-        write_png(&path, 1920, 1080);
-        engine.select_material(&sha('b'), "deck.pptx", "deck.pptx");
-        engine.on_export(generation, request_id, Ok(()));
-        assert_ne!(engine.state(&key), PreviewState::Ready);
-        assert!(engine.raster_image(&key).is_none());
-
-        let mut engine = test_engine("raster-cancel");
-        open(&mut engine, &sha('a'), 3);
-        engine.request_raster_slide(1).unwrap();
-        only_raster_requests(&mut engine);
-        let (generation, request_id, key, path) = next_export(&mut engine);
-        write_png(&path, 1920, 1080);
-        engine.on_export(generation, request_id, Ok(()));
-        engine.cancel_raster_request(&key);
-        assert!(
-            engine.tick().is_empty(),
-            "отменённая проверка не запускается"
-        );
-        assert_eq!(engine.state(&key), PreviewState::NotRequested);
-        assert!(engine.raster_image(&key).is_none());
-    }
-
-    #[test]
-    fn raster_worker_verifies_png_asynchronously_and_stops() {
-        let (tx, rx) = mpsc::channel();
-        let mut worker = PreviewWorker::new(tx, || {});
-        let path = temp_dir("raster-worker").join("slide.png");
-        write_png(&path, 1920, 1080);
-        let key = PreviewKey::for_raster(&sha('w'), 2, RASTER_1920X1080_PNG);
-        assert!(worker.verify_raster(7, 8, key.clone(), path, (1920, 1080), 5));
-        let until = Instant::now() + Duration::from_secs(5);
-        loop {
-            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                Ok(crate::engines::pdf::render::Out::PreviewRasterVerified {
-                    generation: 7,
-                    request_id: 8,
-                    key: actual,
-                    result,
-                }) => {
-                    assert_eq!(actual, key);
-                    let metadata = result.unwrap();
-                    assert_eq!((metadata.width, metadata.height), (1920, 1080));
-                    assert_eq!(metadata.total_slides, 5);
-                    break;
-                }
-                Ok(crate::engines::pdf::render::Out::PreviewWorkerDown { reason }) => {
-                    panic!("worker down: {reason}")
-                }
-                Ok(_) => continue,
-                Err(error) => panic!("raster verification timeout: {error}"),
-            }
-        }
-        worker.stop();
-        assert!(!worker.is_alive());
-    }
-
-    #[test]
     fn changed_material_sha_creates_a_new_key_and_export() {
         let mut engine = test_engine("sha");
         let ctx = Context::default();
@@ -220,7 +124,7 @@ use super::*;
             engine
                 .requests
                 .keys()
-                .all(|key| key.size == THUMB_SIZE || key.is_raster()),
+                .all(|key| key.size == THUMB_SIZE),
             "полноразмерные Current/Next не ставятся в очередь"
         );
         engine.set_thumbnail_only(false);

@@ -48,12 +48,6 @@ pub enum Out {
         key: crate::materials::preview::PreviewKey,
         result: Result<presentator_engine_api::ImageBuffer, String>,
     },
-    PreviewRasterVerified {
-        generation: u64,
-        request_id: u64,
-        key: crate::materials::preview::PreviewKey,
-        result: Result<crate::materials::preview::RasterImageMetadata, String>,
-    },
     PdfPreviewClosed {
         generation: u64,
         request_id: u64,

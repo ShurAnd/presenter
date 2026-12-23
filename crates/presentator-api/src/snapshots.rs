@@ -205,8 +205,6 @@ pub struct MaterialDto {
     pub size: Option<JsId>,
     pub hash_generation: GenerationId,
     pub native_ready: bool,
-    pub raster_ready: bool,
-    pub raster_slides: u32,
     pub transfer: TransferDto,
     pub agents: BTreeMap<String, AgentReadinessDto>,
     pub selected_for_preview: bool,
@@ -499,12 +497,16 @@ pub struct NavigationOutcomeDto {
     pub target_revision: Option<JsId>,
 }
 
+fn legacy_native_display_mode() -> DisplayModeDto {
+    DisplayModeDto::Native
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentNavigationDto {
     pub agent_id: String,
     pub session_id: JsId,
     pub show_id: JsId,
-    #[serde(default)]
+    #[serde(default = "legacy_native_display_mode")]
     pub display_mode: DisplayModeDto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<JsId>,
@@ -661,7 +663,6 @@ pub struct AgentCapabilitiesDto {
     pub embedded_media: bool,
     #[serde(default)]
     pub embedded_media_mute: bool,
-    pub raster_show: bool,
     pub video_show: bool,
     pub video_seek: bool,
     pub chairman_control: bool,
@@ -1017,8 +1018,6 @@ pub struct VinteoDto {
 pub enum OfflineExportStateDto {
     Idle,
     Planned,
-    WaitingForRaster,
-    ReadyToExport,
     Running,
     Done,
     Failed,
@@ -1030,8 +1029,6 @@ impl From<OfflineExportState> for OfflineExportStateDto {
         match value {
             OfflineExportState::Idle => Self::Idle,
             OfflineExportState::Planned => Self::Planned,
-            OfflineExportState::WaitingForRaster => Self::WaitingForRaster,
-            OfflineExportState::ReadyToExport => Self::ReadyToExport,
             OfflineExportState::Running => Self::Running,
             OfflineExportState::Done => Self::Done,
             OfflineExportState::Failed => Self::Failed,
@@ -1058,15 +1055,12 @@ pub struct OfflineDto {
     pub destination: Option<PathBuf>,
     pub selected_materials: usize,
     pub include_original: bool,
-    pub include_raster: bool,
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<OfflineProgressDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub cancel_requested: bool,
-    pub raster_ready: usize,
-    pub raster_total: usize,
     pub import_supported: bool,
 }
 
@@ -1152,7 +1146,6 @@ pub struct ShutdownDto {
     pub audio_release_confirmed: bool,
     pub sync_release_confirmed: bool,
     pub preview_requests_cancelled: usize,
-    pub raster_plan_cancelled: bool,
     pub offline_export_state: OfflineExportStateDto,
     pub vinteo_release_confirmed: bool,
     pub vinteo_unresolved_operations: usize,
@@ -1492,8 +1485,6 @@ fn material_to_dto(
         size: material.size.map(JsId::from_u64),
         hash_generation: GenerationId::from_u64(material.hash_generation),
         native_ready: material.native_ready,
-        raster_ready: material.raster_ready,
-        raster_slides: material.raster_slides,
         transfer: TransferDto {
             status: material.transfer.into(),
             progress: material.transfer_progress,
@@ -1885,7 +1876,6 @@ fn fleet_to_dto(snapshot: &ApplicationSnapshot) -> FleetDto {
                     slide_animations: agent.capabilities.slide_animations,
                     embedded_media: agent.capabilities.embedded_media,
                     embedded_media_mute: agent.capabilities.supports_embedded_media_mute(),
-                    raster_show: agent.capabilities.supports_raster_show(),
                     video_show: agent.capabilities.video_show,
                     video_seek: agent.capabilities.video_seek,
                     chairman_control: agent.capabilities.supports_chairman_control(),
@@ -2266,7 +2256,6 @@ fn offline_to_dto(snapshot: &ApplicationSnapshot) -> OfflineDto {
         destination: offline.plan.as_ref().map(|plan| plan.destination.clone()),
         selected_materials: offline.plan.as_ref().map_or(0, |plan| plan.materials.len()),
         include_original: offline.plan.as_ref().is_some_and(|plan| plan.include_original),
-        include_raster: offline.plan.as_ref().is_some_and(|plan| plan.include_raster),
         warnings: offline.warnings.clone(),
         progress: offline.progress.as_ref().map(|progress| OfflineProgressDto {
             phase: progress.phase.clone(),
@@ -2277,8 +2266,6 @@ fn offline_to_dto(snapshot: &ApplicationSnapshot) -> OfflineDto {
         }),
         error: offline.error.clone(),
         cancel_requested: offline.cancel_requested,
-        raster_ready: offline.raster_ready,
-        raster_total: offline.raster_total,
         import_supported: false,
     }
 }
@@ -2341,7 +2328,6 @@ fn shutdown_to_dto(shutdown: &ShutdownReport) -> ShutdownDto {
         audio_release_confirmed: shutdown.audio.release_confirmed,
         sync_release_confirmed: shutdown.sync.release_confirmed,
         preview_requests_cancelled: shutdown.preview_requests_cancelled,
-        raster_plan_cancelled: shutdown.raster_plan_cancelled,
         offline_export_state: shutdown.offline_export_state.into(),
         vinteo_release_confirmed: shutdown.vinteo.release_confirmed,
         vinteo_unresolved_operations: shutdown.vinteo.unresolved_operations,

@@ -455,10 +455,6 @@ export class ApplicationClient {
     return this.submit({ type: 'run_timer', params: { run } });
   }
 
-  async prepareRaster(materialId: string): Promise<CommandReceipt> {
-    return this.submit({ type: 'prepare_raster', params: { material_id: materialId } });
-  }
-
   async selectPreviewMaterial(materialId: string | null, slide?: number): Promise<CommandReceipt> {
     return this.submit({
       type: 'select_preview_material',
@@ -509,7 +505,6 @@ export class ApplicationClient {
     destination: string,
     materialIds: string[],
     includeOriginal: boolean,
-    includeRaster: boolean,
   ): Promise<CommandReceipt> {
     return this.submit({
       type: 'offline_export',
@@ -517,7 +512,6 @@ export class ApplicationClient {
         destination,
         material_ids: materialIds,
         include_original: includeOriginal,
-        include_raster: includeRaster,
       },
     });
   }

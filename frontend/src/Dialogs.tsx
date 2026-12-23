@@ -14,8 +14,7 @@ function Sync() {
     [rate, R] = usePref('rate', 0);
   const limits = { max_parallel: parallel, rate_mbit: rate };
   const [ids, pick] = useState<string[]>([]),
-    [orig, O] = useState(true),
-    [raster, A] = useState(false);
+    [orig, O] = useState(true);
   return (
     <>
       <FleetSetup />
@@ -73,12 +72,8 @@ function Sync() {
           <input type="checkbox" checked={orig} onChange={() => O(!orig)} />
           Оригиналы
         </label>
-        <label>
-          <input type="checkbox" checked={raster} onChange={() => A(!raster)} />
-          Raster
-        </label>
         <Button
-          ready={!!ids.length && (orig || raster)}
+          ready={!!ids.length && orig}
           action={async () => {
             try {
               const destination = await client.pickSavePath('event.presentatorpack');
@@ -87,7 +82,6 @@ function Sync() {
                   destination,
                   material_ids: ids,
                   include_original: orig,
-                  include_raster: raster,
                 });
             } catch {
               report('Ошибка выбора пути');
@@ -140,17 +134,6 @@ function MaterialDialog() {
           Отменить подготовку
         </button>
       </div>
-      {m.kind === 'powerpoint' && (
-        <div className="row wrap">
-          <span>
-            Raster · {m.raster_ready ? 'Готово' : 'Не готово'} · {m.raster_slides}
-          </span>
-          <button onClick={() => send('prepare_raster', { material_id })}>
-            Подготовить Raster
-          </button>
-          <button onClick={() => send('cancel_raster_preparation')}>Отменить Raster</button>
-        </div>
-      )}
       {m.kind === 'video' && (
         <label>
           <input
@@ -289,7 +272,7 @@ export function Dialogs({
     const active = !!active_show
       || (playback.standalone && playback.phase !== 'idle')
       || s.sync.active
-      || ['preparing', 'transferring', 'waiting_for_raster', 'ready_to_export'].includes(s.offline.state);
+      || ['planned', 'running'].includes(s.offline.state);
     if (active && !window.confirm('Идёт показ или выполняется операция. Они будут завершены перед сменой режима. Продолжить?')) {
       return false;
     }

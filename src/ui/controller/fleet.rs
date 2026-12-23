@@ -19,10 +19,8 @@ pub(crate) struct StartCommitContext {
     pub(crate) file: fleet::protocol::FileMeta,
     pub(crate) material_source: Option<String>,
     pub(crate) seeds: usize,
-    pub(crate) raster: usize,
     pub(crate) skipped: usize,
     pub(crate) video_unsupported: usize,
-    pub(crate) raster_unsupported: usize,
     pub(crate) native_unsupported: usize,
     /// Identity Controller на момент отправки Start. Поздний результат
     /// другого поколения не должен запускать локальные действия.
@@ -732,7 +730,6 @@ impl App {
         let _ = self.application.submit(crate::application::commands::AppCommand::Sync(
             crate::application::sync::SyncCommand::Stop,
         ));
-        self.raster.reset_transport();
     }
 
     pub(crate) fn fleet_stop_all(&mut self) {
@@ -928,7 +925,6 @@ impl App {
                 "Application Runtime не создал sync worker".into();
             return;
         };
-        self.raster.reset_transport();
         let handle = Arc::new(fleet::controller::start_with_sync(
             self.fleet.controller.cfg.clone(),
             identity,
@@ -1437,15 +1433,6 @@ impl App {
                 self.preview_select_item(*item_id);
             }
             self.ui.selected = Some(*item_id);
-            if saved.material.kind == crate::core::material::MaterialKind::PowerPoint
-                && self.show.active().is_some_and(|active| {
-                    active.participants.values().any(|participant| {
-                        participant.display_mode == crate::core::material::DisplayMode::Raster
-                    })
-                })
-            {
-                let _ = self.application.submit(crate::application::commands::AppCommand::Raster(crate::application::raster::RasterCommand::PrepareItem(*item_id)));
-            }
         }
         self.recovery_set_enabled(true);
         self.ui.status = if closing {
@@ -1702,17 +1689,6 @@ impl App {
                 (agent.agent_id.clone(), mode)
             })
             .collect();
-        let any_raster = kind == crate::core::material::MaterialKind::PowerPoint
-            && selected_modes
-                .values()
-                .any(|mode| *mode == crate::core::material::DisplayMode::Raster);
-        if any_raster {
-            // Подготовка всей выбранной презентации через 7.IMG.2. Готовность
-            // не объявляется полной: отсутствующие PNG продолжают готовиться,
-            // а Agent ждёт конкретный слайд.
-            let _ = self.application.submit(crate::application::commands::AppCommand::Raster(crate::application::raster::RasterCommand::PrepareItem(id)));
-            self.preview_select_item(id);
-        }
         let Some(material_view) = self.material_snapshot.get(id) else {
             jlog!("[FleetController] LAUNCH_REJECTED reason=material_missing item={id}");
             self.ui.status = "Материал отсутствует в прикладном списке".into();
@@ -1734,7 +1710,6 @@ impl App {
         let mut modes = std::collections::BTreeMap::new();
         let mut offline_seeds = std::collections::HashSet::new();
         let mut skipped = 0usize;
-        let mut raster_unsupported = 0usize;
         let mut video_unsupported = 0usize;
         let mut native_unsupported = 0usize;
         for agent in self.fleet.registry.agents() {
@@ -1750,19 +1725,15 @@ impl App {
             let existing_offline = !online && self.show.active().is_some_and(|active| {
                 active.participants.contains_key(&agent.agent_id)
             });
-            let supported = if mode == crate::core::material::DisplayMode::Raster {
-                agent.capabilities.supports_raster_show()
+            let supported = if mode == crate::core::material::DisplayMode::Pse {
+                agent.capabilities.supports_pse()
             } else {
                 agent.capabilities.supports_remote_show(kind)
             };
             if !supported {
-                if mode == crate::core::material::DisplayMode::Raster {
-                    raster_unsupported += 1;
-                } else if kind == crate::core::material::MaterialKind::Video {
+                if kind == crate::core::material::MaterialKind::Video {
                     video_unsupported += 1;
-                } else if kind == crate::core::material::MaterialKind::PowerPoint
-                    && agent.capabilities.supports_raster_show()
-                {
+                } else if kind == crate::core::material::MaterialKind::PowerPoint {
                     native_unsupported += 1;
                 }
                 skipped += 1;
@@ -1783,22 +1754,19 @@ impl App {
                 show_id: next_presentation_id(),
                 slide_sync: agent.capabilities.slide_sync,
                 chairman_control: agent.capabilities.supports_chairman_control(),
-                raster_show: agent.capabilities.supports_raster_show(),
                 chairman_ack: agent.capabilities.supports_chairman_ack(),
             });
             modes.insert(agent.agent_id.clone(), mode);
         }
         if seeds.is_empty() {
             jlog!(
-                "[FleetController] LAUNCH_REJECTED reason=no_ready_agents selected={} raster={any_raster}",
+                "[FleetController] LAUNCH_REJECTED reason=no_ready_agents selected={}",
                 selected.len()
             );
             self.ui.status = if selected.is_empty() {
                 "Выберите устройства на панели «Цели показа»".into()
             } else if video_unsupported > 0 {
                 "Ни одно выбранное устройство не поддерживает удалённое видео".into()
-            } else if raster_unsupported > 0 {
-                "Ни одно выбранное устройство не поддерживает выбранный режим Raster".into()
             } else {
                 "Ни одно выбранное устройство не готово к показу".into()
             };
@@ -1838,13 +1806,8 @@ impl App {
             file: file.clone(),
             material_source,
             seeds: seeds.len(),
-            raster: modes
-                .values()
-                .filter(|mode| **mode == crate::core::material::DisplayMode::Raster)
-                .count(),
             skipped,
             video_unsupported,
-            raster_unsupported,
             native_unsupported,
             controller_generation: self.application.snapshot().fleet.generation,
         };
@@ -1924,10 +1887,9 @@ impl App {
             Some(context.item_id),
         );
         jlog!(
-            "[FleetController] GROUP_START group={} seeds={} raster={}",
+            "[FleetController] GROUP_START group={} seeds={}",
             context.group_id,
-            context.seeds,
-            context.raster
+            context.seeds
         );
         if context.kind == crate::core::material::MaterialKind::Video {
             self.preview_group_source = None;
@@ -1958,18 +1920,9 @@ impl App {
                     .skipped
                     .saturating_sub(context.video_unsupported)
             )
-        } else if context.raster_unsupported > 0 {
-            format!(
-                "Группа {}: не поддерживают Raster: {}; прочие пропуски: {}",
-                context.group_id,
-                context.raster_unsupported,
-                context
-                    .skipped
-                    .saturating_sub(context.raster_unsupported)
-            )
         } else if context.native_unsupported > 0 {
             format!(
-                "Группа {}: Native PowerPoint недоступен: {}; переключите эти устройства в «Картинки» вручную; прочие пропуски: {}",
+                "Группа {}: Native PowerPoint недоступен: {}; выберите для этих устройств PSE вручную; прочие пропуски: {}",
                 context.group_id,
                 context.native_unsupported,
                 context
@@ -2329,27 +2282,16 @@ impl App {
         mode: crate::core::material::DisplayMode,
         active: bool,
     ) -> Result<(), String> {
-        let record = self
+        let _record = self
             .fleet
             .registry
             .get(agent_id)
             .ok_or_else(|| "устройство не зарегистрировано".to_string())?;
-        if mode == crate::core::material::DisplayMode::Raster && !record.capabilities.supports_raster_show() {
-            return Err("Agent не поддерживает показ изображений слайдов".into());
-        }
         if active {
             let group_kind = self.show.active().and_then(|group| group.kind);
-            if mode == crate::core::material::DisplayMode::Raster && !mode.applies_to(group_kind) {
-                return Err("Raster доступен только для PowerPoint".into());
+            if !mode.applies_to(group_kind) {
+                return Err("выбранный движок не поддерживает этот материал".into());
             }
-            let raster_item = if mode == crate::core::material::DisplayMode::Raster {
-                Some(
-                    self.active_material_item_id()
-                        .ok_or_else(|| "материал текущего показа не найден в списке".to_string())?,
-                )
-            } else {
-                None
-            };
             match self.submit_show(crate::application::commands::ShowCommand::SetDisplayMode {
                 agent_id: agent_id.into(),
                 mode,
@@ -2359,9 +2301,6 @@ impl App {
                     return Err(error.message);
                 }
                 _ => {}
-            }
-            if let Some(item_id) = raster_item {
-                self.raster_prepare_item(item_id);
             }
         } else {
             match self.submit_show(crate::application::commands::ShowCommand::SetDisplayMode {
@@ -2459,7 +2398,7 @@ impl App {
         if active.closing {
             return;
         }
-        let Some(target) = active.target_slide.index() else { return };
+        if active.target_slide.index().is_none() { return };
         let Some(item_id) = self.active_material_item_id() else {
             let ids: Vec<String> = active
                 .participants
@@ -2481,8 +2420,6 @@ impl App {
             }
             return;
         };
-        let material_key = format!("i:{item_id}");
-        let sync_snapshot = self.application.sync_snapshot();
         let Some(material_view) = self.material_snapshot.get(item_id).cloned() else {
             return;
         };
@@ -2513,32 +2450,13 @@ impl App {
             {
                 continue;
             }
-            if transition.desired == crate::core::material::DisplayMode::Raster {
-                if !record.capabilities.supports_raster_show() {
-                    failures.push((
-                        participant.agent_id.clone(),
-                        "Agent не поддерживает показ изображений слайдов".to_string(),
-                    ));
-                    continue;
-                }
-                match sync_snapshot.raster_slide(
-                    &material_key,
-                    &active.material.sha256,
-                    crate::fleet::raster::RASTER_PROFILE_1920X1080,
-                    crate::fleet::raster::RASTER_EXPORT_VERSION,
-                    &participant.agent_id,
-                    target,
-                ) {
-                    Some(crate::fleet::sync::RasterSlideTransferState::Ready) => {
-                        ready.push(participant.agent_id.clone());
-                    }
-                    Some(crate::fleet::sync::RasterSlideTransferState::Failed(error)) => {
-                        failures.push((participant.agent_id.clone(), error.clone()));
-                    }
-                    _ => {}
-                }
+            let supported = if transition.desired == crate::core::material::DisplayMode::Pse {
+                record.capabilities.supports_pse()
             } else {
-                if !record.capabilities.supports_remote_show(crate::core::material::MaterialKind::PowerPoint) {
+                record.capabilities.supports_remote_show(crate::core::material::MaterialKind::PowerPoint)
+            };
+            {
+                if !supported {
                     failures.push((
                         participant.agent_id.clone(),
                         "PowerPoint недоступен на Agent".to_string(),
@@ -2684,7 +2602,7 @@ impl App {
     }
 
     /// 6.6.4: прямое Native-действие. Возвращает true, если план действительно
-    /// содержал Native-команды (а не слайдовый fallback Raster/старых Agent).
+    /// содержал Native-команды (а не команды старых Agent).
     pub(crate) fn show_native_action(
         &mut self,
         action: crate::fleet::protocol::NativeAction
@@ -2991,17 +2909,6 @@ impl App {
             _ => {
                 self.ui.status =
                     "Подготовка председателя: переключение режимов и позиции".into();
-                if self
-                    .show
-                    .active()
-                    .and_then(|active| active.kind)
-                    == Some(crate::core::material::MaterialKind::PowerPoint)
-                {
-                    if let Some(item_id) = self.active_material_item_id() {
-                        let _ = self.application.submit(crate::application::commands::AppCommand::Raster(crate::application::raster::RasterCommand::PrepareItem(item_id)));
-                        self.preview_select_item(item_id);
-                    }
-                }
             }
         }
     }
@@ -3090,113 +2997,19 @@ impl App {
     }
 
     fn fleet_recovery_tick(&mut self) {
-        let raster_snapshot = self.application.snapshot().raster.clone();
-        if let Some((item_id, slide)) = raster_snapshot.recovery_target {
-            self.raster.set_recovery_target(item_id, slide);
-        } else {
-            self.raster.clear_recovery_target();
-        }
         let requests = self.show.recovery_requests().to_vec();
-        if requests.is_empty() {
-            return;
-        }
-        let sync_snapshot = self.application.sync_snapshot();
-        let raster_slide = self
-            .show
-            .active()
-            .and_then(|active| active.target_slide.index());
-        for request in &requests {
-            if request.display_mode == crate::core::material::DisplayMode::Raster {
-                let Some(item_id) = self.active_material_item_id() else { continue };
-                let Some(slide) = raster_slide.or(request.slide) else { continue };
-                let material_key = format!("i:{item_id}");
-                match sync_snapshot.raster_slide(
-                    &material_key,
-                    &request.file.sha256,
-                    crate::fleet::raster::RASTER_PROFILE_1920X1080,
-                    crate::fleet::raster::RASTER_EXPORT_VERSION,
-                    &request.agent_id,
-                    slide,
-                ) {
-                    Some(crate::fleet::sync::RasterSlideTransferState::Ready) => {}
-                    Some(crate::fleet::sync::RasterSlideTransferState::Failed(error)) => {
-                        self.submit_show(
-                            crate::application::commands::ShowCommand::RecoveryNoteError {
-                                agent_id: request.agent_id.clone(),
-                                error: format!("PNG слайда {slide} не готов: {error}"),
-                            },
-                        );
-                        if let Some(asset) = requests
-                            .iter()
-                            .find(|asset| asset.agent_id == request.agent_id)
-                        {
-                            let _ = self.application.submit(
-                                crate::application::commands::AppCommand::Sync(
-                                    crate::application::sync::SyncCommand::RecheckRaster {
-                                        agent_id: request.agent_id.clone(),
-                                        material_key,
-                                        profile: crate::fleet::raster::RASTER_PROFILE_1920X1080
-                                            .into(),
-                                        export_version:
-                                            crate::fleet::raster::RASTER_EXPORT_VERSION,
-                                        slide: asset.slide.unwrap_or(slide),
-                                    },
-                                ),
-                            );
-                        }
-                        continue;
-                    }
-                    _ => continue,
-                }
-                if let Some(asset) = requests
-                    .iter()
-                    .find(|asset| asset.agent_id == request.agent_id)
-                {
-                    let _ = self.application.submit(
-                        crate::application::commands::AppCommand::Sync(
-                            crate::application::sync::SyncCommand::RecheckRaster {
-                                agent_id: request.agent_id.clone(),
-                                material_key,
-                                profile: crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
-                                export_version: crate::fleet::raster::RASTER_EXPORT_VERSION,
-                                slide: asset.slide.unwrap_or(slide),
-                            },
-                        ),
-                    );
-                    continue;
-                }
-            } else {
-                // Готовность вычислена application-owned sync и проверена по
-                // поколению публикации; GUI только читает snapshot.
-                let ready = self.material_snapshot.materials.iter().any(|material| {
-                    material
-                        .sha256
-                        .as_deref()
-                        .is_some_and(|sha| sha.eq_ignore_ascii_case(&request.file.sha256))
-                        && material.size == Some(request.file.size)
-                        && material.agent_ready(&request.agent_id)
-                });
-                if !ready {
-                    continue;
-                }
+        for request in requests {
+            // Готовность вычислена application-owned sync и проверена по
+            // поколению публикации; GUI только читает snapshot.
+            let ready = self.material_snapshot.materials.iter().any(|material| {
+                material.sha256.as_deref().is_some_and(|sha| sha.eq_ignore_ascii_case(&request.file.sha256))
+                    && material.size == Some(request.file.size)
+                    && material.agent_ready(&request.agent_id)
+            });
+            if ready {
+                self.submit_show(crate::application::commands::ShowCommand::RecoveryOpen(request));
             }
-            self.submit_show(
-                crate::application::commands::ShowCommand::RecoveryOpen(request.clone()),
-            );
         }
-    }
-
-    pub(crate) fn recheck_active_raster(&self, agent_id: &str, slide: u32) {
-        let Some(item_id) = self.active_material_item_id() else { return };
-        let _ = self.application.submit(crate::application::commands::AppCommand::Sync(
-            crate::application::sync::SyncCommand::RecheckRaster {
-                agent_id: agent_id.to_string(),
-                material_key: format!("i:{item_id}"),
-                profile: crate::fleet::raster::RASTER_PROFILE_1920X1080.into(),
-                export_version: crate::fleet::raster::RASTER_EXPORT_VERSION,
-                slide,
-            },
-        ));
     }
 
     fn fleet_return_tick(&mut self) {
@@ -5496,7 +5309,6 @@ mod tests {
                 show_id: 701,
                 slide_sync: true,
                 chairman_control: false,
-                raster_show: false,
                 chairman_ack: false
             }]
         );
@@ -5691,7 +5503,6 @@ mod tests {
                 show_id: 701,
                 slide_sync: true,
                 chairman_control: false,
-                raster_show: false,
                 chairman_ack: true
             },
             show_coordinator::ParticipantSeed {
@@ -5700,7 +5511,6 @@ mod tests {
                 show_id: 702,
                 slide_sync: true,
                 chairman_control: false,
-                raster_show: false,
                 chairman_ack: true
             }
         ];
@@ -5818,7 +5628,6 @@ mod tests {
                 show_id: 901,
                 slide_sync: true,
                 chairman_control: false,
-                raster_show: false,
                 chairman_ack: false
             }]
         );
@@ -5857,7 +5666,6 @@ mod tests {
                 show_id: 911,
                 slide_sync: true,
                 chairman_control: false,
-                raster_show: false,
                 chairman_ack: false
             }]
         );

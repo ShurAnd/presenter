@@ -859,7 +859,7 @@ mod tests {
             player(EngineKind::Pdf, 10, 1, 100, "a"),
             player(EngineKind::Image, 20, 2, 200, "b"),
             player(EngineKind::OoxmlPowerPoint, 30, 3, 300, "c"),
-            player(EngineKind::Raster, 40, 4, 400, "d"),
+            player(EngineKind::OoxmlPowerPoint, 40, 4, 400, "d"),
         ];
         for identity in &players {
             assert_eq!(supervisor.start(identity.clone()).decision, presentator_engine_api::PlayerStartDecision::Start);

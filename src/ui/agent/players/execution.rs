@@ -14,17 +14,6 @@ pub trait AgentPlayerExecution {
         pinned: bool,
     );
 
-    fn begin_raster_open_with_generation(
-        &mut self,
-        generation: u64,
-        operation_id: u64,
-        show_id: u64,
-        file: FileMeta,
-        spec: RasterOpenSpec,
-        resolve: Receiver<Result<PathBuf, String>>,
-        pinned: bool,
-    );
-
     fn close_inner(&mut self, operation_id: u64, show_id: u64);
     fn go_to_slide_inner(
         &mut self,
@@ -101,14 +90,6 @@ pub trait AgentPlayerExecution {
         control: crate::fleet::protocol::VideoControl,
         agent: &AgentHandle,
     );
-    fn go_to_raster(
-        &mut self,
-        session_id: u64,
-        operation_id: u64,
-        show_id: u64,
-        slide: u32,
-        agent: &AgentHandle,
-    );
     fn native_analysis_ready(&self) -> bool;
     fn current_slide(&self) -> Option<u32>;
     fn video_position(&self) -> Option<f64>;
@@ -134,28 +115,6 @@ impl AgentPlayerExecution for AgentShow {
             kind,
             display_mode,
             file,
-            resolve,
-            pinned,
-        );
-    }
-
-    fn begin_raster_open_with_generation(
-        &mut self,
-        generation: u64,
-        operation_id: u64,
-        show_id: u64,
-        file: FileMeta,
-        spec: RasterOpenSpec,
-        resolve: Receiver<Result<PathBuf, String>>,
-        pinned: bool,
-    ) {
-        AgentShow::begin_raster_open_with_generation(
-            self,
-            generation,
-            operation_id,
-            show_id,
-            file,
-            spec,
             resolve,
             pinned,
         );
@@ -301,17 +260,6 @@ impl AgentPlayerExecution for AgentShow {
         agent: &AgentHandle,
     ) {
         AgentShow::video_control_inner(self, session_id, operation_id, show_id, control, agent);
-    }
-
-    fn go_to_raster(
-        &mut self,
-        session_id: u64,
-        operation_id: u64,
-        show_id: u64,
-        slide: u32,
-        agent: &AgentHandle,
-    ) {
-        AgentShow::go_to_raster(self, session_id, operation_id, show_id, slide, agent);
     }
 
     fn native_analysis_ready(&self) -> bool {

@@ -418,7 +418,7 @@ impl App {
             self.preview.set_target(1);
         }
         // Controller больше не рисует большое статическое превью: движок
-        // готовит только миниатюры, Raster и явные экспорты.
+        // готовит только миниатюры и явные экспорты.
         self.preview.set_thumbnail_only(true);
         let manifest_ready = self
             .preview
@@ -447,111 +447,6 @@ impl App {
         for sha in self.preview.take_repair_requests() {
             self.thumbnail_request_repair(&sha);
         }
-        // Application Runtime определяет необходимость и приоритет Raster.
-        // GUI только исполняет платформенную подготовку.
-        let raster = self.application.snapshot().raster.clone();
-        let _raster_generation = raster.generation;
-        self.raster.set_active_need(raster.active_need);
-        self.raster
-            .set_target_agents(raster.target_agents.clone(), raster.all_agents);
-        if raster.prepare_generation != self.raster_prepare_generation_reported {
-            if let Some(id) = raster.prepare_item {
-                self.raster.prepare_all_explicit(id);
-            }
-            self.raster_prepare_generation_reported = raster.prepare_generation;
-        }
-        let item_id = self.raster_current_item();
-        self.raster.tick(
-            item_id,
-            &mut self.preview,
-            Some(&self.application),
-        );
-        if let Some(id) = item_id {
-            let readiness = self.raster.readiness(
-                id,
-                &self.preview,
-                Some(&self.application),
-            );
-            let total = u32::try_from(readiness.total).unwrap_or(0);
-            let slides = u32::try_from(readiness.controller_ready).unwrap_or(0);
-            let ready = total > 0 && slides >= total;
-            let sha256 = self
-                .material_snapshot
-                .get(id)
-                .and_then(|material| material.sha256.clone())
-                .unwrap_or_default();
-            self.queue_material_command(
-                crate::application::material_runtime::MaterialCommand::UpdateRasterReadiness {
-                    id,
-                    sha256,
-                    ready,
-                    slides,
-                },
-            );
-        }
-    }
-
-    fn raster_current_item(&self) -> Option<u64> {
-        self.application.snapshot().raster.item_id
-    }
-
-    pub(crate) fn raster_prepare_item(&mut self, item_id: u64) {
-        let Some(item) = self.session.items.iter().find(|item| item.id == item_id) else {
-            return;
-        };
-        if crate::core::material::MaterialKind::from_name(&item.name)
-            != Some(crate::core::material::MaterialKind::PowerPoint)
-        {
-            self.ui.status = "Изображения слайдов подготавливаются только для PowerPoint".into();
-            return;
-        }
-        let _ = self.application.submit(
-            crate::application::commands::AppCommand::Raster(
-                crate::application::raster::RasterCommand::PrepareItem(item_id),
-            ),
-        );
-        self.preview_select_item(item_id);
-        if self.show.active().is_some() && self.raster_current_item() != Some(item_id) {
-            self.ui.status = "Подготовка всех изображений начнётся после завершения активной группы".into();
-        } else {
-            self.ui.status = "Подготавливаются изображения всех слайдов; готовые PNG передаются через Fleet".into();
-        }
-    }
-
-    #[allow(dead_code)] // подробная диагностика Raster доступна через API/журнал
-    pub(crate) fn raster_status_text(&self, item_id: u64) -> String {
-        let readiness = self.raster.readiness(
-            item_id,
-            &self.preview,
-            Some(&self.application),
-        );
-        let agents = if readiness.agents.is_empty() {
-            "нет подключённых Raster Agent".to_string()
-        } else {
-            readiness
-                .agents
-                .iter()
-                .map(|(agent, status)| {
-                    format!("{agent}: {}/{}", status.ready, status.total)
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let state = if let Some(error) = readiness.last_error {
-            format!("ошибка: {error}")
-        } else if readiness.total == 0 {
-            "ожидание проверенного исходника и числа слайдов".into()
-        } else if readiness.preparing {
-            "подготовка на Controller".into()
-        } else if readiness.controller_ready == readiness.total {
-            "подготовка на Controller завершена".into()
-        } else {
-            "точечная подготовка текущего и соседних слайдов".into()
-        };
-        format!(
-            "Raster: {state}; PNG {}/{}; {agents}",
-            readiness.controller_ready, readiness.total
-        )
     }
 
     fn start_preview_snapshot(
@@ -708,30 +603,6 @@ impl App {
                         &path,
                     ) {
                         self.preview.on_export(generation, request_id, Err(error));
-                    }
-                }
-                PreviewAction::VerifyRaster {
-                    generation,
-                    request_id,
-                    key,
-                    path,
-                    expected_size,
-                    total_slides,
-                } => {
-                    if !self.preview_worker.verify_raster(
-                        generation,
-                        request_id,
-                        key.clone(),
-                        path,
-                        expected_size,
-                        total_slides,
-                    ) {
-                        self.preview.on_raster_verified(
-                            generation,
-                            request_id,
-                            &key,
-                            Err("worker предпросмотра не принял проверку PNG".into()),
-                        );
                     }
                 }
                 PreviewAction::Close {
@@ -1632,7 +1503,7 @@ mod tests {
                 session_id: 1,
                 show_id: 11,
                 slide_sync: true,
-                chairman_control: false, raster_show: false, chairman_ack: false,
+                chairman_control: false, chairman_ack: false,
             }],
         );
         app.preview_group_source = Some(PreviewGroupSource {
@@ -1935,7 +1806,6 @@ mod tests {
                 show_id: 12,
                 slide_sync: true,
                 chairman_control: false,
-                raster_show: false,
                 chairman_ack: false,
             }],
         );

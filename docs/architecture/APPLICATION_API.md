@@ -32,7 +32,7 @@ variants и изменение смысла существующих полей 
 Serde representation: `{"type":"snake_case_name","params":{...}}`; unit-команды
 не имеют `params`. Основные группы:
 
-- материалы: add/remove/rename/move/repeat, prepare/retry/cancel, preview и Raster;
+- материалы: add/remove/rename/move/repeat, prepare/retry/cancel и preview;
 - мероприятие: new/open/save/save_as/close;
 - показ: start/close/force_finish, ForceReset группы/Agent, Next/Previous/GoTo,
   synchronize, restore, Chairman, forced display mode и recovery decision;

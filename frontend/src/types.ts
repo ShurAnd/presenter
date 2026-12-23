@@ -38,8 +38,6 @@ export interface Material {
   size?: JsId;
   hash_generation: JsId;
   native_ready: boolean;
-  raster_ready: boolean;
-  raster_slides: number;
   transfer: TransferState;
   agents: Record<string, MaterialAgentReadiness>;
   selected_for_preview: boolean;
@@ -172,7 +170,7 @@ export interface PlaybackDto {
   authority_epoch: JsId;
   phase: string;
   standalone: boolean;
-  forced_display_mode?: 'native' | 'pse' | 'raster';
+  forced_display_mode?: 'native' | 'pse';
   pending_open: boolean;
   closing: boolean;
   suppressed: boolean;
@@ -220,7 +218,7 @@ export interface AgentNavigationDto {
   agent_id: string;
   session_id: JsId;
   show_id: JsId;
-  display_mode: 'native' | 'pse' | 'raster';
+  display_mode: 'native' | 'pse';
   operation_id?: JsId;
   navigation_intent_id?: JsId;
   phase: string;
@@ -308,7 +306,6 @@ export interface AgentDto {
     slide_animations: boolean;
     embedded_media: boolean;
     embedded_media_mute?: boolean;
-    raster_show: boolean;
     video_show: boolean;
     video_seek: boolean;
     chairman_control: boolean;
@@ -452,13 +449,10 @@ export interface OfflineDto {
   destination?: string;
   selected_materials: number;
   include_original: boolean;
-  include_raster: boolean;
   warnings: string[];
   progress?: OfflineProgress;
   error?: string;
   cancel_requested: boolean;
-  raster_ready: number;
-  raster_total: number;
   import_supported: boolean;
 }
 
@@ -496,7 +490,6 @@ export interface ShutdownDto {
   audio_release_confirmed: boolean;
   sync_release_confirmed: boolean;
   preview_requests_cancelled: number;
-  raster_plan_cancelled: boolean;
   offline_export_state: string;
   vinteo_release_confirmed: boolean;
   vinteo_unresolved_operations: number;

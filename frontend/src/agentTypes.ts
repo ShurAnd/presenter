@@ -77,8 +77,6 @@ export interface AgentSnapshot {
       added: number;
       already: number;
       failed: number;
-      raster_added: number;
-      raster_failed: number;
       bytes: number;
       cancelled: boolean;
       errors: string[];

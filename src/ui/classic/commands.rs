@@ -61,7 +61,7 @@ impl App {
     /// Доступность ◀/▶ для локального превью (главное окно и отдельное окно
     /// оператора). Native PowerPoint учитывает только достоверный шаг
     /// текущего слайда и поколения; устаревшие или неизвестные ClickIndex/
-    /// ClickCount не считаются нулевыми. PDF и Raster сохраняют обычные
+    /// ClickCount не считаются нулевыми. PDF и PSE сохраняют обычные
     /// границы страниц, изображению и видео стрелки не нужны.
     pub(crate) fn preview_navigation_availability(
         &self,
@@ -528,19 +528,6 @@ impl App {
                 ) {
                     return;
                 }
-                let raster = self.application.snapshot().raster.clone();
-                if raster.prepare_item == Some(id) || raster.item_id == Some(id) {
-                    let _ = self.application.submit(
-                        crate::application::commands::AppCommand::Raster(
-                            crate::application::raster::RasterCommand::Cancel,
-                        ),
-                    );
-                }
-                self.raster.remove_item(
-                    id,
-                    &mut self.preview,
-                    Some(&self.application),
-                );
                 self.thumbnail_prep_remove_item(id, identity.as_deref());
                 self.delete_files(&item);
             }
@@ -663,11 +650,6 @@ impl App {
                     return;
                 }
                 for item in items {
-                    self.raster.remove_item(
-                        item.id,
-                        &mut self.preview,
-                        Some(&self.application),
-                    );
                     self.delete_files(&item);
                 }
                 for (id, sha) in identities {
@@ -2593,15 +2575,6 @@ impl App {
                     let result = result.and_then(crate::ui::common::image::into_color_image);
                     self.preview
                         .on_decode(generation, request_id, ctx, &key, result);
-                }
-                Out::PreviewRasterVerified {
-                    generation,
-                    request_id,
-                    key,
-                    result,
-                } => {
-                    self.preview
-                        .on_raster_verified(generation, request_id, &key, result);
                 }
                 Out::PdfPreviewClosed { .. } | Out::PdfSize { .. } => {}
                 Out::PreviewSnapshot { request_id, source, snapshot, result } => {

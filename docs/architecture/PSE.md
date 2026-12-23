@@ -95,16 +95,15 @@ Stop/Restart и cleanup. Внутренний viewer autoplay не запуск�
 `suppress_auto_media`. Group/scoped mute использует фактический readback и capability;
 Windows endpoint не изменяется. Точной групповой синхронизации playhead нет.
 
-## Native и Raster
+## Native
 
 Native Agent использует PowerPoint COM и сохраняет шаги анимаций. Semantic→ClickIndex
 mapping создаётся только из подтверждённых observations; guarded recovery не превращается
 в повторяющийся blind Next. Native triggers ограничены проверенными initial Appear groups
 и target observation. Typed Native Chairman trigger/media input не поддержан.
 
-Raster — последовательность подготовленных PNG. Он получает только абсолютный слайд,
-не имитирует анимации, triggers или embedded media. COM export/thumbnails и Raster
-preparation используются независимо от PSE playback.
+PSE и Native остаются независимыми движками без автоматического fallback. COM export
+и thumbnails сохраняются для preview и не создают сетевых копий слайдов.
 
 ## Fixtures и проверки
 

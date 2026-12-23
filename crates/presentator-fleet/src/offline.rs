@@ -2,19 +2,16 @@
 //!
 //! Пакет — обычный ZIP с версионированным `manifest.json` и объектами
 //! `objects/<sha256>.<ext>`. В нём нет токенов, сертификатов, настроек
-//! Controller/Agent и пользовательских данных: только материалы и Raster-
-//! метаданные. Agent импортирует объекты в существующий Fleet Cache, после
+//! Controller/Agent и пользовательских данных: только оригинальные материалы. Agent импортирует объекты в существующий Fleet Cache, после
 //! чего штатные FileOffer/Cached находят их без специального протокола.
 
-use super::protocol::FileMeta;
-use super::raster::RasterSlideMetadata;
 use super::transfer::{
     self, sha256_file_cancellable, SharedCache, MAX_CACHE_BYTES, MAX_FILE_BYTES,
 };
 use presentator_core::material::MaterialKind;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -46,18 +43,23 @@ pub struct PackMaterial {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PackRasterSlide {
-    pub metadata: RasterSlideMetadata,
-    pub object: String,
+pub struct LegacyRasterMetadata {
+    pub image_sha256: String,
+    pub image_size: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PackRasterSet {
+pub struct LegacyPackRasterSlide {
+    pub metadata: LegacyRasterMetadata,
+    pub object: String,
+}
+
+/// Только decoder старых пакетов: PNG не экспортируются и не импортируются.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LegacyPackRasterSet {
     pub presentation_sha256: String,
-    pub profile: String,
-    pub export_version: u32,
-    pub total_slides: u32,
-    pub slides: Vec<PackRasterSlide>,
+    #[serde(default)]
+    pub slides: Vec<LegacyPackRasterSlide>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -68,12 +70,13 @@ pub struct PackManifest {
     pub created_at: String,
     #[serde(default)]
     pub materials: Vec<PackMaterial>,
-    #[serde(default)]
-    pub raster: Vec<PackRasterSet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raster: Vec<LegacyPackRasterSet>,
 }
 
 impl PackManifest {
-    fn object_map(&self) -> Result<BTreeMap<String, PackObject>, String> {        let mut objects = BTreeMap::new();
+    fn object_map(&self) -> Result<BTreeMap<String, PackObject>, String> {
+        let mut objects = BTreeMap::new();
         for material in &self.materials {
             validate_material(material)?;
             insert_object(
@@ -83,31 +86,6 @@ impl PackManifest {
                 material.size,
                 &material.name,
             )?;
-        }
-        for set in &self.raster {
-            validate_raster_set(set)?;
-            let source = self
-                .materials
-                .iter()
-                .find(|material| material.sha256.eq_ignore_ascii_case(&set.presentation_sha256))
-                .ok_or_else(|| {
-                    format!(
-                        "растровые слайды относятся к отсутствующей презентации {}",
-                        &set.presentation_sha256[..12.min(set.presentation_sha256.len())]
-                    )
-                })?;
-            if source.kind != MaterialKind::PowerPoint {
-                return Err("растровые слайды относятся не к PowerPoint".into());
-            }
-            for slide in &set.slides {
-                insert_object(
-                    &mut objects,
-                    &slide.object,
-                    &slide.metadata.image_sha256,
-                    slide.metadata.image_size,
-                    "слайд.png",
-                )?;
-            }
         }
         if objects.is_empty() {
             return Err("пакет не содержит материалов".into());
@@ -139,6 +117,7 @@ impl PackManifest {
         if self.created_at.is_empty() || self.created_at.len() > 64 {
             return Err("некорректная дата создания пакета".into());
         }
+        self.legacy_object_names()?;
         let objects = self.object_map()?;
         let total: u64 = objects
             .values()
@@ -177,34 +156,28 @@ fn validate_material(material: &PackMaterial) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_raster_set(set: &PackRasterSet) -> Result<(), String> {
-    if !valid_sha(&set.presentation_sha256) {
-        return Err("некорректный SHA-256 исходной презентации Raster".into());
-    }
-    if set.total_slides == 0 || set.slides.len() > set.total_slides as usize {
-        return Err("некорректное количество растровых слайдов".into());
-    }
-    let mut seen = HashSet::new();
-    for slide in &set.slides {
-        slide.metadata.validate()?;
-        if !slide.metadata.presentation_sha256.eq_ignore_ascii_case(&set.presentation_sha256)
-            || slide.metadata.profile != set.profile
-            || slide.metadata.export_version != set.export_version
-            || slide.metadata.total_slides != set.total_slides
-            || slide.metadata.slide == 0
-            || slide.metadata.slide > set.total_slides
-        {
-            return Err("Raster-метаданные не согласованы с набором пакета".into());
+impl PackManifest {
+    fn legacy_object_names(&self) -> Result<HashSet<String>, String> {
+        let mut objects = HashSet::new();
+        for set in &self.raster {
+            let source = self.materials.iter().find(|material| {
+                material.sha256.eq_ignore_ascii_case(&set.presentation_sha256)
+            }).ok_or_else(|| {
+                "старый пакет содержит только Raster-копии; оригинальная PPTX отсутствует".to_string()
+            })?;
+            if source.kind != MaterialKind::PowerPoint {
+                return Err("старые Raster-копии относятся не к PowerPoint".into());
+            }
+            for slide in &set.slides {
+                let (sha, ext) = safe_object_path(&slide.object, &slide.metadata.image_sha256)?;
+                if ext != "png" || slide.metadata.image_size == 0 || slide.metadata.image_size > MAX_FILE_BYTES {
+                    return Err("некорректный Raster-объект в старом пакете".into());
+                }
+                objects.insert(format!("objects/{sha}.{ext}"));
+            }
         }
-        if !seen.insert(slide.metadata.slide) {
-            return Err("повторяющийся растровый слайд в пакете".into());
-        }
-        let object = safe_object_path(&slide.object, &slide.metadata.image_sha256)?;
-        if object.1 != "png" {
-            return Err("растровый объект должен быть PNG".into());
-        }
+        Ok(objects)
     }
-    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -292,7 +265,6 @@ fn safe_name(name: &str) -> bool {
 pub enum ExportPhase {
     Preparing,
     Hashing,
-    Raster,
     Packaging,
     Verifying,
     Done,
@@ -303,7 +275,6 @@ impl ExportPhase {
         match self {
             Self::Preparing => "подготовка материалов",
             Self::Hashing => "вычисление контрольных сумм",
-            Self::Raster => "подготовка растровых слайдов",
             Self::Packaging => "упаковка",
             Self::Verifying => "проверка",
             Self::Done => "завершено",
@@ -327,17 +298,8 @@ pub struct ExportMaterial {
 }
 
 #[derive(Clone, Debug)]
-pub struct ExportRasterSet {
-    pub profile: String,
-    pub export_version: u32,
-    pub total_slides: u32,
-    pub slides: Vec<(RasterSlideMetadata, PathBuf)>,
-}
-
-#[derive(Clone, Debug)]
 pub struct ExportRequest {
     pub materials: Vec<ExportMaterial>,
-    pub raster: Vec<ExportRasterSet>,
     /// Предупреждения анализа PPTX (внешние зависимости и т.п.).
     pub warnings: Vec<String>,
 }
@@ -348,7 +310,6 @@ pub struct ExportSummary {
     pub bytes: u64,
     pub materials: usize,
     pub objects: usize,
-    pub raster_slides: usize,
     pub warnings: Vec<String>,
 }
 
@@ -369,8 +330,6 @@ pub struct ExportUi {
     pub dialog: bool,
     pub selected: HashSet<u64>,
     pub include_original: bool,
-    pub include_raster: bool,
-    pub pending: Option<PendingExport>,
     pub job: Option<ExportJob>,
     pub progress: Option<ExportProgress>,
     pub status: String,
@@ -383,23 +342,12 @@ pub struct ExportUi {
     pub pending_terminal: Option<(u64, Result<ExportSummary, String>)>,
 }
 
-pub struct PendingExport {
-    pub destination: PathBuf,
-    pub materials: Vec<ExportMaterial>,
-    pub warnings: Vec<String>,
-    pub raster_ids: Vec<u64>,
-    pub current_raster: Option<u64>,
-    pub raster_sets: Vec<ExportRasterSet>,
-}
-
 impl Default for ExportUi {
     fn default() -> Self {
         Self {
             dialog: false,
             selected: HashSet::new(),
             include_original: true,
-            include_raster: false,
-            pending: None,
             job: None,
             progress: None,
             status: String::new(),
@@ -416,7 +364,6 @@ impl ExportUi {
         self.dialog = true;
         self.selected = items.collect();
         self.include_original = true;
-        self.include_raster = false;
         self.error = None;
         self.summary = None;
         self.warnings.clear();
@@ -428,7 +375,6 @@ impl ExportUi {
             job.cancel.store(true, Ordering::SeqCst);
             self.status = "отмена экспорта…".into();
         } else {
-            self.pending = None;
             self.status = "экспорт отменён".into();
         }
     }
@@ -468,7 +414,7 @@ struct HashedMaterial {
     path: PathBuf,
 }
 
-struct RasterObject {
+struct ExportObject {
     size: u64,
     ext: String,
     path: PathBuf,
@@ -483,9 +429,7 @@ pub fn export_pack(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(ExportProgress),
 ) -> Result<ExportSummary, String> {
-    let total = request.materials.len().saturating_add(
-        request.raster.iter().map(|set| set.slides.len()).sum::<usize>(),
-    );
+    let total = request.materials.len();
     progress(ExportProgress {
         phase: ExportPhase::Preparing,
         done: 0,
@@ -493,7 +437,7 @@ pub fn export_pack(
         bytes: 0,
         message: "проверка исходных материалов".into(),
     });
-    if request.materials.is_empty() && request.raster.is_empty() {
+    if request.materials.is_empty() {
         return Err("не выбраны материалы для экспорта".into());
     }
     let Some(parent) = destination.parent() else {
@@ -529,7 +473,6 @@ pub fn export_pack(
                 bytes: summary.bytes,
                 materials: summary.materials,
                 objects: summary.objects,
-                raster_slides: summary.raster_slides,
                 warnings: request.warnings.clone(),
             })
         }
@@ -544,7 +487,6 @@ struct WrittenSummary {
     bytes: u64,
     materials: usize,
     objects: usize,
-    raster_slides: usize,
 }
 
 fn export_to_writer(
@@ -597,87 +539,16 @@ fn export_to_writer(
         });
     }
 
-    let material_by_sha: HashMap<String, &HashedMaterial> = hashed
-        .iter()
-        .map(|material| (material.sha.clone(), material))
-        .collect();
-    let mut objects: BTreeMap<String, RasterObject> = BTreeMap::new();
+    let mut objects: BTreeMap<String, ExportObject> = BTreeMap::new();
     for material in &hashed {
-        let ext = safe_ext(&material.name);
         insert_source_object(
             &mut objects,
             &material.sha,
             material.size,
-            ext,
+            safe_ext(&material.name),
             &material.path,
         )?;
     }
-    let mut manifest_sets = Vec::new();
-    let mut raster_done = 0usize;
-    for set in &request.raster {
-        check_cancel(cancel)?;
-        let mut slides = Vec::new();
-        let mut seen = HashSet::new();
-        for (metadata, path) in &set.slides {
-            check_cancel(cancel)?;
-            metadata.validate()?;
-            if metadata.profile != set.profile
-                || metadata.export_version != set.export_version
-                || metadata.total_slides != set.total_slides
-            {
-                return Err("Raster-метаданные не согласованы с запросом экспорта".into());
-            }
-            if !seen.insert(metadata.slide) {
-                return Err("повторяющийся растровый слайд".into());
-            }
-            let Some(material) = material_by_sha.get(&metadata.presentation_sha256.to_ascii_lowercase())
-            else {
-                return Err("растровые слайды относятся к презентации вне выбранных материалов".into());
-            };
-            if material.kind != MaterialKind::PowerPoint {
-                return Err("растровые слайды относятся не к PowerPoint".into());
-            }
-            let meta = std::fs::symlink_metadata(path)
-                .map_err(|e| format!("растровый слайд недоступен: {e}"))?;
-            if !meta.file_type().is_file() || meta.len() != metadata.image_size {
-                return Err("размер растрового слайда не совпадает с метаданными".into());
-            }
-            let sha = sha256_file_cancellable(path, cancel)
-                .map_err(|e| format!("растровый слайд: {e}"))?;
-            if !sha.eq_ignore_ascii_case(&metadata.image_sha256) {
-                return Err("SHA-256 растрового слайда не совпадает с метаданными".into());
-            }
-            bytes = bytes.saturating_add(meta.len());
-            raster_done += 1;
-            progress(ExportProgress {
-                phase: ExportPhase::Raster,
-                done: hashed.len().saturating_add(raster_done),
-                total: total_items,
-                bytes,
-                message: format!("слайд {}", metadata.slide),
-            });
-            insert_source_object(&mut objects, &sha, meta.len(), "png".into(), path)?;
-            let ext = objects
-                .get(&sha.to_ascii_lowercase())
-                .map(|object| object.ext.as_str())
-                .unwrap_or("png");
-            let object = format!("objects/{}.{}", sha.to_ascii_lowercase(), ext);
-            slides.push(PackRasterSlide { metadata: metadata.clone(), object });
-        }
-        slides.sort_by_key(|slide| slide.metadata.slide);
-        manifest_sets.push(PackRasterSet {
-            presentation_sha256: set
-                .slides
-                .first()
-                .map(|(metadata, _)| metadata.presentation_sha256.to_ascii_lowercase())
-                .ok_or_else(|| "пустой набор растровых слайдов".to_string())?,
-            profile: set.profile.clone(),
-            export_version: set.export_version,
-            total_slides: set.total_slides,
-            slides,
-        });
-    }
-
     let mut materials = Vec::with_capacity(hashed.len());
     for material in &hashed {
         let ext = objects
@@ -699,7 +570,7 @@ fn export_to_writer(
         package_id: package_id(),
         created_at: utc_now(),
         materials,
-        raster: manifest_sets,
+        raster: Vec::new(),
     };
     manifest.validate()?;
 
@@ -773,7 +644,6 @@ fn export_to_writer(
         bytes: archive_bytes,
         materials: hashed.len(),
         objects: objects.len(),
-        raster_slides: manifest.raster.iter().map(|set| set.slides.len()).sum(),
     })
 }
 
@@ -782,7 +652,7 @@ fn file_path(path: &Path) -> Result<File, String> {
 }
 
 fn insert_source_object(
-    objects: &mut BTreeMap<String, RasterObject>,
+    objects: &mut BTreeMap<String, ExportObject>,
     sha: &str,
     size: u64,
     ext: String,
@@ -797,7 +667,7 @@ fn insert_source_object(
     }
     objects.insert(
         sha,
-        RasterObject { size, ext, path: path.to_path_buf() },
+        ExportObject { size, ext, path: path.to_path_buf() },
     );
     Ok(())
 }
@@ -939,7 +809,6 @@ pub enum ImportPhase {
     Reading,
     Copying,
     Verifying,
-    Raster,
     Done,
 }
 
@@ -949,7 +818,6 @@ impl ImportPhase {
             Self::Reading => "чтение",
             Self::Copying => "копирование",
             Self::Verifying => "проверка",
-            Self::Raster => "Raster-метаданные",
             Self::Done => "завершено",
         }
     }
@@ -969,8 +837,6 @@ pub struct ImportSummary {
     pub added: usize,
     pub already: usize,
     pub failed: usize,
-    pub raster_added: usize,
-    pub raster_failed: usize,
     pub bytes: u64,
     pub cancelled: bool,
     pub errors: Vec<String>,
@@ -1059,7 +925,8 @@ fn import_pack(
     }
     let manifest = read_manifest(&mut archive)?;
     let objects = manifest.object_map()?;
-    if archive.len() != objects.len() + 1 {
+    let legacy_objects = manifest.legacy_object_names()?;
+    if archive.len() != objects.len() + legacy_objects.len() + 1 {
         return Err("пакет содержит неожиданные записи".into());
     }
     // Проверяем все имена до копирования байтов: абсолютные пути, ../,
@@ -1082,6 +949,9 @@ fn import_pack(
             continue;
         }
         let Some(object) = objects.get(&name) else {
+            if legacy_objects.contains(&name) {
+                continue;
+            }
             return Err(format!("неожиданная запись в пакете: {name}"));
         };
         if entry.size() != object.size {
@@ -1229,42 +1099,6 @@ fn import_pack(
         }
     }
 
-    // Raster-связи регистрируются только после объектов. note_raster сам
-    // проверяет наличие PNG и сохраняет существующий RasterManifest.
-    for set in &manifest.raster {
-        for slide in &set.slides {
-            if cancel.load(Ordering::SeqCst) {
-                summary.cancelled = true;
-                return Ok(());
-            }
-            let file = FileMeta {
-                sha256: slide.metadata.image_sha256.clone(),
-                size: slide.metadata.image_size,
-                name: format!("slide-{:05}.png", slide.metadata.slide),
-            };
-            let result = {
-                let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-                cache.note_raster(&file, &slide.metadata)
-            };
-            match result {
-                Ok(()) => summary.raster_added += 1,
-                Err(error) => {
-                    summary.raster_failed += 1;
-                    summary.error(format!(
-                        "Raster слайд {}: {error}",
-                        slide.metadata.slide
-                    ));
-                }
-            }
-        }
-    }
-    progress(ImportProgress {
-        phase: ImportPhase::Raster,
-        done: total,
-        total,
-        bytes: summary.bytes,
-        message: "Raster-связи обновлены".into(),
-    });
     Ok(())
 }
 
@@ -1514,7 +1348,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let summary = export_pack(
             &dest,
-            &ExportRequest { materials: vec![a, b], raster: Vec::new(), warnings: Vec::new() },
+            &ExportRequest { materials: vec![a, b], warnings: Vec::new() },
             &cancel,
             &mut |_| {},
         )
@@ -1540,7 +1374,6 @@ mod tests {
             &dest,
             &ExportRequest {
                 materials: vec![ExportMaterial { name: "deck.pptx".into(), path: path.clone() }],
-                raster: Vec::new(),
                 warnings: Vec::new(),
             },
             &cancel,
@@ -1648,7 +1481,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let export = export_pack(
             &dest,
-            &ExportRequest { materials: vec![a, b], raster: Vec::new(), warnings: Vec::new() },
+            &ExportRequest { materials: vec![a, b], warnings: Vec::new() },
             &cancel,
             &mut |_| {},
         )
@@ -1681,57 +1514,45 @@ mod tests {
     }
 
     #[test]
-    fn raster_pack_import_registers_complete_manifest() {
-        let root = scratch("raster");
-        let deck = b"pptx for raster";
-        let png = b"fake png bytes";
-        let material = material(&root, "deck.pptx", deck);
-        let png_path = root.join("slide-1.png");
-        std::fs::write(&png_path, png).unwrap();
-        let metadata = RasterSlideMetadata {
+    fn legacy_raster_pack_imports_only_original_and_requires_it() {
+        let root = scratch("legacy-raster");
+        let deck = b"original pptx";
+        let png = b"legacy png";
+        let deck_path = material(&root, "deck.pptx", deck);
+        let mut manifest = manifest_for("deck.pptx", deck);
+        let png_sha = sha_bytes(png);
+        manifest.raster = vec![LegacyPackRasterSet {
             presentation_sha256: sha_bytes(deck),
-            slide: 1,
-            total_slides: 1,
-            profile: crate::raster::RASTER_PROFILE_1920X1080.into(),
-            export_version: crate::raster::RASTER_EXPORT_VERSION,
-            width: 1920,
-            height: 1080,
-            image_sha256: sha_bytes(png),
-            image_size: png.len() as u64,
-        };
-        let dest = root.join("raster.presentatorpack");
+            slides: vec![LegacyPackRasterSlide {
+                metadata: LegacyRasterMetadata {
+                    image_sha256: png_sha.clone(),
+                    image_size: png.len() as u64,
+                },
+                object: format!("objects/{png_sha}.png"),
+            }],
+        }];
+        let pack = root.join("legacy.presentatorpack");
+        let original_object = manifest.materials[0].object.clone();
+        raw_pack(
+            &pack,
+            &manifest,
+            &[(original_object.as_str(), deck), (manifest.raster[0].slides[0].object.as_str(), png)],
+        );
+        let cache_root = scratch("legacy-raster-cache");
+        let cache = Arc::new(Mutex::new(transfer::Cache::open(
+            &cache_root,
+            Arc::new(presentator_platform_windows::WindowsFileSafety),
+        ).unwrap()));
         let cancel = AtomicBool::new(false);
-        export_pack(
-            &dest,
-            &ExportRequest {
-                materials: vec![material],
-                raster: vec![ExportRasterSet {
-                    profile: metadata.profile.clone(),
-                    export_version: metadata.export_version,
-                    total_slides: 1,
-                    slides: vec![(metadata.clone(), png_path)],
-                }],
-                warnings: Vec::new(),
-            },
-            &cancel,
-            &mut |_| {},
-        )
-        .unwrap();
-        let cache_root = scratch("raster-cache");
-        let cache = Arc::new(Mutex::new(transfer::Cache::open(&cache_root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap()));
-        let summary = import_paths(&cache, &[dest], &cancel, &mut |_| {});
-        assert_eq!(summary.added, 2, "errors: {:?}", summary.errors);
-        assert_eq!(summary.raster_added, 1);
-        let cache = cache.lock().unwrap();
-        let manifest = cache
-            .raster_manifest(
-                &metadata.presentation_sha256,
-                &metadata.profile,
-                metadata.export_version,
-            )
-            .expect("RasterManifest");
-        assert!(manifest.is_complete());
-        assert_eq!(manifest.slides.len(), 1);
+        let summary = import_paths(&cache, &[pack], &cancel, &mut |_| {});
+        assert_eq!(summary.added, 1, "errors: {:?}", summary.errors);
+        assert_eq!(summary.failed, 0);
+        assert!(cache.lock().unwrap().is_ready(&sha_bytes(deck), deck.len() as u64));
+        assert!(!cache.lock().unwrap().is_ready(&png_sha, png.len() as u64));
+
+        manifest.materials.clear();
+        assert!(manifest.validate().unwrap_err().contains("оригинальная PPTX"));
+        let _ = deck_path;
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&cache_root);
     }

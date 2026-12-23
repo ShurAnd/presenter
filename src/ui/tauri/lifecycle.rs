@@ -4,7 +4,7 @@
 //! отдельном потоке; Unconfirmed не выдаётся за успех.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use tauri::{Manager, RunEvent, WindowEvent};
 
@@ -1636,7 +1636,6 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
         let mode = match mode.to_ascii_lowercase().as_str() {
             "native" => Some(presentator_api::commands::DisplayModeDto::Native),
             "pse" => Some(presentator_api::commands::DisplayModeDto::Pse),
-            "raster" => Some(presentator_api::commands::DisplayModeDto::Raster),
             _ => None,
         };
         embedded_submit(
@@ -1660,7 +1659,7 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                 },
                 presentator_api::commands::ShowTarget {
                     agent_id: real_agent_ids[1].clone(),
-                    display_mode: Some(presentator_api::commands::DisplayModeDto::Raster),
+                    display_mode: Some(presentator_api::commands::DisplayModeDto::Pse),
                 },
             ],
         }
@@ -1766,7 +1765,7 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                         .is_some_and(|agent| agent.showing)
                 })
             }
-        }, "real Native+Raster Shown")?;
+        }, "real Native+PSE Shown")?;
         let snapshot = api.snapshot();
         for agent_id in &real_agent_ids {
             let mode = snapshot.playback.agent_navigation.iter()
@@ -1783,8 +1782,7 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                     match value.to_ascii_lowercase().as_str() {
                         "native" => Some(presentator_api::commands::DisplayModeDto::Native),
                         "pse" => Some(presentator_api::commands::DisplayModeDto::Pse),
-                        "raster" => Some(presentator_api::commands::DisplayModeDto::Raster),
-                        _ => None,
+                                    _ => None,
                     }
                 });
                 if forced.as_ref().is_some_and(|forced| {
@@ -2048,9 +2046,9 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                             &agent.agent_id == agent_id && agent.observed.slide == Some(target)
                         })
                     })
-                }, "Native+Raster hyperlink observed target")?;
+                }, "Native+PSE hyperlink observed target")?;
                 embedded_log(&format!(
-                    "EMBEDDED_PLAYER_PROBE OOXML_HYPERLINK_GROUP_OBSERVED stage={stage} target={target} native_raster=true elapsed_ms={}",
+                    "EMBEDDED_PLAYER_PROBE OOXML_HYPERLINK_GROUP_OBSERVED stage={stage} target={target} native_pse=true elapsed_ms={}",
                     started.elapsed().as_millis()
                 ));
             }
@@ -2656,11 +2654,11 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
                 })
             }, "RestoreAll mixed group")?;
                 embedded_log(&format!(
-                    "EMBEDDED_PLAYER_PROBE RESTORE_ALL native={recovery_target} raster={recovery_target} restore_all_ms={} ooxml_generation=same",
+                    "EMBEDDED_PLAYER_PROBE RESTORE_ALL native={recovery_target} pse={recovery_target} restore_all_ms={} ooxml_generation=same",
                     all_started.elapsed().as_millis()
                 ));
             } else {
-                embedded_log("EMBEDDED_PLAYER_PROBE RESTORE_ALL mixed=PENDING_same_host_raster explicit_chairman=native_only");
+                embedded_log("EMBEDDED_PLAYER_PROBE RESTORE_ALL mixed=PENDING_same_host_pse explicit_chairman=native_only");
             }
             if std::env::var_os("PRESENTATOR_PROBE_RECOVERY_CHAIRMAN").is_some() {
                 if api.snapshot().active_show.as_ref().and_then(|show| show.chairman_agent_id.as_deref()).is_some() {
@@ -2788,14 +2786,6 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             if expected_unknown && navigation.requires_reconciliation {
                 embedded_log(&format!("INTEGRATED144_EXPECTED_UNKNOWN agent={agent_id} phase={} replay=false", navigation.phase));
             }
-        }
-        let raster = snapshot
-            .playback
-            .agent_navigation
-            .iter()
-            .find(|agent| agent.display_mode == presentator_api::commands::DisplayModeDto::Raster);
-        if raster.is_some_and(|agent| agent.operation_id.is_some()) {
-            return Err("Raster Agent получил NativeAction".into());
         }
     }
     let direct_switch = std::env::var_os("PRESENTATOR_PROBE_SECOND_FILE").is_some()
@@ -3166,8 +3156,7 @@ fn embedded_player_probe(shell: &Arc<ShellState>, app: &tauri::AppHandle) -> Res
             match mode.to_ascii_lowercase().as_str() {
                 "native" => Ok(presentator_api::commands::DisplayModeDto::Native),
                 "pse" => Ok(presentator_api::commands::DisplayModeDto::Pse),
-                "raster" => Ok(presentator_api::commands::DisplayModeDto::Raster),
-                _ => Err("PRESENTATOR_PROBE_MATERIAL_RETURN_MODE должен быть native/pse/raster".to_string()),
+                _ => Err("PRESENTATOR_PROBE_MATERIAL_RETURN_MODE должен быть native/pse".to_string()),
             }
         }).transpose()?;
         if let Some(mode) = return_mode.clone() {
@@ -3786,7 +3775,7 @@ fn runtime_stability_probe(
     sequence: &mut u64,
 ) -> Result<(), String> {
     let native_id = agent_ids.first().map(String::as_str)
-        .ok_or_else(|| "runtime-stability требует Native+Raster Agent".to_string())?;
+        .ok_or_else(|| "runtime-stability требует Native+PSE Agent".to_string())?;
     embedded_submit(api, presentator_api::UserCommand::GoToSlide { slide: 2 }, sequence)?;
     runtime_stability_agents(api, agent_ids, 2)?;
     embedded_wait(api, |_| {
@@ -4064,15 +4053,8 @@ pub fn executor_probe() -> Result<String, String> {
         false,
         None,
     )?;
-    let raster_ready: super::offline_host::RasterReadyMap =
-        Arc::new(Mutex::new(std::collections::BTreeMap::new()));
-    let _preview = super::preview_host::PreviewHost::start(
-        handle.clone(),
-        ppt.clone(),
-        preview_ppt_rx,
-        Some(raster_ready.clone()),
-    )?;
-    let mut offline = super::offline_host::OfflineHost::start(handle.clone(), raster_ready)?;
+    let _preview = super::preview_host::PreviewHost::start(handle.clone(), ppt.clone(), preview_ppt_rx)?;
+    let mut offline = super::offline_host::OfflineHost::start(handle.clone())?;
     let mut effects = super::composition::EffectHost::start(
         handle.clone(),
         Some(stage.sender()),
@@ -4113,37 +4095,6 @@ pub fn executor_probe() -> Result<String, String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    let raster_requested = std::env::var_os("PRESENTATOR_PROBE_RASTER").is_some();
-    let mut raster_verified = false;
-    if raster_requested {
-        handle
-            .try_submit(presentator_application::commands::AppCommand::Raster(
-                presentator_application::raster::RasterCommand::PrepareItem(material_id),
-            ))
-            .map_err(|error| format!("prepare raster: {error:?}"))?;
-        let pages = handle
-            .snapshot()
-            .materials
-            .get(material_id)
-            .map(|material| u32::try_from(material.pages).unwrap_or(0))
-            .unwrap_or(0);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-        while std::time::Instant::now() < deadline {
-            let snapshot = handle.snapshot();
-            if snapshot.materials.get(material_id).is_some_and(|material| {
-                material.raster_ready
-                    && material.raster_slides >= pages
-                    && pages > 0
-            }) {
-                raster_verified = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        if !raster_verified {
-            return Err("raster probe: RasterPreparation не подтвердил готовность".into());
-        }
-    }
     if std::env::var_os("PRESENTATOR_PROBE_VIDEO_LATE_CLOSE").is_some() {
         let snapshot = handle.snapshot();
         let material = snapshot
@@ -4913,13 +4864,6 @@ pub fn executor_probe() -> Result<String, String> {
     let offline_requested = std::env::var_os("PRESENTATOR_PROBE_OFFLINE").is_some();
     let mut offline_verified = false;
     if offline_requested {
-        let kind = handle
-            .snapshot()
-            .materials
-            .get(material_id)
-            .map(|material| material.kind);
-        let include_raster =
-            kind == Some(presentator_core::material::MaterialKind::PowerPoint);
         let destination = dir.join("probe.presentatorpack");
         handle
             .try_submit(presentator_application::commands::AppCommand::OfflineExport(
@@ -4927,7 +4871,6 @@ pub fn executor_probe() -> Result<String, String> {
                     destination: destination.clone(),
                     selected: vec![material_id],
                     include_original: true,
-                    include_raster,
                 },
             ))
             .map_err(|error| format!("offline export: {error:?}"))?;
@@ -4955,25 +4898,9 @@ pub fn executor_probe() -> Result<String, String> {
         }
         if !offline_verified {
             let export = handle.snapshot().offline_export.clone();
-            let material = handle
-                .snapshot()
-                .materials
-                .get(material_id)
-                .map(|material| {
-                    (
-                        material.raster_ready,
-                        material.raster_slides,
-                        material.pages,
-                    )
-                });
             return Err(format!(
-                "offline probe: нет Done state={:?} error={:?} raster_current={:?} raster_ready={} total={} material={:?}",
-                export.state,
-                export.error,
-                export.raster_current,
-                export.raster_ready,
-                export.raster_total,
-                material
+                "offline probe: нет Done state={:?} error={:?}",
+                export.state, export.error
             ));
         }
     }
@@ -5038,7 +4965,7 @@ pub fn executor_probe() -> Result<String, String> {
         "local_open=active local_close=idle"
     };
     Ok(format!(
-        "TAURI_EXECUTOR_PROBE OK material={material_id} {mode} raster={raster_verified} nav={nav_verified} offline={offline_verified} runtime_stopped={stopped}"
+        "TAURI_EXECUTOR_PROBE OK material={material_id} {mode} nav={nav_verified} offline={offline_verified} runtime_stopped={stopped}"
     ))
 }
 

@@ -300,7 +300,7 @@ fn request_for_effect(
             material_sha256.clone(),
             video_command(*control),
         ),
-        PlatformEffect::RasterRecheck { .. } | PlatformEffect::SceneMaterialStarted { .. } => {
+        PlatformEffect::SceneMaterialStarted { .. } => {
             return Err("effect не является player operation".into());
         }
     };

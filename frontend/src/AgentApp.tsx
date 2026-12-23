@@ -91,7 +91,7 @@ export default function AgentApp() {
   const [address, setAddress] = useState('');
   const [port, setPort] = useState(0);
   const [reconnect, setReconnect] = useState(true);
-  const [pptxMode, setPptxMode] = useState('native');
+  const [pptxMode, setPptxMode] = useState('pse');
   const [manual, setManual] = useState(false);
   const [enrollmentText, setEnrollmentText] = useState('');
   const [clearConfirm, setClearConfirm] = useState(false);
@@ -344,7 +344,7 @@ export default function AgentApp() {
             <div className="agent-material">{p.file?.name || 'Материал не выбран'}</div>
             <div className="agent-show-state">
               <span>{phase}</span>
-              {p.active && <b>{({ native: 'Native', pse: 'PSE', raster: 'Raster' } as Record<string, string>)[p.display_mode.toLowerCase()] ?? p.display_mode}</b>}
+              {p.active && <b>{({ native: 'Native', pse: 'PSE' } as Record<string, string>)[p.display_mode.toLowerCase()] ?? p.display_mode}</b>}
             </div>
             {p.phase === 'shown' && !video && !isImage && (
               <p>{isPdf ? 'Страница' : 'Слайд'} {p.current_slide ?? '—'} / {p.total_slides ?? '—'}</p>
@@ -417,8 +417,7 @@ export default function AgentApp() {
             <label>Используется при следующем показе
               <select value={pptxMode} onChange={(event) => setPptxMode(event.target.value)}>
                 <option value="native">Microsoft PowerPoint (Native)</option>
-                <option value="pse">Presentator (PSE)</option>
-                <option value="raster">Статический показ (Raster)</option>
+                <option value="pse">Presentator Slide Engine (PSE)</option>
               </select>
             </label>
             <small>Принудительный выбор Operator не меняет эту локальную настройку.</small>
@@ -490,7 +489,7 @@ export default function AgentApp() {
             <div className="agent-actions"><small>{s.import.progress.message}</small><button onClick={() => void run({ type: 'cancel_import' })}>Отменить импорт</button></div>
           </>}
           {s.import.summary && <p>Импорт: добавлено {s.import.summary.added}, уже было {s.import.summary.already}, не импортировано {s.import.summary.failed}
-            {s.import.summary.raster_added ? ` · Raster-слайдов ${s.import.summary.raster_added}` : ''}{s.import.summary.cancelled ? ' · отменено' : ''}</p>}
+{s.import.summary.cancelled ? ' · отменено' : ''}</p>}
           {s.import.summary?.errors.map((line) => <small className="bad" key={line}>{line}</small>)}
           {(s.cache.clear_requested || s.cache.clearing) && <p className="warn">Остановка Agent и очистка кэша…</p>}
           {(s.cache.error || s.import.error) && <p className="bad">{s.cache.error || s.import.error}</p>}

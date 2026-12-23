@@ -21,48 +21,6 @@ use super::*;
     }
 
     #[test]
-    fn raster_cache_survives_restart_without_second_export() {
-        let dir = temp_dir("raster-restart");
-        let key = {
-            let mut engine = PreviewEngine::new(PreviewCache::open(&dir).unwrap());
-            open(&mut engine, &sha('a'), 3);
-            let key = engine.request_raster_slide(2).unwrap();
-            engine.set_target(2);
-            only_raster_requests(&mut engine);
-            export_raster_and_ready(&mut engine);
-            key
-        };
-        let mut engine = PreviewEngine::new(PreviewCache::open(&dir).unwrap());
-        open(&mut engine, &sha('a'), 3);
-        engine.set_target(2);
-        assert_eq!(engine.request_raster_slide(2), Some(key.clone()));
-        only_raster_requests(&mut engine);
-        let verified = finish_raster_verify(&mut engine);
-        assert_eq!(verified, key);
-        assert_eq!(engine.state(&key), PreviewState::Ready);
-        assert_eq!(engine.stats().cache_hits, 1);
-        assert_eq!(engine.stats().cache_misses, 0);
-        assert!(engine.raster_image(&key).is_some());
-    }
-
-    #[test]
-    fn evicted_raster_file_is_not_ready_and_can_be_requested_again() {
-        let mut engine = test_engine("raster-evicted");
-        open(&mut engine, &sha('a'), 3);
-        let key = engine.request_raster_slide(1).unwrap();
-        only_raster_requests(&mut engine);
-        export_raster_and_ready(&mut engine);
-        let path = engine.raster_image(&key).unwrap().path.clone();
-        std::fs::remove_file(path).unwrap();
-        assert_eq!(engine.state(&key), PreviewState::NotRequested);
-        assert!(engine.raster_image(&key).is_none());
-        assert_eq!(engine.request_raster_slide(1), Some(key.clone()));
-        assert_eq!(engine.state(&key), PreviewState::Queued);
-        only_raster_requests(&mut engine);
-        assert!(matches!(engine.next_queued(), Some((queued, _)) if queued == key));
-    }
-
-    #[test]
     fn repeated_request_uses_disk_cache_after_restart_without_second_export() {
         let dir = temp_dir("restart");
         let key = PreviewKey::new(&sha('a'), 1, LARGE_SIZE, PREVIEW_CACHE_VERSION);

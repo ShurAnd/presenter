@@ -1828,7 +1828,7 @@ impl StageState {
             } => {
                 self.video_control(id, generation, Some((group_id, &material_sha256)), control, expires_at);
             }
-            PlatformEffect::RasterRecheck { .. } | PlatformEffect::SceneMaterialStarted { .. } => {}
+            PlatformEffect::SceneMaterialStarted { .. } => {}
         }
     }
 

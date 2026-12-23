@@ -69,9 +69,8 @@ pub struct ShutdownReport {
     pub playback: super::playback::PlaybackShutdownReport,
     pub audio: super::audio::AudioShutdownReport,
     pub sync: super::sync::SyncShutdownReport,
-    /// Отменённые прикладные preview/raster/offline операции.
+    /// Отменённые прикладные preview/offline операции.
     pub preview_requests_cancelled: usize,
-    pub raster_plan_cancelled: bool,
     pub offline_export_state: super::offline::OfflineExportState,
     pub vinteo: super::vinteo::VinteoShutdownReport,
     pub scene: super::scene::SceneShutdownReport,
@@ -93,8 +92,6 @@ pub struct ApplicationSnapshot {
     pub audio: super::audio::AudioSnapshot,
     /// Application-owned preview target/selection/thumbnail plan.
     pub preview: super::preview::PreviewSnapshot,
-    /// Application-owned Raster request/priority.
-    pub raster: super::raster::RasterSnapshot,
     /// Application-owned offline export plan/progress.
     pub offline_export: super::offline::OfflineExportSnapshot,
     /// Application-owned Vinteo state (без секретов и worker handles).
@@ -128,7 +125,6 @@ impl ApplicationSnapshot {
             participation: Default::default(),
             audio: Default::default(),
             preview: Default::default(),
-            raster: Default::default(),
             offline_export: Default::default(),
             vinteo: Default::default(),
             scene: Default::default(),

@@ -5,7 +5,6 @@ pub mod controller;
 pub mod enrollment;
 pub mod offline;
 pub mod protocol;
-pub mod raster;
 pub mod registry;
 pub mod sync;
 pub mod tls;

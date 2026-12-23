@@ -106,7 +106,6 @@ use super::*;
                 show_id: 10,
                 slide_sync: true,
                 chairman_control: false,
-                raster_show: true,
                 chairman_ack: false,
             }]
         );

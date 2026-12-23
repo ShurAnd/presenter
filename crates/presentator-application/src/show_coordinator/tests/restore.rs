@@ -1,28 +1,28 @@
 use super::*;
 
     #[test]
-    fn raster_to_native_transition_opens_native_and_restores_latest_target() {
+    fn second_pse_to_native_transition_opens_native_and_restores_latest_target() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_modes(
             1,
             file(),
             vec![seed("a", 10)],
-            &BTreeMap::from([("a".to_string(), DisplayMode::Raster)]),
+            &BTreeMap::from([("a".to_string(), DisplayMode::Pse)]),
         );
-        c.on_status("a", &raster_status(10, 2, 0, 1), now);
+        c.on_status("a", &second_pse_status(10, 2, 0, 1), now);
         let mut id = 400;
         let mut next = || { id += 1; id };
         c.go_to(2, now, &mut next).unwrap();
         c.request_display_mode("a", DisplayMode::Native, now).unwrap();
-        let close = c.begin_transition_close("a", now, &mut next).unwrap().expect("close raster");
+        let close = c.begin_transition_close("a", now, &mut next).unwrap().expect("close second_pse");
         let mut idle = idle_without_file(10, close.operation_id, 2);
         idle.session_id = 1;
         let plan = c.on_status_reconciled("a", &idle, now, &mut next);
         assert_eq!(plan.transition_open.len(), 1);
         let open = &plan.transition_open[0];
         assert_eq!(open.display_mode, DisplayMode::Native);
-        assert_eq!(open.slide, None, "Native открывается без Raster-позиции");
+        assert_eq!(open.slide, None, "Native открывается без PSE-позиции");
         let new_show = open.show_id;
         let mut shown = status(new_show, 1, open.operation_id, 3);
         shown.session_id = 1;
@@ -240,7 +240,7 @@ use super::*;
     }
 
     #[test]
-    fn loss_during_native_to_raster_restores_desired_raster() {
+    fn loss_during_native_to_second_pse_restores_desired_second_pse() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Native);
@@ -248,30 +248,30 @@ use super::*;
         let mut id = 2400;
         let mut next = || { id += 1; id };
         c.go_to(2, now, &mut next).unwrap();
-        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        c.request_display_mode("a", DisplayMode::Pse, now).unwrap();
         assert!(c.begin_transition_close("a", now, &mut next).unwrap().is_some());
         c.authorize_session("a", 2);
         let participant = &c.active().unwrap().participants["a"];
         assert!(participant.display_transition.is_none(), "старый переход инвалидирован");
-        assert_eq!(participant.display_mode, DisplayMode::Raster);
+        assert_eq!(participant.display_mode, DisplayMode::Pse);
         assert!(participant.recovery.as_ref().unwrap().resume_transition);
         let mut idle = idle_without_file(10, 0, 1);
         idle.session_id = 2;
         c.on_status_reconciled("a", &idle, now, &mut next);
         assert!(!c.active().unwrap().participants["a"].locally_closed);
-        let request = c.recovery_requests().pop().expect("Raster recovery");
-        assert_eq!(request.display_mode, DisplayMode::Raster);
+        let request = c.recovery_requests().pop().expect("PSE recovery");
+        assert_eq!(request.display_mode, DisplayMode::Pse);
         let open = c.recover_open(&request, now, &mut next);
         assert_eq!(open.open.len(), 1);
-        assert_eq!(open.open[0].display_mode, DisplayMode::Raster);
+        assert_eq!(open.open[0].display_mode, DisplayMode::Pse);
     }
 
     #[test]
-    fn loss_during_raster_to_native_restores_desired_native() {
+    fn loss_during_second_pse_to_native_restores_desired_native() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
-        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
-        c.on_status("a", &raster_status(10, 2, 0, 1), now);
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Pse);
+        c.on_status("a", &second_pse_status(10, 2, 0, 1), now);
         let mut id = 2500;
         let mut next = || { id += 1; id };
         c.go_to(2, now, &mut next).unwrap();
@@ -295,7 +295,7 @@ use super::*;
         c.start_with_modes(
             7_402,
             file(),
-            vec![restored_seed("a", 10, DisplayMode::Native)],
+            vec![restored_seed("a", 10)],
             &BTreeMap::from([("a".to_string(), DisplayMode::Native)])
         );
         c.restore_active_state(ShowPosition::Indexed(3), Some(10), Some(Instant::now()), false);
@@ -321,7 +321,7 @@ use super::*;
         c.start_with_modes(
             7_403,
             file(),
-            vec![restored_seed("a", 10, DisplayMode::Native)],
+            vec![restored_seed("a", 10)],
             &BTreeMap::from([("a".to_string(), DisplayMode::Native)])
         );
         c.restore_active_state_elapsed(
@@ -357,7 +357,7 @@ use super::*;
         c.start_with_modes(
             7_404,
             other_file(),
-            vec![restored_seed("a", 30, DisplayMode::Native)],
+            vec![restored_seed("a", 30)],
             &BTreeMap::from([("a".to_string(), DisplayMode::Native)])
         );
         c.restore_active_state(ShowPosition::Indexed(2), Some(10), Some(Instant::now()), false);

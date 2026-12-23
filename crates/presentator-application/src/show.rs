@@ -1314,14 +1314,12 @@ impl ShowService {
         agent_id: &str,
         slide_sync: bool,
         chairman_control: bool,
-        raster_show: bool,
         chairman_ack: bool,
     ) {
         self.mutate().update_remote_capabilities(
             agent_id,
             slide_sync,
             chairman_control,
-            raster_show,
             chairman_ack,
         );
     }
@@ -1669,15 +1667,6 @@ impl ShowSnapshot {
 
     pub fn video_seek_state(&self) -> Option<crate::show_coordinator::VideoSeekState> {
         self.test_show.lock().unwrap().video_seek_state().cloned()
-    }
-
-    pub fn recovery_asset_request(
-        &self,
-        agent_id: &str,
-    ) -> Option<OpenCommand> {
-        self.test_show
-            .lock().unwrap()
-            .recovery_asset_request(agent_id)
     }
 
     pub fn recovery_action_current(&self, command: &OpenCommand) -> bool {

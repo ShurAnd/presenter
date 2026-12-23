@@ -14,9 +14,9 @@ Agent Runtime/API v1. React получает роль от Rust и не загр
 ## Controller hosts
 
 - `StageHost` — локальные PSE/PDF/Image/Video effects и native surfaces.
-- `PreviewHost` — PreviewEngine/Worker, PDF preview, thumbnails и RasterPreparation.
+- `PreviewHost` — PreviewEngine/Worker, PDF preview и thumbnails.
 - `EffectHost` — направление application effects в платформенный StageHost.
-- `OfflineHost` — существующий ZIP worker и Raster pipeline.
+- `OfflineHost` — существующий ZIP worker оригинальных материалов.
 
 Эти hosts не создают второй Runtime или ShowCoordinator. Видео telemetry привязана к
 generation; PDF/Image target и observed slide разделены; PSE visibility подтверждается

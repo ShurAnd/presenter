@@ -1,35 +1,32 @@
 use super::*;
 
     #[test]
-    fn raster_status_is_visible_and_uses_a_longer_transition_timeout() {
+    fn pse_status_is_visible_and_uses_standard_transition_timeout() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
-        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
-        c.on_status("a", &raster_status(10, 1, 0, 1), now);
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Pse);
+        c.on_status("a", &second_pse_status(10, 1, 0, 1), now);
         let participant = &c.active().unwrap().participants["a"];
-        assert_eq!(participant.actual_display_mode, Some(DisplayMode::Raster));
+        assert_eq!(participant.actual_display_mode, Some(DisplayMode::Pse));
         let mut id = 100;
         let mut next = || { id += 1; id };
         let plan = c.go_to(2, now, &mut next).unwrap();
         assert_eq!(plan.commands.len(), 1);
         let pending = c.active().unwrap().participants["a"].pending.as_ref().unwrap();
-        assert!(
-            pending.deadline >= now + Duration::from_secs(20),
-            "передача PNG не должна обрываться таймаутом COM-навигации"
-        );
+        assert_eq!(pending.deadline, now + SLIDE_CONFIRM_TIMEOUT);
     }
 
     #[test]
-    fn manual_sync_does_not_force_matching_raster_goto() {
+    fn manual_sync_does_not_force_matching_second_pse_goto() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
-        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
-        c.on_status("a", &raster_status(10, 1, 0, 1), now);
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Pse);
+        c.on_status("a", &second_pse_status(10, 1, 0, 1), now);
         let mut id = 200;
         let mut next = || { id += 1; id };
         assert!(c.go_to(1, now, &mut next).unwrap().commands.is_empty());
         let sync = c.synchronize(now, &mut next).unwrap();
-        assert!(sync.commands.is_empty(), "Raster уже на целевом слайде");
+        assert!(sync.commands.is_empty(), "PSE уже на целевом слайде");
     }
 
     #[test]
@@ -45,7 +42,7 @@ use super::*;
         c.on_status("a", &status(10, 1, 0, 1), now);
         let mut id = 600;
         let mut next = || { id += 1; id };
-        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        c.request_display_mode("a", DisplayMode::Pse, now).unwrap();
         c.begin_transition_close("a", now, &mut next).unwrap().unwrap();
         let local_idle = idle_without_file(10, 999, 2);
         let plan = c.on_status_reconciled("a", &local_idle, now, &mut next);
@@ -66,14 +63,14 @@ use super::*;
             &BTreeMap::from([("a".to_string(), DisplayMode::Native)]),
         );
         c.on_status("a", &status(10, 2, 0, 1), now);
-        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        c.request_display_mode("a", DisplayMode::Pse, now).unwrap();
         c.fail_transition("a", "PNG не готов".into());
         let participant = &c.active().unwrap().participants["a"];
         assert_eq!(participant.show_id, 10, "старый runtime не закрыт");
         assert_eq!(participant.actual_display_mode, Some(DisplayMode::Native));
         assert_eq!(participant.display_transition.as_ref().unwrap().phase, DisplayTransitionPhase::Failed);
         assert_eq!(participant.state(2), SlideSyncState::OutOfSync);
-        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        c.request_display_mode("a", DisplayMode::Pse, now).unwrap();
         let participant = &c.active().unwrap().participants["a"];
         assert_eq!(participant.display_transition.as_ref().unwrap().phase, DisplayTransitionPhase::Preparing);
     }
@@ -111,30 +108,30 @@ use super::*;
     }
 
     #[test]
-    fn native_action_syncs_raster_only_after_slide_change() {
+    fn native_action_syncs_second_pse_only_after_slide_change() {
         use presentator_fleet::protocol::NativeAction;
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start(
             7700,
             file(),
-            vec![seed("native", 20), seed("raster", 30)]
+            vec![seed("native", 20), seed("second_pse", 30)]
         );
         c.active
             .as_mut()
             .unwrap()
             .participants
-            .get_mut("raster")
+            .get_mut("second_pse")
             .unwrap()
-            .display_mode = DisplayMode::Raster;
+            .display_mode = DisplayMode::Pse;
         c.update_native_action_capability("native", true);
         let mut native = status(20, 1, 0, 1);
         native.click_index = Some(0);
         native.click_count = Some(3);
-        let mut raster = status(30, 1, 0, 1);
-        raster.display_mode = DisplayMode::Raster;
+        let mut second_pse = status(30, 1, 0, 1);
+        second_pse.display_mode = DisplayMode::Pse;
         c.on_status("native", &native, now);
-        c.on_status("raster", &raster, now);
+        c.on_status("second_pse", &second_pse, now);
         let mut id = 9700;
         let mut next = || { id += 1; id };
         let plan = c.native_action(NativeAction::Next, now, &mut next).unwrap();
@@ -147,7 +144,7 @@ use super::*;
         actual.click_count = Some(2);
         let plan = c.on_status("native", &actual, now);
         assert_eq!(plan.commands.len(), 1);
-        assert_eq!(plan.commands[0].agent_id, "raster");
+        assert_eq!(plan.commands[0].agent_id, "second_pse");
         assert_eq!(plan.commands[0].position, ShowPosition::Indexed(2));
     }
 
@@ -554,35 +551,6 @@ use super::*;
     }
 
     #[test]
-    fn raster_asset_recheck_is_bounded_and_reset_after_error() {
-        let mut c = ShowCoordinator::default();
-        let now = Instant::now();
-        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
-        c.on_status("a", &raster_status(10, 2, 0, 1), now);
-        let mut id = 2700;
-        let mut next = || { id += 1; id };
-        c.go_to(3, now, &mut next).unwrap();
-        c.on_offline("a", 1);
-        c.authorize_session("a", 2);
-        let mut initial = idle_without_file(0, 0, 1);
-        initial.session_id = 2;
-        c.on_status_reconciled("a", &initial, now, &mut next);
-        let asset = c.recovery_asset_request("a").expect("asset recheck");
-        assert_eq!(asset.slide, Some(3));
-        assert!(c.recovery_asset_request("a").is_none(), "одна проверка на попытку");
-        let request = c.recovery_requests().pop().unwrap();
-        let open = c.recover_open(&request, now, &mut next);
-        c.on_recovery_open_error(
-            "a",
-            2,
-            10,
-            open.open[0].operation_id,
-            "PNG отсутствует".into(),
-        );
-        assert!(c.recovery_asset_request("a").is_some(), "следующая попытка снова проверяет PNG");
-    }
-
-    #[test]
     fn unconfirmed_and_error_statuses_do_not_complete_operations() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
@@ -616,7 +584,7 @@ use super::*;
         c.on_status("a", &status(10, 2, 0, 1), now);
         let mut id = 2900;
         let mut next = || { id += 1; id };
-        c.request_display_mode("a", DisplayMode::Raster, now).unwrap();
+        c.request_display_mode("a", DisplayMode::Pse, now).unwrap();
         let close = c.begin_transition_close("a", now, &mut next).unwrap().unwrap();
         let mut idle = idle_without_file(10, close.operation_id, 2);
         idle.confirmed = false;
@@ -630,9 +598,9 @@ use super::*;
         confirmed.confirmed = true;
         let plan = c.on_status_reconciled("a", &confirmed, now, &mut next);
         assert_eq!(plan.transition_open.len(), 1);
-        assert_eq!(plan.transition_open[0].display_mode, DisplayMode::Raster);
+        assert_eq!(plan.transition_open[0].display_mode, DisplayMode::Pse);
         let open = &plan.transition_open[0];
-        let mut shown_with_error = raster_status(open.show_id, 1, open.operation_id, 3);
+        let mut shown_with_error = second_pse_status(open.show_id, 1, open.operation_id, 3);
         shown_with_error.error = Some("кадр не подтверждён".into());
         c.on_status_reconciled("a", &shown_with_error, now, &mut next);
         let transition = c.active().unwrap().participants["a"].display_transition.as_ref().unwrap();
@@ -641,16 +609,16 @@ use super::*;
     }
 
     #[test]
-    fn running_native_and_raster_are_accepted_without_open() {
+    fn running_native_and_second_pse_are_accepted_without_open() {
         let (mut c, now) = restored_group();
         let mut next = || 9000;
         let native = c.on_status_reconciled("a", &status(10, 3, 0, 1), now, &mut next);
         assert!(native.open.is_empty());
         assert!(native.commands.is_empty());
         assert!(c.active().unwrap().participants["a"].recovery.is_none());
-        let raster = c.on_status_reconciled("b", &raster_status(20, 3, 0, 1), now, &mut next);
-        assert!(raster.open.is_empty());
-        assert!(raster.commands.is_empty());
+        let second_pse = c.on_status_reconciled("b", &second_pse_status(20, 3, 0, 1), now, &mut next);
+        assert!(second_pse.open.is_empty());
+        assert!(second_pse.commands.is_empty());
         assert!(c.active().unwrap().participants["b"].recovery.is_none());
         assert_eq!(c.sync_summary(), Some((2, 2)));
     }
@@ -697,7 +665,7 @@ use super::*;
         c.start_with_modes(
             7_401,
             file(),
-            vec![restored_seed("a", 10, DisplayMode::Native)],
+            vec![restored_seed("a", 10)],
             &BTreeMap::from([("a".to_string(), DisplayMode::Native)])
         );
         c.restore_active_state(ShowPosition::Indexed(3), Some(10), Some(Instant::now()), false);
@@ -747,7 +715,7 @@ use super::*;
     }
 
     #[test]
-    fn default_native_and_explicit_raster_persist_between_presentations() {
+    fn default_native_and_explicit_second_pse_persist_between_presentations() {
         let mut c = ShowCoordinator::default();
         c.start(1, file(), vec![seed("a", 10), seed("b", 20)]);
         assert_eq!(
@@ -759,9 +727,9 @@ use super::*;
             DisplayMode::Native,
             "новые участники по умолчанию Native"
         );
-        c.set_next_display_mode("b", DisplayMode::Raster);
+        c.set_next_display_mode("b", DisplayMode::Pse);
         let seeds = vec![seed("a", 30), seed("b", 40)];
-        let modes = BTreeMap::from([("b".to_string(), DisplayMode::Raster)]);
+        let modes = BTreeMap::from([("b".to_string(), DisplayMode::Pse)]);
         c.start_with_modes(2, other_file(), seeds, &modes);
         assert_eq!(
             c.active().unwrap().participants["a"].display_mode,
@@ -769,7 +737,7 @@ use super::*;
         );
         assert_eq!(
             c.active().unwrap().participants["b"].display_mode,
-            DisplayMode::Raster,
+            DisplayMode::Pse,
             "явный выбор оператора сохраняется для следующей презентации"
         );
         let mut failed = status(30, 1, 0, 1);
@@ -855,7 +823,7 @@ use super::*;
     fn unconfirmed_old_runtime_release_blocks_new_open() {
         let mut c = coordinator(false);
         let now = Instant::now();
-        c.on_status("a", &raster_status(10, 1, 0, 1), now);
+        c.on_status("a", &second_pse_status(10, 1, 0, 1), now);
         let mut id = 8140;
         let mut next = || { id += 1; id };
         c.restore_all(now, &mut next).unwrap();

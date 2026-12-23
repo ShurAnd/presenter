@@ -1776,8 +1776,6 @@ mod close_backpressure_tests {
             size: Some(8),
             hash_generation: 1,
             native_ready: true,
-            raster_ready: false,
-            raster_slides: 0,
             transfer: TransferStatus::Missing,
             transfer_progress: 0,
             transfer_error: None,

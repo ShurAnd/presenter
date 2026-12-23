@@ -619,11 +619,8 @@ try {
     if (-not $Standalone -and $File -match '\.pptx$') {
         Get-NativeContext -AllowClosed | Out-Null
         $nativeLog = Read-Log (Join-Path $profileRoot "$nativeProfile\presentator.log")
-        $rasterIndex = if ($nativeIndex -eq 0) { 1 } else { 0 }
-        $rasterLog = Read-Log (Join-Path $profileRoot "$($agentProfiles[$rasterIndex])\presentator.log")
         if ($nativeLog -match 'CHAIRMAN_INPUT_FALLBACK') { throw 'Native Chairman explicit registration failed' }
         if ($Routes -match 'R0' -and $nativeLog -notmatch 'HOTKEY_REGISTRATION mask=0 grab=false active=false') { throw 'Chairman hotkeys were not released' }
-        if ($rasterLog -match 'MEDIA_ACCEPTED|NATIVE_TRIGGER_EXECUTED') { throw 'Raster received interactive Native actions' }
         if ($Routes -match 'R3') { Assert-MediaLog }
     }
     if ((Get-FileHash -Algorithm SHA256 -LiteralPath $File).Hash.ToLowerInvariant() -ne $sha256) { throw 'Original fixture changed' }

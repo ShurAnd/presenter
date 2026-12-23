@@ -96,12 +96,6 @@ pub enum MaterialCommand {
         id: MaterialId,
         pages: usize,
     },
-    UpdateRasterReadiness {
-        id: MaterialId,
-        sha256: String,
-        ready: bool,
-        slides: u32,
-    },
     UpdateTransferState {
         id: MaterialId,
         sha256: String,
@@ -252,7 +246,7 @@ impl MaterialRuntime {
                 self.dirty = true;
             }
             // Ниже dirty выставляется только при фактическом изменении, чтобы
-            // частые observations transfer/raster не пересоздавали snapshot.
+            // частые observations transfer/readiness не пересоздавали snapshot.
             MaterialCommand::PrepareMaterial { id } => {
                 if self.service.queue_preparation(id).is_none() {
                     return Err("материал не найден".into());
@@ -321,14 +315,6 @@ impl MaterialRuntime {
             }
             MaterialCommand::UpdatePages { id, pages } => {
                 self.dirty |= self.service.update_pages(id, pages);
-            }
-            MaterialCommand::UpdateRasterReadiness {
-                id,
-                sha256,
-                ready,
-                slides,
-            } => {
-                self.dirty |= self.service.update_raster(id, &sha256, ready, slides);
             }
             MaterialCommand::UpdateTransferState {
                 id,

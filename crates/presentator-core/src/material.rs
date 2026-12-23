@@ -112,30 +112,40 @@ impl MaterialKind {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DisplayMode {
-    /// Существующий Native runtime: PowerPoint, PDF или изображение.
-    #[default]
+    /// Microsoft PowerPoint/COM для PPTX и общий Native runtime для остальных форматов.
     Native,
     /// Общий Presentator Slide Engine без Microsoft PowerPoint/COM.
-    Pse,
-    /// Последовательность статических PNG, подготовленных Controller.
-    Raster
+    #[default]
+    Pse
 }
 
 impl DisplayMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Native => "Native",
-            Self::Pse => "PSE",
-            Self::Raster => "Raster"
+            Self::Pse => "PSE"
         }
     }
 
-    /// Raster относится к PowerPoint, а не к отдельному MaterialKind.
     pub fn applies_to(self, kind: Option<MaterialKind>) -> bool {
         match self {
             Self::Native => kind.is_some(),
-            Self::Pse | Self::Raster => kind == Some(MaterialKind::PowerPoint)
+            Self::Pse => kind == Some(MaterialKind::PowerPoint)
         }
+    }
+}
+
+/// Чтение долговременных настроек. Сетевой decoder этого правила не использует:
+/// старая Raster-команда отклоняется, а не превращается в другой показ.
+pub fn deserialize_saved_display_mode<'de, D>(deserializer: D) -> Result<DisplayMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    match value.as_str() {
+        "native" => Ok(DisplayMode::Native),
+        "pse" | "raster" => Ok(DisplayMode::Pse),
+        _ => Err(serde::de::Error::unknown_variant(&value, &["native", "pse"])),
     }
 }
 
@@ -174,7 +184,7 @@ pub enum NavStep {
     At { index: i32, count: Option<i32> },
     /// Native PowerPoint есть, но шаг ещё не подтверждён или устарел.
     Unknown,
-    /// Native-анимации недоступны: PDF, Raster или участник без GoToClick.
+    /// Native-анимации недоступны: PDF или участник без GoToClick.
     Unsupported
 }
 
@@ -264,15 +274,27 @@ mod tests {
     }
 
     #[test]
-    fn display_mode_is_separate_from_material_kind_and_defaults_to_native() {
-        assert_eq!(DisplayMode::default(), DisplayMode::Native);
+    fn display_mode_defaults_to_pse_and_saved_raster_migrates_explicitly() {
+        #[derive(Deserialize)]
+        struct Saved {
+            #[serde(deserialize_with = "deserialize_saved_display_mode")]
+            mode: DisplayMode,
+        }
+
+        assert_eq!(DisplayMode::default(), DisplayMode::Pse);
         assert!(DisplayMode::Native.applies_to(Some(MaterialKind::Pdf)));
-        assert!(DisplayMode::Raster.applies_to(Some(MaterialKind::PowerPoint)));
-        assert!(!DisplayMode::Raster.applies_to(Some(MaterialKind::Pdf)));
-        assert!(!DisplayMode::Raster.applies_to(None));
-        let legacy: DisplayMode = serde_json::from_str(r#""native""#).unwrap();
-        assert_eq!(legacy, DisplayMode::Native);
-        assert_eq!(serde_json::to_string(&DisplayMode::Raster).unwrap(), r#""raster""#);
+        assert!(DisplayMode::Pse.applies_to(Some(MaterialKind::PowerPoint)));
+        assert!(!DisplayMode::Pse.applies_to(Some(MaterialKind::Pdf)));
+        assert!(!DisplayMode::Pse.applies_to(None));
+        for (saved, expected) in [
+            (r#"{"mode":"native"}"#, DisplayMode::Native),
+            (r#"{"mode":"pse"}"#, DisplayMode::Pse),
+            (r#"{"mode":"raster"}"#, DisplayMode::Pse),
+        ] {
+            assert_eq!(serde_json::from_str::<Saved>(saved).unwrap().mode, expected);
+        }
+        assert!(serde_json::from_str::<DisplayMode>(r#""raster""#).is_err());
+        assert_eq!(serde_json::to_string(&DisplayMode::Pse).unwrap(), r#""pse""#);
     }
 
     #[test]
@@ -328,26 +350,26 @@ mod tests {
     }
 
     #[test]
-    fn pdf_raster_and_single_materials_keep_their_usual_bounds() {
+    fn pdf_pse_and_single_materials_keep_their_usual_bounds() {
         let pdf_first = navigation_availability(Some(MaterialKind::Pdf), 1, Some(3), NavStep::Unsupported);
         assert_eq!(pdf_first, NavigationAvailability { prev: false, next: true });
         let pdf_last = navigation_availability(Some(MaterialKind::Pdf), 3, Some(3), NavStep::Unsupported);
         assert_eq!(pdf_last, NavigationAvailability { prev: true, next: false });
-        // Raster PowerPoint не имеет Native-анимаций: обычные границы слайдов.
-        let raster_first = navigation_availability(
+        // PSE не имеет Native ClickIndex: обычные границы слайдов.
+        let pse_first = navigation_availability(
             Some(MaterialKind::PowerPoint),
             1,
             Some(3),
             NavStep::Unsupported
         );
-        assert_eq!(raster_first, NavigationAvailability { prev: false, next: true });
-        let raster_last = navigation_availability(
+        assert_eq!(pse_first, NavigationAvailability { prev: false, next: true });
+        let pse_last = navigation_availability(
             Some(MaterialKind::PowerPoint),
             3,
             Some(3),
             NavStep::Unsupported
         );
-        assert_eq!(raster_last, NavigationAvailability { prev: true, next: false });
+        assert_eq!(pse_last, NavigationAvailability { prev: true, next: false });
         // Изображению и отдельному видео стрелки не нужны.
         assert_eq!(
             navigation_availability(Some(MaterialKind::Image), 1, Some(1), NavStep::Unsupported),

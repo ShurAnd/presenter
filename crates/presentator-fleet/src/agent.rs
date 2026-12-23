@@ -16,7 +16,6 @@ use super::protocol::{
     PresentationCommand, PresentationPhase, PresentationStatus, SceneState, FLEET_PROTOCOL_VERSION,
     INACTIVITY_TIMEOUT_SECS, MAX_MESSAGE_BYTES,
 };
-use super::raster::{RasterSlideMetadata, RasterSlideQuery};
 use super::transfer::{decode_chunk, verify_object_file, Incoming, PartialCheckpoint, SharedCache};
 use super::tls;
 use presentator_diagnostics::jlog;
@@ -535,51 +534,6 @@ impl AgentHandle {
         rx
     }
 
-    /// API 7.IMG.3: найти слайд по достоверному manifest, фактически проверить
-    /// PNG в cache worker и только затем вернуть управляемый путь и метаданные.
-    #[allow(dead_code)] // публичный вход 7.IMG.3
-    pub fn resolve_raster_slide(
-        &self,
-        query: RasterSlideQuery,
-    ) -> std::sync::mpsc::Receiver<Result<super::transfer::RasterCandidate, String>> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let unavailable = self.cache_jobs.as_ref().is_none_or(|jobs| {
-            jobs.try_send(CacheJob::ResolveRaster { query, reply: tx.clone(), pinned: false }).is_err()
-        });
-        if unavailable {
-            let _ = tx.send(Err("worker кэша не запущен".into()));
-        }
-        rx
-    }
-
-    /// Дешёвый клонируемый доступ к cache worker для фонового RasterRuntime.
-    pub fn raster_resolver(&self) -> RasterResolver {
-        RasterResolver { jobs: self.cache_jobs.clone() }
-    }
-}
-
-/// Отдельный от AgentHandle клон-канал: его Drop не останавливает Agent.
-#[derive(Clone)]
-pub struct RasterResolver {
-    jobs: Option<tokio::sync::mpsc::Sender<CacheJob>>
-}
-
-impl RasterResolver {
-    /// Возвращает проверенный PNG уже удержанным от вытеснения. Вызывающий
-    /// обязан снять pin после завершения чтения и декодирования.
-    pub fn resolve_pinned(
-        &self,
-        query: RasterSlideQuery,
-    ) -> std::sync::mpsc::Receiver<Result<super::transfer::RasterCandidate, String>> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let unavailable = self.jobs.as_ref().is_none_or(|jobs| {
-            jobs.try_send(CacheJob::ResolveRaster { query, reply: tx.clone(), pinned: true }).is_err()
-        });
-        if unavailable {
-            let _ = tx.send(Err("worker кэша не запущен".into()));
-        }
-        rx
-    }
 }
 
 impl Drop for AgentHandle {
@@ -642,7 +596,6 @@ enum CacheJob {
         transfer_id: u64,
         name: String,
         sha: String,
-        raster: Option<RasterSlideMetadata>,
         incoming: Incoming,
     },
     Resume {
@@ -656,13 +609,6 @@ enum CacheJob {
     Resolve {
         file: FileMeta,
         reply: std::sync::mpsc::Sender<Result<PathBuf, String>>,
-    },
-    #[allow(dead_code)] // создаётся публичным API 7.IMG.3
-    ResolveRaster {
-        query: RasterSlideQuery,
-        reply: std::sync::mpsc::Sender<Result<super::transfer::RasterCandidate, String>>,
-        /// RasterRuntime удерживает объект от вытеснения до конца декодирования.
-        pinned: bool
     },
     Stop,
 }
@@ -694,7 +640,6 @@ struct IncomingState {
     transfer_id: u64,
     name: String,
     sha: String,
-    raster: Option<RasterSlideMetadata>,
     incoming: Incoming,
     size: u64,
     last_pct: u64,
@@ -705,7 +650,6 @@ struct PendingOffer {
     transfer_id: u64,
     file: FileMeta,
     sha: String,
-    raster: Option<RasterSlideMetadata>,
 }
 
 struct PendingFinish {
@@ -866,7 +810,7 @@ fn cache_worker(
                     result,
                 });
             }
-            CacheJob::Finish { session_id, transfer_id, name, sha, raster, incoming } => {
+            CacheJob::Finish { session_id, transfer_id, name, sha, incoming } => {
                 #[cfg(any(test, debug_assertions))]
                 if name == TEST_FINISH_MARKER {
                     TEST_FINISH_STARTED.store(true, Ordering::SeqCst);
@@ -874,21 +818,10 @@ fn cache_worker(
                 }
                 let result = match incoming.verify() {
                     Ok(verified) => {
-                        let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
-                        let file = FileMeta {
-                            sha256: sha.clone(),
-                            size: verified.size(),
-                            name: name.clone(),
-                        };
-                        verified.publish(&mut c).and_then(|_| {
-                            if let Some(metadata) = &raster {
-                                c.note_raster(&file, metadata)
-                            } else {
-                                Ok(())
-                            }
-                        })
+                        let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
+                        verified.publish(&mut cache).map(|_| ())
                     }
-                    Err(e) => Err(e),
+                    Err(error) => Err(error),
                 };
                 let stats = {
                     let c = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -931,52 +864,6 @@ fn cache_worker(
                     Err(e) => Err(e),
                 };
                 let _ = reply.send(result);
-            }
-            CacheJob::ResolveRaster { query, reply, pinned } => {
-                let candidate = {
-                    let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-                    cache.raster_candidate(&query)
-                };
-                let result = match candidate {
-                    Ok(candidate) => match verify_object_file(
-                        &candidate.path,
-                        &candidate.metadata.image_sha256,
-                        candidate.metadata.image_size,
-                        &stop,
-                    ) {
-                        Ok(true) => {
-                            let verified = {
-                                let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-                                if cache.raster_path_current(&query, &candidate.path) {
-                                    if pinned {
-                                        cache.pin(&candidate.metadata.image_sha256);
-                                    }
-                                    true
-                                } else {
-                                    false
-                                }
-                            };
-                            if verified {
-                                Ok(candidate)
-                            } else {
-                                Err("Raster-контекст изменился во время проверки PNG".into())
-                            }
-                        }
-                        Ok(false) => {
-                            let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-                            let _ = cache.invalidate(&candidate.metadata.image_sha256);
-                            Err("PNG в кэше не соответствует SHA-256".into())
-                        }
-                        Err(e) => Err(e),
-                    },
-                    Err(e) => Err(e),
-                };
-                if let Err(std::sync::mpsc::SendError(Ok(candidate))) = reply.send(result) {
-                    if pinned {
-                        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-                        cache.unpin(&candidate.metadata.image_sha256);
-                    }
-                }
             }
             CacheJob::Stop => break,
         }
@@ -2351,11 +2238,8 @@ async fn run_once(
                                     || !file.sha256.chars().all(|c| c.is_ascii_hexdigit())
                                 {
                                     Some(FileOfferResult::Rejected("некорректный SHA-256".into()))
-                                } else if raster.as_ref().is_some_and(|metadata| {
-                                    metadata.validate().is_err()
-                                        || !metadata.matches_file(&file.sha256, file.size, &file.name)
-                                }) {
-                                    Some(FileOfferResult::Rejected("некорректные метаданные Raster".into()))
+                                } else if raster.is_some() {
+                                    Some(FileOfferResult::Rejected("Raster-передачи удалены; принимаются только оригинальные файлы".into()))
                                 } else {
                                     None
                                 };
@@ -2401,7 +2285,6 @@ async fn run_once(
                                             transfer_id,
                                             file: file.clone(),
                                             sha: sha.clone(),
-                                            raster: raster.clone(),
                                         });
                                         if jobs.try_send(CacheJob::Verify {
                                             session_id, transfer_id, sha, size: file.size, path,
@@ -2428,7 +2311,6 @@ async fn run_once(
                                             transfer_id,
                                             file: file.clone(),
                                             sha: sha.clone(),
-                                            raster: raster.clone(),
                                         });
                                         if jobs.try_send(CacheJob::Resume {
                                             session_id,
@@ -2456,8 +2338,7 @@ async fn run_once(
                                                     transfer_id,
                                                     name: file.name.clone(),
                                                     sha,
-                                                    raster: raster.clone(),
-                                                    incoming,
+                                                            incoming,
                                                     size: file.size,
                                                     last_pct: 0,
                                                     last_activity: Instant::now(),
@@ -2513,7 +2394,6 @@ async fn run_once(
                                         transfer_id,
                                         name,
                                         sha,
-                                        raster: state.raster,
                                         incoming: state.incoming,
                                     }).is_err() {
                                         pending_finish = None;
@@ -2685,17 +2565,11 @@ async fn run_once(
                         if pending_offer.as_ref().is_some_and(|p| p.transfer_id == transfer_id && p.sha == sha) {
                             let pending = pending_offer.take();
                             if let Some(p) = pending {
-                                let mut response = FileOfferResult::Cached;
+                                let response = FileOfferResult::Cached;
                                 if let Some(shared) = cache.as_ref() {
-                                    let mut c = shared.lock().unwrap_or_else(|e| e.into_inner());
-                                    if let Err(e) = c.note_name(&sha, &p.file.name) {
-                                        jlog!("[FleetAgent] Имя в кэше не обновлено: {e}");
-                                    }
-                                    if let Some(metadata) = &p.raster {
-                                        if let Err(reason) = c.note_raster(&p.file, metadata) {
-                                            jlog!("[FleetAgent] RASTER_MANIFEST_FAIL transfer={transfer_id} reason={reason}");
-                                            response = FileOfferResult::Rejected(reason);
-                                        }
+                                    let mut cache = shared.lock().unwrap_or_else(|error| error.into_inner());
+                                    if let Err(error) = cache.note_name(&sha, &p.file.name) {
+                                        jlog!("[FleetAgent] Имя в кэше не обновлено: {error}");
                                     }
                                 }
                                 if send_split(&mut sink, &AgentToController::FileOfferResult {
@@ -2728,7 +2602,6 @@ async fn run_once(
                                         transfer_id,
                                         name: pending.file.name.clone(),
                                         sha: pending.sha.clone(),
-                                        raster: pending.raster.clone(),
                                         incoming,
                                         size: pending.file.size,
                                         last_pct: offset.saturating_mul(100).checked_div(pending.file.size.max(1)).unwrap_or(0).min(100) as u64,
@@ -2778,8 +2651,7 @@ async fn run_once(
                                             transfer_id,
                                             name: pending.file.name.clone(),
                                             sha: pending.sha.clone(),
-                                            raster: pending.raster.clone(),
-                                            incoming,
+                                                incoming,
                                             size: pending.file.size,
                                             last_pct: 0,
                                             last_activity: Instant::now(),

@@ -60,7 +60,7 @@ fn real_main() -> Result<(), String> {
             "--stop" => stop = Some(PathBuf::from(value("--stop")?)),
             "--help" | "-h" => {
                 println!(
-                    "presentator-test-lab --exe <presentator.exe> [--agents 1..3] [--engines pse,native,raster] \
+                    "presentator-test-lab --exe <presentator.exe> [--agents 1..3] [--engines pse,native,pse] \
                      [--monitor <device|index>] [--out <dir>] [--run-id <id>] [--port <port>] \
                      [--no-start] [--automation]\npresentator-test-lab --stop <run-dir>"
                 );
@@ -75,7 +75,7 @@ fn real_main() -> Result<(), String> {
         return Ok(());
     }
     if engines.is_empty() {
-        engines = ["pse", "native", "raster"]
+        engines = ["pse", "native", "pse"]
             .into_iter()
             .take(agents)
             .map(str::to_string)

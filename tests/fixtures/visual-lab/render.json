@@ -52,7 +52,7 @@
         { "id": "native-2", "type": "capture", "params": { "name": "native-2", "participant": "agent-02", "assertion": { "kind": "same", "compare_step": "native-1", "max_mean_error": 2.0, "max_p99_error": 32.0, "min_detail_ratio": 0.75 } } },
         { "id": "observe-2", "type": "observe", "params": { "duration_ms": 300 } },
         { "id": "native-3", "type": "capture", "params": { "name": "native-3", "participant": "agent-02", "assertion": { "kind": "same", "compare_step": "native-1", "max_mean_error": 2.0, "max_p99_error": 32.0, "min_detail_ratio": 0.75 } } },
-        { "id": "raster", "type": "capture", "params": { "name": "raster", "participant": "agent-03", "assertion": { "kind": "different", "reference": "assets/background.png", "cover": true, "expected_page": 1 } } },
+        { "id": "second_pse", "type": "capture", "params": { "name": "second_pse", "participant": "agent-03", "assertion": { "kind": "different", "reference": "assets/background.png", "cover": true, "expected_page": 1 } } },
         { "id": "next", "type": "next" },
         { "id": "slide-2", "type": "capture", "params": { "name": "slide-2", "participant": "agent-01", "assertion": { "kind": "different", "compare_step": "pse", "expected_page": 2 } } },
         { "id": "goto-4", "type": "go_to", "params": { "slide": 4 } },

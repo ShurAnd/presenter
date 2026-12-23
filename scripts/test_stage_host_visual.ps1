@@ -338,7 +338,7 @@ if ($functionalOk -and (Test-Path -LiteralPath $profileRoot -PathType Container)
                         if ($null -eq $agentStart -or $handoffAt -lt $agentStart) { $agentStart = $handoffAt }
                     }
                     $coverAccepted = $agentLines | Where-Object {
-                        $_ -match '\[AgentShow\] OPEN_ACCEPTED|\[AgentShow\] RASTER_OPEN'
+                        $_ -match '\[AgentShow\] OPEN_ACCEPTED'
                     } | Select-Object -First 1
                     if ($coverAccepted) {
                         $coverAt = [datetime]::ParseExact($coverAccepted.Substring(0, 23), $format, $culture)

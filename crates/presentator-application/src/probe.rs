@@ -635,7 +635,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 show_id: 11,
                 slide_sync: true,
                 chairman_control: true,
-                raster_show: false,
                 chairman_ack: true,
             },
             ParticipantSeed {
@@ -644,7 +643,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 show_id: 12,
                 slide_sync: true,
                 chairman_control: false,
-                raster_show: false,
                 chairman_ack: false,
             },
         ];
@@ -853,7 +851,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             operation_id: 203,
             control: presentator_fleet::protocol::VideoControl::Pause,
         }];
-        let mut raster = NoRaster;
         let dispatch = crate::show_dispatch::execute_actions(
             &[],
             &[],
@@ -864,7 +861,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             &commands,
             &view,
             Some(&sink),
-            &mut raster,
         );
         if dispatch.sent != 5
             || dispatch.stale_session != 1
@@ -1165,7 +1161,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 || m.pages != 3
                 || m.revision == 0
                 || !m.native_ready
-                || (m.raster_ready && m.raster_slides == 0)
         }) {
             return Err("MaterialService не применил успешную подготовку".into());
         }
@@ -1302,26 +1297,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 || material.transfer_progress != 100
         }) {
             return Err("MaterialSnapshot не отразил transfer state".into());
-        }
-        let raster_sha = handle
-            .snapshot()
-            .materials
-            .get(ids[1])
-            .and_then(|material| material.sha256.clone())
-            .unwrap_or_default();
-        match handle.submit(AppCommand::Material(MaterialCommand::UpdateRasterReadiness {
-            id: ids[1],
-            sha256: raster_sha,
-            ready: true,
-            slides: 1,
-        })) {
-            CommandReply::Accepted { .. } => {}
-            other => return Err(format!("UpdateRasterReadiness: {other:?}")),
-        }
-        if handle.snapshot().materials.get(ids[1]).is_none_or(|material| {
-            !material.raster_ready || material.raster_slides != 1
-        }) {
-            return Err("MaterialSnapshot не отразил Raster readiness".into());
         }
         let removed_id = ids[0];
         match handle.submit(AppCommand::Material(MaterialCommand::RemoveMaterial {
@@ -1640,8 +1615,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             size: Some(8),
             hash_generation: 1,
             native_ready: true,
-            raster_ready: false,
-            raster_slides: 0,
             transfer: TransferStatus::Missing,
             transfer_progress: 0,
             transfer_error: None,
@@ -1756,8 +1729,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             size: Some(8),
             hash_generation: 1,
             native_ready: true,
-            raster_ready: false,
-            raster_slides: 0,
             transfer: TransferStatus::Missing,
             transfer_progress: 0,
             transfer_error: None,
@@ -1819,47 +1790,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     .iter()
                     .map(|need| need.item_id)
                     .collect::<Vec<_>>()
-            ));
-        }
-        let mut raster = crate::raster::RasterService::default();
-        raster.update(&materials, &active_show, &active_preview);
-        if raster.snapshot().recovery_target.is_some() {
-            return Err("Raster Native-only группа не должна требовать активную цель".into());
-        }
-        let mut raster_show = crate::show::ShowService::default();
-        raster_show.start_with_modes(
-            78,
-            active_show.material.clone(),
-            vec![crate::show_coordinator::ParticipantSeed {
-                agent_id: "raster-target".into(),
-                session_id: 78,
-                show_id: 780,
-                slide_sync: true,
-                chairman_control: false,
-                raster_show: true,
-                chairman_ack: false,
-            }],
-            &std::collections::BTreeMap::from([(
-                "raster-target".into(),
-                presentator_core::material::DisplayMode::Raster,
-            )]),
-        );
-        let mut raster_show = raster_show.snapshot();
-        for participant in raster_show.participants.values_mut() {
-            participant.recovery = None;
-            participant.display_transition = None;
-        }
-        raster_show.playback.operator_observed = Some(crate::playback::PlaybackPosition {
-            slide: Some(2),
-            click: None,
-            click_count: None,
-        });
-        preview.update(&materials, &raster_show, &PlaybackLifecycleSnapshot::default());
-        raster.update(&materials, &raster_show, &preview.snapshot());
-        if raster.snapshot().recovery_target != Some((1, 1)) {
-            return Err(format!(
-                "Raster активная цель заменена preview: desired=1 recovery_target={:?}",
-                raster.snapshot().recovery_target
             ));
         }
         // Завершение показа возвращает выбранный preview B.
@@ -1945,28 +1875,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     .collect::<Vec<_>>()
             ));
         }
-        // Raster plan: explicit preparation/cancel принадлежат Runtime.
-        {
-            use crate::raster::{RasterCommand, RasterPriority, RasterService};
-            let mut raster = RasterService::default();
-            raster.handle(RasterCommand::PrepareItem(1));
-            raster.update(&materials, &ShowSnapshot::default(), &preview.snapshot());
-            let planned = raster.snapshot();
-            if planned.prepare_item != Some(1)
-                || planned.prepare_generation == 0
-                || planned.priority != RasterPriority::Explicit
-            {
-                return Err(format!(
-                    "Raster explicit plan потерян: item={:?} generation={} priority={:?}",
-                    planned.prepare_item, planned.prepare_generation, planned.priority
-                ));
-            }
-            raster.handle(RasterCommand::Cancel);
-            raster.update(&materials, &ShowSnapshot::default(), &preview.snapshot());
-            if raster.snapshot().prepare_item.is_some() {
-                return Err("Raster Cancel не очистил plan".into());
-            }
-        }
 
     }
 
@@ -1981,7 +1889,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 show_id: 1011,
                 slide_sync: true,
                 chairman_control: true,
-                raster_show: false,
                 chairman_ack: true,
             },
             crate::show_coordinator::ParticipantSeed {
@@ -1990,7 +1897,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 show_id: 1012,
                 slide_sync: true,
                 chairman_control: false,
-                raster_show: false,
                 chairman_ack: false,
             },
         ];
@@ -2215,7 +2121,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 show_id: 2021,
                 slide_sync: true,
                 chairman_control: false,
-                raster_show: false,
                 chairman_ack: false,
             },
             crate::show_coordinator::ParticipantSeed {
@@ -2224,7 +2129,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 show_id: 2022,
                 slide_sync: true,
                 chairman_control: false,
-                raster_show: false,
                 chairman_ack: false,
             },
         ];
@@ -2738,7 +2642,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             || authority.capabilities.video_playback
             || authority.capabilities.seek
             || authority.capabilities.mute
-            || authority.capabilities.raster
         {
             return Err(format!(
                 "operator authority не совпала: origin={} desired={:?} observed={:?} authority={} engine={} phase={} generation={:?} revision={}",
@@ -3803,7 +3706,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             return Err("runtime ForceFinish не освободил активный показ".into());
         }
         // Устаревшая сессия и действительно несовместимый Agent сохраняют
-        // fallback-значения; Native/Raster выбирается по фактическим данным
+        // fallback-значения; Native/PSE выбирается по фактическим данным
         // registry, а не по seed.
         let upsert_agent = |agent_id: &str, session_id: u64, full: bool| {
             cap_event_tx
@@ -3814,11 +3717,11 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         };
         upsert_agent("runtime-stale", 99, true)?;
         upsert_agent("runtime-legacy", 14, false)?;
-        upsert_agent("runtime-raster", 15, true)?;
+        upsert_agent("runtime-pse", 15, true)?;
         handle.fleet_wake().wake();
         if !wait_until(Duration::from_secs(2), || {
             let snapshot = handle.snapshot();
-            ["runtime-stale", "runtime-legacy", "runtime-raster"]
+            ["runtime-stale", "runtime-legacy", "runtime-pse"]
                 .iter()
                 .all(|agent_id| snapshot.fleet.registry.get(*agent_id).is_some())
         }) {
@@ -3831,7 +3734,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 show_id: 3013,
                 slide_sync: true,
                 chairman_control: true,
-                raster_show: false,
                 chairman_ack: true,
             },
             crate::show_coordinator::ParticipantSeed {
@@ -3840,23 +3742,21 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 show_id: 3014,
                 slide_sync: true,
                 chairman_control: true,
-                raster_show: false,
                 chairman_ack: true,
             },
             crate::show_coordinator::ParticipantSeed {
-                agent_id: "runtime-raster".into(),
+                agent_id: "runtime-pse".into(),
                 session_id: 15,
                 show_id: 3015,
                 slide_sync: true,
                 chairman_control: false,
-                raster_show: false,
                 chairman_ack: false,
             },
         ];
         let fallback_modes = std::collections::BTreeMap::from([
             ("runtime-stale".into(), DisplayMode::Native),
             ("runtime-legacy".into(), DisplayMode::Native),
-            ("runtime-raster".into(), DisplayMode::Raster),
+            ("runtime-pse".into(), DisplayMode::Pse),
         ]);
         match handle.submit(AppCommand::Show(ShowCommand::Start {
             group_id: 4244,
@@ -3889,36 +3789,26 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             || legacy.absolute_click
             || legacy.embedded_media
             || legacy.chairman_video
-            || legacy.raster_show
         {
             return Err(format!(
-                "несовместимый Agent получил capabilities: seek={} animation={} native={} absolute={} embedded={} chairman_video={} raster={}",
+                "несовместимый Agent получил capabilities: seek={} animation={} native={} absolute={} embedded={} chairman_video={}",
                 legacy.video_seek,
                 legacy.animation_sync,
                 legacy.native_action,
                 legacy.absolute_click,
                 legacy.embedded_media,
-                legacy.chairman_video,
-                legacy.raster_show
+                legacy.chairman_video
             ));
         }
-        let raster = fallback
+        let pse = fallback
             .show
             .participants
-            .get("runtime-raster")
-            .ok_or_else(|| "fallback snapshot потерял runtime-raster".to_string())?;
-        if raster.animation_sync
-            || raster.native_action
-            || !raster.raster_show
-            || raster.display_mode != DisplayMode::Raster
-        {
+            .get("runtime-pse")
+            .ok_or_else(|| "fallback snapshot потерял runtime-pse".to_string())?;
+        if !pse.animation_sync || !pse.native_action || pse.display_mode != DisplayMode::Pse {
             return Err(format!(
-                "Native/Raster capabilities не совпали: mode={:?} seek={} animation={} native={} raster={}",
-                raster.display_mode,
-                raster.video_seek,
-                raster.animation_sync,
-                raster.native_action,
-                raster.raster_show
+                "PSE capabilities не совпали: mode={:?} seek={} animation={} native={}",
+                pse.display_mode, pse.video_seek, pse.animation_sync, pse.native_action
             ));
         }
         match handle.submit(AppCommand::Show(ShowCommand::ForceFinish { saved: None })) {
@@ -3939,8 +3829,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     show_id: base + 1000,
                     slide_sync: true,
                     chairman_control: false,
-                    raster_show: false,
-                    chairman_ack: false,
+                        chairman_ack: false,
                 },
                 crate::show_coordinator::ParticipantSeed {
                     agent_id: "sequence-b".into(),
@@ -3948,8 +3837,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     show_id: base + 1001,
                     slide_sync: true,
                     chairman_control: false,
-                    raster_show: false,
-                    chairman_ack: false,
+                        chairman_ack: false,
                 },
             ]
         };
@@ -4276,12 +4164,11 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         }) {
             return Err("sync result не несёт generation публикации".into());
         }
-        // Readiness/raster проверяются на production-снимке: GUI получает
+        // Readiness проверяется на production-снимке: GUI получает
         // только готовый ответ, привязанный к поколению.
         {
             use presentator_fleet::sync::{
-                MaterialAgentStatus, MaterialStatus, RasterAgentStatus, RasterMaterialStatus,
-                RasterSlideTransferState, Snapshot as WorkerSnapshot,
+                MaterialAgentStatus, MaterialStatus, Snapshot as WorkerSnapshot,
             };
             let mut worker = WorkerSnapshot::default();
             let sha = "e".repeat(64);
@@ -4320,33 +4207,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     .collect(),
                 },
             );
-            worker.raster.insert(
-                "i:1:raster:v1".into(),
-                RasterMaterialStatus {
-                    material_key: "i:1".into(),
-                    presentation_sha256: sha.clone(),
-                    profile: presentator_fleet::raster::RASTER_PROFILE_1920X1080.into(),
-                    export_version: presentator_fleet::raster::RASTER_EXPORT_VERSION,
-                    total_slides: 3,
-                    agents: [(
-                        "ready".to_string(),
-                        RasterAgentStatus {
-                            ready: 1,
-                            total: 3,
-                            online: true,
-                            slides: [(
-                                1,
-                                RasterSlideTransferState::Ready,
-                            )]
-                            .into_iter()
-                            .collect(),
-                            ..RasterAgentStatus::default()
-                        },
-                    )]
-                    .into_iter()
-                    .collect(),
-                },
-            );
             let mut snapshot = crate::sync::SyncSnapshot::default();
             snapshot.desired = vec![crate::material_runtime::MaterialSyncSource {
                 key: "i:1".into(),
@@ -4362,19 +4222,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             }
             if snapshot.material_file("i:1").is_none() {
                 return Err("готовый материал не получил корректный SHA".into());
-            }
-            if !matches!(
-                snapshot.raster_slide(
-                    "i:1",
-                    &sha,
-                    presentator_fleet::raster::RASTER_PROFILE_1920X1080,
-                    presentator_fleet::raster::RASTER_EXPORT_VERSION,
-                    "ready",
-                    1,
-                ),
-                Some(RasterSlideTransferState::Ready)
-            ) {
-                return Err("Raster readiness потеряна в application snapshot".into());
             }
             // Старое поколение worker'а не считается актуальным результатом.
             snapshot.desired[0].generation = 6;
@@ -4628,7 +4475,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     destination: destination.clone(),
                     selected: selected.clone(),
                     include_original: true,
-                    include_raster: false,
                 },
             )) {
                 CommandReply::Accepted { .. } => {}
@@ -4640,9 +4486,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 .plan
                 .clone()
                 .ok_or_else(|| "Offline Export не сформировал план".to_string())?;
-            if plan.raster_ids.iter().any(|id| *id == ppt.id) {
-                return Err("offline export без Raster включил raster_ids".into());
-            }
             if !plan
                 .warnings
                 .iter()
@@ -4663,7 +4506,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                         path: material.path.clone(),
                     })
                     .collect(),
-                raster: Vec::new(),
                 warnings: plan.warnings.clone(),
             };
             let job = pack::start_export(plan.destination.clone(), export_request);
@@ -4722,7 +4564,6 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                     destination: dir.join("probe-invalid.presentatorpack"),
                     selected: selected.clone(),
                     include_original: false,
-                    include_raster: true,
                 },
             ));
             let invalid = handle.snapshot().offline_export.clone();
@@ -4731,112 +4572,16 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             {
                 return Err("неуспешный export сохранил старый план".into());
             }
-            // Raster plan и Cancel: PNG export здесь не исполняется headless.
-            match handle.submit(AppCommand::OfflineExport(
-                crate::offline::OfflineExportCommand::Export {
-                    destination: dir.join("probe-raster.presentatorpack"),
-                    selected: selected.clone(),
-                    include_original: true,
-                    include_raster: true,
-                },
-            )) {
-                CommandReply::Accepted { .. } => {}
-                other => return Err(format!("Offline Raster Export: {other:?}")),
-            }
-            let raster_plan = handle.snapshot().offline_export.plan.clone();
-            if raster_plan
-                .as_ref()
-                .is_none_or(|plan| !plan.raster_ids.iter().any(|id| *id == ppt.id))
-            {
-                return Err("Raster export plan не содержит выбранный PowerPoint".into());
-            }
-            // Raster orchestration принадлежит OfflineExportService: next id,
-            // WaitingForRaster, ReadyToExport. Destination нормализуется даже
-            // без расширения.
-            match handle.submit(AppCommand::OfflineExport(
-                crate::offline::OfflineExportCommand::Export {
-                    destination: dir.join("probe-raster-flow"),
-                    selected: selected.clone(),
-                    include_original: true,
-                    include_raster: true,
-                },
-            )) {
-                CommandReply::Accepted { .. } => {}
-                other => return Err(format!("Offline raster flow: {other:?}")),
-            }
-            let flow = handle.snapshot().offline_export.clone();
-            let flow_plan = flow
-                .plan
-                .clone()
-                .ok_or_else(|| "Offline raster flow: нет плана".to_string())?;
-            if flow_plan.destination.extension().and_then(|ext| ext.to_str())
-                != Some(presentator_fleet::offline::PACK_EXTENSION)
-            {
-                return Err("Offline destination не нормализован".into());
-            }
-            let flow_generation = flow_plan.generation;
-            if !flow_plan.raster_ids.is_empty() {
-                let _ = handle.submit(AppCommand::OfflineExport(
-                    crate::offline::OfflineExportCommand::Started {
-                        generation: flow_generation,
-                    },
-                ));
-                let waiting = handle.snapshot().offline_export.clone();
-                if waiting.state
-                    != crate::offline::OfflineExportState::WaitingForRaster
-                    || waiting.raster_current != flow_plan.raster_ids.first().copied()
-                {
-                    return Err(format!("Offline raster waiting: {waiting:?}"));
-                }
-                for item_id in flow_plan.raster_ids.iter().copied() {
-                    let _ = handle.submit(AppCommand::OfflineExport(
-                        crate::offline::OfflineExportCommand::RasterReady {
-                            generation: flow_generation,
-                            item_id,
-                        },
-                    ));
-                }
-                let ready = handle.snapshot().offline_export.clone();
-                if ready.state
-                    != crate::offline::OfflineExportState::ReadyToExport
-                    || !ready.raster_pending.is_empty()
-                    || ready.raster_ready != flow_plan.raster_ids.len()
-                {
-                    return Err(format!("Offline raster ready: {ready:?}"));
-                }
-                // Generation mismatch не отменяет текущий план.
-                let _ = handle.submit(AppCommand::OfflineExport(
-                    crate::offline::OfflineExportCommand::Cancel {
-                        generation: Some(flow_generation.saturating_sub(1)),
-                    },
-                ));
-                if handle.snapshot().offline_export.state
-                    != crate::offline::OfflineExportState::ReadyToExport
-                {
-                    return Err("Offline Cancel старой generation отменил новый план".into());
-                }
-                let _ = handle.submit(AppCommand::OfflineExport(
-                    crate::offline::OfflineExportCommand::Cancel {
-                        generation: Some(flow_generation),
-                    },
-                ));
-                if handle.snapshot().offline_export.state
-                    != crate::offline::OfflineExportState::Cancelled
-                {
-                    return Err("Offline raster flow cancel не применён".into());
-                }
-            }
             // Активный план для проверки второго Export.
             match handle.submit(AppCommand::OfflineExport(
                 crate::offline::OfflineExportCommand::Export {
-                    destination: dir.join("probe-raster-again"),
+                    destination: dir.join("probe-active"),
                     selected: selected.clone(),
                     include_original: true,
-                    include_raster: true,
                 },
             )) {
                 CommandReply::Accepted { .. } => {}
-                other => return Err(format!("Offline raster again: {other:?}")),
+                other => return Err(format!("Offline active: {other:?}")),
             }
             let generation = handle
                 .snapshot()
@@ -4844,14 +4589,13 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
                 .plan
                 .as_ref()
                 .map(|plan| plan.generation)
-                .ok_or_else(|| "Offline raster again: нет плана".to_string())?;
+                .ok_or_else(|| "Offline active: нет плана".to_string())?;
             // Второй Export не перезаписывает активный план.
             let _ = handle.submit(AppCommand::OfflineExport(
                 crate::offline::OfflineExportCommand::Export {
                     destination: dir.join("probe-second.presentatorpack"),
                     selected: selected.clone(),
                     include_original: true,
-                    include_raster: false,
                 },
             ));
             let active_plan = handle.snapshot().offline_export.clone();
@@ -4868,7 +4612,7 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             if handle.snapshot().offline_export.state
                 != crate::offline::OfflineExportState::Cancelled
             {
-                return Err("Raster export cancel не отражён application snapshot".into());
+                return Err("Offline export cancel не отражён application snapshot".into());
             }
             // Поздний Started/Progress не возвращает Cancelled в Running.
             let _ = handle.submit(AppCommand::OfflineExport(
@@ -5098,10 +4842,9 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
         != crate::offline::OfflineExportState::Cancelled
     {
         return Err(format!(
-            "ShutdownReport потерял cancelled offline export: {:?} preview_cancelled={} raster_cancelled={}",
+            "ShutdownReport потерял cancelled offline export: {:?} preview_cancelled={}",
             report.offline_export_state,
-            report.preview_requests_cancelled,
-            report.raster_plan_cancelled
+            report.preview_requests_cancelled
         ));
     }
     #[cfg(debug_assertions)]
@@ -6267,14 +6010,13 @@ fn probe_agent_record(
     record.capabilities.file_transfer = true;
     record.capabilities.slide_sync = true;
     record.capabilities.slide_animations = full;
-    record.capabilities.raster_slides = full;
-    record.capabilities.raster_show = full;
     record.capabilities.chairman_control = full;
     record.capabilities.chairman_ack = full;
     record.capabilities.chairman_video = full;
     record.capabilities.video_seek = full;
     record.capabilities.absolute_click = full;
     record.capabilities.native_action = full;
+    record.capabilities.pse = full;
     record.capabilities.interactive_intent = full;
     record.capabilities.chairman_explicit_input = full;
     record.capabilities.interactive_next = full;
@@ -6442,11 +6184,6 @@ impl crate::show_dispatch::FleetCommandSink for RecordingSink {
     ) -> Result<(), String> {
         Ok(())
     }
-}
-
-struct NoRaster;
-impl crate::show_dispatch::RasterDispatchPort for NoRaster {
-    fn recheck_active_raster(&mut self, _agent_id: &str, _slide: u32) {}
 }
 
 /// Имитатор платформенного adapter'а для application probe: завершает

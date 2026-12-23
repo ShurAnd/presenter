@@ -17,7 +17,6 @@ use super::*;
             agent_id: "old-agent".into(),
             session_id: 9,
             file_transfer: false,
-            raster_slides: false,
             resume_transfer: false,
             io: SessionIo { ctrl: ctrl_tx, data: data_tx, cancel: tokio::sync::mpsc::channel(64).0, reset: tokio::sync::mpsc::channel(64).0, session_id: 9 },
         });

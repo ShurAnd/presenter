@@ -333,7 +333,7 @@ fn ui_remote_only_group_supports_next_prev_goto_and_typed_navigation() {
     let mut a = test_app();
     let file = fleet::protocol::FileMeta { sha256: "a".repeat(64), size: 1, name: "deck.pptx".into() };
     a.show.transitional_mut().start(1, file.clone(), vec![show_coordinator::ParticipantSeed {
-        agent_id: "agent-a".into(), session_id: 7, show_id: 10, slide_sync: true, chairman_control: false, raster_show: false, chairman_ack: false,
+        agent_id: "agent-a".into(), session_id: 7, show_id: 10, slide_sync: true, chairman_control: false, chairman_ack: false,
     }]);
     let mut status = fleet::protocol::PresentationStatus::idle();
     status.session_id = 7;
@@ -893,7 +893,6 @@ fn remote_group_navigation_updates_target_without_local_slideshow() {
             show_id: 77,
             slide_sync: true,
             chairman_control: false,
-            raster_show: false,
             chairman_ack: false,
         }],
     );

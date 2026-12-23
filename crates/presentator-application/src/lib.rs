@@ -4,7 +4,7 @@
 //! Runtime владеет RecoveryService, FleetService, AgentRegistry, ShowService
 //! и прикладным списком материалов/мероприятия.
 //! Legacy GUI получает immutable snapshots и отправляет типизированные команды;
-//! платформенные effects (COM/HWND/локальные движки/Raster/preparation workers)
+//! платформенные effects (COM/HWND/локальные движки/preparation workers)
 //! исполняет GUI на допустимом потоке. Runtime не импортирует egui и не зависит
 //! от перерисовки окна.
 
@@ -25,7 +25,6 @@ pub mod playback;
 pub mod playback_runtime;
 pub mod preview;
 pub mod probe;
-pub mod raster;
 pub mod recovery;
 pub mod runtime;
 pub mod scheduler;

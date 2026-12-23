@@ -29,7 +29,7 @@ use super::show::{
     next_presentation_id, reserve_presentation_id_above, ShowService, ShowSnapshot,
 };
 use super::show_dispatch::{
-    execute_actions, DispatchParticipant, DispatchView, FleetCommandSink, RasterDispatchPort,
+    execute_actions, DispatchParticipant, DispatchView, FleetCommandSink,
 };
 
 const PRESENTATION_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
@@ -226,7 +226,6 @@ impl ShowRuntime {
         now: Instant,
         registry: &AgentRegistry,
         materials: &super::material_snapshot::MaterialSnapshot,
-        sync: &super::sync::SyncSnapshot,
     ) {
         let requests = self.service.snapshot().recovery_requests().to_vec();
         for request in requests {
@@ -242,29 +241,6 @@ impl ShowRuntime {
                 // Не отправляем Open до готовности ресурсов; Agent остаётся в
                 // WaitingMaterial и будет подключён следующим tick.
                 continue;
-            }
-            if request.display_mode == DisplayMode::Raster {
-                let Some(material) = material else { continue };
-                let slide = request.slide.unwrap_or(1);
-                let state = sync.raster_slide(
-                    &format!("i:{}", material.id),
-                    &request.file.sha256,
-                    presentator_fleet::raster::RASTER_PROFILE_1920X1080,
-                    presentator_fleet::raster::RASTER_EXPORT_VERSION,
-                    &request.agent_id,
-                    slide,
-                );
-                match state {
-                    Some(presentator_fleet::sync::RasterSlideTransferState::Ready) => {}
-                    Some(presentator_fleet::sync::RasterSlideTransferState::Failed(error)) => {
-                        self.service.recovery_note_error(
-                            &request.agent_id,
-                            format!("PNG слайда {slide} не готов: {error}"),
-                        );
-                        continue;
-                    }
-                    _ => continue,
-                }
             }
             let mut next = || next_presentation_id();
             let plan = self.service.recovery_open_plan(&request, now, &mut next);
@@ -476,7 +452,7 @@ impl ShowRuntime {
                 intent_seq: self.service.snapshot().intent_seq,
                 file: material.clone(),
                 display_mode: mode,
-                slide: (mode == DisplayMode::Raster).then_some(1),
+                slide: (mode == DisplayMode::Pse).then_some(1),
                 total_slides,
             };
             presentator_diagnostics::jlog!(
@@ -1303,7 +1279,6 @@ impl ShowRuntime {
                         chairman_control: record
                             .capabilities
                             .supports_chairman_control_for(excluded.display_mode),
-                        raster_show: record.capabilities.supports_raster_show(),
                         chairman_ack: record
                             .capabilities
                             .supports_chairman_ack_for(excluded.display_mode),
@@ -1524,7 +1499,6 @@ impl ShowRuntime {
                 chairman_control: capabilities
                     .as_ref()
                     .is_some_and(|capabilities| capabilities.supports_chairman_control_for(participant.display_mode)),
-                raster_show: participant.display_mode == DisplayMode::Raster,
                 chairman_ack: capabilities
                     .as_ref()
                     .is_some_and(|capabilities| capabilities.supports_chairman_ack_for(participant.display_mode)),
@@ -2195,14 +2169,6 @@ impl ShowRuntime {
             .handle
             .as_deref()
             .map(|handle| handle as &dyn FleetCommandSink);
-        let mut raster = RuntimeRasterPort {
-            effects: &mut self.effects,
-            generation: self.generation,
-            group_id: snapshot.group_id,
-            material_sha256: snapshot.material.sha256.clone(),
-            pending: &mut self.pending_effects,
-            error: &mut self.last_effect_error,
-        };
         let result = execute_actions(
             &plan.close,
             &plan.open,
@@ -2213,7 +2179,6 @@ impl ShowRuntime {
             &plan.commands,
             &view,
             sink,
-            &mut raster,
         );
         self.last_media_dispatch_failed = result
             .failures
@@ -2284,13 +2249,7 @@ impl ShowRuntime {
                     session_id: command.session_id,
                     show_id: command.show_id,
                     kind: PendingKind::Open,
-                    result_deadline: now
-                        + PRESENTATION_OPEN_TIMEOUT
-                        + if command.display_mode == DisplayMode::Raster {
-                            Duration::from_secs(90)
-                        } else {
-                            Duration::ZERO
-                        },
+                    result_deadline: now + PRESENTATION_OPEN_TIMEOUT,
                 },
             );
         }
@@ -2367,51 +2326,6 @@ impl ShowRuntime {
                     kind,
                     EffectStatus::Failed.label()
                 ));
-            }
-        }
-    }
-}
-
-struct RuntimeRasterPort<'a> {
-    effects: &'a mut SyncSender<PlatformEffect>,
-    generation: u64,
-    group_id: u64,
-    material_sha256: String,
-    pending: &'a mut BTreeMap<EffectId, PendingEffect>,
-    error: &'a mut Option<String>,
-}
-
-impl RasterDispatchPort for RuntimeRasterPort<'_> {
-    fn recheck_active_raster(&mut self, agent_id: &str, slide: u32) {
-        let id = crate::effects::next_effect_id();
-        let expires_at = Instant::now() + EFFECT_CONFIRM_DEADLINE;
-        let effect = PlatformEffect::RasterRecheck {
-            id,
-            generation: self.generation,
-            group_id: self.group_id,
-            material_sha256: self.material_sha256.clone(),
-            agent_id: agent_id.into(),
-            slide,
-            expires_at,
-        };
-        if self.pending.len() >= MAX_PENDING_EFFECTS {
-            *self.error = Some("очередь платформенных эффектов заполнена".into());
-            return;
-        }
-        let pending = PendingEffect {
-            generation: self.generation,
-            kind: effect.kind(),
-            deadline: expires_at,
-        };
-        match self.effects.try_send(effect) {
-            Ok(()) => {
-                self.pending.insert(id, pending);
-            }
-            Err(TrySendError::Full(_)) => {
-                *self.error = Some("очередь платформенных эффектов заполнена".into());
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                *self.error = Some("GUI не принимает платформенные эффекты".into());
             }
         }
     }
@@ -2659,7 +2573,6 @@ mod tests {
                 show_id: 10,
                 slide_sync: true,
                 chairman_control: true,
-                raster_show: true,
                 chairman_ack: true,
             }],
             &BTreeMap::from([("a".into(), DisplayMode::Pse)]),
@@ -2684,7 +2597,6 @@ mod tests {
                 show_id: 20,
                 slide_sync: true,
                 chairman_control: true,
-                raster_show: true,
                 chairman_ack: true,
             }],
             &BTreeMap::new(),
@@ -2698,10 +2610,9 @@ mod tests {
                 show_id: 30,
                 slide_sync: true,
                 chairman_control: true,
-                raster_show: true,
                 chairman_ack: true,
             }],
-            &BTreeMap::from([("b".into(), DisplayMode::Raster)]),
+            &BTreeMap::from([("b".into(), DisplayMode::Pse)]),
         );
         assert_eq!(
             runtime.snapshot().scoped_display_mode("a", DisplayMode::Pse),

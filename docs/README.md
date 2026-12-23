@@ -19,7 +19,7 @@
   не сокращать как текстовый отчёт.
 - `architecture/RUNTIME.md` — показ, identity, навигация, Close, ForceReset и recovery.
 - `architecture/FLEET.md` — Controller/Agent, Protocol 4, синхронизация и участие.
-- `architecture/PSE.md` — PSE/Native/Raster, интерактивность и vendored viewer.
+- `architecture/PSE.md` — PSE/Native, интерактивность и vendored viewer.
 - `architecture/TAURI.md` — production shells, hosts, IPC, resources и probes.
 - `architecture/ARCHITECTURE_V3.md` — аудит HEAD 1c38a36 и целевая Architecture v3;
   отделяет текущее устройство от проектируемого.

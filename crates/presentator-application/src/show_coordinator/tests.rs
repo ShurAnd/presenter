@@ -13,7 +13,7 @@ use super::*;
     }
 
     fn seed(id: &str, show_id: u64) -> ParticipantSeed {
-        ParticipantSeed { agent_id: id.into(), session_id: 1, show_id, slide_sync: true, chairman_control: false, raster_show: true, chairman_ack: false }
+        ParticipantSeed { agent_id: id.into(), session_id: 1, show_id, slide_sync: true, chairman_control: false, chairman_ack: false }
     }
 
     fn coordinator(two: bool) -> ShowCoordinator {
@@ -37,9 +37,12 @@ use super::*;
         status
     }
 
-    fn raster_status(show_id: u64, slide: u32, operation: u64, seq: u64) -> PresentationStatus {
+    fn second_pse_status(show_id: u64, slide: u32, operation: u64, seq: u64) -> PresentationStatus {
         let mut status = status(show_id, slide, operation, seq);
-        status.display_mode = DisplayMode::Raster;
+        status.display_mode = DisplayMode::Pse;
+        status.semantic_step = Some(0);
+        status.semantic_step_count = Some(0);
+        status.semantic_animation_running = Some(false);
         status
     }
 
@@ -132,7 +135,6 @@ use super::*;
             show_id,
             slide_sync: true,
             chairman_control: true,
-            raster_show: true,
             chairman_ack: true,
         }
     }
@@ -145,14 +147,14 @@ use super::*;
             vec![chairman_seed("a", 10), seed("b", 20)],
             &BTreeMap::from([
                 ("a".to_string(), DisplayMode::Native),
-                ("b".to_string(), DisplayMode::Raster),
+                ("b".to_string(), DisplayMode::Pse),
             ])
         );
         c.authorize_session("a", 1);
         c.authorize_session("b", 1);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
-        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        c.on_status("b", &second_pse_status(20, 1, 0, 1), now);
         (c, now)
     }
 
@@ -277,14 +279,13 @@ use super::*;
         }
     }
 
-    fn restored_seed(id: &str, show_id: u64, mode: DisplayMode) -> ParticipantSeed {
+    fn restored_seed(id: &str, show_id: u64) -> ParticipantSeed {
         ParticipantSeed {
             agent_id: id.into(),
             session_id: 0,
             show_id,
             slide_sync: true,
             chairman_control: false,
-            raster_show: mode == DisplayMode::Raster,
             chairman_ack: false
         }
     }
@@ -293,14 +294,14 @@ use super::*;
         let mut c = ShowCoordinator::default();
         let modes = BTreeMap::from([
             ("a".to_string(), DisplayMode::Native),
-            ("b".to_string(), DisplayMode::Raster)
+            ("b".to_string(), DisplayMode::Pse)
         ]);
         c.start_with_modes(
             7_400,
             file(),
             vec![
-                restored_seed("a", 10, DisplayMode::Native),
-                restored_seed("b", 20, DisplayMode::Raster)
+                restored_seed("a", 10),
+                restored_seed("b", 20)
             ],
             &modes
         );
@@ -315,8 +316,8 @@ use super::*;
         let now = Instant::now();
         c.authorize_session("a", 1);
         c.authorize_session("b", 1);
-        c.update_remote_capabilities("a", true, false, false, false);
-        c.update_remote_capabilities("b", true, false, true, false);
+        c.update_remote_capabilities("a", true, false, false);
+        c.update_remote_capabilities("b", true, false, false);
         (c, now)
     }
 
@@ -372,7 +373,6 @@ use super::*;
             show_id,
             slide_sync: true,
             chairman_control: true,
-            raster_show: false,
             chairman_ack: true
         }
     }

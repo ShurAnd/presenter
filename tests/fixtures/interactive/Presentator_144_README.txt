@@ -68,6 +68,6 @@ Persistent slide IDs для media сохранены; остальные уни�
 main sequence. Для обычной проверки Chairman использовать слайды 1/2 или
 reference Clean Navigation. Native complex triggers и typed Chairman trigger/media
 input могут быть Unsupported — не подменять поддержку фиктивными PASS.
-Raster проверяется как статический, не как движок анимаций/медиа.
+PSE проверяется по фактическим capability; не выдавать Unsupported за PASS.
 Владелец слышал звук при №14.3; подтверждение конкретных выходов устройств
 в №14.4/14.5 выполнять отдельно. Не строить новый WASAPI subsystem ради теста.

@@ -1,8 +1,8 @@
-//! Headless operator preview, thumbnail and Raster execution host.
+//! Headless operator preview and thumbnail execution host.
 //!
 //! It owns the existing PreviewEngine/PreviewWorker/PdfPreview/ThumbnailStore
-//! and the single shared PowerPoint Host. Application PreviewService/RasterService
-//! remain the authoritative owners of target/priority/intent.
+//! and the single shared PowerPoint Host. Application PreviewService remains
+//! the authoritative owner of target/priority/intent.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use presentator_application::commands::AppCommand;
-use presentator_application::material_runtime::MaterialCommand;
 use presentator_application::preview::{PreviewCommand, ThumbnailNeed};
 use presentator_application::runtime::ApplicationHandle;
 use presentator_core::material::MaterialKind;
@@ -20,8 +19,6 @@ use crate::engines::powerpoint::{Host as PptHost, PptEvent};
 use crate::engines::pdf::preview::{PdfPreview, PdfPreviewEvent};
 use crate::materials::preview::{PreviewEngine, PreviewImageFormat, PreviewKey, PreviewWorker};
 use crate::materials::preview::{PreviewCache, LARGE_SIZE, THUMB_SIZE, PREVIEW_CACHE_VERSION};
-use crate::materials::raster::RasterPreparation;
-use crate::ui::tauri::offline_host::{RasterReadyMap, ReadyRasterSet};
 use crate::materials::thumbnails::{
     prepared_count, ThumbnailManifest, ThumbnailStore,
 };
@@ -36,14 +33,13 @@ impl PreviewHost {
         handle: Arc<ApplicationHandle>,
         ppt: Arc<PptHost>,
         ppt_events: Receiver<(u64, PptEvent)>,
-        ready: Option<RasterReadyMap>,
     ) -> Result<Self, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let join = std::thread::Builder::new()
             .name("tauri-preview-host".into())
             .spawn(move || {
-                run_preview_host(handle, ppt, ppt_events, ready, thread_stop);
+                run_preview_host(handle, ppt, ppt_events, thread_stop);
             })
             .map_err(|error| format!("preview host thread: {error}"))?;
         Ok(Self { stop, join: Some(join) })
@@ -67,7 +63,6 @@ fn run_preview_host(
     handle: Arc<ApplicationHandle>,
     ppt: Arc<PptHost>,
     ppt_events: Receiver<(u64, PptEvent)>,
-    raster_ready_map: Option<RasterReadyMap>,
     stop: Arc<AtomicBool>,
 ) {    let cache = match PreviewCache::open_unbounded_quiet(
         crate::materials::preview::cache_dir_for_profile(),
@@ -90,7 +85,6 @@ fn run_preview_host(
         }
     };
     let mut engine = PreviewEngine::new(cache);
-    let mut raster = RasterPreparation::new(engine.cache().root());
     let (out_tx, out_rx) = std::sync::mpsc::channel();
     let (wake_tx, _wake_rx) = sync_channel::<()>(1);
     let mut worker = PreviewWorker::new(out_tx, move || {
@@ -102,8 +96,6 @@ fn run_preview_host(
     let ctx = eframe::egui::Context::default();
     let mut last_sha = String::new();
     let mut last_target = 0u32;
-    let mut last_raster_generation = u64::MAX;
-    let mut last_raster_readiness: Option<(u64, String, bool, u32)> = None;
     let mut thumb_counter = 0u64;
     let mut last_thumb_attempt = Instant::now() - Duration::from_secs(30);
     let mut last_resource_report: Option<(u64, u64, String, u32)> = None;
@@ -185,82 +177,6 @@ fn run_preview_host(
             engine.set_com_available(true);
         }
 
-        if let Some(item_id) = snapshot.raster.item_id.or(snapshot.raster.prepare_item) {
-            raster.set_active_need(snapshot.raster.active_need);
-            if let Some((target_item, slide)) = snapshot
-                .raster
-                .recovery_target
-                .filter(|(target_item, _)| *target_item == item_id)
-            {
-                raster.set_recovery_target(target_item, slide);
-            } else {
-                raster.clear_recovery_target();
-            }
-            raster.set_target_agents(
-                snapshot.raster.target_agents.clone(),
-                snapshot.raster.all_agents,
-            );
-            if last_raster_generation != snapshot.raster.prepare_generation {
-                if let Some(prepare_id) = snapshot.raster.prepare_item {
-                    raster.prepare_all_explicit(prepare_id);
-                }
-                last_raster_generation = snapshot.raster.prepare_generation;
-            }
-            raster.tick(Some(item_id), &mut engine, Some(handle.as_ref()));
-            let readiness = raster.readiness(item_id, &engine, Some(handle.as_ref()));
-            let total = u32::try_from(readiness.total).unwrap_or(0);
-            let slides = u32::try_from(readiness.controller_ready).unwrap_or(0);
-            let ready = total > 0 && slides >= total;
-            let sha256 = snapshot
-                .materials
-                .get(item_id)
-                .and_then(|material| material.sha256.clone())
-                .unwrap_or_default();
-            if ready {
-                if let Some(map) = raster_ready_map.as_ref() {
-                    if let Some(slides) = raster.prepared_slides(item_id, &engine) {
-                        if let Some((first, _)) = slides.first() {
-                            let mut map = map.lock().unwrap_or_else(|error| error.into_inner());
-                            if map.len() >= 8 {
-                                if let Some(oldest) = map.keys().next().copied() {
-                                    map.remove(&oldest);
-                                }
-                            }
-                            map.insert(
-                                item_id,
-                                ReadyRasterSet {
-                                    sha256: first.presentation_sha256.clone(),
-                                    profile: first.profile.clone(),
-                                    export_version: first.export_version,
-                                    total_slides: first.total_slides,
-                                    slides,
-                                },
-                            );
-                            presentator_diagnostics::jlog!(
-                                "[TauriPreview] RASTER_READY item={item_id} total={total}"
-                            );
-                        }
-                    }
-                }
-            }
-            let observation = (item_id, sha256.clone(), ready, slides);
-            if last_raster_readiness.as_ref() != Some(&observation) {
-                if handle
-                    .try_submit_material_result(AppCommand::Material(
-                        MaterialCommand::UpdateRasterReadiness {
-                            id: item_id,
-                            sha256,
-                            ready,
-                            slides,
-                        },
-                    ))
-                    .is_ok()
-                {
-                    last_raster_readiness = Some(observation);
-                }
-            }
-        }
-
         let actions = engine.tick();
         dispatch_actions(&ppt, &mut engine, &mut worker, &mut pdf, &ctx, actions);
 
@@ -333,14 +249,6 @@ fn run_preview_host(
         }
         std::thread::sleep(Duration::from_millis(30));
     }
-    let _ = handle.try_submit(AppCommand::Material(
-        MaterialCommand::UpdateRasterReadiness {
-            id: 0,
-            sha256: String::new(),
-            ready: false,
-            slides: 0,
-        },
-    ));
     let _ = worker.stop_async();
     let _ = pdf.stop_async();
     let _ = video_thumb.stop_async();
@@ -365,12 +273,6 @@ fn drain_worker(
                 &key,
                 result.and_then(crate::ui::common::image::into_color_image),
             ),
-            crate::engines::pdf::render::Out::PreviewRasterVerified {
-                generation,
-                request_id,
-                key,
-                result,
-            } => engine.on_raster_verified(generation, request_id, &key, result),
             crate::engines::pdf::render::Out::PreviewWorkerDown { reason } => {
                 engine.on_worker_down(&reason)
             }
@@ -528,30 +430,6 @@ fn dispatch_actions(
                             engine.on_export(generation, request_id, Err(error));
                         }
                     }
-                }
-            }
-            PreviewAction::VerifyRaster {
-                generation,
-                request_id,
-                key,
-                path,
-                expected_size,
-                total_slides,
-            } => {
-                if !worker.verify_raster(
-                    generation,
-                    request_id,
-                    key.clone(),
-                    path,
-                    expected_size,
-                    total_slides,
-                ) {
-                    engine.on_raster_verified(
-                        generation,
-                        request_id,
-                        &key,
-                        Err("preview worker rejected raster verification".into()),
-                    );
                 }
             }
             PreviewAction::Close {

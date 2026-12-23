@@ -750,13 +750,12 @@ impl PlayerSlot {
 mod tests {
     use super::*;
 
-    const ENGINES: [EngineKind; 6] = [
+    const ENGINES: [EngineKind; 5] = [
         EngineKind::NativePowerPoint,
         EngineKind::OoxmlPowerPoint,
         EngineKind::Pdf,
         EngineKind::Image,
         EngineKind::Video,
-        EngineKind::Raster,
     ];
 
     fn identity(engine: EngineKind, show: u64, generation: u64, sha: &str) -> PlayerIdentity {

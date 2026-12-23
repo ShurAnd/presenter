@@ -14,7 +14,7 @@ param(
     [ValidateRange(1, 3)]
     [int]$Agents = 3,
 
-    [string[]]$Engines = @('PSE', 'Native', 'Raster'),
+    [string[]]$Engines = @('PSE', 'Native', 'PSE'),
 
     [string]$Monitor = '',
 
@@ -38,8 +38,8 @@ $Engines = @($Engines | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.T
 if ($Engines.Count -ne $Agents) { throw "Engines must contain exactly $Agents value(s), got $($Engines.Count)." }
 $normalizedEngines = @($Engines | ForEach-Object {
     $engine = $_.Trim().ToLowerInvariant()
-    if ($engine -notin @('pse', 'native', 'raster')) {
-        throw "Unsupported Visual Lab engine '$_'. Supported: PSE, Native, Raster."
+    if ($engine -notin @('pse', 'native')) {
+        throw "Unsupported Visual Lab engine '$_'. Supported: PSE, Native."
     }
     $engine
 })

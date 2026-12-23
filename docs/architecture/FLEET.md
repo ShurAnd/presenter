@@ -70,14 +70,15 @@ FileFailed, AgentOnline/Offline/Removed, LocalFail, SourceChanged и WorkerFinis
 новую session/transfer. Подтверждение shutdown ожидает transfer/hash workers в отдельном stop-thread
 и не выдаёт их timeout за освобождение ресурсов.
 
-Raster preparation связана с SHA исходника и профилем экспорта. Offline import использует
-тот же SharedCache, но отдельные temporary paths и не смешивается с сетевой докачкой.
+Fleet передаёт только оригинальные материалы; специализированных PNG-копий PPTX нет.
+Offline import использует тот же SharedCache, но отдельные temporary paths и не смешивается
+с сетевой докачкой. Старые пакеты с Raster-полями читаются только ради оригинальной PPTX.
 Формат пакета описан в `../design/OFFLINE_PACK.md`.
 
 ## Показ и recovery
 
 ShowCommand выполняется только внутри авторизованной сессии и с актуальной identity.
-Native/PSE/Raster имеют собственные подтверждения. Навигация использует bounded per-Agent
+Native/PSE имеют собственные подтверждения. Навигация использует bounded per-Agent
 queues; observation не порождает второй пользовательский intent. Fleet передаёт протокольные
 команды и capabilities, но не импортирует concrete player drivers: execution находится в
 adapter registry на Agent и в Tauri Controller adapters.

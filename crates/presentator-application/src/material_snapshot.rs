@@ -57,8 +57,6 @@ pub struct MaterialView {
     /// после Retry/замены файла будет отвергнут.
     pub hash_generation: u64,
     pub native_ready: bool,
-    pub raster_ready: bool,
-    pub raster_slides: u32,
     pub transfer: TransferStatus,
     pub transfer_progress: u8,
     pub transfer_error: Option<String>,

@@ -58,8 +58,6 @@ const labels: Record<string, string> = {
   saving: 'Сохранение',
   done: 'Завершено',
   planned: 'Запланировано',
-  waiting_for_raster: 'Ожидание Raster',
-  ready_to_export: 'Можно экспортировать',
   disconnected: 'Отключено',
   showing: 'Идёт показ',
   shown: 'Показ подтверждён',

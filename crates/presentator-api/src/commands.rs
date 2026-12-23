@@ -8,7 +8,6 @@ use presentator_application::materials::NewMaterial;
 use presentator_application::offline::OfflineExportCommand;
 use presentator_application::playback::PlaybackCommand;
 use presentator_application::preview::PreviewCommand;
-use presentator_application::raster::RasterCommand;
 use presentator_application::scene::SceneCommand;
 use presentator_application::sync::SyncCommand;
 use presentator_application::vinteo::{
@@ -27,10 +26,9 @@ use crate::identity::{GenerationId, MaterialId};
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DisplayModeDto {
-    #[default]
     Native,
+    #[default]
     Pse,
-    Raster,
 }
 
 impl From<DisplayModeDto> for DisplayMode {
@@ -38,7 +36,6 @@ impl From<DisplayModeDto> for DisplayMode {
         match value {
             DisplayModeDto::Native => Self::Native,
             DisplayModeDto::Pse => Self::Pse,
-            DisplayModeDto::Raster => Self::Raster,
         }
     }
 }
@@ -48,7 +45,6 @@ impl From<DisplayMode> for DisplayModeDto {
         match value {
             DisplayMode::Native => Self::Native,
             DisplayMode::Pse => Self::Pse,
-            DisplayMode::Raster => Self::Raster,
         }
     }
 }
@@ -319,9 +315,6 @@ pub enum UserCommand {
         #[serde(default)]
         slide: Option<u32>,
     },
-    PrepareRaster { material_id: MaterialId },
-    CancelRasterPreparation,
-
     NewEvent,
     OpenEvent { path: PathBuf, fallback_path: Option<PathBuf> },
     SaveEvent,
@@ -397,18 +390,10 @@ pub enum UserCommand {
     StopSync,
     RetrySync,
     SetSyncLimits { limits: SyncLimits },
-    RecheckRaster {
-        agent_id: String,
-        material_key: String,
-        profile: String,
-        export_version: u32,
-        slide: u32,
-    },
     OfflineExport {
         destination: PathBuf,
         material_ids: Vec<MaterialId>,
         include_original: bool,
-        include_raster: bool,
     },
     CancelOfflineExport { generation: Option<GenerationId> },
     OfflineImport { package_path: PathBuf },
@@ -557,10 +542,6 @@ pub fn map_user_command(
             },
             _ => PreviewCommand::SelectMaterial(material_id.map(|id| id.to_u64())),
         }),
-        U::PrepareRaster { material_id } => AppCommand::Raster(
-            RasterCommand::PrepareItem(material_id.to_u64()),
-        ),
-        U::CancelRasterPreparation => AppCommand::Raster(RasterCommand::Cancel),
         U::NewEvent => AppCommand::Event(EventCommand::New {
             slides_root: adapter.slides_root()?,
         }),
@@ -759,29 +740,14 @@ pub fn map_user_command(
             max_parallel: limits.max_parallel,
             rate_mbit: limits.rate_mbit,
         }),
-        U::RecheckRaster {
-            agent_id,
-            material_key,
-            profile,
-            export_version,
-            slide,
-        } => AppCommand::Sync(SyncCommand::RecheckRaster {
-            agent_id,
-            material_key,
-            profile,
-            export_version,
-            slide,
-        }),
         U::OfflineExport {
             destination,
             material_ids,
             include_original,
-            include_raster,
         } => AppCommand::OfflineExport(OfflineExportCommand::Export {
             destination,
             selected: material_ids.iter().map(MaterialId::to_u64).collect(),
             include_original,
-            include_raster,
         }),
         U::CancelOfflineExport { generation } => {
             AppCommand::OfflineExport(OfflineExportCommand::Cancel {

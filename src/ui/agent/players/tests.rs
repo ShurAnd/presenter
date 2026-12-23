@@ -35,7 +35,7 @@ fn open_request(
 }
 
 #[test]
-fn production_open_preserves_identity_for_every_non_raster_agent_engine() {
+fn production_open_preserves_identity_for_every_agent_engine() {
     for (kind, display_mode, engine) in [
         (MaterialKind::Image, DisplayMode::Native, EngineKind::Image),
         (MaterialKind::Pdf, DisplayMode::Native, EngineKind::Pdf),
@@ -86,7 +86,6 @@ fn production_unsupported_operations_are_explicit_per_adapter() {
     for (engine, command) in [
         (EngineKind::Image, PlayerCommand::Next),
         (EngineKind::Pdf, PlayerCommand::Play),
-        (EngineKind::Raster, PlayerCommand::Trigger(trigger_identity())),
         (EngineKind::Video, PlayerCommand::Next),
         (EngineKind::NativePowerPoint, PlayerCommand::LastViewed { slide: 1 }),
         (
@@ -108,7 +107,6 @@ fn production_unsupported_operations_are_explicit_per_adapter() {
         let file = material(kind);
         let display_mode = match engine {
             EngineKind::OoxmlPowerPoint => DisplayMode::Pse,
-            EngineKind::Raster => DisplayMode::Raster,
             _ => DisplayMode::Native,
         };
         let request = PlayerRequest {
@@ -201,15 +199,4 @@ fn pse_absolute_navigation_uses_bridge_instead_of_com_queue() {
     let operation = session.operations.last().unwrap();
     assert_eq!(operation.action, presentator_api::OoxmlPlayerAction::GoToSlide);
     assert_eq!(operation.target_slide, Some(2));
-}
-
-fn trigger_identity() -> presentator_core::interactive::TriggerIdentity {
-    presentator_core::interactive::TriggerIdentity {
-        presentation_sha256: "a".repeat(64),
-        slide_id: 256,
-        slide_number: 1,
-        shape_id: 6,
-        sequence_id: 1,
-        group_index: 0,
-    }
 }

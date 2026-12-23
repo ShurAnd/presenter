@@ -28,7 +28,6 @@ pub(crate) fn test_app() -> App {
         preview::PreviewCache::open_with_limits(&dir, 4 * 1024 * 1024, 128)
             .expect("тестовый кэш предпросмотра")
     };
-    let raster = raster::RasterPreparation::new(preview_cache.root());
     let preview = preview::PreviewEngine::new(preview_cache);
     let preview_worker = preview::PreviewWorker::new(out_tx.clone(), || {});
     let vinteo_config_path = {
@@ -212,7 +211,6 @@ pub(crate) fn test_app() -> App {
         material_identity: crate::materials::thumbnails::MaterialIdentityBook::default(),
         thumbnail_store: None,
         thumb_prep: crate::materials::material_prep::ThumbnailPrep::default(),
-        raster,
         offline: fleet::offline::ExportUi::default(),
         pdf_preview: pdf_preview::PdfPreview::new("hayro"),
         image_preview_generations: HashSet::new(),
@@ -228,7 +226,6 @@ pub(crate) fn test_app() -> App {
         preview_selected: None,
         preview_cache_reported: None,
         preview_slide_reported: None,
-        raster_prepare_generation_reported: 0,
         offline_export_generation: 0,
         pending_offline_export: None,
         preview_lab_auto: false,

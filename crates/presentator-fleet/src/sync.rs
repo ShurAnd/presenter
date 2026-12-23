@@ -6,7 +6,6 @@
 //! целиком не загружается.
 
 use super::protocol::{ControllerToAgent, FileMeta, FileOfferResult};
-use super::raster::RasterSlideMetadata;
 use super::transfer::{encode_chunk, sha256_file_cancellable, CHUNK_BYTES, MAX_FILE_BYTES};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek};
@@ -204,29 +203,6 @@ pub struct MaterialSource {
     pub path: PathBuf,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum RasterPriority {
-    Current,
-    Next,
-    Previous,
-    #[default]
-    Other,
-}
-
-/// Производный PNG существующего материала. `targets == None` означает все
-/// подключённые совместимые Agent; список задаёт адресную синхронизацию.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RasterSource {
-    pub key: String,
-    pub material_key: String,
-    pub name: String,
-    pub path: PathBuf,
-    pub mtime_ms: u64,
-    pub metadata: RasterSlideMetadata,
-    pub priority: RasterPriority,
-    pub targets: Option<HashSet<String>>,
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileStatus {
     pub ready: usize,
@@ -273,47 +249,10 @@ pub struct MaterialStatus {
     pub agents: HashMap<String, MaterialAgentStatus>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-#[allow(dead_code)] // NotRequested/Preparing используются API подготовки 7.IMG.3
-pub enum RasterSlideTransferState {
-    NotRequested,
-    Preparing,
-    Pending,
-    Transferring,
-    Ready,
-    Failed(String),
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct RasterAgentStatus {
-    pub ready: usize,
-    pub total: usize,
-    /// Изображение ранее было подтверждено, но требует проверки в новой сессии.
-    pub known: usize,
-    pub online: bool,
-    pub active: bool,
-    pub failed: usize,
-    pub last_error: Option<String>,
-    pub slides: HashMap<u32, RasterSlideTransferState>,
-    /// Пути удерживаемых staging-файлов; используются только для очистки Controller.
-    pub active_paths: HashSet<PathBuf>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct RasterMaterialStatus {
-    pub material_key: String,
-    pub presentation_sha256: String,
-    pub profile: String,
-    pub export_version: u32,
-    pub total_slides: u32,
-    pub agents: HashMap<String, RasterAgentStatus>,
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub files: HashMap<String, FileStatus>,
     pub materials: HashMap<String, MaterialStatus>,
-    pub raster: HashMap<String, RasterMaterialStatus>,
     pub errors: usize,
     pub error_agents: usize,
     pub capable_agents: usize,
@@ -327,46 +266,7 @@ pub struct Snapshot {
     pub retiring_workers: usize,
     /// Все разрешённые worker slots заняты; новые передачи временно не запускаются.
     pub worker_budget_exhausted: bool,
-    pub raster_capable_agents: usize,
     pub unsupported_agents: usize,
-}
-
-impl Snapshot {
-    pub fn raster_slide(
-        &self,
-        material_key: &str,
-        agent_id: &str,
-        slide: u32,
-    ) -> Option<&RasterSlideTransferState> {
-        self.raster
-            .values()
-            .find(|status| status.material_key == material_key)
-            .and_then(|status| status.agents.get(agent_id))
-            .and_then(|agent| agent.slides.get(&slide))
-    }
-
-    /// Готовность конкретного PNG с полной Raster-идентичностью исходника,
-    /// профиля и версии экспорта. Номер слайда без этих полей не доказательство.
-    pub fn raster_slide_checked(
-        &self,
-        material_key: &str,
-        presentation_sha256: &str,
-        profile: &str,
-        export_version: u32,
-        agent_id: &str,
-        slide: u32,
-    ) -> Option<&RasterSlideTransferState> {
-        self.raster
-            .values()
-            .find(|status| {
-                status.material_key == material_key
-                    && status.presentation_sha256.eq_ignore_ascii_case(presentation_sha256)
-                    && status.profile == profile
-                    && status.export_version == export_version
-            })
-            .and_then(|status| status.agents.get(agent_id))
-            .and_then(|agent| agent.slides.get(&slide))
-    }
 }
 
 /// Запрос на отмену конкретной передачи. Идёт отдельным bounded каналом:
@@ -419,19 +319,10 @@ pub enum Input {
         materials: Vec<MaterialSource>,
         generations: HashMap<String, u64>,
     },
-    SetRasterTasks(Vec<RasterSource>),
-    RecheckRaster {
-        agent_id: String,
-        material_key: String,
-        profile: String,
-        export_version: u32,
-        slide: u32,
-    },
     AgentOnline {
         agent_id: String,
         session_id: u64,
         file_transfer: bool,
-        raster_slides: bool,
         resume_transfer: bool,
         io: SessionIo,
     },
@@ -519,22 +410,14 @@ enum FileState {
     Failed(String),
 }
 
-#[derive(Clone, Debug)]
-struct RasterFileState {
-    metadata: RasterSlideMetadata,
-    state: FileState,
-}
-
 struct AgentConn {
     session_id: u64,
     capable: bool,
-    raster_capable: bool,
     resume_capable: bool,
     io: SessionIo,
     files: HashMap<String, FileState>,
     /// Подтверждённые наличия объектов, переживающие текущую сессию.
     known: HashSet<String>,
-    raster_files: HashMap<String, RasterFileState>,
     active: Option<Active>,
     /// Отмена отправлена, ждём подтверждения освобождения ресурсов Agent.
     cancelling: Option<CancelPending>,
@@ -544,7 +427,6 @@ struct AgentConn {
 /// Не содержит session_id/io и не считается доказательством текущей готовности.
 struct KnownAgent {
     capable: bool,
-    raster_capable: bool,
     files: HashSet<String>,
 }
 
@@ -559,8 +441,6 @@ struct Active {
     key: String,
     sha: String,
     size: u64,
-    path: PathBuf,
-    raster: Option<RasterSlideMetadata>,
     cancel: Arc<AtomicBool>,
     decision: Sender<Decision>,
     deadline: Instant,
@@ -620,13 +500,11 @@ impl Handle {
             snapshot: snapshot.clone(),
             wake,
             materials: Vec::new(),
-            raster_tasks: Vec::new(),
             agents: HashMap::new(),
             offline_known: HashMap::new(),
             next_transfer: 1,
             max_parallel,
             bandwidth: Arc::new(BandwidthLimiter::new(rate_bps)),
-            raster_turn: false,
             hash_tx: None,
             hash_join: None,
             stop: stop.clone(),
@@ -658,34 +536,6 @@ impl Handle {
     #[cfg(any(test, debug_assertions))]
     pub fn set_materials(&self, materials: Vec<MaterialSource>) {
         let _ = self.set_materials_with_generations(materials, HashMap::new());
-    }
-
-    pub fn set_raster_tasks(&self, tasks: Vec<RasterSource>) -> Result<(), String> {
-        self.tx
-            .try_send(Input::SetRasterTasks(tasks))
-            .map_err(|error| format!("sync input недоступен: {error}"))
-    }
-
-    /// Проверить ранее доставленный PNG на конкретном Agent заново. Сбрасывает
-    /// локальное Ready в Unknown и запускает существующий Offer/Verify; если
-    /// файл был вытеснен или повреждён, Agent ответит NeedUpload.
-    pub fn recheck_raster_slide(
-        &self,
-        agent_id: String,
-        material_key: String,
-        profile: String,
-        export_version: u32,
-        slide: u32,
-    ) -> Result<(), String> {
-        self.tx
-            .try_send(Input::RecheckRaster {
-                agent_id,
-                material_key,
-                profile,
-                export_version,
-                slide,
-            })
-            .map_err(|error| format!("sync input недоступен: {error}"))
     }
 
     pub fn retry(&self) -> Result<(), String> {
@@ -827,42 +677,17 @@ fn request_cancel(agent: &mut AgentConn, transfer_id: u64, reason: &str) {
     });
 }
 
-/// 7.6.4.5/3.2: порядок проходов и лимит обычных материалов. При
-/// max_parallel=1 проходы чередуются, чтобы Raster не голодал; при этом
-/// raster pass выполняется даже после заполнения normal limit.
-fn schedule_plan(
-    raster_waiting: bool,
-    max_parallel: usize,
-    raster_turn: &mut bool
-) -> (usize, [bool; 2]) {
-    let normal_limit = if raster_waiting {
-        max_parallel.saturating_sub(1).max(1)
-    } else {
-        max_parallel
-    };
-    let order = if max_parallel <= 1 && raster_waiting {
-        let order = if *raster_turn { [true, false] } else { [false, true] };
-        *raster_turn = !*raster_turn;
-        order
-    } else {
-        [false, true]
-    };
-    (normal_limit, order)
-}
-
 struct Manager {
     rx: Receiver<Input>,
     tx: InputSender,
     snapshot: Arc<Mutex<Snapshot>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     materials: Vec<Material>,
-    raster_tasks: Vec<RasterSource>,
     agents: HashMap<String, AgentConn>,
     offline_known: HashMap<String, KnownAgent>,
     next_transfer: u64,
     max_parallel: usize,
     bandwidth: Arc<BandwidthLimiter>,
-    raster_turn: bool,
     hash_tx: Option<SyncSender<HashJob>>,
     hash_join: Option<std::thread::JoinHandle<()>>,
     stop: Arc<AtomicBool>,
@@ -894,12 +719,8 @@ impl Manager {
                     materials,
                     generations,
                 }) => self.set_materials(materials, generations),
-                Ok(Input::SetRasterTasks(tasks)) => self.set_raster_tasks(tasks),
-                Ok(Input::RecheckRaster { agent_id, material_key, profile, export_version, slide }) => {
-                    self.recheck_raster(&agent_id, &material_key, &profile, export_version, slide);
-                }
-                Ok(Input::AgentOnline { agent_id, session_id, file_transfer, raster_slides, resume_transfer, io }) => {
-                    self.agent_online(agent_id, session_id, file_transfer, raster_slides, resume_transfer, io);
+                Ok(Input::AgentOnline { agent_id, session_id, file_transfer, resume_transfer, io }) => {
+                    self.agent_online(agent_id, session_id, file_transfer, resume_transfer, io);
                 }
                 Ok(Input::AgentOffline { agent_id, session_id }) => self.agent_offline(&agent_id, session_id),
                 Ok(Input::AgentRemoved { agent_id }) => self.agent_removed(&agent_id),
@@ -1114,69 +935,6 @@ impl Manager {
         self.publish(true);
     }
 
-    fn recheck_raster(
-        &mut self,
-        agent_id: &str,
-        material_key: &str,
-        profile: &str,
-        export_version: u32,
-        slide: u32,
-    ) {
-        let Some(task) = self.raster_tasks.iter().find(|task| {
-            task.material_key == material_key
-                && task.metadata.profile == profile
-                && task.metadata.export_version == export_version
-                && task.metadata.slide == slide
-        }) else {
-            return;
-        };
-        let key = task.key.clone();
-        let Some(agent) = self.agents.get_mut(agent_id) else { return };
-        if agent.active.as_ref().is_some_and(|active| active.key == key) {
-            return;
-        }
-        if let Some(state) = agent.raster_files.get_mut(&key) {
-            state.state = FileState::Unknown;
-        }
-        presentator_diagnostics::jlog!(
-            "[FileSync] RASTER_RECHECK agent={agent_id} material={material_key} slide={slide} profile={profile} v{export_version}"
-        );
-        self.publish(true);
-    }
-
-    fn set_raster_tasks(&mut self, tasks: Vec<RasterSource>) {
-        let desired: HashMap<String, RasterSlideMetadata> = tasks
-            .iter()
-            .map(|task| (task.key.clone(), task.metadata.clone()))
-            .collect();
-        let removed: Vec<String> = self
-            .raster_tasks
-            .iter()
-            .filter(|task| desired.get(&task.key) != Some(&task.metadata))
-            .map(|task| task.key.clone())
-            .collect();
-        self.raster_tasks = tasks;
-        for agent in self.agents.values_mut() {
-            agent.raster_files.retain(|key, state| {
-                desired.get(key) == Some(&state.metadata)
-            });
-            let stale_active = agent.active.as_ref().is_some_and(|active| {
-                active.raster.as_ref().is_some_and(|metadata| {
-                    desired.get(&active.key) != Some(metadata)
-                })
-            });
-            if stale_active {
-                let active = agent.active.take().expect("active checked");
-                request_cancel(agent, active.transfer_id, "Raster-задание устарело");
-                halt_active(&self.workers, active);
-            }
-        }
-        for key in removed {
-            presentator_diagnostics::jlog!("[FileSync] RASTER_CANCEL key={key}");
-        }
-        self.publish(true);
-    }
-
     fn hash_pending_materials(&mut self) {
         for m in self.materials.iter_mut() {
             if m.sha.is_some() || m.hashing || m.local_error.is_some() {
@@ -1282,7 +1040,7 @@ impl Manager {
         self.publish(true);
     }
 
-    fn agent_online(&mut self, agent_id: String, session_id: u64, file_transfer: bool, raster_slides: bool, resume_transfer: bool, io: SessionIo) {
+    fn agent_online(&mut self, agent_id: String, session_id: u64, file_transfer: bool, resume_transfer: bool, io: SessionIo) {
         // Перед сверкой кэша нового Agent проверяем актуальность источников:
         // старый Cached не должен относиться к уже изменённому файлу.
         self.refresh_materials();
@@ -1302,12 +1060,10 @@ impl Manager {
         self.agents.insert(agent_id, AgentConn {
             session_id,
             capable: file_transfer,
-            raster_capable: file_transfer && raster_slides,
             resume_capable: file_transfer && resume_transfer,
             io,
             files: HashMap::new(),
             known,
-            raster_files: HashMap::new(),
             active: None,
             cancelling: None,
         });
@@ -1323,14 +1079,12 @@ impl Manager {
             halt_active(&self.workers, active);
         }
         let agent = self.agents.remove(agent_id).expect("agent checked");
-        if agent.capable || agent.raster_capable {
+        if agent.capable {
             let entry = self.offline_known.entry(agent_id.to_string()).or_insert_with(|| KnownAgent {
                 capable: false,
-                raster_capable: false,
                 files: HashSet::new()
             });
             entry.capable |= agent.capable;
-            entry.raster_capable |= agent.raster_capable;
             entry.files.extend(agent.known);
         }
         self.publish(true);
@@ -1360,51 +1114,38 @@ impl Manager {
         if agent.session_id != session_id {
             return;
         }
-        // Подтверждение освобождения после отмены: Agent присылает FileFailed
-        // (в том числе для отменённого pending_finish), реже — запоздавший
-        // FileReady. Ресурсы освобождены, следующую передачу можно планировать.
         let cancel_ack = match &response {
             TransferResponse::Failed { transfer_id, .. } | TransferResponse::Ready { transfer_id, .. } => {
-                agent.cancelling.as_ref().is_some_and(|c| c.transfer_id == *transfer_id)
+                agent.cancelling.as_ref().is_some_and(|cancel| cancel.transfer_id == *transfer_id)
             }
             _ => false,
         };
         if cancel_ack {
-            let id = agent.cancelling.as_ref().map(|c| c.transfer_id).unwrap_or(0);
+            let id = agent.cancelling.as_ref().map_or(0, |cancel| cancel.transfer_id);
             agent.cancelling = None;
             presentator_diagnostics::jlog!("[FileSync] CANCEL_ACK agent={agent_id} transfer={id}");
             self.publish(true);
             return;
         }
         let Some(mut active) = agent.active.take() else { return };
-        let tid = active.transfer_id;
+        let transfer_id = active.transfer_id;
         let sha = active.sha.clone();
         let key = active.key.clone();
-        let raster = active.raster.clone();
-        let path = active.path.clone();
-        let source_current = || {
-            if let Some(metadata) = &raster {
-                raster_source_current(&self.raster_tasks, &key, metadata, &path)
-            } else {
-                material_source_current(&self.materials, &key, &sha)
-            }
-        };
-        let mut stale: Option<(String, String, Option<RasterSlideMetadata>)> = None;
+        let source_current = || material_source_current(&self.materials, &key, &sha);
+        let mut stale = false;
         match response {
-            TransferResponse::OfferResult { transfer_id, result } if transfer_id == tid => match result {
+            TransferResponse::OfferResult { transfer_id: id, result } if id == transfer_id => match result {
                 FileOfferResult::Cached => {
                     halt_active(&self.workers, active);
                     if source_current() {
                         agent.known.insert(sha.clone());
-                        record_active_result(agent, key, sha.clone(), raster, FileState::Ready);
+                        record_active_result(agent, sha.clone(), FileState::Ready);
                         presentator_diagnostics::jlog!("[FileSync] CACHED agent={agent_id} sha={}", &sha[..sha.len().min(12)]);
                     } else {
-                        stale = Some((key.clone(), sha.clone(), raster.clone()));
+                        stale = true;
                     }
                 }
                 FileOfferResult::NeedUpload => {
-                    // Agent явно сообщил, что проверенного объекта нет:
-                    // историческое подтверждение больше не действительно.
                     agent.known.remove(&sha);
                     active.phase = Phase::Uploading;
                     active.deadline = Instant::now() + TRANSFER_TIMEOUT;
@@ -1417,20 +1158,10 @@ impl Manager {
                     let valid = agent.resume_capable && offset > 0 && offset <= active.size;
                     if !valid {
                         halt_active(&self.workers, active);
-                        record_active_result(
-                            agent,
-                            key,
-                            sha,
-                            raster,
-                            FileState::Failed("некорректное смещение докачки".into())
-                        );
+                        record_active_result(agent, sha.clone(), FileState::Failed("некорректное смещение докачки".into()));
                     } else {
                         active.resume_from = offset;
-                        active.percent = offset
-                            .saturating_mul(100)
-                            .checked_div(active.size.max(1))
-                            .unwrap_or(0)
-                            .min(99) as u8;
+                        active.percent = offset.saturating_mul(100).checked_div(active.size.max(1)).unwrap_or(0).min(99) as u8;
                         active.phase = Phase::Uploading;
                         active.deadline = Instant::now() + TRANSFER_TIMEOUT;
                         let _ = active.decision.send(Decision::Resume(offset));
@@ -1441,30 +1172,24 @@ impl Manager {
                 }
                 FileOfferResult::Rejected(reason) => {
                     halt_active(&self.workers, active);
-                    record_active_result(agent, key, sha, raster, FileState::Failed(reason));
+                    record_active_result(agent, sha.clone(), FileState::Failed(reason));
                 }
             },
-            TransferResponse::Ready { transfer_id, sha256 } if transfer_id == tid => {
+            TransferResponse::Ready { transfer_id: id, sha256 } if id == transfer_id => {
                 halt_active(&self.workers, active);
                 if !source_current() {
-                    stale = Some((key.clone(), sha.clone(), raster.clone()));
+                    stale = true;
                 } else if sha256.eq_ignore_ascii_case(&sha) {
                     agent.known.insert(sha.clone());
-                    record_active_result(agent, key, sha.clone(), raster, FileState::Ready);
+                    record_active_result(agent, sha.clone(), FileState::Ready);
                     presentator_diagnostics::jlog!("[FileSync] READY agent={agent_id} sha={}", &sha[..sha.len().min(12)]);
                 } else {
-                    record_active_result(
-                        agent,
-                        key,
-                        sha,
-                        raster,
-                        FileState::Failed("неверный SHA-256 в подтверждении".into()),
-                    );
+                    record_active_result(agent, sha.clone(), FileState::Failed("неверный SHA-256 в подтверждении".into()));
                 }
             }
-            TransferResponse::Failed { transfer_id, reason } if transfer_id == tid => {
+            TransferResponse::Failed { transfer_id: id, reason } if id == transfer_id => {
                 halt_active(&self.workers, active);
-                record_active_result(agent, key, sha.clone(), raster, FileState::Failed(reason.clone()));
+                record_active_result(agent, sha.clone(), FileState::Failed(reason.clone()));
                 presentator_diagnostics::jlog!("[FileSync] FAILED agent={agent_id} sha={} reason={reason}", &sha[..sha.len().min(12)]);
             }
             _ => {
@@ -1472,19 +1197,8 @@ impl Manager {
                 return;
             }
         }
-        if let Some((key, sha, raster)) = stale {
-            if let Some(metadata) = raster {
-                record_active_result(
-                    agent,
-                    key,
-                    sha,
-                    Some(metadata),
-                    FileState::Failed("источник Raster изменился".into()),
-                );
-                self.publish(true);
-            } else {
-                self.invalidate_stale_source(&key, &sha);
-            }
+        if stale {
+            self.invalidate_stale_source(&key, &sha);
             return;
         }
         self.publish(true);
@@ -1515,58 +1229,44 @@ impl Manager {
 
     fn local_fail(&mut self, agent_id: &str, session_id: u64, transfer_id: u64, reason: &str) {
         let Some(agent) = self.agents.get_mut(agent_id) else { return };
-        if agent.session_id != session_id || agent.active.as_ref().is_none_or(|a| a.transfer_id != transfer_id) {
+        if agent.session_id != session_id || agent.active.as_ref().is_none_or(|active| active.transfer_id != transfer_id) {
             return;
         }
         let Some(active) = agent.active.take() else { return };
-        let key = active.key.clone();
         let sha = active.sha.clone();
-        let raster = active.raster.clone();
         request_cancel(agent, transfer_id, "ошибка Controller при передаче");
         halt_active(&self.workers, active);
-        record_active_result(agent, key, sha, raster, FileState::Failed(reason.into()));
+        record_active_result(agent, sha.clone(), FileState::Failed(reason.into()));
         presentator_diagnostics::jlog!("[FileSync] LOCAL_FAIL agent={agent_id} reason={reason}");
         self.publish(true);
     }
 
     fn source_changed(&mut self, agent_id: &str, session_id: u64, transfer_id: u64, key: &str) {
-        let (old_sha, raster) = {
+        let old_sha = {
             let Some(agent) = self.agents.get_mut(agent_id) else { return };
-            if agent.session_id != session_id || agent.active.as_ref().is_none_or(|a| a.transfer_id != transfer_id) {
+            if agent.session_id != session_id || agent.active.as_ref().is_none_or(|active| active.transfer_id != transfer_id) {
                 return;
             }
             let Some(active) = agent.active.take() else { return };
             let old_sha = active.sha.clone();
-            let raster = active.raster.clone();
             request_cancel(agent, transfer_id, "исходный файл изменился");
             halt_active(&self.workers, active);
-            if let Some(metadata) = raster.clone() {
-                record_active_result(
-                    agent,
-                    key.to_string(),
-                    old_sha.clone(),
-                    Some(metadata),
-                    FileState::Failed("источник Raster изменился".into()),
-                );
-            }
-            (old_sha, raster)
+            old_sha
         };
-        if raster.is_none() {
-            if let Some(m) = self.materials.iter_mut().find(|m| m.key == key) {
-                m.sha = None;
-                m.hashing = false;
-                m.local_error = None;
-            }
-            let still_used = self.materials.iter().any(|m| m.sha.as_deref() == Some(old_sha.as_str()));
-            if !still_used {
-                self.cancel_sha(&old_sha, "содержимое файла изменилось");
-                self.forget_known_sha(&old_sha);
-                for a in self.agents.values_mut() {
-                    a.files.remove(&old_sha);
-                }
-            }
-            self.hash_pending_materials();
+        if let Some(material) = self.materials.iter_mut().find(|material| material.key == key) {
+            material.sha = None;
+            material.hashing = false;
+            material.local_error = None;
         }
+        let still_used = self.materials.iter().any(|material| material.sha.as_deref() == Some(old_sha.as_str()));
+        if !still_used {
+            self.cancel_sha(&old_sha, "содержимое файла изменилось");
+            self.forget_known_sha(&old_sha);
+            for agent in self.agents.values_mut() {
+                agent.files.remove(&old_sha);
+            }
+        }
+        self.hash_pending_materials();
         presentator_diagnostics::jlog!("[FileSync] SOURCE_CHANGED key={key}");
         self.publish(true);
     }
@@ -1653,11 +1353,6 @@ impl Manager {
             for sha in keys {
                 agent.files.insert(sha, FileState::Unknown);
             }
-            for state in agent.raster_files.values_mut() {
-                if matches!(state.state, FileState::Failed(_)) {
-                    state.state = FileState::Unknown;
-                }
-            }
         }
         for m in self.materials.iter_mut() {
             if m.local_error.take().is_some() {
@@ -1727,30 +1422,21 @@ impl Manager {
     fn expire(&mut self) {
         let now = Instant::now();
         for agent in self.agents.values_mut() {
-            let expired = agent.active.as_ref().is_some_and(|a| now >= a.deadline);
-            if !expired {
+            if !agent.active.as_ref().is_some_and(|active| now >= active.deadline) {
                 continue;
             }
             let Some(active) = agent.active.take() else { continue };
-            let key = active.key.clone();
             let sha = active.sha.clone();
-            let raster = active.raster.clone();
             request_cancel(agent, active.transfer_id, "тайм-аут передачи");
             halt_active(&self.workers, active);
-            record_active_result(
-                agent,
-                key,
-                sha,
-                raster,
-                FileState::Failed("тайм-аут передачи".into()),
-            );
+            record_active_result(agent, sha.clone(), FileState::Failed("тайм-аут передачи".into()));
         }
     }
 
     fn cancel_sha(&mut self, sha: &str, reason: &str) {
         for agent in self.agents.values_mut() {
             let Some(active) = agent.active.take() else { continue };
-            if active.sha != sha || active.raster.is_some() {
+            if active.sha != sha {
                 agent.active = Some(active);
                 continue;
             }
@@ -1792,19 +1478,12 @@ impl Manager {
 
     fn schedule(&mut self) {
         self.reap_workers();
-        let retiring = self
-            .workers
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .transfers
-            .len();
-        let occupied = self.agents.values().filter(|agent| agent.active.is_some()).count()
-            + retiring;
+        let retiring = self.workers.lock().unwrap_or_else(|error| error.into_inner()).transfers.len();
+        let occupied = self.agents.values().filter(|agent| agent.active.is_some()).count() + retiring;
         if retiring > 0 && occupied >= self.max_parallel {
             if !self.worker_saturated {
                 presentator_diagnostics::jlog_critical!(
-                    "[FileSync] WORKER_BUDGET_EXHAUSTED occupied={occupied} retiring={retiring} limit={}",
-                    self.max_parallel
+                    "[FileSync] WORKER_BUDGET_EXHAUSTED occupied={occupied} retiring={retiring} limit={}", self.max_parallel
                 );
             }
             self.worker_saturated = true;
@@ -1814,100 +1493,29 @@ impl Manager {
         let mut active_count = occupied;
         let mut agent_ids: Vec<String> = self.agents.keys().cloned().collect();
         agent_ids.sort();
-        // Обычные материалы не занимают последний слот, если есть Raster-задачи:
-        // это не позволяет потоку PNG голодать. Raster использует все слоты.
-        let raster_waiting = self.agents.iter().any(|(agent_id, agent)| {
-            agent.raster_capable
-                && self.raster_tasks.iter().any(|task| {
-                    task.targets
-                        .as_ref()
-                        .is_none_or(|targets| targets.contains(agent_id.as_str()))
-                        && matches!(
-                            agent.raster_files.get(&task.key),
-                            None | Some(RasterFileState { state: FileState::Unknown, .. })
-                        )
-                })
-        });
-        let (normal_limit, order) =
-            schedule_plan(raster_waiting, self.max_parallel, &mut self.raster_turn);
-        for raster_pass in order {
-            let limit = if raster_pass { self.max_parallel } else { normal_limit };
-            if active_count >= limit {
-                if raster_pass {
-                    break;
-                }
+        for agent_id in agent_ids {
+            if active_count >= self.max_parallel {
+                break;
+            }
+            let Some(agent) = self.agents.get(&agent_id) else { continue };
+            if !agent.capable || agent.active.is_some() || agent.cancelling.is_some() {
                 continue;
             }
-            for agent_id in &agent_ids {
-                if active_count >= limit {
-                    break;
-                }
-                let Some(agent) = self.agents.get(agent_id) else { continue };
-                if agent.active.is_some() || agent.cancelling.is_some() {
-                    continue;
-                }
-                let candidate = if !raster_pass {
-                    if !agent.capable {
-                        continue;
-                    }
-                    self.materials
-                        .iter()
-                        .filter(|material| material.sha.is_some())
-                        .find(|material| {
-                            matches!(
-                                agent.files.get(material.sha.as_deref().expect("checked")),
-                                None | Some(FileState::Unknown)
-                            )
-                        })
-                        .map(|material| TransferCandidate {
-                            key: material.key.clone(),
-                            name: material.name.clone(),
-                            path: material.path.clone(),
-                            size: material.size,
-                            mtime_ms: material.mtime_ms,
-                            sha: material.sha.clone().expect("checked"),
-                            raster: None,
-
-                        })
-                } else {
-                    if !agent.raster_capable {
-                        continue;
-                    }
-                    let mut tasks: Vec<&RasterSource> = self
-                        .raster_tasks
-                        .iter()
-                        .filter(|task| {
-                            task.targets.as_ref().is_none_or(|targets| targets.contains(agent_id))
-                                && matches!(
-                                    agent.raster_files.get(&task.key),
-                                    None | Some(RasterFileState { state: FileState::Unknown, .. })
-                                )
-                        })
-                        .collect();
-                    tasks.sort_by_key(|task| (task.priority, task.metadata.slide, task.key.clone()));
-                    tasks.first().map(|task| TransferCandidate {
-                        key: task.key.clone(),
-                        name: task.name.clone(),
-                        path: task.path.clone(),
-                        size: task.metadata.image_size,
-                        mtime_ms: task.mtime_ms,
-                        sha: task.metadata.image_sha256.clone(),
-                        raster: Some(task.metadata.clone()),
-
-                    })
-                };
-                let Some(candidate) = candidate else { continue };
-                let agent = self.agents.get_mut(agent_id).expect("agent exists");
-                Self::start_candidate(
-                    &self.tx,
-                    &mut self.next_transfer,
-                    agent_id,
-                    agent,
-                    candidate,
-                    self.bandwidth.clone(),
-                );
-                active_count += 1;
-            }
+            let candidate = self.materials.iter()
+                .filter(|material| material.sha.is_some())
+                .find(|material| matches!(agent.files.get(material.sha.as_deref().expect("checked")), None | Some(FileState::Unknown)))
+                .map(|material| TransferCandidate {
+                    key: material.key.clone(),
+                    name: material.name.clone(),
+                    path: material.path.clone(),
+                    size: material.size,
+                    mtime_ms: material.mtime_ms,
+                    sha: material.sha.clone().expect("checked"),
+                });
+            let Some(candidate) = candidate else { continue };
+            let agent = self.agents.get_mut(&agent_id).expect("agent exists");
+            Self::start_candidate(&self.tx, &mut self.next_transfer, &agent_id, agent, candidate, self.bandwidth.clone());
+            active_count += 1;
         }
     }
 
@@ -1925,65 +1533,28 @@ impl Manager {
         let cancel = Arc::new(AtomicBool::new(false));
         let tx = sync.clone();
         let io = agent.io.clone();
-        let meta = FileMeta {
-            sha256: candidate.sha.clone(),
-            size: candidate.size,
-            name: candidate.name.clone(),
-        };
+        let meta = FileMeta { sha256: candidate.sha.clone(), size: candidate.size, name: candidate.name.clone() };
         let path = candidate.path.clone();
         let cancel2 = cancel.clone();
         let agent2 = agent_id.to_string();
         let key2 = candidate.key.clone();
-        let raster = candidate.raster.clone();
-        let worker_raster = raster.clone();
-        let thread = std::thread::Builder::new()
-            .name(if raster.is_some() { "raster-send".into() } else { "file-send".into() })
-            .spawn(move || {
-                transfer_worker(
-                    transfer_id,
-                    agent2,
-                    key2,
-                    io,
-                    meta,
-                    path,
-                    candidate.size,
-                    candidate.mtime_ms,
-                    worker_raster,
-                    decision_rx,
-                    cancel2,
-                    tx,
-                    bandwidth,
-                )
-            })
-            .ok();
+        let thread = std::thread::Builder::new().name("file-send".into()).spawn(move || {
+            transfer_worker(
+                transfer_id, agent2, key2, io, meta, path, candidate.size, candidate.mtime_ms,
+                decision_rx, cancel2, tx, bandwidth,
+            )
+        }).ok();
         if thread.is_none() {
-            presentator_diagnostics::jlog_critical!(
-                "[FileSync] WORKER_UNAVAILABLE agent={agent_id} transfer={transfer_id}"
-            );
-            record_active_result(
-                agent,
-                candidate.key,
-                candidate.sha,
-                candidate.raster,
-                FileState::Failed("файловый worker недоступен".into()),
-            );
+            presentator_diagnostics::jlog_critical!("[FileSync] WORKER_UNAVAILABLE agent={agent_id} transfer={transfer_id}");
+            record_active_result(agent, candidate.sha, FileState::Failed("файловый worker недоступен".into()));
             return;
         }
-        if let Some(metadata) = &raster {
-            agent.raster_files.insert(
-                candidate.key.clone(),
-                RasterFileState { metadata: metadata.clone(), state: FileState::Unknown },
-            );
-        } else {
-            agent.files.insert(candidate.sha.clone(), FileState::Unknown);
-        }
+        agent.files.insert(candidate.sha.clone(), FileState::Unknown);
         agent.active = Some(Active {
             transfer_id,
             key: candidate.key,
             sha: candidate.sha.clone(),
             size: candidate.size,
-            path: candidate.path,
-            raster,
             cancel,
             decision: decision_tx,
             deadline: Instant::now() + TRANSFER_TIMEOUT,
@@ -1992,11 +1563,7 @@ impl Manager {
             resume_from: 0,
             thread,
         });
-        presentator_diagnostics::jlog!(
-            "[FileSync] START agent={agent_id} transfer={transfer_id} sha={} raster={}",
-            &candidate.sha[..candidate.sha.len().min(12)],
-            candidate.raster.is_some()
-        );
+        presentator_diagnostics::jlog!("[FileSync] START agent={agent_id} transfer={transfer_id} sha={}", &candidate.sha[..candidate.sha.len().min(12)]);
     }
 
     fn publish(&mut self, force: bool) {
@@ -2013,16 +1580,6 @@ impl Manager {
         let online_total = online_capable.len();
         let total = online_total + offline_capable.len();
         let unsupported = self.agents.values().filter(|agent| !agent.capable).count();
-        let raster_capable_agents = self
-            .agents
-            .values()
-            .filter(|agent| agent.raster_capable)
-            .count()
-            + self
-                .offline_known
-                .values()
-                .filter(|agent| agent.raster_capable)
-                .count();
         let mut files = HashMap::new();
         let mut materials = HashMap::new();
         let mut errors = 0usize;
@@ -2074,9 +1631,7 @@ impl Manager {
                     if agent_status.known {
                         st.known += 1;
                     }
-                    let active = agent.active.as_ref().filter(|active| {
-                        active.raster.is_none() && active.key == m.key
-                    });
+                    let active = agent.active.as_ref().filter(|active| active.key == m.key);
                     if let Some(active) = active {
                         st.active = true;
                         st.percent = active.percent;
@@ -2111,79 +1666,6 @@ impl Manager {
             materials.insert(m.key.clone(), material);
         }
 
-        let mut raster: HashMap<String, RasterMaterialStatus> = HashMap::new();
-        for task in &self.raster_tasks {
-            let status_key = format!(
-                "{}:{}:v{}",
-                task.material_key, task.metadata.profile, task.metadata.export_version
-            );
-            let status = raster.entry(status_key).or_insert_with(|| RasterMaterialStatus {
-                material_key: task.material_key.clone(),
-                presentation_sha256: task.metadata.presentation_sha256.clone(),
-                profile: task.metadata.profile.clone(),
-                export_version: task.metadata.export_version,
-                total_slides: task.metadata.total_slides,
-                agents: HashMap::new(),
-            });
-            for (agent_id, agent) in self.agents.iter().filter(|(agent_id, agent)| {
-                agent.raster_capable
-                    && task.targets.as_ref().is_none_or(|targets| targets.contains(agent_id.as_str()))
-            }) {
-                let known = agent.known.contains(&task.metadata.image_sha256);
-                let agent_status = status.agents.entry(agent_id.clone()).or_insert_with(|| {
-                    RasterAgentStatus {
-                        total: status.total_slides as usize,
-                        online: true,
-                        ..Default::default()
-                    }
-                });
-                agent_status.online = true;
-                if known {
-                    agent_status.known = agent_status.known.max(1);
-                }
-                if agent.active.as_ref().is_some_and(|active| active.key == task.key) {
-                    agent_status.active = true;
-                    agent_status.active_paths.insert(task.path.clone());
-                    agent_status.slides.insert(task.metadata.slide, RasterSlideTransferState::Transferring);
-                    continue;
-                }
-                match agent.raster_files.get(&task.key) {
-                    Some(RasterFileState { state: FileState::Ready, .. }) => {
-                        agent_status.ready += 1;
-                        agent_status.slides.insert(task.metadata.slide, RasterSlideTransferState::Ready);
-                    }
-                    Some(RasterFileState { state: FileState::Failed(reason), .. }) => {
-                        agent_status.failed += 1;
-                        agent_status.last_error = Some(reason.clone());
-                        agent_status.slides.insert(
-                            task.metadata.slide,
-                            RasterSlideTransferState::Failed(reason.clone()),
-                        );
-                    }
-                    _ => {
-                        agent_status.slides.insert(task.metadata.slide, RasterSlideTransferState::Pending);
-                    }
-                }
-            }
-            for (agent_id, agent) in self.offline_known.iter().filter(|(agent_id, agent)| {
-                agent.raster_capable
-                    && task.targets.as_ref().is_none_or(|targets| targets.contains(agent_id.as_str()))
-            }) {
-                let known = agent.files.contains(&task.metadata.image_sha256);
-                if !known {
-                    continue;
-                }
-                let agent_status = status.agents.entry(agent_id.clone()).or_insert_with(|| {
-                    RasterAgentStatus {
-                        total: status.total_slides as usize,
-                        online: false,
-                        ..Default::default()
-                    }
-                });
-                agent_status.known = agent_status.known.max(1);
-                agent_status.slides.insert(task.metadata.slide, RasterSlideTransferState::Pending);
-            }
-        }
         let retiring_workers = self
             .workers
             .lock()
@@ -2195,7 +1677,6 @@ impl Manager {
         let next = Snapshot {
             files,
             materials,
-            raster,
             errors,
             error_agents: error_agents.len(),
             capable_agents: total,
@@ -2204,7 +1685,6 @@ impl Manager {
             active_transfers: active_workers,
             retiring_workers,
             worker_budget_exhausted: self.worker_saturated,
-            raster_capable_agents,
             unsupported_agents: unsupported,
         };
         let changed = {
@@ -2256,26 +1736,10 @@ struct TransferCandidate {
     size: u64,
     mtime_ms: u64,
     sha: String,
-    raster: Option<RasterSlideMetadata>,
-
 }
 
-fn record_active_result(
-    agent: &mut AgentConn,
-    key: String,
-    sha: String,
-    raster: Option<RasterSlideMetadata>,
-    state: FileState,
-) {
-    let ready = matches!(state, FileState::Ready);
-    if let Some(metadata) = raster {
-        agent.raster_files.insert(key, RasterFileState { metadata, state });
-        if ready {
-            agent.files.insert(sha, FileState::Ready);
-        }
-    } else {
-        agent.files.insert(sha, state);
-    }
+fn record_active_result(agent: &mut AgentConn, sha: String, state: FileState) {
+    agent.files.insert(sha, state);
 }
 
 struct HashDone {
@@ -2338,20 +1802,6 @@ fn material_source_current(materials: &[Material], key: &str, sha: &str) -> bool
     size == m.size && mtime == m.mtime_ms
 }
 
-fn raster_source_current(
-    tasks: &[RasterSource],
-    key: &str,
-    metadata: &RasterSlideMetadata,
-    path: &PathBuf,
-) -> bool {
-    let Some(task) = tasks.iter().find(|task| task.key == key) else { return false };
-    if &task.metadata != metadata || &task.path != path || metadata.validate().is_err() {
-        return false;
-    }
-    let (size, mtime) = meta(path);
-    size == metadata.image_size && mtime == task.mtime_ms
-}
-
 /// Отправить сообщение в ограниченный канал сессии, не блокируясь навсегда:
 /// при заполнении проверяем отмену и ждём освобождения слота.
 fn send_session<T>(
@@ -2386,13 +1836,12 @@ fn transfer_worker(
     path: PathBuf,
     size: u64,
     mtime_ms: u64,
-    raster: Option<RasterSlideMetadata>,
     decision: Receiver<Decision>,
     cancel: Arc<AtomicBool>,
     sync: InputSender,
     bandwidth: Arc<BandwidthLimiter>,
 ) {
-    let offer = ControllerToAgent::FileOffer { transfer_id, file: file_meta, raster };
+    let offer = ControllerToAgent::FileOffer { transfer_id, file: file_meta, raster: None };
     if send_session(&io.ctrl, offer, &cancel).is_err() {
         if !cancel.load(Ordering::SeqCst) {
             send_worker_fail(&sync, &agent_id, io.session_id, transfer_id, "сессия закрыта".into());
@@ -2539,388 +1988,3 @@ fn send_worker_fail(
 
 #[cfg(test)]
 mod tests;
-
-
-#[cfg(test)]
-mod raster_tests {
-    use super::*;
-    use crate::raster::{RasterSlideMetadata, RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
-    use sha2::{Digest, Sha256};
-
-    fn task(root: &PathBuf, item: u64, slide: u32, data: &[u8], priority: RasterPriority) -> RasterSource {
-        let path = root.join(format!("slide-{slide}.png"));
-        std::fs::write(&path, data).unwrap();
-        let sha = super::super::transfer::hex(&Sha256::digest(data));
-        let metadata = RasterSlideMetadata {
-            presentation_sha256: "a".repeat(64),
-            slide,
-            total_slides: 3,
-            profile: RASTER_PROFILE_1920X1080.into(),
-            export_version: RASTER_EXPORT_VERSION,
-            width: 1920,
-            height: 1080,
-            image_sha256: sha,
-            image_size: data.len() as u64,
-        };
-        RasterSource {
-            key: format!("r:i:{item}:s{slide}"),
-            material_key: format!("i:{item}"),
-            name: format!("slide-{slide}.png"),
-            mtime_ms: meta(&path).1,
-            path,
-            metadata,
-            priority,
-            targets: None,
-        }
-    }
-
-    fn online(
-        handle: &Handle,
-        agent_id: &str,
-        session_id: u64,
-        raster: bool,
-    ) -> (
-        tokio::sync::mpsc::Receiver<ControllerToAgent>,
-        tokio::sync::mpsc::Receiver<SessionData>,
-        tokio::sync::mpsc::Receiver<CancelRequest>,
-    ) {
-        let (ctrl_tx, ctrl_rx) = tokio::sync::mpsc::channel(16);
-        let (data_tx, data_rx) = tokio::sync::mpsc::channel(16);
-        let (cancel_tx, cancel_rx) = tokio::sync::mpsc::channel(64);
-        let (reset_tx, _reset_rx) = tokio::sync::mpsc::channel(64);
-        handle.sender().try_send(Input::AgentOnline {
-            agent_id: agent_id.into(),
-            session_id,
-            file_transfer: true,
-            raster_slides: raster,
-            resume_transfer: false,
-            io: SessionIo {
-                ctrl: ctrl_tx,
-                data: data_tx,
-                cancel: cancel_tx,
-                reset: reset_tx,
-                session_id,
-            },
-        }).unwrap();
-        (ctrl_rx, data_rx, cancel_rx)
-    }
-
-    fn offer(rx: &mut tokio::sync::mpsc::Receiver<ControllerToAgent>) -> (u64, FileMeta, Option<RasterSlideMetadata>) {
-        match super::tests::recv_tokio(rx, Duration::from_secs(5)).expect("FileOffer") {
-            ControllerToAgent::FileOffer { transfer_id, file, raster } => (transfer_id, file, raster),
-            other => panic!("ожидался FileOffer: {other:?}"),
-        }
-    }
-
-    fn cached(handle: &Handle, agent: &str, session: u64, transfer_id: u64) {
-        handle.sender().try_send(Input::Response {
-            agent_id: agent.into(),
-            session_id: session,
-            response: TransferResponse::OfferResult {
-                transfer_id,
-                result: FileOfferResult::Cached,
-            },
-        }).unwrap();
-    }
-
-    fn wait_slide(handle: &Handle, item: u64, slide: u32) -> RasterSlideTransferState {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let snapshot = handle.snapshot();
-            if let Some(state) = snapshot.raster_slide(&format!("i:{item}"), "agent", slide) {
-                if matches!(state, RasterSlideTransferState::Ready) {
-                    return state.clone();
-                }
-            }
-            assert!(Instant::now() < deadline, "слайд не готов: {:?}", handle.snapshot());
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    #[test]
-    fn original_precedes_raster_and_legacy_agent_receives_only_original() {
-        let root = super::tests::scratch("raster_capability");
-        let original = root.join("deck.pptx");
-        std::fs::write(&original, b"original").unwrap();
-        let handle = Handle::start(Arc::new(|| {}));
-        handle.set_materials(vec![MaterialSource {
-            key: "i:1".into(),
-            name: "deck.pptx".into(),
-            path: original,
-        }]);
-        let _ = handle.set_raster_tasks(vec![task(&root, 1, 1, b"png", RasterPriority::Current)]);
-        let (mut old_ctrl, _old_data, _old_cancel) = online(&handle, "old", 4, false);
-        let (old_id, old_file, old_raster) = offer(&mut old_ctrl);
-        assert_eq!(old_file.name, "deck.pptx");
-        assert!(old_raster.is_none());
-        cached(&handle, "old", 4, old_id);
-        assert!(super::tests::recv_tokio(&mut old_ctrl, Duration::from_millis(300)).is_none());
-
-        let (mut ctrl, _data, _cancel) = online(&handle, "agent", 1, true);
-        let (original_id, original_file, original_raster) = offer(&mut ctrl);
-        assert_eq!(original_file.name, "deck.pptx");
-        assert!(original_raster.is_none());
-        cached(&handle, "agent", 1, original_id);
-        super::tests::wait_ready(&handle, "i:1", 2);
-        let (_, png, raster) = offer(&mut ctrl);
-        assert_eq!(raster.unwrap().slide, 1);
-        assert!(png.name.ends_with(".png"));
-        let _ = handle.stop_async();
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn identical_png_gets_manifest_offer_without_duplicate_binary_transfer() {
-        let root = super::tests::scratch("raster_dedup");
-        let handle = Handle::start(Arc::new(|| {}));
-        let _ = handle.set_raster_tasks(vec![
-            task(&root, 1, 1, b"same png", RasterPriority::Other),
-            task(&root, 1, 2, b"same png", RasterPriority::Other),
-        ]);
-        let (mut ctrl, mut data, _cancel) = online(&handle, "agent", 1, true);
-        let (first_id, first_file, first) = offer(&mut ctrl);
-        assert_eq!(first.unwrap().slide, 1);
-        cached(&handle, "agent", 1, first_id);
-        wait_slide(&handle, 1, 1);
-        let (second_id, second_file, second) = offer(&mut ctrl);
-        assert_eq!(second.unwrap().slide, 2);
-        assert_eq!(first_file.sha256, second_file.sha256);
-        cached(&handle, "agent", 1, second_id);
-        wait_slide(&handle, 1, 2);
-        assert!(super::tests::recv_tokio(&mut data, Duration::from_millis(300)).is_none());
-        assert!(super::tests::recv_tokio(&mut ctrl, Duration::from_millis(300)).is_none());
-        let _ = handle.stop_async();
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn new_current_slide_wins_without_cancelling_active_transfer() {
-        let root = super::tests::scratch("raster_priority");
-        let handle = Handle::start(Arc::new(|| {}));
-        let _ = handle.set_raster_tasks(vec![
-            task(&root, 1, 1, b"one", RasterPriority::Other),
-            task(&root, 1, 2, b"two", RasterPriority::Other),
-            task(&root, 1, 3, b"three", RasterPriority::Current),
-        ]);
-        let (mut ctrl, _data, mut cancel) = online(&handle, "agent", 1, true);
-        let (current_id, _, current) = offer(&mut ctrl);
-        assert_eq!(current.unwrap().slide, 3);
-        let next_tasks = vec![
-            task(&root, 1, 1, b"one", RasterPriority::Next),
-            task(&root, 1, 2, b"two", RasterPriority::Previous),
-            task(&root, 1, 3, b"three", RasterPriority::Current),
-        ];
-        let _ = handle.set_raster_tasks(next_tasks);
-        assert!(super::tests::recv_unbounded(&mut cancel, Duration::from_millis(200)).is_none());
-        cached(&handle, "agent", 1, current_id);
-        wait_slide(&handle, 1, 3);
-        let (_, _, next) = offer(&mut ctrl);
-        assert_eq!(next.unwrap().slide, 1);
-        let _ = handle.stop_async();
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn raster_slide_checked_requires_source_profile_and_export_version() {
-        use crate::raster::{RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
-        let mut slide = HashMap::new();
-        slide.insert(3, RasterSlideTransferState::Ready);
-        let mut agents = HashMap::new();
-        agents.insert("a".to_string(), RasterAgentStatus {
-            ready: 1,
-            total: 3,
-            slides: slide,
-            ..RasterAgentStatus::default()
-        });
-        let mut raster = HashMap::new();
-        raster.insert("i:1:1920:v1".into(), RasterMaterialStatus {
-            material_key: "i:1".into(),
-            presentation_sha256: "a".repeat(64),
-            profile: RASTER_PROFILE_1920X1080.into(),
-            export_version: RASTER_EXPORT_VERSION,
-            total_slides: 3,
-            agents,
-        });
-        let snapshot = Snapshot { raster, ..Snapshot::default() };
-        assert_eq!(
-            snapshot.raster_slide_checked(
-                "i:1",
-                &"a".repeat(64),
-                RASTER_PROFILE_1920X1080,
-                RASTER_EXPORT_VERSION,
-                "a",
-                3
-            ),
-            Some(&RasterSlideTransferState::Ready)
-        );
-        assert!(snapshot.raster_slide_checked(
-            "i:1",
-            &"b".repeat(64),
-            RASTER_PROFILE_1920X1080,
-            RASTER_EXPORT_VERSION,
-            "a",
-            3
-        ).is_none(), "чужой SHA-256 исходника");
-        assert!(snapshot.raster_slide_checked(
-            "i:1",
-            &"a".repeat(64),
-            "other-profile",
-            RASTER_EXPORT_VERSION,
-            "a",
-            3
-        ).is_none(), "чужой профиль");
-        assert!(snapshot.raster_slide_checked(
-            "i:1",
-            &"a".repeat(64),
-            RASTER_PROFILE_1920X1080,
-            RASTER_EXPORT_VERSION + 1,
-            "a",
-            3
-        ).is_none(), "другая версия экспорта");
-    }
-
-    #[test]
-    fn recheck_ready_raster_slide_reoffers_and_keeps_original_ready() {
-        let root = super::tests::scratch("raster_recheck");
-        let original = root.join("deck.pptx");
-        std::fs::write(&original, b"original").unwrap();
-        let handle = Handle::start(Arc::new(|| {}));
-        handle.set_materials(vec![MaterialSource {
-            key: "i:1".into(),
-            name: "deck.pptx".into(),
-            path: original,
-        }]);
-        let _ = handle.set_raster_tasks(vec![task(&root, 1, 1, b"png", RasterPriority::Current)]);
-        let (mut ctrl, _data, _cancel) = online(&handle, "agent", 1, true);
-        let mut original_done = false;
-        let mut raster_done = false;
-        for _ in 0..2 {
-            let (transfer_id, file, raster) = offer(&mut ctrl);
-            if let Some(metadata) = raster {
-                assert_eq!(metadata.slide, 1);
-                cached(&handle, "agent", 1, transfer_id);
-                wait_slide(&handle, 1, 1);
-                raster_done = true;
-            } else {
-                assert_eq!(file.name, "deck.pptx");
-                cached(&handle, "agent", 1, transfer_id);
-                super::tests::wait_ready(&handle, "i:1", 1);
-                original_done = true;
-            }
-        }
-        assert!(original_done && raster_done);
-
-        let _ = handle.recheck_raster_slide(
-            "agent".into(),
-            "i:1".into(),
-            RASTER_PROFILE_1920X1080.into(),
-            RASTER_EXPORT_VERSION,
-            1,
-        );
-        let (again_id, _, again) = offer(&mut ctrl);
-        assert_eq!(again.expect("raster metadata").slide, 1);
-        assert!(
-            !matches!(
-                handle.snapshot().raster_slide("i:1", "agent", 1),
-                Some(RasterSlideTransferState::Ready)
-            ),
-            "до повторного Cached готовность не гарантируется"
-        );
-        cached(&handle, "agent", 1, again_id);
-        wait_slide(&handle, 1, 1);
-        assert!(handle.snapshot().materials["i:1"].agents["agent"].ready, "оригинальный PPTX не затронут");
-        let _ = handle.stop_async();
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn addressed_tasks_and_removal_do_not_touch_original() {
-        let root = super::tests::scratch("raster_targets");
-        let original = root.join("deck.pptx");
-        std::fs::write(&original, b"original").unwrap();
-        let handle = Handle::start(Arc::new(|| {}));
-        handle.set_materials(vec![MaterialSource {
-            key: "i:1".into(),
-            name: "deck.pptx".into(),
-            path: original,
-        }]);
-        let mut addressed = task(&root, 1, 1, b"png", RasterPriority::Current);
-        addressed.targets = Some(HashSet::from(["other".to_string()]));
-        let _ = handle.set_raster_tasks(vec![addressed.clone()]);
-        let (mut ctrl, _data, mut cancel) = online(&handle, "agent", 1, true);
-        let (original_id, _, _) = offer(&mut ctrl);
-        cached(&handle, "agent", 1, original_id);
-        super::tests::wait_ready(&handle, "i:1", 1);
-        assert!(super::tests::recv_tokio(&mut ctrl, Duration::from_millis(300)).is_none());
-        addressed.targets = Some(HashSet::from(["agent".to_string()]));
-        let _ = handle.set_raster_tasks(vec![addressed]);
-        let (raster_id, _, _) = offer(&mut ctrl);
-        let _ = handle.set_raster_tasks(Vec::new());
-        let cancelled = super::tests::recv_unbounded(&mut cancel, Duration::from_secs(5)).unwrap();
-        assert_eq!(cancelled.transfer_id, raster_id);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !handle.snapshot().raster.is_empty() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let snapshot = handle.snapshot();
-        assert!(snapshot.materials["i:1"].agents["agent"].ready);
-        assert!(snapshot.raster.is_empty(), "снимок не обновился: {:?}", snapshot.raster);
-        let _ = handle.stop_async();
-        let _ = std::fs::remove_dir_all(root);
-    }
-}
-
-
-#[cfg(test)]
-mod responsiveness_tests {
-    use super::*;
-
-    #[test]
-    fn full_sync_progress_does_not_block_file_cancel() {
-        let (progress, _progress_rx) = sync_channel::<Input>(2);
-        for sent in 0..2 {
-            progress
-                .try_send(Input::Progress {
-                    agent_id: "a".into(),
-                    transfer_id: 1,
-                    sent,
-                })
-                .unwrap();
-        }
-        assert!(progress
-            .try_send(Input::Progress {
-                agent_id: "a".into(),
-                transfer_id: 1,
-                sent: 3,
-            })
-            .is_err());
-
-        let (ctrl, _ctrl_rx) = tokio::sync::mpsc::channel(1);
-        let (data, _data_rx) = tokio::sync::mpsc::channel(1);
-        let (cancel, mut cancelled) = tokio::sync::mpsc::channel(1);
-        let (reset, _reset_rx) = tokio::sync::mpsc::channel(1);
-        let mut agent = AgentConn {
-            session_id: 7,
-            capable: true,
-            raster_capable: false,
-            resume_capable: false,
-            io: SessionIo {
-                ctrl,
-                data,
-                cancel,
-                reset,
-                session_id: 7,
-            },
-            files: HashMap::new(),
-            known: HashSet::new(),
-            raster_files: HashMap::new(),
-            active: None,
-            cancelling: None,
-        };
-        request_cancel(&mut agent, 42, "test overflow");
-        assert!(agent.cancelling.as_ref().unwrap().cancel_sent);
-        let request = cancelled.blocking_recv().unwrap();
-        assert_eq!(request.transfer_id, 42);
-        eprintln!("F6 PASS sync_progress=full file_cancel=delivered");
-    }
-}

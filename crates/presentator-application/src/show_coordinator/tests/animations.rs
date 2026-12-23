@@ -62,11 +62,11 @@ use super::*;
     }
 
     #[test]
-    fn direct_goto_resets_animation_and_mixed_raster_gets_slide_only() {
+    fn direct_goto_resets_animation_and_mixed_second_pse_gets_slide_only() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         let mut modes = BTreeMap::new();
-        modes.insert("b".to_string(), DisplayMode::Raster);
+        modes.insert("b".to_string(), DisplayMode::Pse);
         c.start_with_modes(
             1,
             file(),
@@ -75,14 +75,14 @@ use super::*;
         );
         enable_animation(&mut c, &["a"]);
         c.on_status("a", &status_click(10, 2, 0, 3, 0, 1), now);
-        c.on_status("b", &raster_status(20, 2, 0, 1), now);
+        c.on_status("b", &second_pse_status(20, 2, 0, 1), now);
         let mut id = 6800;
         let mut next = || {
             id += 1;
             id
         };
         let step = c.next(now, &mut next).unwrap();
-        assert_eq!(step.commands.len(), 1, "Raster не двигается внутри слайда");
+        assert_eq!(step.commands.len(), 1, "PSE не двигается внутри слайда");
         assert!(step
             .commands
             .iter()
@@ -94,9 +94,9 @@ use super::*;
         assert_eq!(c.active().unwrap().target_click, None);
         assert!(direct.commands.iter().all(|command| command.click_index.is_none()));
         c.on_status("a", &status_click(10, 4, 0, 0, 0, 10), now);
-        c.on_status("b", &raster_status(20, 4, 0, 10), now);
+        c.on_status("b", &second_pse_status(20, 4, 0, 10), now);
         let active = c.active().unwrap();
-        // Raster не считается рассинхронизированным из-за отсутствия шагов.
+        // PSE не считается рассинхронизированным из-за отсутствия шагов.
         assert_ne!(active.participants["b"].state_in_group(active), SlideSyncState::OutOfSync);
     }
 
@@ -343,8 +343,8 @@ use super::*;
         c.start_with_modes(
             1,
             file(),
-            vec![seed("native", 10), seed("raster", 20), seed("old", 30)],
-            &BTreeMap::from([("raster".to_string(), DisplayMode::Raster)])
+            vec![seed("native", 10), seed("second_pse", 20), seed("old", 30)],
+            &BTreeMap::from([("second_pse".to_string(), DisplayMode::Pse)])
         );
         c.update_slide_animation_capability("native", true);
         c.update_absolute_click_capability("native", true);
@@ -352,7 +352,7 @@ use super::*;
         c.active.as_mut().unwrap().target_click = Some(3);
         c.active.as_mut().unwrap().target_click_count = Some(3);
         c.on_status("native", &status_click(10, 2, 1, 3, 0, 1), now);
-        c.on_status("raster", &raster_status(20, 1, 0, 1), now);
+        c.on_status("second_pse", &second_pse_status(20, 1, 0, 1), now);
         c.on_status("old", &status_click(30, 1, 0, 3, 0, 1), now);
         let mut id = 500;
         let mut next = || { id += 1; id };
@@ -362,10 +362,10 @@ use super::*;
         assert_eq!(native.position, ShowPosition::Indexed(2));
         assert_eq!(native.click_index, Some(3), "Native корректирует шаг");
         assert!(native.absolute_click, "коррекция шага абсолютная");
-        let raster = sync.commands.iter().find(|command| command.agent_id == "raster").unwrap();
-        assert_eq!(raster.position, ShowPosition::Indexed(2));
-        assert_eq!(raster.click_index, None, "Raster получает только слайд");
-        assert!(!raster.absolute_click);
+        let second_pse = sync.commands.iter().find(|command| command.agent_id == "second_pse").unwrap();
+        assert_eq!(second_pse.position, ShowPosition::Indexed(2));
+        assert_eq!(second_pse.click_index, None, "PSE получает только слайд");
+        assert!(!second_pse.absolute_click);
         let old = sync.commands.iter().find(|command| command.agent_id == "old").unwrap();
         assert_eq!(old.position, ShowPosition::Indexed(2));
         assert_eq!(old.click_index, None, "старый Agent без шагов сравнивается по слайду");
@@ -507,7 +507,7 @@ use super::*;
         let now = Instant::now();
         let modes = BTreeMap::from([
             ("a".to_string(), DisplayMode::Native),
-            ("b".to_string(), DisplayMode::Raster),
+            ("b".to_string(), DisplayMode::Pse),
         ]);
         c.start_with_modes(
             1,
@@ -517,14 +517,14 @@ use super::*;
         );
         enable_animation(&mut c, &["a"]);
         c.on_status("a", &status_click(10, 1, 0, 2, 0, 1), now);
-        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        c.on_status("b", &second_pse_status(20, 1, 0, 1), now);
         let mut id = 86_000;
         let mut next = || {
             id += 1;
             id
         };
         let plan = c.next(now, &mut next).unwrap();
-        assert_eq!(plan.commands.len(), 1, "Raster не получает шаг анимации");
+        assert_eq!(plan.commands.len(), 1, "PSE не получает шаг анимации");
         assert_eq!(plan.commands[0].agent_id, "a");
         assert_eq!(plan.commands[0].click_index, Some(1));
     }
@@ -551,7 +551,7 @@ use super::*;
     fn ooxml_group(mixed: bool) -> (ShowCoordinator, Instant) {
         let mut c = ShowCoordinator::default();
         let seeds = if mixed {
-            vec![seed("native", 10), seed("raster", 20)]
+            vec![seed("native", 10), seed("second_pse", 20)]
         } else {
             vec![seed("native", 10)]
         };
@@ -559,15 +559,15 @@ use super::*;
             1,
             file(),
             seeds,
-            &BTreeMap::from([("raster".to_string(), DisplayMode::Raster)]),
+            &BTreeMap::from([("second_pse".to_string(), DisplayMode::Pse)]),
         );
         c.update_native_action_capability("native", true);
         c.authorize_session("native", 1);
-        c.authorize_session("raster", 1);
+        c.authorize_session("second_pse", 1);
         let now = Instant::now();
         c.on_status("native", &status_click(10, 1, 0, 1, 0, 1), now);
         if mixed {
-            c.on_status("raster", &raster_status(20, 1, 0, 1), now);
+            c.on_status("second_pse", &second_pse_status(20, 1, 0, 1), now);
         }
         let active = c.active.as_mut().unwrap();
         active.total_slides = Some(2);
@@ -619,7 +619,7 @@ use super::*;
     }
 
     #[test]
-    fn ooxml_active_animation_completion_uses_guarded_native_next_without_raster_step() {
+    fn ooxml_active_animation_completion_uses_guarded_native_next_without_second_pse_step() {
         let (mut c, now) = ooxml_group(true);
         let mut id = 1000;
         let mut next = || { id += 1; id };
@@ -637,7 +637,7 @@ use super::*;
             &mut next,
         ).unwrap();
         assert_eq!(started.native_actions.len(), 1);
-        assert!(started.commands.is_empty(), "Raster не получает animation start");
+        assert!(started.commands.is_empty(), "PSE не получает animation start");
         c.on_status(
             "native",
             &status_click(10, 1, 1, 1, started.native_actions[0].operation_id, 2),
@@ -659,7 +659,7 @@ use super::*;
         ).unwrap();
         assert_eq!(completed.native_actions.len(), 1);
         assert_eq!(completed.native_actions[0].action, presentator_fleet::protocol::NativeAction::Next);
-        assert!(completed.commands.is_empty(), "completion не переключает Raster");
+        assert!(completed.commands.is_empty(), "completion не переключает PSE");
         assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(1));
         c.on_status(
             "native",
@@ -683,7 +683,7 @@ use super::*;
         assert_eq!(changed.commands.len(), 2);
         assert!(changed.commands.iter().any(|command| command.agent_id == "native"));
         assert!(changed.commands.iter().any(|command| {
-            command.agent_id == "raster" && command.click_index.is_none()
+            command.agent_id == "second_pse" && command.click_index.is_none()
         }));
         assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(2));
         let duplicate = c.complete_local_navigation(
@@ -914,7 +914,7 @@ use super::*;
         assert_eq!(goto.commands.len(), 2);
         assert!(goto.commands.iter().all(|command| {
             command.position == ShowPosition::Indexed(2)
-                && (command.agent_id != "raster" || command.click_index.is_none())
+                && (command.agent_id != "second_pse" || command.click_index.is_none())
         }));
         assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(2));
     }
@@ -937,7 +937,7 @@ use super::*;
     }
 
     #[test]
-    fn operator_hyperlink_uses_existing_absolute_fifo_and_native_raster_dispatch() {
+    fn operator_hyperlink_uses_existing_absolute_fifo_and_native_second_pse_dispatch() {
         let (mut c, now) = ooxml_group(true);
         let mut id = 70_000;
         let next = &mut || { id += 1; id };

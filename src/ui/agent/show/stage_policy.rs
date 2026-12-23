@@ -88,12 +88,9 @@ impl AgentShow {
             return;
         }
         match current.kind {
-            MaterialKind::Pdf | MaterialKind::Image if !current.is_raster() => {
+            MaterialKind::Pdf | MaterialKind::Image => {
                 // Сцена уже AlwaysOnTop; повторная дешёвая проверка закрывает
                 // случай, когда порядок окон был нарушен извне.
-                ppt::stage_topmost(true);
-            }
-            _ if current.is_raster() => {
                 ppt::stage_topmost(true);
             }
             MaterialKind::PowerPoint if current.phase == PptPhase::Shown && current.hwnd != 0 => {
@@ -191,10 +188,7 @@ impl AgentShow {
         let image_gen = self.current.as_ref().filter(|current| current.kind == MaterialKind::Image)
             .map(|current| current.com_gen);
         let image_view = image_gen.and_then(|_| self.image.as_ref().and_then(agent_image::ImageRuntime::frame).cloned());
-        let raster_gen = self.current.as_ref().filter(|current| current.is_raster())
-            .map(|current| current.com_gen);
-        let raster_view = raster_gen.and_then(|_| self.raster.as_ref().and_then(agent_raster::RasterRuntime::frame));
-        let material_visible = image_view.is_some() || raster_view.is_some() || pdf_view.is_some();
+        let material_visible = image_view.is_some() || pdf_view.is_some();
         let scene = self.scene.clone();
         let scene_extra = self.scene_received.elapsed().as_millis() as u64;
         let overlay = if material_visible {
@@ -220,8 +214,6 @@ impl AgentShow {
             None
         };
         let selected = image_view.as_ref().map(|frame| (frame, false)).or_else(|| {
-            raster_view.as_ref().map(|(_, frame, _)| (frame, false))
-        }).or_else(|| {
             pdf_view.as_ref().map(|(_, frame, _)| (frame, false))
         });
         let focus = top && !presentator_visual_lab::is_active() && (!sent || previous_top != Some(true));
@@ -255,9 +247,6 @@ impl AgentShow {
             if let (Some(gen), Some((page, frame, true))) = (pdf_gen, pdf_view) {
                 self.pdf_presented(gen, page, frame);
             }
-            if let (Some(gen), Some((slide, frame, true))) = (raster_gen, raster_view) {
-                self.raster_presented(gen, slide, frame);
-            }
         }
         if let Some(page) = local_pdf_page {
             if self.status.phase == PresentationPhase::Shown
@@ -281,7 +270,7 @@ mod geometry_regressions {
     use presentator_visual_lab::{geometry::compute_layout, Rect};
 
     fn engines() -> Vec<String> {
-        ["pse", "native", "raster"].into_iter().map(str::to_string).collect()
+        ["pse", "native", "pse"].into_iter().map(str::to_string).collect()
     }
 
     #[test]

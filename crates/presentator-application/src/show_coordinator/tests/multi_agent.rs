@@ -5,8 +5,8 @@ fn multi_group() -> (ShowCoordinator, Instant) {
     c.start_with_modes(
         1,
         file(),
-        vec![seed("a", 10), seed("b", 20), seed("raster", 30)],
-        &BTreeMap::from([("raster".to_string(), DisplayMode::Raster)]),
+        vec![seed("a", 10), seed("b", 20), seed("second_pse", 30)],
+        &BTreeMap::from([("second_pse".to_string(), DisplayMode::Pse)]),
     );
     for agent in ["a", "b"] {
         c.authorize_session(agent, 1);
@@ -14,11 +14,12 @@ fn multi_group() -> (ShowCoordinator, Instant) {
         c.update_slide_animation_capability(agent, true);
         c.update_absolute_click_capability(agent, true);
     }
-    c.authorize_session("raster", 1);
+    c.authorize_session("second_pse", 1);
+    c.update_native_action_capability("second_pse", true);
     let now = Instant::now();
     c.on_status("a", &status_click(10, 1, 0, 4, 0, 1), now);
     c.on_status("b", &status_click(20, 1, 0, 4, 0, 1), now);
-    c.on_status("raster", &raster_status(30, 1, 0, 1), now);
+    c.on_status("second_pse", &second_pse_status(30, 1, 0, 1), now);
     let active = c.active.as_mut().unwrap();
     active.total_slides = Some(3);
     active.local_engine_generation = EngineGeneration(7);
@@ -30,6 +31,12 @@ fn multi_group() -> (ShowCoordinator, Instant) {
     });
     active.operator_observed_at = Some(now);
     (c, now)
+}
+
+fn native_group() -> (ShowCoordinator, Instant) {
+    let (mut coordinator, now) = multi_group();
+    coordinator.active.as_mut().unwrap().participants.remove("second_pse");
+    (coordinator, now)
 }
 
 fn local_outcome(
@@ -63,6 +70,16 @@ fn local_outcome(
     }
 }
 
+fn observe_pse_after(c: &mut ShowCoordinator, after: (u32, i32, bool), now: Instant) {
+    let Some(participant) = c.active().and_then(|active| active.participants.get("second_pse")) else { return };
+    let sequence = participant.state_seq.saturating_add(1);
+    let mut status = second_pse_status(30, after.0, 0, sequence);
+    status.semantic_step = Some(after.1);
+    status.semantic_step_count = Some(4);
+    status.semantic_animation_running = Some(after.2);
+    c.on_status("second_pse", &status, now);
+}
+
 fn semantic(
     c: &mut ShowCoordinator,
     effect_id: u64,
@@ -72,6 +89,7 @@ fn semantic(
     now: Instant,
     next: &mut dyn FnMut() -> u64,
 ) -> NavigationPlan {
+    observe_pse_after(c, after, now);
     c.begin_local_navigation(
         effect_id,
         crate::playback::PlaybackNavAction::Next,
@@ -136,6 +154,7 @@ fn previous_semantic(
     now: Instant,
     next: &mut dyn FnMut() -> u64,
 ) -> NavigationPlan {
+    observe_pse_after(c, after, now);
     c.begin_local_navigation(
         effect_id,
         crate::playback::PlaybackNavAction::Previous,
@@ -180,7 +199,7 @@ fn acknowledgements_are_independent_per_native_agent() {
     );
     sent(&mut c, &plan, now);
     assert_eq!(plan.native_actions.len(), 2);
-    assert!(plan.commands.is_empty(), "Raster не получает animation step");
+    assert!(plan.commands.is_empty(), "PSE не получает animation step");
     let op_a = plan.native_actions.iter().find(|command| command.agent_id == "a").unwrap().operation_id;
     let op_b = plan.native_actions.iter().find(|command| command.agent_id == "b").unwrap().operation_id;
     assert_ne!(op_a, op_b);
@@ -283,7 +302,7 @@ fn per_agent_and_local_queues_are_bounded_without_losing_accepted_intents() {
 
 #[test]
 fn out_of_order_local_outcomes_apply_only_in_authoritative_fifo_order() {
-    let (mut c, now) = multi_group();
+    let (mut c, now) = native_group();
     let mut id = 13_000;
     let mut next = || { id += 1; id };
     for effect in [301, 302, 303] {
@@ -306,7 +325,7 @@ fn out_of_order_local_outcomes_apply_only_in_authoritative_fifo_order() {
     assert_eq!(c.active().unwrap().native_actions.len(), 4);
     let third_dispatch = c.drain_local_navigation(now, &mut next).unwrap();
     assert!(third_dispatch.native_actions.is_empty());
-    assert!(third_dispatch.commands.iter().any(|command| command.agent_id == "raster"));
+    assert!(third_dispatch.commands.is_empty());
     let active = c.active().unwrap();
     assert!(active.local_navigation.is_empty());
     assert_eq!(active.last_navigation.as_ref().unwrap().effect_id, 303);
@@ -317,7 +336,7 @@ fn out_of_order_local_outcomes_apply_only_in_authoritative_fifo_order() {
 
 #[test]
 fn cancelled_head_unblocks_buffered_outcome_and_timeout_has_terminal_result() {
-    let (mut c, now) = multi_group();
+    let (mut c, now) = native_group();
     let mut id = 14_000;
     let mut next = || { id += 1; id };
     for effect in [401, 402] {
@@ -354,8 +373,8 @@ fn slide_change_supersedes_relative_actions_and_waits_for_sent_operation() {
         &mut next,
     ).unwrap();
     assert!(changed.native_actions.is_empty());
-    assert_eq!(changed.commands.len(), 1, "Native GoTo ждёт старый in-flight; Raster идёт сразу");
-    assert_eq!(changed.commands[0].agent_id, "raster");
+    assert_eq!(changed.commands.len(), 1, "Native GoTo ждёт старый in-flight; PSE идёт сразу");
+    assert_eq!(changed.commands[0].agent_id, "second_pse");
     assert!(c.active().unwrap().native_actions.iter().all(|tracking| tracking.superseded));
 
     let after_ack = ack(&mut c, "a", 10, op_a, 1, 1, 2, now, &mut next);
@@ -468,7 +487,7 @@ fn native_timeout_offline_and_stale_identities_never_replay_or_roll_back() {
 }
 
 #[test]
-fn raster_mixed_group_and_agent_exclusion_keep_only_current_slide_model() {
+fn second_pse_mixed_group_and_agent_exclusion_keep_only_current_slide_model() {
     let (mut c, now) = multi_group();
     let mut id = 19_000;
     let mut next = || { id += 1; id };
@@ -476,16 +495,27 @@ fn raster_mixed_group_and_agent_exclusion_keep_only_current_slide_model() {
     assert!(started.commands.is_empty());
     let completed = semantic(&mut c, 902, NavigationOutcome::AnimationCompleted, (1, 1, true), (1, 1, false), now, &mut next);
     assert!(completed.commands.is_empty());
-    let changed = semantic(&mut c, 903, NavigationOutcome::SlideChanged, (1, 1, false), (2, 0, false), now, &mut next);
-    assert!(changed.commands.iter().any(|command| command.agent_id == "raster" && command.click_index.is_none()));
+    c.begin_local_navigation(903, crate::playback::PlaybackNavAction::Next, 7, now, &mut next).unwrap();
+    let changed = c.complete_local_navigation(
+        local_outcome(
+            903,
+            crate::playback::PlaybackNavAction::Next,
+            NavigationOutcome::SlideChanged,
+            (1, 1, false),
+            (2, 0, false),
+        ),
+        now,
+        &mut next,
+    ).unwrap();
+    assert!(changed.commands.iter().any(|command| command.agent_id == "second_pse" && command.click_index.is_none()));
     assert!(changed.commands.iter().all(|command| command.position == ShowPosition::Indexed(2)));
 
     c.exclude_participant("b");
     assert!(!c.active().unwrap().participants.contains_key("b"));
     assert!(!c.active().unwrap().native_actions.iter().any(|tracking| tracking.authority_agent == "b"));
     assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(2));
-    let raster = c.active().unwrap().participants["raster"].state_in_group(c.active().unwrap());
-    assert_ne!(raster, SlideSyncState::OutOfSync, "отсутствие animation у Raster не является рассинхронизацией");
+    let second_pse = c.active().unwrap().participants["second_pse"].state_in_group(c.active().unwrap());
+    assert_ne!(second_pse, SlideSyncState::OutOfSync, "отсутствие animation у PSE не является рассинхронизацией");
 }
 
 #[test]
@@ -596,7 +626,7 @@ fn focus_warning_does_not_turn_confirmed_native_step_into_failure() {
 
 #[test]
 fn buffered_slide_change_and_next_animation_use_separate_ordered_dispatch_turns() {
-    let (mut c, now) = multi_group();
+    let (mut c, now) = native_group();
     let mut id = 42_000;
     let mut next = || { id += 1; id };
     c.begin_local_navigation(1301, crate::playback::PlaybackNavAction::GoTo(2), 7, now, &mut next).unwrap();
@@ -609,7 +639,7 @@ fn buffered_slide_change_and_next_animation_use_separate_ordered_dispatch_turns(
         &mut next,
     ).unwrap();
     assert!(slide.native_actions.is_empty());
-    assert_eq!(slide.commands.len(), 3, "два Native и один Raster получают absolute slide первым turn");
+    assert_eq!(slide.commands.len(), 2, "оба Native получают absolute slide первым turn");
     let animation = c.drain_local_navigation(now, &mut next).unwrap();
     assert!(animation.commands.is_empty());
     assert!(animation.native_actions.is_empty(), "Next ждёт ACK абсолютной смены слайда");
@@ -935,7 +965,7 @@ fn absolute_recovery_cancels_stale_step_correction() {
 
 #[test]
 fn manual_sync_uses_learned_absolute_click_only_for_diverged_agent() {
-    let (mut c, now) = multi_group();
+    let (mut c, now) = native_group();
     let mut id = 61_000;
     let mut next = || { id += 1; id };
     let started = semantic(&mut c, 3101, NavigationOutcome::AnimationStarted, (1, 0, false), (1, 1, true), now, &mut next);
@@ -969,7 +999,7 @@ fn manual_sync_uses_learned_absolute_click_only_for_diverged_agent() {
 
 #[test]
 fn manual_sync_without_mapping_is_unknown_and_never_guesses_next() {
-    let (mut c, now) = multi_group();
+    let (mut c, now) = native_group();
     let mut id = 62_000;
     let mut next = || { id += 1; id };
     {
@@ -1131,7 +1161,7 @@ fn previous_slide_uses_initial_native_phase() {
             participant.current_click_count = Some(0);
         }
     }
-    c.on_status("raster", &raster_status(30, 2, 0, 2), now);
+    c.on_status("second_pse", &second_pse_status(30, 2, 0, 2), now);
     let mut id = 68_000;
     let mut next = || { id += 1; id };
     c.begin_local_navigation(3701, crate::playback::PlaybackNavAction::Previous, 7, now, &mut next)
@@ -1147,7 +1177,7 @@ fn previous_slide_uses_initial_native_phase() {
         now,
         &mut next,
     ).unwrap();
-    let native: Vec<_> = plan.commands.iter().filter(|command| command.agent_id != "raster").collect();
+    let native: Vec<_> = plan.commands.iter().filter(|command| command.agent_id != "second_pse").collect();
     assert_eq!(native.len(), 2);
     assert!(native.iter().all(|command| {
         command.position == ShowPosition::Indexed(1)
@@ -1155,7 +1185,7 @@ fn previous_slide_uses_initial_native_phase() {
             && command.absolute_click
     }));
     assert!(plan.commands.iter().any(|command| {
-        command.agent_id == "raster" && command.click_index.is_none()
+        command.agent_id == "second_pse" && command.click_index.is_none()
     }));
 }
 
@@ -1194,7 +1224,8 @@ fn new_slide_waits_for_real_click_count_then_learns_unknown_mapping() {
         );
         c.active.as_mut().unwrap().participants.get_mut(agent).unwrap().semantic_clicks.clear();
     }
-    c.on_status("raster", &raster_status(30, 2, 0, 2), now);
+    c.on_status("second_pse", &second_pse_status(30, 2, 0, 2), now);
+    c.active.as_mut().unwrap().participants.remove("second_pse");
 
     let started = semantic(
         &mut c,
@@ -1652,14 +1683,14 @@ fn pse_chairman_assignment_does_not_request_native_transition() {
 #[test]
 fn forced_display_mode_precedes_preference_without_rewriting_scoped_choice() {
     let (mut c, _) = multi_group();
-    c.set_next_display_mode("a", DisplayMode::Raster);
-    assert_eq!(c.next_display_mode_for("a", DisplayMode::Native), DisplayMode::Raster);
+    c.set_next_display_mode("a", DisplayMode::Pse);
+    assert_eq!(c.next_display_mode_for("a", DisplayMode::Native), DisplayMode::Pse);
     assert_eq!(c.next_display_mode_for("other", DisplayMode::Pse), DisplayMode::Pse);
     c.set_forced_display_mode(Some(DisplayMode::Pse));
     assert_eq!(c.next_display_mode_for("a", DisplayMode::Native), DisplayMode::Pse);
     c.set_forced_display_mode(Some(DisplayMode::Native));
     assert_eq!(c.next_display_mode_for("a", DisplayMode::Pse), DisplayMode::Native);
     c.set_forced_display_mode(None);
-    assert_eq!(c.next_display_mode_for("a", DisplayMode::Native), DisplayMode::Raster);
+    assert_eq!(c.next_display_mode_for("a", DisplayMode::Native), DisplayMode::Pse);
     assert_eq!(c.next_display_mode_for("other", DisplayMode::Pse), DisplayMode::Pse);
 }

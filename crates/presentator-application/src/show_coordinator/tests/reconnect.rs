@@ -19,7 +19,7 @@ use super::*;
             61,
             file(),
             vec![healthy],
-            &BTreeMap::from([("c".into(), DisplayMode::Raster)]),
+            &BTreeMap::from([("c".into(), DisplayMode::Pse)]),
         );
         c.authorize_session("a", 3);
         c.include_participant(
@@ -576,31 +576,31 @@ use super::*;
     }
 
     #[test]
-    fn raster_reconnect_with_running_runtime_needs_no_open() {
+    fn second_pse_reconnect_with_running_runtime_needs_no_open() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
-        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
-        c.on_status("a", &raster_status(10, 3, 0, 1), now);
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Pse);
+        c.on_status("a", &second_pse_status(10, 3, 0, 1), now);
         let mut id = 2000;
         let mut next = || { id += 1; id };
         c.go_to(3, now, &mut next).unwrap();
         c.on_offline("a", 1);
         c.authorize_session("a", 2);
-        let mut resumed = raster_status(10, 3, 0, 2);
+        let mut resumed = second_pse_status(10, 3, 0, 2);
         resumed.session_id = 2;
         let plan = c.on_status_reconciled("a", &resumed, now, &mut next);
-        assert!(plan.open.is_empty(), "работающий Raster не открывается повторно");
+        assert!(plan.open.is_empty(), "работающий PSE не открывается повторно");
         assert!(plan.commands.is_empty());
         assert!(c.active().unwrap().participants["a"].recovery.is_none());
         assert_eq!(c.sync_summary(), Some((1, 1)));
     }
 
     #[test]
-    fn raster_restart_restores_latest_target() {
+    fn second_pse_restart_restores_latest_target() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
-        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Raster);
-        c.on_status("a", &raster_status(10, 2, 0, 1), now);
+        c.start_with_mode(1, file(), vec![seed("a", 10)], DisplayMode::Pse);
+        c.on_status("a", &second_pse_status(10, 2, 0, 1), now);
         let mut id = 2100;
         let mut next = || { id += 1; id };
         c.go_to(4, now, &mut next).unwrap();
@@ -609,14 +609,14 @@ use super::*;
         let mut initial = idle_without_file(0, 0, 1);
         initial.session_id = 2;
         c.on_status_reconciled("a", &initial, now, &mut next);
-        let request = c.recovery_requests().pop().expect("Raster waiting material");
-        assert_eq!(request.display_mode, DisplayMode::Raster);
+        let request = c.recovery_requests().pop().expect("PSE waiting material");
+        assert_eq!(request.display_mode, DisplayMode::Pse);
         assert_eq!(request.slide, Some(4));
         let open = c.recover_open(&request, now, &mut next);
         assert_eq!(open.open.len(), 1);
-        assert_eq!(open.open[0].display_mode, DisplayMode::Raster);
+        assert_eq!(open.open[0].display_mode, DisplayMode::Pse);
         assert_eq!(open.open[0].slide, Some(4));
-        let mut shown = raster_status(10, 4, open.open[0].operation_id, 2);
+        let mut shown = second_pse_status(10, 4, open.open[0].operation_id, 2);
         shown.session_id = 2;
         c.on_status_reconciled("a", &shown, now, &mut next);
         assert!(c.active().unwrap().participants["a"].recovery.is_none());
@@ -624,7 +624,7 @@ use super::*;
     }
 
     #[test]
-    fn controller_restore_and_sync_use_raster_and_do_not_restart_others() {
+    fn controller_restore_and_sync_use_second_pse_and_do_not_restart_others() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_modes(
@@ -632,43 +632,43 @@ use super::*;
             file(),
             vec![seed("a", 10), seed("b", 20)],
             &BTreeMap::from([
-                ("a".to_string(), DisplayMode::Raster),
-                ("b".to_string(), DisplayMode::Raster),
+                ("a".to_string(), DisplayMode::Pse),
+                ("b".to_string(), DisplayMode::Pse),
             ])
         );
-        c.on_status("a", &raster_status(10, 1, 0, 1), now);
-        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        c.on_status("a", &second_pse_status(10, 1, 0, 1), now);
+        c.on_status("b", &second_pse_status(20, 1, 0, 1), now);
         c.on_status("a", &idle_without_file(10, 600, 2), now);
         assert!(c.active().unwrap().participants["a"].locally_closed);
         let mut id = 2200;
         let mut next = || { id += 1; id };
         c.go_to(2, now, &mut next).unwrap();
         let plan = c.synchronize(now, &mut next).unwrap();
-        assert!(plan.commands.is_empty(), "работающий Raster B уже получил GoTo; повтор не нужен");
+        assert!(plan.commands.is_empty(), "работающий PSE B уже получил GoTo; повтор не нужен");
         assert!(c.recovery_requests().is_empty());
         c.restore_agent("a").unwrap();
-        let request = c.recovery_requests().pop().expect("Raster A возвращается");
+        let request = c.recovery_requests().pop().expect("PSE A возвращается");
         assert_eq!(request.agent_id, "a");
-        assert_eq!(request.display_mode, DisplayMode::Raster);
+        assert_eq!(request.display_mode, DisplayMode::Pse);
         assert_eq!(request.slide, Some(2));
         let open = c.recover_open(&request, now, &mut next);
         assert_eq!(open.open.len(), 1);
-        assert_eq!(open.open[0].display_mode, DisplayMode::Raster);
+        assert_eq!(open.open[0].display_mode, DisplayMode::Pse);
     }
 
     #[test]
-    fn reconnect_mixed_native_raster_old_uses_individual_capabilities() {
+    fn reconnect_mixed_native_second_pse_old_uses_individual_capabilities() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         c.start_with_modes(
             1,
             file(),
-            vec![seed("native", 10), seed("raster", 20), seed("old", 30)],
-            &BTreeMap::from([("raster".to_string(), DisplayMode::Raster)])
+            vec![seed("native", 10), seed("second_pse", 20), seed("old", 30)],
+            &BTreeMap::from([("second_pse".to_string(), DisplayMode::Pse)])
         );
         c.update_slide_animation_capability("native", true);
         c.update_absolute_click_capability("native", true);
-        for (id, show) in [("native", 10), ("raster", 20), ("old", 30)] {
+        for (id, show) in [("native", 10), ("second_pse", 20), ("old", 30)] {
             c.on_status(id, &status_click(show, 12, 0, 3, 0, 1), now);
             c.on_offline(id, 1);
             c.authorize_session(id, 2);
@@ -682,9 +682,9 @@ use super::*;
         let plan = c.on_status_reconciled("native", &native, now, &mut next);
         assert_eq!(plan.commands[0].click_index, Some(3));
         assert!(plan.commands[0].absolute_click);
-        let mut raster = raster_status(20, 12, 0, 2);
-        raster.session_id = 2;
-        let plan = c.on_status_reconciled("raster", &raster, now, &mut next);
+        let mut second_pse = second_pse_status(20, 12, 0, 2);
+        second_pse.session_id = 2;
+        let plan = c.on_status_reconciled("second_pse", &second_pse, now, &mut next);
         assert_eq!(plan.commands[0].click_index, None);
         assert!(!plan.commands[0].absolute_click);
         let mut old = status_click(30, 12, 0, 3, 0, 2);
@@ -869,16 +869,16 @@ use super::*;
     }
 
     #[test]
-    fn mixed_native_raster_group_restores_modes_after_reconnect() {
+    fn mixed_native_second_pse_group_restores_modes_after_reconnect() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         let modes = BTreeMap::from([
             ("a".to_string(), DisplayMode::Native),
-            ("b".to_string(), DisplayMode::Raster)
+            ("b".to_string(), DisplayMode::Pse)
         ]);
         c.start_with_modes(1, file(), vec![seed("a", 10), seed("b", 20)], &modes);
         c.on_status("a", &status(10, 1, 0, 1), now);
-        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        c.on_status("b", &second_pse_status(20, 1, 0, 1), now);
         c.on_offline("a", 1);
         c.on_offline("b", 1);
         let mut id = 8210;
@@ -893,17 +893,17 @@ use super::*;
         assert_eq!(plan.commands.len(), 1);
         assert_eq!(plan.commands[0].position, ShowPosition::Indexed(4));
         assert!(plan.open.is_empty());
-        let mut raster = raster_status(20, 1, 0, 2);
-        raster.session_id = 2;
-        let plan = c.on_status_reconciled("b", &raster, now, &mut next);
+        let mut second_pse = second_pse_status(20, 1, 0, 2);
+        second_pse.session_id = 2;
+        let plan = c.on_status_reconciled("b", &second_pse, now, &mut next);
         assert_eq!(plan.commands.len(), 1);
         assert_eq!(plan.commands[0].position, ShowPosition::Indexed(4));
         assert!(plan.open.is_empty());
         let active = c.active().unwrap();
         assert_eq!(active.participants["a"].display_mode, DisplayMode::Native);
-        assert_eq!(active.participants["b"].display_mode, DisplayMode::Raster);
+        assert_eq!(active.participants["b"].display_mode, DisplayMode::Pse);
         assert_eq!(active.participants["a"].actual_display_mode, Some(DisplayMode::Native));
-        assert_eq!(active.participants["b"].actual_display_mode, Some(DisplayMode::Raster));
+        assert_eq!(active.participants["b"].actual_display_mode, Some(DisplayMode::Pse));
         assert!(c.recovery_requests().is_empty());
     }
 

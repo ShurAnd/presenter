@@ -29,7 +29,7 @@ use super::*;
                 session_id: 1,
                 show_id: 100 + index as u64,
                 slide_sync: true,
-            chairman_control: false, raster_show: false, chairman_ack: false,
+            chairman_control: false, chairman_ack: false,
             })
             .collect();
         let handles = seeds
@@ -54,7 +54,6 @@ use super::*;
                 show_id: 200 + index as u64,
                 slide_sync: true,
                 chairman_control: false,
-                raster_show: false,
                 chairman_ack: false,
             })
             .collect();

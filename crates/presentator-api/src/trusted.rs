@@ -84,11 +84,6 @@ pub fn effect_identity(effect: &PlatformEffect, now: Instant) -> TrustedEffectId
             material_sha256,
             ..
         } => (*group_id, material_sha256.clone()),
-        PlatformEffect::RasterRecheck {
-            group_id,
-            material_sha256,
-            ..
-        } => (*group_id, material_sha256.clone()),
     };
     TrustedEffectIdentity {
         effect_id: EffectId::from_u64(effect.id()),

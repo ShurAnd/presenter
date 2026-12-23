@@ -293,11 +293,10 @@ impl App {
         }
         if let Some(summary) = &snapshot.offline_export.summary {
             self.offline.status = format!(
-                "Пакет готов: {} · {} материалов, {} объектов, {} Raster-слайдов · {} байт",
+                "Пакет готов: {} · {} материалов, {} объектов · {} байт",
                 summary.path.display(),
                 summary.materials,
                 summary.objects,
-                summary.raster_slides,
                 summary.bytes
             );
         }
@@ -814,30 +813,6 @@ impl App {
                         (EffectStatus::Dispatched, None)
                     }
                 }
-                PlatformEffect::RasterRecheck {
-                    group_id,
-                    material_sha256,
-                    agent_id,
-                    slide,
-                    ..
-                } => {
-                    if let Some(reason) = stale_reason {
-                        (
-                            EffectStatus::Cancelled,
-                            Some(format!("raster effect не исполнен: {reason}")),
-                        )
-                    } else if group_id == current_group
-                        && material_sha256.eq_ignore_ascii_case(&current_material)
-                    {
-                        self.recheck_active_raster(&agent_id, slide);
-                        (EffectStatus::Dispatched, None)
-                    } else {
-                        (
-                            EffectStatus::Cancelled,
-                            Some("raster effect относится к другому материалу".into()),
-                        )
-                    }
-                }
                 PlatformEffect::SceneMaterialStarted {
                     group_id,
                     material_sha256,
@@ -1232,7 +1207,6 @@ fn material_command_key(command: &AppCommand) -> Option<(u64, u8, u64)> {
         AppCommand::Material(MaterialCommand::IdentityObserved { id, generation, .. }) => Some((*id, 3, *generation)),
         AppCommand::Material(MaterialCommand::IdentityFailed { id, generation, .. }) => Some((*id, 4, *generation)),
         AppCommand::Material(MaterialCommand::UpdatePages { id, .. }) => Some((*id, 5, 0)),
-        AppCommand::Material(MaterialCommand::UpdateRasterReadiness { id, .. }) => Some((*id, 6, 0)),
         AppCommand::Material(MaterialCommand::UpdateTransferState { id, .. }) => Some((*id, 7, 0)),
         AppCommand::Material(MaterialCommand::UpdateAgentReadiness { id, generation, .. }) => {
             Some((*id, 8, *generation))

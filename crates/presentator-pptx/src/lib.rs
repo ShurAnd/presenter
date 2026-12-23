@@ -193,10 +193,10 @@ impl PptxAnalysis {
     pub fn warnings(&self) -> Vec<&'static str> {
         let mut warnings = Vec::new();
         if !self.animation_slides.is_empty() {
-            warnings.push("Презентация содержит анимации. Обычные пошаговые Native-анимации поддерживаются; Raster остаётся статическим, сложные триггеры и точная временная синхронизация не гарантируются");
+            warnings.push("Презентация содержит анимации. Обычные пошаговые анимации поддерживаются Native и PSE; сложные триггеры и точная временная синхронизация не гарантируются");
         }
         if self.has_embedded_media() {
-            warnings.push("Презентация содержит встроенный медиаконтент. В Native доступны Play/Pause/Resume/Stop/Restart по каждому объекту; Raster не воспроизводит медиа, громкость через COM во время показа не управляется, встроенное видео и точная временная синхронизация не гарантируются");
+            warnings.push("Презентация содержит встроенный медиаконтент. Управление зависит от подтверждённых capabilities Agent; точная синхронизация Native и PSE не гарантируется");
         }
         if !self.external_dependencies.is_empty() {
             warnings.push("Презентация использует внешние файлы. Передача PPTX на Agent не гарантирует доступность связанных материалов");
@@ -205,7 +205,7 @@ impl PptxAnalysis {
             warnings.push("Обнаружены автоматические переходы. Возможна потеря согласованности группового показа");
         }
         if !self.transition_slides.is_empty() {
-            warnings.push("Переходы между слайдами в Raster не воспроизводятся как в Native");
+            warnings.push("Визуальные переходы и их timing могут различаться между Native и PSE");
         }
         warnings
     }

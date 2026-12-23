@@ -67,6 +67,7 @@ impl SavedMaterial {
 pub struct SavedParticipant {
     pub agent_id: String,
     pub show_id: u64,
+    #[serde(deserialize_with = "presentator_core::material::deserialize_saved_display_mode")]
     pub display_mode: DisplayMode,
     #[serde(default)]
     pub locally_closed: bool,
@@ -252,15 +253,13 @@ impl SavedActiveShow {
                     return Err("локальный Controller всегда Native".into());
                 }
             }
-            if participant.display_mode == DisplayMode::Raster
-                && self.material.kind != MaterialKind::PowerPoint
-            {
-                return Err("Raster допустим только для PowerPoint".into());
+            if !participant.display_mode.applies_to(Some(self.material.kind)) {
+                return Err("движок участника не поддерживает этот материал".into());
             }
             if self.material.kind == MaterialKind::Video
                 && participant.display_mode != DisplayMode::Native
             {
-                return Err("видео не использует Native/Raster переключение".into());
+                return Err("видео использует только Native runtime".into());
             }
         }
         if local > 1 {
@@ -1144,7 +1143,7 @@ mod tests {
         let mut bad = state();
         bad.material.kind = MaterialKind::Pdf;
         bad.material.name = "deck.pdf".into();
-        bad.participants[0].display_mode = DisplayMode::Raster;
+        bad.participants[0].display_mode = DisplayMode::Pse;
         assert!(bad.validate().is_err());
     }
 
@@ -1176,14 +1175,22 @@ mod tests {
         let mut total = video.clone();
         total.total = Some(1);
         assert!(total.validate().is_err());
-        let mut raster = video;
-        raster.participants[0].display_mode = DisplayMode::Raster;
-        assert!(raster.validate().is_err());
+        let mut invalid_mode = video;
+        invalid_mode.participants[0].display_mode = DisplayMode::Pse;
+        assert!(invalid_mode.validate().is_err());
         // Старые сохранения без поля muted читаются как None.
         let legacy: SavedParticipant = serde_json::from_str(
             r#"{"agent_id":"a","show_id":1,"display_mode":"native","locally_closed":false}"#
         ).unwrap();
         assert_eq!(legacy.muted, None);
+        let migrated: SavedParticipant = serde_json::from_str(
+            r#"{"agent_id":"a","show_id":1,"display_mode":"raster","locally_closed":false}"#,
+        ).unwrap();
+        assert_eq!(migrated.display_mode, DisplayMode::Pse);
+        let encoded = serde_json::to_string(&migrated).unwrap();
+        assert!(encoded.contains("\"display_mode\":\"pse\""));
+        let again: SavedParticipant = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(again.display_mode, DisplayMode::Pse);
     }
 
     #[test]

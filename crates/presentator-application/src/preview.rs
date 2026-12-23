@@ -592,8 +592,6 @@ fn selected_static_slide_updates_target_and_rejects_stale_readiness() {
         size: Some(1),
         hash_generation: 1,
         native_ready: true,
-        raster_ready: false,
-        raster_slides: 0,
         transfer: crate::material_snapshot::TransferStatus::Ready,
         transfer_progress: 100,
         transfer_error: None,

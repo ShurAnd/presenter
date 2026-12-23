@@ -101,7 +101,8 @@ pub struct AgentSettings {
     /// выводится при загрузке из наличия секрета и отсутствия токена.
     pub trusted: bool,
     pub auto_reconnect: bool,
-    /// Предпочтение следующего PPTX показа; старые профили остаются Native.
+    /// Предпочтение следующего PPTX показа; старый Raster читается как PSE.
+    #[serde(deserialize_with = "presentator_core::material::deserialize_saved_display_mode")]
     pub pptx_display_mode: presentator_core::material::DisplayMode,
     pub heartbeat_secs: u64,
     pub command_timeout_secs: u64,
@@ -131,7 +132,7 @@ impl Default for AgentSettings {
             agent_secret_blob: None,
             trusted: false,
             auto_reconnect: true,
-            pptx_display_mode: presentator_core::material::DisplayMode::Native,
+            pptx_display_mode: presentator_core::material::DisplayMode::Pse,
             heartbeat_secs: 5,
             command_timeout_secs: 6,
             source_path: None,
@@ -551,6 +552,32 @@ mod tests {
         assert_eq!(again.agent.agent_id, "legacy-id", "миграция не теряет AgentId");
         assert_eq!(again.agent.secret_blob.as_deref(), Some("old-agent"), "DPAPI-секрет сохранён");
         assert_eq!(again.controller.port, 15910);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_display_mode_migrates_to_pse_without_resetting_agent_settings() {
+        let dir = std::env::temp_dir().join(format!("presentator_display_mode_migration_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fleet_settings.json");
+        for (saved, expected) in [
+            ("native", presentator_core::material::DisplayMode::Native),
+            ("pse", presentator_core::material::DisplayMode::Pse),
+            ("raster", presentator_core::material::DisplayMode::Pse),
+        ] {
+            std::fs::write(&path, format!(
+                r#"{{"agent":{{"name":"Сохранённое имя","agent_id":"agent-1","server":"127.0.0.1","port":15900,"pptx_display_mode":"{saved}"}}}}"#,
+            )).unwrap();
+            let config = load_from(&path);
+            assert_eq!(config.agent.pptx_display_mode, expected);
+            assert_eq!(config.agent.name, "Сохранённое имя");
+            save_section(&path, &config, FleetSection::Agent, &presentator_platform_windows::WindowsFileLockProvider).unwrap();
+            let again = load_from(&path);
+            assert_eq!(again.agent.pptx_display_mode, expected, "миграция идемпотентна");
+            assert_eq!(again.agent.agent_id, "agent-1");
+        }
+        assert_eq!(AgentSettings::default().pptx_display_mode, presentator_core::material::DisplayMode::Pse);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

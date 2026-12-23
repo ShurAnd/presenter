@@ -28,7 +28,7 @@ Production `presentator.exe` работает самостоятельно и н
   координаты не сохраняются в пользовательские настройки.
 - Host позиционирует только primary surface каждого участника. Служебный Agent main
   не восстанавливается из minimized состояния. Полосы управления имеют отдельный
-  TopMost region только вне content rect. Для активного PDF/Image/Raster rect и подготовленный
+  TopMost region только вне content rect. Для активного PDF/Image rect и подготовленный
   кадр атомарно применяет владелец StageHost; Host не меняет его rect до завершения prepare.
 - Перед чтением участника Host проверяет schema/session/participant/PID/profile/engine и
   layout generation. Перед каждым воздействием на HWND заново проверяются IsWindow,
@@ -63,7 +63,7 @@ Esc/Chairman hotkeys в Visual Lab отключены; ввод принимае
 Production hotkey и Chairman политика не изменяются.
 
 Video использует существующий libmpv/MFPlay и `VCmd::SetRect` без перезапуска движка.
-PDF/Image/Raster используют тот же persistent StageHost.
+PDF/Image используют тот же persistent StageHost.
 
 ## Запуск
 
@@ -74,14 +74,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_visual_lab.p
 ```
 
 По умолчанию выбирается доступная Release сборка, затем Debug. Operator и три Agent
-запускаются в раскладке 2×2 с движками PSE, Native, Raster. Сборка при обычном запуске
+запускаются в раскладке 2×2 с движками PSE, Native, PSE. Сборка при обычном запуске
 не пересобирается.
 
 Расширенный пример:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_visual_lab.ps1 `
-  -Agents 3 -Engines PSE,Native,Raster -Configuration Release
+  -Agents 3 -Engines PSE,Native,PSE -Configuration Release
 ```
 
 Параметры:
@@ -97,7 +97,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_visual_lab.p
 - `-Automation` для включения существующего production embedded probe с заданными
   `PRESENTATOR_PROBE_*` переменными окружения.
 
-Доступные движки: `PSE`, `Native`, `Raster`. Неподдерживаемое сочетание получает явную
+Доступные движки: `PSE`, `Native`. Неподдерживаемое сочетание получает явную
 ошибку до запуска процессов.
 
 ## Управление и завершение
@@ -158,6 +158,7 @@ Application API или Fleet Protocol.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite quick
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite dual-pse
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite render
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite lifecycle
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite full -Configuration Release
@@ -169,12 +170,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_production_re
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_production_render.ps1 -File .\tests\fixtures\3.0\image_1920x1080.png -RunId prod-image
 ```
 
-`quick`, `render`, `lifecycle`, `full`, `switching-stress` и `performance` — JSON в
+`quick`, `dual-pse`, `render`, `lifecycle`, `full`, `switching-stress` и `performance` — JSON в
 `tests/fixtures/visual-lab/`. `-Build` выполняет одну сборку перед запуском; без него бинарники
 не пересобираются. `full` объединяет quick/render/lifecycle, добавляет последовательности
 мерцания, Video motion, 21 переключение и negative control. `switching-stress` разворачивается
 в 100 отдельно отчитываемых переходов `PPTX → PDF → Image → Video` с повторами, навигацией,
 Close/Reset/Restore/reconnect и resource samples после warm-up и на шагах 25/50/75/100.
+`dual-pse` использует двух независимых PSE и Native: сравнивает кадр PSE, выполняет навигацию,
+индивидуальный Reset/Restore, reconnect второго PSE, PPTX→PDF→Image→PPTX, Group Reset и release.
+Для короткой серии используется `-Suite switching-stress -Transitions 20`; сохранённый сценарий
+без параметра по-прежнему выполняет 100 переходов.
 `performance` выполняет три 10-секундных idle измерения после прогрева. `fault-injection`
 завершает только принадлежащий LabManager PID выбранного Agent во время Start/Close/смены материала,
 проверяет остальных участников, затем восстанавливает процесс через тот же LabManager и выполняет явный
@@ -192,7 +197,7 @@ Reconnect ждёт фактический `sync.stop_confirmed` перед Start
 
 Capture выполняется через Win32 в PNG без потерь после `DwmFlush`: общий layout, Operator, каждый
 Agent и фактический content rect. Для активного показа требуется подтверждённый `render.ready`;
-у PDF/Image/Raster он дополнительно зависит от `stage_frame_painted` для текущего prepare ID после
+у PDF/Image он дополнительно зависит от `stage_frame_painted` для текущего prepare ID после
 resize. Capture диагностика содержит expected/actual rect, а не только список offenders;
 `expect_released` отдельно требует отсутствия current/retired/queued/render, PSE release, нулевых pins
 и BackgroundPainted/BackgroundVisible именно у захваченного Agent, включая индивидуальный Reset.
@@ -222,7 +227,7 @@ Background, совпадение статических Agent и движени�
 обязано совпадать; отсутствующий target или пустой assertion list не даёт PASS. PPTX дополнительно
 отличается от защитного Background и проверяет смену кадра. Размеры задаются долями фактического
 viewport/render target, без фиксированного 960×478. Эталон создаётся независимо от экранного capture;
-для Image используется строгий diff, для PSE/Native/Raster — допустимые различия рендеринга.
+для Image используется строгий diff, для PSE/Native — допустимые различия рендеринга.
 Generation каждого Agent связывается с его ShowId: после индивидуального Restore она может отличаться
 от локальной Controller engine generation. Lab сохраняет только актуальную пару ShowId/generation на
 Agent, обновляет её после подтверждённого Start/Restore и не присваивает удалённому player локальную

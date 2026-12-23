@@ -7,7 +7,7 @@ COM/filesystem/network вызовы напрямую. `PlaybackRuntime` влад
 generation и handoff; `ShowRuntime` делегирует группу единственному `ShowCoordinator`.
 
 Координатор хранит desired target, observed participant state, selected/active/retired,
-Native/PSE/Raster режимы, Chairman, operation progress и recovery. Независимых
+Native/PSE режимы, Chairman, operation progress и recovery. Независимых
 одновременных групп нет. Controller не является участником Fleet.
 
 ## PlayerSlot и evidence
@@ -59,7 +59,7 @@ capability и возвращает только результат постан�
 
 Registry явно регистрирует adapters и создаёт их лениво, но не владеет mutable player state.
 `PlayerSlot` остаётся единственным источником lifecycle transitions. Production подключены
-Image, PDF, Raster, Video, Native PowerPoint, PSE Agent и PSE Controller. Controller effects
+Image, PDF, Video, Native PowerPoint, PSE Agent и PSE Controller. Controller effects
 проходят через Tauri adapters, Agent format execution — через `src/ui/agent/players/`.
 Capabilities различают свойства engine, backend/material readiness и scoped operations:
 например, `embedded_media_mute` не совпадает с mute видеофайла. Fleet negotiation и
@@ -67,12 +67,12 @@ Operator/Chairman authority остаются отдельными проверк
 
 Engine resolution строгая:
 
-| MaterialKind | Native | PSE | Raster |
-|---|---|---|---|
-| PowerPoint | NativePowerPoint | OoxmlPowerPoint | Raster |
-| PDF | Pdf | ошибка | ошибка |
-| Image | Image | ошибка | ошибка |
-| Video | Video | ошибка | ошибка |
+| MaterialKind | Native | PSE |
+|---|---|---|
+| PowerPoint | NativePowerPoint | OoxmlPowerPoint |
+| PDF | Pdf | ошибка |
+| Image | Image | ошибка |
+| Video | Video | ошибка |
 | Audio | Audio | ошибка | ошибка |
 | отсутствует | None | ошибка | ошибка |
 
@@ -93,7 +93,7 @@ bounded queue и один in-flight; медленный участник не б
 
 Повторный Start активного не-closing материала и того же состава — no-op, включая Preparing.
 Auto rejoin использует scoped mode и авторитетное preference из ShowRuntime, а не UI projection default;
-поэтому Video/Image/PDF между PPTX не подменяют выбранный PSE/Raster/Native режим следующего PPTX.
+поэтому Video/Image/PDF между PPTX не подменяют выбранный PSE/Native режим следующего PPTX.
 Start во время Close является новым intent и использует retirement прежней группы вместо
 ошибочного duplicate no-op. StartSelected с другим составом отклоняется или обрабатывается как явно новый intent
 по действующему контракту, но не принимается как эквивалентный повтор.
@@ -156,7 +156,7 @@ player; пользовательское изображение загружае
 `BackgroundVisible` дополнительно фактического rect, видимости и Z-order/hit-test evidence.
 Эти данные не являются аппаратным доказательством отсутствия перекрытий.
 
-Production Agent допускает один active и один retiring backend. PDF/Image/Raster и другие
+Production Agent допускает один active и один retiring backend. PDF/Image и другие
 совместимые engine могут запускаться при неподтверждённом release старого player; Native,
 повторный PSE и повторный Video конфликтуют и остаются queued/Busy/Unconfirmed. Третий активный
 intent не создаёт неограниченную цепочку: сохраняется один queued Start с Supervisor deadline.

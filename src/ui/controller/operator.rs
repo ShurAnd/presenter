@@ -12,7 +12,6 @@ pub(crate) struct PendingOfflineExport {
     pub(crate) command: crate::application::commands::CommandId,
     pub(crate) destination: PathBuf,
     pub(crate) include_original: bool,
-    pub(crate) include_raster: bool,
 }
 
 use crate::fleet::offline;
@@ -489,7 +488,6 @@ fn display_mode_label(mode: crate::core::material::DisplayMode) -> &'static str 
     match mode {
         crate::core::material::DisplayMode::Native => "PPTX",
         crate::core::material::DisplayMode::Pse => "PSE",
-        crate::core::material::DisplayMode::Raster => "Картинки",
     }
 }
 
@@ -2416,9 +2414,7 @@ impl App {
     }
 
     fn offline_export_start(&mut self, destination: PathBuf) {
-        if self.offline.job.is_some()
-            || self.offline.pending.is_some()
-            || self.pending_offline_export.is_some()
+        if self.offline.job.is_some() || self.pending_offline_export.is_some()
         {
             self.offline.error = Some("экспорт уже выполняется".into());
             return;
@@ -2434,7 +2430,6 @@ impl App {
                     destination: destination.clone(),
                     selected: selected.clone(),
                     include_original: self.offline.include_original,
-                    include_raster: self.offline.include_raster,
                 },
             ),
         ) {
@@ -2446,7 +2441,6 @@ impl App {
                     command,
                     destination,
                     include_original: self.offline.include_original,
-                    include_raster: self.offline.include_raster,
                 });
                 self.offline.status =
                     "Экспорт принят; ожидается подтверждение прикладного runtime".into();
@@ -2480,7 +2474,6 @@ impl App {
         if let Some(expected) = expected {
             if plan.destination != offline_pack_path(&expected.destination)
                 || plan.include_original != expected.include_original
-                || plan.include_raster != expected.include_raster
             {
                 self.offline.error =
                     Some("поздний Accepted относится к другому экспорту".into());
@@ -2498,43 +2491,21 @@ impl App {
             })
             .collect();
         self.offline.dialog = false;
-        if plan.raster_ids.is_empty() {
-            self.offline.job = Some(offline::start_export(
-                plan.destination.clone(),
-                offline::ExportRequest {
-                    materials,
-                    raster: Vec::new(),
-                    warnings: plan.warnings,
-                },
-            ));
-            self.offline.status = "экспорт запущен".into();
-            let _ = self.application.submit(
-                crate::application::commands::AppCommand::OfflineExport(
-                    crate::application::offline::OfflineExportCommand::Started {
-                        generation: plan.generation,
-                    },
-                ),
-            );
-        } else {
-            self.offline.pending = Some(offline::PendingExport {
-                destination: plan.destination,
+        self.offline.job = Some(offline::start_export(
+            plan.destination.clone(),
+            offline::ExportRequest {
                 materials,
                 warnings: plan.warnings,
-                raster_ids: plan.raster_ids,
-                current_raster: None,
-                raster_sets: Vec::new(),
-            });
-            // Дальнейшую последовательность Raster определяет
-            // OfflineExportService через snapshot.raster_current/state.
-            self.offline.status = "подготовка Raster-слайдов".into();
-            let _ = self.application.submit(
-                crate::application::commands::AppCommand::OfflineExport(
-                    crate::application::offline::OfflineExportCommand::Started {
-                        generation: plan.generation,
-                    },
-                ),
-            );
-        }
+            },
+        ));
+        self.offline.status = "экспорт запущен".into();
+        let _ = self.application.submit(
+            crate::application::commands::AppCommand::OfflineExport(
+                crate::application::offline::OfflineExportCommand::Started {
+                    generation: plan.generation,
+                },
+            ),
+        );
     }
 
     fn offline_export_pending_tick(&mut self) {
@@ -2559,43 +2530,22 @@ impl App {
 
     pub(crate) fn offline_export_cancel(&mut self) {
         let mut cancel_generation = None;
-        let mut had_raster = false;
         if let Some(pending) = self.pending_offline_export.take() {
             self.application.cancel_command(pending.command);
             let snapshot = self.application.snapshot().offline_export.clone();
-            if matches!(
-                snapshot.state,
-                crate::application::offline::OfflineExportState::Planned
-                    | crate::application::offline::OfflineExportState::WaitingForRaster
-            ) {
+            if snapshot.state == crate::application::offline::OfflineExportState::Planned {
                 if let Some(plan) = snapshot.plan {
                     if plan.destination == offline_pack_path(&pending.destination)
                         && plan.include_original == pending.include_original
-                        && plan.include_raster == pending.include_raster
                     {
                         cancel_generation = Some(plan.generation);
-                        had_raster = !plan.raster_ids.is_empty();
                     }
                 }
             }
-        } else if self.offline.job.is_some() || self.offline.pending.is_some() {
-            if self.offline_export_generation != 0 {
-                cancel_generation = Some(self.offline_export_generation);
-                had_raster = self
-                    .offline
-                    .pending
-                    .as_ref()
-                    .is_some_and(|pending| !pending.raster_ids.is_empty());
-            }
+        } else if self.offline.job.is_some() && self.offline_export_generation != 0 {
+            cancel_generation = Some(self.offline_export_generation);
         }
         self.offline.cancel();
-        if had_raster {
-            let _ = self.application.submit(
-                crate::application::commands::AppCommand::Raster(
-                    crate::application::raster::RasterCommand::Cancel,
-                ),
-            );
-        }
         if let Some(generation) = cancel_generation {
             let _ = self.application.submit(
                 crate::application::commands::AppCommand::OfflineExport(
@@ -2606,6 +2556,7 @@ impl App {
             );
         }
     }
+
     pub(crate) fn offline_export_window(&mut self, ctx: &egui::Context) {
         if !self.offline.dialog {
             return;
@@ -2635,7 +2586,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(
-                        "Пакет .presentatorpack содержит только материалы и Raster-метаданные. \
+                        "Пакет .presentatorpack содержит только оригинальные материалы. \
                          Токены, сертификаты и настройки не включаются.",
                     )
                     .size(11.0)
@@ -2653,13 +2604,6 @@ impl App {
                     }
                 });
                 ui.checkbox(&mut self.offline.include_original, "Оригинальные материалы (Native)");
-                ui.add_enabled(
-                    self.offline.include_original,
-                    egui::Checkbox::new(
-                        &mut self.offline.include_raster,
-                        "Растровые слайды для режима «Картинки»",
-                    ),
-                );
                 ui.separator();
                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                     for (id, name, external) in &items {
@@ -2691,34 +2635,14 @@ impl App {
                         .color(INSERT),
                     );
                 }
-                if !self.offline.selected.is_empty() && self.offline.include_raster {
-                    let pptx = self
-                        .session
-                        .items
-                        .iter()
-                        .filter(|item| self.offline.selected.contains(&item.id))
-                        .filter(|item| {
-                            crate::core::material::MaterialKind::from_name(&item.name)
-                                == Some(crate::core::material::MaterialKind::PowerPoint)
-                        })
-                        .count();
-                    ui.label(
-                        RichText::new(format!(
-                            "Будет подготовлено Raster: {pptx} презентаций (все слайды)."
-                        ))
-                        .size(10.5)
-                        .color(ui_muted()),
-                    );
-                }
                 if let Some(error) = &self.offline.error {
                     ui.label(RichText::new(error).size(11.0).color(RED));
                 }
                 ui.horizontal(|ui| {
                     let can = !self.offline.selected.is_empty()
-                        && (self.offline.include_original || self.offline.include_raster)
-                        && (self.offline.include_original || !self.offline.include_raster)
+                        && self.offline.include_original
                         && self.offline.job.is_none()
-                        && self.offline.pending.is_none();
+                        && self.offline.job.is_none();
                     if ui.add_enabled(can, cbutton("Экспортировать", BLUE)).clicked() {
                         start = true;
                     }
@@ -2831,11 +2755,10 @@ impl App {
             match result {
                 Ok(summary) => {
                     let mut text = format!(
-                        "Пакет готов: {} · {} материалов, {} объектов, {} Raster-слайдов · {}",
+                        "Пакет готов: {} · {} материалов, {} объектов · {}",
                         summary.path.display(),
                         summary.materials,
                         summary.objects,
-                        summary.raster_slides,
                         offline_size_text(summary.bytes)
                     );
                     if !summary.warnings.is_empty() {
@@ -2852,87 +2775,7 @@ impl App {
             }
         }
 
-        let mut pending = match self.offline.pending.take() {
-            Some(pending) => pending,
-            None => {
-                if self.offline.job.is_some() || self.offline.pending.is_some() {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
-                }
-                return;
-            }
-        };
-        let mut export = self.application.snapshot().offline_export.clone();
-        if matches!(
-            export.state,
-            crate::application::offline::OfflineExportState::Cancelled
-                | crate::application::offline::OfflineExportState::Failed
-        ) {
-            return;
-        }
-        if let Some(id) = export.raster_current {
-            if pending.current_raster != Some(id) {
-                // Экспорт имеет приоритет: adapter готовит ровно тот материал,
-                // который назначил OfflineExportService.
-                pending.current_raster = Some(id);
-                self.raster_prepare_item(id);
-            }
-            if let Some(slides) = self.raster.prepared_slides(id, &self.preview) {
-                if let Some((first, _)) = slides.first() {
-                    pending.raster_sets.push(offline::ExportRasterSet {
-                        profile: first.profile.clone(),
-                        export_version: first.export_version,
-                        total_slides: first.total_slides,
-                        slides,
-                    });
-                }
-                pending.current_raster = None;
-                let _ = self.application.submit(
-                    crate::application::commands::AppCommand::OfflineExport(
-                        crate::application::offline::OfflineExportCommand::RasterReady {
-                            generation: self.offline_export_generation,
-                            item_id: id,
-                        },
-                    ),
-                );
-                export = self.application.snapshot().offline_export.clone();
-            }
-        }
-        if export.state == crate::application::offline::OfflineExportState::ReadyToExport
-            && pending.current_raster.is_none()
-        {
-            self.offline.job = Some(offline::start_export(
-                pending.destination.clone(),
-                offline::ExportRequest {
-                    materials: pending.materials,
-                    raster: pending.raster_sets,
-                    warnings: pending.warnings,
-                },
-            ));
-            let _ = self.application.submit(
-                crate::application::commands::AppCommand::OfflineExport(
-                    crate::application::offline::OfflineExportCommand::Started {
-                        generation: self.offline_export_generation,
-                    },
-                ),
-            );
-            self.offline.status = "упаковка пакета".into();
-        } else {
-            pending.current_raster = export.raster_current;
-            if let Some(id) = pending.current_raster {
-                if self.raster.current_item() != Some(id) {
-                    self.raster_prepare_item(id);
-                }
-            }
-            self.offline.progress = Some(offline::ExportProgress {
-                phase: offline::ExportPhase::Raster,
-                done: export.raster_ready,
-                total: export.raster_total,
-                bytes: 0,
-                message: "подготовка растровых слайдов".into(),
-            });
-            self.offline.pending = Some(pending);
-        }
-        if self.offline.job.is_some() || self.offline.pending.is_some() {
+        if self.offline.job.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -2959,19 +2802,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
             let selected = self.ui.selected.filter(|id| view.items.iter().any(|item| item.id == *id));
-            let raster = selected.is_some_and(|id| {
-                view.items.iter().find(|item| item.id == id).is_some_and(|item| {
-                    crate::core::material::MaterialKind::from_name(&item.name)
-                        == Some(crate::core::material::MaterialKind::PowerPoint)
-                })
-            });
             ui.menu_button("Действия со списком", |ui| {
-                if ui.add_enabled(raster, cbutton("Подготовить изображения слайдов", GRAY)).clicked() {
-                    if let Some(id) = selected {
-                        self.raster_prepare_item(id);
-                    }
-                    ui.close_menu();
-                }
                 if ui.add_enabled(selected.is_some(), cbutton("Вверх", GRAY)).clicked() {
                     self.act(Cmd::Move { id: selected.unwrap(), up: true });
                 }
@@ -2990,7 +2821,7 @@ impl App {
                 }
             });
         });
-        if self.offline.pending.is_some() || self.offline.job.is_some() {
+        if self.offline.job.is_some() {
             let hint = self
                 .offline
                 .progress
@@ -3080,13 +2911,6 @@ impl App {
             .ui
             .selected
             .and_then(|id| self.material_snapshot.get(id).cloned());
-        let raster_readiness = self.ui.selected.map(|id| {
-            self.raster.readiness(
-                id,
-                &self.preview,
-                Some(&self.application),
-            )
-        });
         let mut bulk_mode: Option<crate::core::material::DisplayMode> = None;
         let mut mode_action: Option<(String, crate::core::material::DisplayMode, bool)> = None;
         let mut chairman_action: Option<String> = None;
@@ -3140,11 +2964,11 @@ impl App {
                     bulk_mode = Some(crate::core::material::DisplayMode::Native);
                 }
                 if ui
-                    .add_enabled(selected_count > 0, cbutton("Все выбранные: Картинки", GRAY))
-                    .on_hover_text("Только для Agent с raster_show; остальные будут пропущены")
+                    .add_enabled(selected_count > 0, cbutton("Все выбранные: PSE", GRAY))
+                    .on_hover_text("Presentator Slide Engine для PPTX")
                     .clicked()
                 {
-                    bulk_mode = Some(crate::core::material::DisplayMode::Raster);
+                    bulk_mode = Some(crate::core::material::DisplayMode::Pse);
                 }
             });
         }
@@ -3176,10 +3000,6 @@ impl App {
                     let selected_mode = participant
                         .map(|participant| participant.desired_mode)
                         .unwrap_or_else(|| self.show.next_display_mode(&record.agent_id));
-                    let raster_selected = selected_mode == crate::core::material::DisplayMode::Raster
-                        && selected_item.as_ref().is_some_and(|(kind, _)| {
-                            *kind == Some(crate::core::material::MaterialKind::PowerPoint)
-                        });
                     let readiness_error = material
                         .as_ref()
                         .and_then(|material| material.agent_error(&record.agent_id))
@@ -3208,33 +3028,20 @@ impl App {
                                 participating,
                             )
                         }
-                        Some((Some(crate::core::material::MaterialKind::PowerPoint), _)) if raster_selected => {
-                            if !record.capabilities.supports_raster_show() {
-                                ("Agent не поддерживает изображения слайдов".into(), RED)
-                            } else {
-                                match raster_readiness
-                                    .as_ref()
-                                    .and_then(|readiness| readiness.agents.get(&record.agent_id))
-                                {
-                                    Some(status) if status.total > 0 && status.ready == status.total => {
-                                        (format!("Raster: готово {}", status.total), ok_text_color())
-                                    }
-                                    Some(status) if status.total > 0 => (
-                                        format!("Raster: PNG {}/{}", status.ready, status.total),
-                                        warn_text_color(),
-                                    ),
-                                    Some(_) => ("Raster: подготовка".into(), warn_text_color()),
-                                    None => ("Raster: ожидание изображений".into(), warn_text_color()),
-                                }
-                            }
-                        }
                         Some((Some(kind), _)) if !record.capabilities.declares_remote_show(kind) => {
                             (format!("Agent не поддерживает {}", kind.label()), warn_text_color())
                         }
                         Some((Some(crate::core::material::MaterialKind::PowerPoint), _))
-                            if record.capabilities.powerpoint == fleet::protocol::Capability::Unavailable =>
+                            if selected_mode == crate::core::material::DisplayMode::Native
+                                && record.capabilities.powerpoint == fleet::protocol::Capability::Unavailable =>
                         {
                             ("PowerPoint недоступен".into(), RED)
+                        }
+                        Some((Some(crate::core::material::MaterialKind::PowerPoint), _))
+                            if selected_mode == crate::core::material::DisplayMode::Pse
+                                && !record.capabilities.supports_pse() =>
+                        {
+                            ("PSE недоступен на Agent".into(), RED)
                         }
                         Some(_) if readiness_error.is_some() => ("ошибка готовности".into(), RED),
                         Some(_) if material.as_ref().is_some_and(|material| material.agent_ready(&record.agent_id)) => {
@@ -3294,11 +3101,11 @@ impl App {
                             action.paint(p, egui::pos2(row.right()-8.0,y), color);
                             if show_mode {
                                 let area = egui::Rect::from_center_size(egui::pos2(icons_x-18.0,y),egui::vec2(35.0,24.0));
-                                let label = if selected_mode == material::DisplayMode::Native { "PPTX" } else { "IMG" };
+                                let label = if selected_mode == material::DisplayMode::Native { "PPTX" } else { "PSE" };
                                 row_label(p,area,label,10.5,ui_accent(),false);
-                                let can_switch = !participant.is_some_and(|p| p.chairman) && (selected_mode == material::DisplayMode::Raster || record.capabilities.supports_raster_show());
-                                if ui.interact(area,ui.id().with("mode"),egui::Sense::click()).on_hover_text("Режим PPTX / IMG").clicked() && can_switch {
-                                    let next = if selected_mode == material::DisplayMode::Native { material::DisplayMode::Raster } else { material::DisplayMode::Native };
+                                let can_switch = !participant.is_some_and(|p| p.chairman);
+                                if ui.interact(area,ui.id().with("mode"),egui::Sense::click()).on_hover_text("Режим PPTX / PSE").clicked() && can_switch {
+                                    let next = if selected_mode == material::DisplayMode::Native { material::DisplayMode::Pse } else { material::DisplayMode::Native };
                                     mode_action = Some((record.agent_id.clone(),next,participating));
                                 }
                             }
@@ -3318,7 +3125,7 @@ impl App {
                                 ui.label(RichText::new("·").size(10.0).color(ui_muted()));
                                 ui.label(RichText::new(readiness).size(10.0).color(readiness_color));
                             });
-                            let can_raster = record.capabilities.supports_raster_show()
+                            let can_pse = record.capabilities.supports_pse()
                                 && if participating {
                                     group.as_ref().and_then(|group| group.kind)
                                         == Some(crate::core::material::MaterialKind::PowerPoint)
@@ -3349,26 +3156,26 @@ impl App {
                                     {
                                         mode_action = Some((record.agent_id.clone(), crate::core::material::DisplayMode::Native, participating));
                                     }
-                                    if can_raster {
+                                    if can_pse {
                                         if ui
                                             .add_enabled(
                                                 !chairman_locked,
                                                 cbutton(
-                                                    "Картинки",
-                                                    if selected_mode == crate::core::material::DisplayMode::Raster { BLUE } else { GRAY },
+                                                    "PSE",
+                                                    if selected_mode == crate::core::material::DisplayMode::Pse { BLUE } else { GRAY },
                                                 )
                                             )
                                             .on_hover_text(if chairman_locked {
                                                 "Председатель всегда работает в Native; сначала отзовите полномочия"
                                             } else {
-                                                "Показ заранее подготовленных PNG без PowerPoint: без анимаций и встроенного медиа"
+                                                "Presentator Slide Engine без PowerPoint/COM"
                                             })
                                             .clicked()
                                         {
-                                            mode_action = Some((record.agent_id.clone(), crate::core::material::DisplayMode::Raster, participating));
+                                            mode_action = Some((record.agent_id.clone(), crate::core::material::DisplayMode::Pse, participating));
                                         }
                                     } else {
-                                        ui.label(RichText::new("Картинки недоступны").size(9.0).color(ui_muted()));
+                                        ui.label(RichText::new("PSE недоступен").size(9.0).color(ui_muted()));
                                     }
                                 });
                             }
@@ -3442,7 +3249,7 @@ impl App {
                                             "Назначить председателем"
                                         };
                                         let tip = if group_kind == Some(crate::core::material::MaterialKind::Video) {
-                                            "Назначить председателя видео; остальные участники не переключаются в Raster"
+                                            "Назначить председателя видео; остальные участники сохраняют движки"
                                         } else {
                                             "Подготовить Native PowerPoint председателя; режимы остальных устройств не изменяются"
                                         };
@@ -3495,7 +3302,7 @@ impl App {
                                         if participant.error.is_some() {
                                             ui.label(
                                                 RichText::new(
-                                                    "Native недоступен; при необходимости переключите устройство в «Картинки» вручную",
+                                                    "Native недоступен; при необходимости выберите PSE вручную",
                                                 )
                                                 .size(9.5)
                                                 .color(warn_text_color()),
@@ -3747,11 +3554,6 @@ impl App {
         let desired_label = display_mode_label(participant.desired_mode);
         let actual_label = participant.actual_mode.map(display_mode_label);
         let (mode_text, mode_color) = match participant.transition_phase {
-            Some(crate::application::show_coordinator::DisplayTransitionPhase::Preparing)
-                if participant.desired_mode == crate::core::material::DisplayMode::Raster =>
-            {
-                ("Подготовка изображений".to_string(), warn_text_color())
-            }
             Some(crate::application::show_coordinator::DisplayTransitionPhase::Preparing) => {
                 (format!("Переход на {desired_label}: ожидание готовности"), warn_text_color())
             }
@@ -4672,17 +4474,6 @@ impl App {
     fn operator_media_panel(&mut self, ui: &mut egui::Ui, group: &GroupView) {
         use crate::fleet::protocol::{MediaControl, MediaPlaybackState};
         let Some(media) = &group.media else {
-            if group
-                .participants
-                .iter()
-                .any(|participant| participant.desired_mode == crate::core::material::DisplayMode::Raster)
-            {
-                ui.label(
-                    RichText::new("Встроенный медиаконтент недоступен для Raster")
-                        .size(10.0)
-                        .color(ui_muted()),
-                );
-            }
             return;
         };
         if media.is_empty() {

@@ -307,9 +307,9 @@ pub fn validate(file: &ScenarioFile) -> Result<(), String> {
                     scenario.id, step.id
                 ));
             }
-            if matches!(step.action, Action::SwitchingStress { transitions } if transitions != 100) {
+            if matches!(step.action, Action::SwitchingStress { transitions } if !(1..=100).contains(&transitions)) {
                 return Err(format!(
-                    "{}:{}: switching-stress требует ровно 100 переходов",
+                    "{}:{}: switching-stress допускает 1..=100 переходов",
                     scenario.id, step.id
                 ));
             }
@@ -539,6 +539,14 @@ mod tests {
             }
         }
         assert!(expanded.scenarios[0].steps.iter().any(|step| step.id == "next-77"));
+
+        let mut short = file;
+        short.scenarios[0].steps[0].action = Action::SwitchingStress { transitions: 20 };
+        validate(&short).unwrap();
+        let expanded = expand(&short).unwrap();
+        assert_eq!(expanded.scenarios[0].steps.iter().filter(|step| {
+            matches!(step.action, Action::Start { repeated: false, .. })
+        }).count(), 20);
     }
 
     #[test]

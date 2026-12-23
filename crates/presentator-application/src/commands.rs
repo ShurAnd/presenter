@@ -255,7 +255,7 @@ pub enum ShowCommand {
     /// generation, фаза и позиция. Не является командой движку.
     LocalEngine(crate::playback::LocalEngineObservation),
     /// Terminal semantic outcome ранее принятого локального navigation intent.
-    /// Только Application Runtime решает, требуется ли действие Native/Raster.
+    /// Только Application Runtime решает, требуется ли действие Native/PSE.
     LocalNavigationOutcome(crate::playback::LocalNavigationOutcome),
     LocalOperatorClick {
         group_id: u64,
@@ -324,7 +324,6 @@ pub enum AppCommand {
     Playback(crate::playback::PlaybackCommand),
     Audio(crate::audio::AudioCommand),
     Preview(crate::preview::PreviewCommand),
-    Raster(crate::raster::RasterCommand),
     OfflineExport(crate::offline::OfflineExportCommand),
     Vinteo(crate::vinteo::VinteoCommand),
     Scene(crate::scene::SceneCommand),
@@ -362,7 +361,6 @@ impl AppCommand {
                 MaterialCommand::IdentityObserved { .. } => "identity_observed",
                 MaterialCommand::IdentityFailed { .. } => "identity_failed",
                 MaterialCommand::UpdatePages { .. } => "update_pages",
-                MaterialCommand::UpdateRasterReadiness { .. } => "update_raster_readiness",
                 MaterialCommand::UpdateTransferState { .. } => "update_transfer_state",
                 MaterialCommand::UpdateAgentReadiness { .. } => "update_agent_readiness",
                 MaterialCommand::SetActiveMaterial { .. } => "set_active_material",
@@ -407,7 +405,6 @@ impl AppCommand {
             Self::Playback(_) => "playback",
             Self::Audio(_) => "audio",
             Self::Preview(_) => "preview",
-            Self::Raster(_) => "raster",
             Self::OfflineExport(_) => "offline_export",
             Self::Vinteo(_) => "vinteo",
             Self::Scene(_) => "scene",

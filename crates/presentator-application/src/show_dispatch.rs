@@ -236,24 +236,11 @@ impl FleetCommandSink for ControllerHandle {
         show_id: u64,
         file: &FileMeta,
         display_mode: DisplayMode,
-        slide: Option<u32>,
-        total_slides: Option<u32>,
+        _slide: Option<u32>,
+        _total_slides: Option<u32>,
     ) -> Result<(), String> {
         let targets = vec![(agent_id.to_string(), session_id)];
-        if display_mode == DisplayMode::Raster {
-            self.open_raster_presentation(
-                targets,
-                operation_id,
-                show_id,
-                file.clone(),
-                slide.unwrap_or(1).max(1),
-                total_slides.unwrap_or(1).max(1),
-                presentator_fleet::raster::RASTER_PROFILE_1920X1080.into(),
-                presentator_fleet::raster::RASTER_EXPORT_VERSION,
-            )
-        } else {
-            self.open_presentation_with_mode(targets, operation_id, show_id, file.clone(), display_mode)
-        }
+        self.open_presentation_with_mode(targets, operation_id, show_id, file.clone(), display_mode)
     }
 
     fn close_presentation(
@@ -314,12 +301,6 @@ impl DispatchView {
     }
 }
 
-/// Узкий порт повторной проверки Raster. Реализуется GUI/platform адаптером;
-/// сам исполнитель не знает о RasterPreparation.
-pub trait RasterDispatchPort {
-    fn recheck_active_raster(&mut self, agent_id: &str, slide: u32);
-}
-
 #[derive(Clone, Debug)]
 pub struct DispatchFailure {
     pub kind: &'static str,
@@ -361,7 +342,6 @@ pub fn execute_actions(
     commands: &[SlideCommand],
     view: &DispatchView,
     sink: Option<&dyn FleetCommandSink>,
-    raster: &mut dyn RasterDispatchPort,
 ) -> DispatchResult {
     let mut result = DispatchResult::default();
     if view.ppt_closing {
@@ -656,11 +636,6 @@ pub fn execute_actions(
             ));
             continue;
         };
-        if view.participant(&command.agent_id).is_some_and(|participant| {
-            participant.display_mode == DisplayMode::Raster
-        }) {
-            raster.recheck_active_raster(&command.agent_id, position);
-        }
         let Some(sink) = sink else {
             result.no_connection += 1;
             result.failures.push(failure(

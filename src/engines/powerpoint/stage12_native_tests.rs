@@ -271,104 +271,6 @@ fn event_label(event: &PptEvent) -> &'static str {
     }
 }
 
-fn run_raster_native_case(
-    host: &Host,
-    rx: &mpsc::Receiver<(u64, PptEvent)>,
-    fixture: &Path,
-    slide: u32,
-    total: usize,
-    expected_size: (u32, u32),
-    output: &Path,
-) {
-    use crate::materials::preview::{PreviewCache, PreviewEngine, PreviewState};
-    use eframe::egui::Context;
-    use std::sync::atomic::AtomicBool;
-
-    let name = fixture.file_name().unwrap().to_string_lossy().to_string();
-    let sha =
-        crate::fleet::transfer::sha256_file_cancellable(fixture, &AtomicBool::new(false)).unwrap();
-    let cache_dir = std::env::temp_dir().join(format!(
-        "presentator_stage7_img_cache_{}_{}",
-        std::process::id(),
-        now_ms()
-    ));
-    let ctx = Context::default();
-    let mut engine = PreviewEngine::new(PreviewCache::open(&cache_dir).unwrap());
-    engine.select_material(&sha, &name, fixture);
-    engine.set_target(slide);
-    let key = engine.request_raster_slide(slide).unwrap();
-    let cold_exports = drive_preview_until_ready(&mut engine, &host, rx, &ctx, &key);
-    assert_eq!(engine.state(&key), PreviewState::Ready);
-    let metadata = engine.raster_image(&key).unwrap().clone();
-    assert_eq!((metadata.width, metadata.height), expected_size);
-    assert_eq!(
-        (metadata.slide, metadata.total_slides),
-        (slide, total as u32)
-    );
-    assert_eq!(metadata.sha256, sha);
-    assert_eq!(
-        metadata.file_size,
-        std::fs::metadata(&metadata.path).unwrap().len()
-    );
-    let decoded = image::open(&metadata.path).expect("exported PNG must be readable");
-    assert_eq!((decoded.width(), decoded.height()), expected_size);
-    assert_eq!(
-        metadata.image_sha256,
-        crate::fleet::transfer::sha256_file_cancellable(&metadata.path, &AtomicBool::new(false),)
-            .unwrap()
-    );
-    std::fs::copy(&metadata.path, output).unwrap();
-    assert!(visible_powerpoint_windows(host.powerpoint_pid()).is_empty());
-
-    drop(engine);
-    let mut engine = PreviewEngine::new(PreviewCache::open(&cache_dir).unwrap());
-    engine.select_material(&sha, &name, fixture);
-    engine.set_target(slide);
-    assert_eq!(engine.request_raster_slide(slide), Some(key.clone()));
-    let warm_exports = drive_preview_until_ready(&mut engine, &host, rx, &ctx, &key);
-    assert_eq!(engine.state(&key), PreviewState::Ready);
-    assert_eq!(engine.last_cache_hit(), Some(&key));
-    assert_eq!(
-        warm_exports, 0,
-        "warm Raster request must not repeat any export"
-    );
-    assert!(engine.raster_image(&key).is_some());
-    assert_eq!(
-        crate::fleet::transfer::sha256_file_cancellable(fixture, &AtomicBool::new(false)).unwrap(),
-        sha,
-        "COM export must not modify the source PPTX"
-    );
-    println!(
-        "Raster {name}: slide={slide}/{total}, {}x{}, {} bytes, cold_exports={cold_exports}, warm_exports={warm_exports}, png={}",
-        metadata.width,
-        metadata.height,
-        metadata.file_size,
-        output.display()
-    );
-
-    engine.shutdown();
-    for action in engine.tick() {
-        if let crate::materials::preview::PreviewAction::Close {
-            generation,
-            request_id,
-        } = action
-        {
-            host.preview_close(generation, request_id).unwrap();
-            let event = wait_preview_event(rx, generation, "PreviewClosed");
-            if let PptEvent::PreviewClosed {
-                request_id: actual,
-                result,
-            } = event
-            {
-                assert_eq!(actual, request_id);
-                result.unwrap();
-                engine.on_close(generation, actual, Ok(()));
-            }
-        }
-    }
-    let _ = std::fs::remove_dir_all(&cache_dir);
-}
-
 fn drive_preview_until_ready(
     engine: &mut crate::materials::preview::PreviewEngine,
     host: &Host,
@@ -431,23 +333,6 @@ fn drive_preview_until_ready(
                         other => panic!("expected PreviewExported, got {}", event_label(&other)),
                     }
                 }
-                PreviewAction::VerifyRaster {
-                    generation,
-                    request_id,
-                    key,
-                    path,
-                    expected_size,
-                    total_slides,
-                } => {
-                    let result = crate::materials::preview::verify_raster_image(
-                        &key,
-                        &path,
-                        expected_size,
-                        total_slides,
-                        &std::sync::atomic::AtomicBool::new(false),
-                    );
-                    engine.on_raster_verified(generation, request_id, &key, result);
-                }
                 PreviewAction::Close {
                     generation: gen,
                     request_id,
@@ -503,4 +388,3 @@ fn wait_preview_event(
 mod lifecycle;
 mod navigation;
 mod preview;
-mod raster;

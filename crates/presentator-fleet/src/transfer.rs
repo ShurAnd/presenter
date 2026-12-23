@@ -5,7 +5,6 @@
 //! объекты `<sha256>.<ext>`; незавершённые копии лежат в `incoming/*.part`.
 
 use super::protocol::FileMeta;
-use super::raster::{manifest_key, RasterManifest, RasterSlideMetadata, RasterSlideQuery};
 use presentator_core::material::MaterialKind;
 use presentator_storage::ports::FileSafety;
 use serde::{Deserialize, Serialize};
@@ -180,9 +179,6 @@ fn split_object_name(fname: &str) -> Option<(String, String)> {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct CacheIndex {
     pub objects: HashMap<String, CacheObject>,
-    /// Постепенно пополняемые связи PNG с исходной презентацией и профилем.
-    #[serde(default)]
-    pub raster_manifests: HashMap<String, RasterManifest>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -282,12 +278,6 @@ pub(crate) fn write_partial_checkpoint(checkpoint: &PartialCheckpoint) -> Result
 
 pub type SharedCache = Arc<std::sync::Mutex<Cache>>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RasterCandidate {
-    pub metadata: RasterSlideMetadata,
-    pub path: PathBuf,
-}
-
 /// Локальный кэш проверенных файлов Agent.
 pub struct Cache {
     root: PathBuf,
@@ -347,9 +337,6 @@ impl Cache {
         for obj in index.objects.values_mut() {
             obj.name = meta_name(&obj.name);
         }
-        index.raster_manifests.retain(|key, manifest| {
-            manifest.validate() && manifest.key() == *key
-        });
         let mut cache = Self {
             root: root.to_path_buf(),
             objects,
@@ -460,7 +447,6 @@ impl Cache {
     fn prune_invalid(&mut self) {
         if !self.file_safety.is_plain_dir(&self.objects) {
             self.index.objects.clear();
-            self.index.raster_manifests.clear();
             let _ = self.save_index();
             return;
         }
@@ -472,24 +458,7 @@ impl Cache {
             let path = object_path_in(objects, sha, &obj.ext);
             plain_file(&path) && std::fs::metadata(&path).is_ok_and(|m| m.len() == obj.size)
         });
-        self.prune_raster_invalid();
         let _ = self.save_index();
-    }
-
-    fn prune_raster_invalid(&mut self) {
-        let objects: HashMap<String, u64> = self
-            .index
-            .objects
-            .iter()
-            .map(|(sha, object)| (sha.clone(), object.size))
-            .collect();
-        for manifest in self.index.raster_manifests.values_mut() {
-            manifest.slides.retain(|_, metadata| {
-                objects
-                    .get(&metadata.image_sha256.to_ascii_lowercase())
-                    .is_some_and(|size| *size == metadata.image_size)
-            });
-        }
     }
 
     /// Удержать объект и все его псевдонимы расширений на время показа.
@@ -580,83 +549,6 @@ impl Cache {
             .then_some(meta.received)
     }
 
-    /// Связать уже проверенный объект с конкретным слайдом. Вызывается после
-    /// фактической проверки Cached либо после проверенной публикации FileReady.
-    pub fn note_raster(
-        &mut self,
-        file: &FileMeta,
-        metadata: &RasterSlideMetadata,
-    ) -> Result<(), String> {
-        let mut metadata = metadata.clone();
-        metadata.presentation_sha256 = metadata.presentation_sha256.to_ascii_lowercase();
-        metadata.image_sha256 = metadata.image_sha256.to_ascii_lowercase();
-        metadata.validate()?;
-        if !metadata.matches_file(&file.sha256, file.size, &file.name) {
-            return Err("метаданные Raster не соответствуют FileOffer".into());
-        }
-        if !self.cached_candidate(&metadata.image_sha256, metadata.image_size) {
-            return Err("PNG отсутствует в проверенном кэше Agent".into());
-        }
-        let key = manifest_key(
-            &metadata.presentation_sha256,
-            &metadata.profile,
-            metadata.export_version,
-        );
-        let manifest = self
-            .index
-            .raster_manifests
-            .entry(key)
-            .or_insert_with(|| RasterManifest::new(&metadata));
-        manifest.insert(metadata)?;
-        self.save_index()
-    }
-
-    /// Индекс остаётся частичным, если часть объектов вытеснена или ещё не
-    /// получена. Полная готовность определяется только `RasterManifest::is_complete`.
-    pub fn raster_manifest(
-        &self,
-        presentation_sha256: &str,
-        profile: &str,
-        export_version: u32,
-    ) -> Option<RasterManifest> {
-        let key = manifest_key(presentation_sha256, profile, export_version);
-        let mut manifest = self.index.raster_manifests.get(&key)?.clone();
-        manifest.slides.retain(|_, metadata| {
-            self.cached_candidate(&metadata.image_sha256, metadata.image_size)
-        });
-        Some(manifest)
-    }
-
-    /// Быстрый кандидат для cache worker. Путь сам по себе не является
-    /// доказательством: перед показом worker обязан проверить SHA-256.
-    pub fn raster_candidate(&self, query: &RasterSlideQuery) -> Result<RasterCandidate, String> {
-        let key = manifest_key(
-            &query.presentation_sha256,
-            &query.profile,
-            query.export_version,
-        );
-        let metadata = self
-            .index
-            .raster_manifests
-            .get(&key)
-            .filter(|manifest| manifest.validate())
-            .and_then(|manifest| manifest.slides.get(&query.slide))
-            .cloned()
-            .ok_or_else(|| "слайд отсутствует в RasterManifest Agent".to_string())?;
-        if !self.cached_candidate(&metadata.image_sha256, metadata.image_size) {
-            return Err("PNG слайда вытеснен или ещё не получен".into());
-        }
-        let path = self
-            .candidate_path(&metadata.image_sha256)
-            .ok_or_else(|| "PNG слайда отсутствует в кэше Agent".to_string())?;
-        Ok(RasterCandidate { metadata, path })
-    }
-
-    /// Повторная короткая проверка контекста после длительного SHA-256 в worker.
-    pub fn raster_path_current(&self, query: &RasterSlideQuery, path: &Path) -> bool {
-        self.raster_candidate(query).is_ok_and(|candidate| candidate.path == path)
-    }
-
     /// Кандидат на запуск известного материала. Возвращается только управляемый
     /// путь в `objects`; фактический SHA-256 обязан проверить worker перед открытием.
     pub fn material_candidate(&self, file: &FileMeta) -> Result<PathBuf, String> {
@@ -723,10 +615,8 @@ impl Cache {
             return Err("объект кэша используется активным показом; удаление запрещено".into());
         }
         let Some(_obj) = self.index.objects.remove(&sha) else {
-            self.prune_raster_invalid();
-            return self.save_index();
+                return self.save_index();
         };
-        self.prune_raster_invalid();
         let mut first_error = None;
         for ext in std::iter::once("").chain(MaterialKind::ALL.iter().flat_map(|kind| kind.extensions()).copied()) {
             let path = self.object_path(&sha, ext);
@@ -1985,118 +1875,5 @@ mod tests {
         assert_eq!(b.stats().0, 0);
         let _ = std::fs::remove_dir_all(&a_root);
         let _ = std::fs::remove_dir_all(&b_root);
-    }
-}
-
-
-#[cfg(test)]
-mod raster_cache_tests {
-    use super::*;
-    use crate::raster::{RasterSlideQuery, RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
-
-    fn metadata(source: &str, slide: u32, total: u32, data: &[u8]) -> RasterSlideMetadata {
-        RasterSlideMetadata {
-            presentation_sha256: source.repeat(64),
-            slide,
-            total_slides: total,
-            profile: RASTER_PROFILE_1920X1080.into(),
-            export_version: RASTER_EXPORT_VERSION,
-            width: 1920,
-            height: 1080,
-            image_sha256: hex(&Sha256::digest(data)),
-            image_size: data.len() as u64,
-        }
-    }
-
-    fn file(data: &[u8], slide: u32) -> FileMeta {
-        FileMeta {
-            sha256: hex(&Sha256::digest(data)),
-            size: data.len() as u64,
-            name: format!("slide-{slide}.png"),
-        }
-    }
-
-    fn query(source: &str, slide: u32) -> RasterSlideQuery {
-        RasterSlideQuery::new(source.repeat(64), slide, RASTER_PROFILE_1920X1080, RASTER_EXPORT_VERSION)
-    }
-
-    #[test]
-    fn manifest_survives_reopen_and_deduplicates_identical_slide_bytes() {
-        let root = tests::scratch("raster_manifest_reopen");
-        let data = b"same verified png";
-        let mut cache = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
-        let object = tests::ingest(&mut cache, 1, "slide-1.png", data).unwrap();
-        for slide in 1..=2 {
-            cache.note_raster(&file(data, slide), &metadata("a", slide, 2, data)).unwrap();
-        }
-        assert_eq!(cache.stats().0, 1);
-        let manifest = cache
-            .raster_manifest(&"a".repeat(64), RASTER_PROFILE_1920X1080, RASTER_EXPORT_VERSION)
-            .unwrap();
-        assert!(manifest.is_complete());
-        drop(cache);
-
-        let cache = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
-        let candidate = cache.raster_candidate(&query("a", 2)).unwrap();
-        assert_eq!(candidate.path, object);
-        assert!(verify_object_file(
-            &candidate.path,
-            &candidate.metadata.image_sha256,
-            candidate.metadata.image_size,
-            &AtomicBool::new(false),
-        ).unwrap());
-        assert!(cache.raster_candidate(&query("b", 2)).is_err());
-        assert!(cache.raster_candidate(&query("a", 3)).is_err());
-        assert!(cache.raster_candidate(&RasterSlideQuery::new(
-            "a".repeat(64),
-            2,
-            "other-profile",
-            RASTER_EXPORT_VERSION,
-        )).is_err());
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn evicted_object_makes_manifest_partial_not_complete() {
-        let root = tests::scratch("raster_manifest_partial");
-        let first = b"first png";
-        let second = b"second png";
-        let mut cache = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
-        tests::ingest(&mut cache, 1, "slide-1.png", first).unwrap();
-        tests::ingest(&mut cache, 2, "slide-2.png", second).unwrap();
-        cache.note_raster(&file(first, 1), &metadata("a", 1, 2, first)).unwrap();
-        cache.note_raster(&file(second, 2), &metadata("a", 2, 2, second)).unwrap();
-        assert!(cache.raster_candidate(&query("a", 2)).is_ok());
-        cache.invalidate(&hex(&Sha256::digest(second))).unwrap();
-        let manifest = cache
-            .raster_manifest(&"a".repeat(64), RASTER_PROFILE_1920X1080, RASTER_EXPORT_VERSION)
-            .unwrap();
-        assert!(!manifest.is_complete());
-        assert_eq!(manifest.slides.len(), 1);
-        assert!(cache.raster_candidate(&query("a", 1)).is_ok());
-        assert!(cache.raster_candidate(&query("a", 2)).is_err());
-        drop(cache);
-        let cache = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
-        assert!(cache.raster_candidate(&query("a", 2)).is_err());
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn raster_metadata_must_match_offer_and_existing_object() {
-        let root = tests::scratch("raster_manifest_validation");
-        let data = b"png bytes";
-        let mut cache = Cache::open(&root, Arc::new(presentator_platform_windows::WindowsFileSafety)).unwrap();
-        tests::ingest(&mut cache, 1, "slide.png", data).unwrap();
-        let valid = metadata("a", 1, 1, data);
-        assert!(cache.note_raster(&file(data, 1), &valid).is_ok());
-        assert!(cache.note_raster(
-            &FileMeta { name: "slide.jpg".into(), ..file(data, 1) },
-            &valid,
-        ).is_err());
-        assert!(cache.note_raster(
-            &file(b"other", 1),
-            &metadata("a", 1, 1, b"other"),
-        ).is_err());
-        let _ = std::fs::remove_dir_all(root);
     }
 }

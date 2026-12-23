@@ -37,7 +37,7 @@ use tauri::Manager;
 
 use crate::engines::powerpoint::Host as PptHost;
 use crate::ui::tauri::events::EventRegistry;
-use crate::ui::tauri::offline_host::{OfflineHost, RasterReadyMap};
+use crate::ui::tauri::offline_host::OfflineHost;
 use crate::ui::tauri::ooxml::OoxmlHost;
 use crate::ui::tauri::preview_host::PreviewHost;
 use crate::ui::tauri::players;
@@ -184,31 +184,6 @@ impl TauriPlatformExecutor {
         }
     }
 
-    fn submit_raster_recheck(&self, agent_id: &str, material_sha256: &str, slide: u32) -> bool {
-        let snapshot = self.handle.snapshot();
-        let Some(item) = snapshot
-            .materials
-            .materials
-            .iter()
-            .find(|material| {
-                material
-                    .sha256
-                    .as_deref()
-                    .is_some_and(|sha| sha.eq_ignore_ascii_case(material_sha256))
-            })
-        else {
-            return false;
-        };
-        self.handle
-            .try_submit(AppCommand::Sync(SyncCommand::RecheckRaster {
-                agent_id: agent_id.to_string(),
-                material_key: format!("i:{}", item.id),
-                profile: presentator_fleet::raster::RASTER_PROFILE_1920X1080.into(),
-                export_version: presentator_fleet::raster::RASTER_EXPORT_VERSION,
-                slide,
-            }))
-            .is_ok()
-    }
 }
 
 impl presentator_api::PlatformEffectExecutor for TauriPlatformExecutor {
@@ -254,25 +229,6 @@ impl presentator_api::PlatformEffectExecutor for TauriPlatformExecutor {
                 EffectStatus::Unconfirmed,
                 Some("Windows stage host недоступен".into()),
             ),
-            PlatformEffect::RasterRecheck {
-                generation,
-                agent_id,
-                material_sha256,
-                slide,
-                ..
-            } => {
-                let accepted = self.submit_raster_recheck(&agent_id, &material_sha256, slide);
-                self.result(
-                    id,
-                    generation,
-                    if accepted {
-                        EffectStatus::Completed
-                    } else {
-                        EffectStatus::Failed
-                    },
-                    (!accepted).then(|| "Raster recheck не принят trusted sync".into()),
-                )
-            }
             PlatformEffect::SceneMaterialStarted { generation, .. } => {
                 // SceneService уже обработал переход по результату Start.
                 self.result(id, generation, EffectStatus::Completed, None)
@@ -1279,16 +1235,9 @@ impl ControllerState {
             Some(operator_parent),
         )?;
         cleanup.stage = Some(stage);
-        let raster_ready: RasterReadyMap =
-            Arc::new(Mutex::new(std::collections::BTreeMap::new()));
-        let preview = PreviewHost::start(
-            handle.clone(),
-            ppt.clone(),
-            preview_ppt_rx,
-            Some(raster_ready.clone()),
-        )?;
+        let preview = PreviewHost::start(handle.clone(), ppt.clone(), preview_ppt_rx)?;
         cleanup.preview = Some(preview);
-        let offline = OfflineHost::start(handle.clone(), raster_ready)?;
+        let offline = OfflineHost::start(handle.clone())?;
         cleanup.offline = Some(offline);
         let stage_sender = cleanup.stage.as_ref().map(StageHost::sender);
         let ooxml = OoxmlHost::new(handle.clone());
@@ -1339,7 +1288,7 @@ impl ControllerState {
         let configured: Vec<String> = cli
             .visual_lab_engines
             .as_deref()
-            .unwrap_or("pse,native,raster")
+            .unwrap_or("pse,native,pse")
             .split(',')
             .map(|engine| engine.trim().to_ascii_lowercase())
             .filter(|engine| !engine.is_empty())
@@ -1531,7 +1480,6 @@ impl ControllerState {
                     show_id: 1,
                     slide_sync: true,
                     chairman_control: false,
-                    raster_show: false,
                     chairman_ack: false,
                 }],
                 modes: std::collections::BTreeMap::from([(

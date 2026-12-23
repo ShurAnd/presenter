@@ -28,7 +28,10 @@ flowchart LR
   D --> E[15.5 Supervisor + persistent StageHost]
   E --> F1[15.5.1 Visual Test Lab]
   F1 --> F2[15.5.2 Visual Lab Automation]
-  F2 --> F[15.6 AgentSession]
+  F2 --> F3[15.5.3 Lifecycle corrections]
+  F3 --> F4[15.5.4 PSE + Native only]
+  F4 --> F5[15.5.5 Memory + PSE release]
+  F5 --> F[15.6 AgentSession]
   F --> G[15.7 Desired / Observed / recovery]
   G --> H[15.8 ShowController decomposition]
   H --> I[15.9 Independent emergency route]
@@ -188,8 +191,8 @@ queued Start; AgentShow хранит только согласованный pla
 ### 15.4 — Unified Player API и adapters
 
 **Состояние:** реализовано. `presentator-engine-api` содержит typed PlayerRequest/Command,
-capabilities, receipts и явно собираемую registry. Семь production adapters подключены: Image,
-PDF, Raster, Video, Native PowerPoint, PSE Agent и PSE Controller. AgentShow разделён на
+capabilities, receipts и явно собираемую registry. Шесть production adapters подключены: Image,
+PDF, Video, Native PowerPoint, PSE Agent и PSE Controller. AgentShow разделён на
 тематические player modules, Controller effects проходят через Tauri adapters. Строгая
 MaterialKind × DisplayMode × EngineKind resolution заменяет прежний classifier. MockHtmlPlayer
 и A01–A25 проверяют extension/fault boundaries без изменения Coordinator/Chairman/Fleet.
@@ -199,7 +202,7 @@ Supervisor, persistent StageHost и process isolation не входят в па�
   не импортируют concrete drivers. HtmlPlayer показывается только mock-контрактным примером, не функцией UI.
 - **Зависимости:** №15.3.
 - **Модули:** `presentator-engine-api`, `src/engines/`, `src/ui/agent/players/`, Tauri Stage/Ooxml adapters.
-  Исправить неоднозначный `EngineKind::from_material`: Native/Pse/Raster различаются по DisplayMode.
+  Устранить неоднозначный `EngineKind::from_material`: Native/Pse различаются по DisplayMode.
 - **Риски/инварианты:** нельзя заменить PPT Next/Previous абсолютными GoTo; нельзя присвоить PSE semantic
   step Native ClickIndex; нет постоянного второго API после завершения перехода.
 - **Готовность:** одинаковый lifecycle через все adapters, capabilities reject unsupported operations,
@@ -253,13 +256,27 @@ render evidence и identity; assertions проверяют содержимое,
 Исправлены XYWH/LTRB PDF geometry, качество Image/Background через bounded asynchronous
 Lanczos3 preparation, primary-surface Restore и конкуренция Native/StageHost Z-order.
 Физические DPI/мониторы/планшеты, независимые Windows sessions и полная аппаратная приёмка —
-OWNER PENDING. Следующий пакет — 15.6 только по отдельному заданию.
+OWNER PENDING. Далее последовательно выполняются 15.5.3, 15.5.4 и 15.5.5 только по отдельным заданиям.
+
+### 15.5.3 — Lifecycle и mixed-engine corrections
+
+**Состояние:** реализовано до удаления Raster. Сохранены identity/generation guards, подтверждения resource release и раздельные состояния участников.
+
+### 15.5.4 — Два движка PPTX: PSE и Native
+
+**Состояние:** реализовано. Raster player, preparation/staging, PNG transfers/readiness и отдельные настройки удалены. PSE используется по умолчанию, сохранённые Raster-предпочтения читаются как PSE, Native сохраняет отдельный COM lifecycle. Protocol 4 ограничен legacy decoder для диагностируемого отклонения старых Raster-команд; новые Agent не рекламируют эту capability. В Visual Lab стандартная группа — PSE, Native, PSE, добавлен сценарий `dual-pse`. Автоматический fallback между PSE и Native отсутствует.
+
+### 15.5.5 — Память, ресурсы и подтверждение PSE release
+
+- **Цель/границы:** исследовать RES-001 по per-PID памяти/handles и проверить достоверность подтверждения фактического освобождения PSE. Отдельно проверить `engine.close().finally()`/`ooxmlDetach`, поскольку `viewer.destroy()` может подавлять ошибку.
+- **Зависимости:** №15.5.4.
+- **Готовность:** воспроизводимые memory attribution и release evidence без приравнивания detach к фактическому освобождению ресурсов. Проблемы PSE-001, NATIVE-004, NATIVE-005, VIS-001 и FAULT-001 сохраняются в backlog.
 
 ### 15.6 — Independent AgentSession
 
 - **Цель/границы:** отдельный observed/pending/session/reconnect owner на Agent; чистые state objects на
   существующем Application Runtime, без actor thread на устройство.
-- **Зависимости:** №15.5.
+- **Зависимости:** №15.5.5.
 - **Модули:** ShowRuntime/ShowService, Fleet Controller session adapters, `agent_session.rs`, snapshots.
 - **Риски/инварианты:** один Runtime остаётся единственным мутатором; медленный Agent не вызывает ожидание
   других; нельзя потерять отказ/terminal при queue overflow; participant modes и show_id сохраняются.
@@ -358,7 +375,7 @@ OWNER PENDING. Следующий пакет — 15.6 только по отде
 
 ### 15.13 — Other Player Isolation, только по доказанной необходимости
 
-- **Цель/границы:** рассмотреть PDF, Video, Image/Raster и Media Foundation thumbnail по отдельным fault
+- **Цель/границы:** рассмотреть PDF, Video, Image и Media Foundation thumbnail по отдельным fault
   results. Не создавать процессы ради схемы.
 - **Зависимости:** №15.10 и измерения №15.2; PSE не является обязательной зависимостью для thumbnail fix.
 - **Модули:** только доказанно опасный worker; синхронный MF `ReadSample` (`src/materials/video_thumb.rs`)
@@ -434,7 +451,7 @@ OWNER PENDING. Следующий пакет — 15.6 только по отде
 - **Риски/инварианты:** сохранение версий/API/Protocol/форматов, безопасности, UI, PPT/video policy;
   известные P2/P3 остаются явно открытыми. Старые/mixed-version Agents не входят без отдельного задания.
 - **Готовность:** физические Windows 10/11 Agent, Wi-Fi, 2+ Agent, мониторы/DPI/focus/звук, Native/PSE/PDF/
-  Image/Video/Raster, Close/Reset/Restore/Chairman/reconnect/process crash, offline pack и Vinteo по
+  Image/Video, Close/Reset/Restore/Chairman/reconnect/process crash, offline pack и Vinteo по
   отдельному разрешению. Ноль P0/P1 FAIL; финальный git status чист после коммита.
 - **Откат:** Release остаётся прежним до успешной приёмки; замена текущего Release EXE выполняется только
   владельцем. Не удалять прежний рабочий EXE.

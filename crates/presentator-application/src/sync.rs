@@ -30,13 +30,6 @@ pub enum SyncCommand {
         max_parallel: u8,
         rate_mbit: u32,
     },
-    RecheckRaster {
-        agent_id: String,
-        material_key: String,
-        profile: String,
-        export_version: u32,
-        slide: u32,
-    },
 }
 
 /// Read-only прикладной снимок синхронизации. Содержит только data-структуры
@@ -91,24 +84,6 @@ impl SyncSnapshot {
             .is_some_and(|agent| agent.ready)
     }
 
-    pub fn raster_slide(
-        &self,
-        material_key: &str,
-        presentation_sha256: &str,
-        profile: &str,
-        export_version: u32,
-        agent_id: &str,
-        slide: u32,
-    ) -> Option<&sync::RasterSlideTransferState> {
-        self.snapshot.as_ref()?.raster_slide_checked(
-            material_key,
-            presentation_sha256,
-            profile,
-            export_version,
-            agent_id,
-            slide,
-        )
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -440,24 +415,6 @@ impl SyncService {
             } => {
                 if let Some(handle) = self.handle.as_ref() {
                     handle.set_network_limits(max_parallel, rate_mbit)?;
-                }
-                Ok(())
-            }
-            SyncCommand::RecheckRaster {
-                agent_id,
-                material_key,
-                profile,
-                export_version,
-                slide,
-            } => {
-                if let Some(handle) = self.handle.as_ref() {
-                    handle.recheck_raster_slide(
-                        agent_id,
-                        material_key,
-                        profile,
-                        export_version,
-                        slide,
-                    )?;
                 }
                 Ok(())
             }

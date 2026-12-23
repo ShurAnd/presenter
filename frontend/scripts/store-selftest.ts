@@ -143,11 +143,8 @@ function makeSnapshot(revision: number): Snapshot {
       state: 'idle',
       selected_materials: 0,
       include_original: false,
-      include_raster: false,
       warnings: [],
       cancel_requested: false,
-      raster_ready: 0,
-      raster_total: 0,
       import_supported: false,
     },
     recovery: {

@@ -19,7 +19,7 @@ $controllerProfile = New-TestProfileName "recovery133-$stamp-$PID"
 $profileRoot = Join-Path $env:APPDATA 'presenter\profiles'
 $controllerLog = Join-Path $profileRoot "$controllerProfile\presentator.log"
 $agentProfiles = @("$controllerProfile-lab-agent-01", "$controllerProfile-lab-agent-02")
-$modeList = @($(if ($Pse) { 'pse' } else { 'native' }), 'raster')
+$modeList = @($(if ($Pse) { 'pse' } else { 'native' }), 'pse')
 $signal = Join-Path $root "target\package133-recovery-$PID.signal"
 $ack = Join-Path $root "target\package133-recovery-$PID.ack"
 $chairmanReady = Join-Path $root "target\package140-recovery-chairman-$PID.ready"
@@ -168,13 +168,13 @@ try {
         Start-Sleep -Milliseconds 80
         [RecoveryHyperlinkInput]::mouse_event(0x04, 0, 0, 0, [UIntPtr]::Zero)
         [RecoveryHyperlinkInput]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-2), 0, 0, 0, 0, 0x53) | Out-Null
-        Wait-Until { (Read-Log $controllerLog) -match 'OOXML_HYPERLINK_GROUP_OBSERVED stage=1 target=3' } $TimeoutSeconds 'Native+Raster did not observe recovery hyperlink target'
+        Wait-Until { (Read-Log $controllerLog) -match 'OOXML_HYPERLINK_GROUP_OBSERVED stage=1 target=3' } $TimeoutSeconds 'Native+PSE did not observe recovery hyperlink target'
         Write-Output 'RECOVERY_HYPERLINK real_input=true source_link_replay=false initial_target=3 recovery_target=5'
     }
     Wait-Until {
         $readyPattern = if ($ExplicitChairman) { 'SHARED_CHAIRMAN RECOVERY_AUTHORITY_KEPT' } else { 'EMBEDDED_PLAYER_PROBE READY' }
         (Read-Log $controllerLog) -match $readyPattern
-    } $TimeoutSeconds 'Mixed Native+Raster show and requested Chairman authority did not become ready'
+    } $TimeoutSeconds 'Mixed Native+PSE show and requested Chairman authority did not become ready'
 
     $nativeIndex = if ($Pse) { 0 } elseif ((Read-Log (Join-Path $profileRoot "$($agentProfiles[0])\presentator.log")) -match 'COM_OPEN') { 0 } else { 1 }
     $controllerLogText = Read-Log $controllerLog
@@ -231,7 +231,7 @@ try {
         throw "Real multi-Agent recovery probe failed with exit code $($controller.ExitCode)"
     }
     $requiredMarkers = @("RECOVERY_TARGET slide=$recoveryTarget", "RESTORE_DEVICE slide=$recoveryTarget")
-    if (-not $ExplicitChairman) { $requiredMarkers += "RESTORE_ALL native=$recoveryTarget raster=$recoveryTarget" }
+    if (-not $ExplicitChairman) { $requiredMarkers += "RESTORE_ALL native=$recoveryTarget pse=$recoveryTarget" }
     foreach ($marker in $requiredMarkers) {
         if ($log -notmatch [regex]::Escape($marker)) { throw "Missing recovery marker: $marker" }
     }

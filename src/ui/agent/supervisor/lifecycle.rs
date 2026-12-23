@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 const QUEUED_START_TIMEOUT: Duration = Duration::from_secs(45);
 
 pub(crate) fn engines_may_overlap(left: EngineKind, right: EngineKind) -> bool {
-    use EngineKind::{Image, NativePowerPoint, OoxmlPowerPoint, Pdf, Raster, Video};
+    use EngineKind::{Image, NativePowerPoint, OoxmlPowerPoint, Pdf, Video};
     if matches!(left, NativePowerPoint) || matches!(right, NativePowerPoint) {
         return false;
     }
@@ -17,7 +17,7 @@ pub(crate) fn engines_may_overlap(left: EngineKind, right: EngineKind) -> bool {
     }
     matches!(
         (left, right),
-        (Image | Pdf | Raster | OoxmlPowerPoint | Video, Image | Pdf | Raster | OoxmlPowerPoint | Video)
+        (Image | Pdf | OoxmlPowerPoint | Video, Image | Pdf | OoxmlPowerPoint | Video)
     )
 }
 
@@ -68,7 +68,7 @@ impl LifecycleOwner {
         match engine {
             EngineKind::OoxmlPowerPoint => Duration::from_secs(10),
             EngineKind::NativePowerPoint => Duration::from_secs(45),
-            EngineKind::Video | EngineKind::Pdf | EngineKind::Image | EngineKind::Raster => {
+            EngineKind::Video | EngineKind::Pdf | EngineKind::Image => {
                 Duration::from_secs(30)
             }
             _ => Duration::from_secs(30),

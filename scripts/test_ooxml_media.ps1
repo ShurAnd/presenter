@@ -320,16 +320,13 @@ try {
     Assert-MediaTelemetry
     if ($RealAgents) {
         $nativeProfile = if ((Read-Log (Join-Path $profileRoot "$($agentProfiles[0])\presentator.log")) -match 'COM_OPEN') { $agentProfiles[0] } else { $agentProfiles[1] }
-        $rasterProfile = if ($nativeProfile -eq $agentProfiles[0]) { $agentProfiles[1] } else { $agentProfiles[0] }
         $nativeLog = Read-Log (Join-Path $profileRoot "$nativeProfile\presentator.log")
-        $rasterLog = Read-Log (Join-Path $profileRoot "$rasterProfile\presentator.log")
         $videoShape = Get-MediaShapeId 257
         $audioShape = Get-MediaShapeId 259
         if ($nativeLog -notmatch "MEDIA_STATUS slide=Some\(2\) shape=$videoShape state=Some\(Playing\) position=Some\([1-9]") { throw 'Native video playing position was not confirmed' }
         if ($nativeLog -notmatch "MEDIA_STATUS slide=Some\(4\) shape=$audioShape state=Some\(Playing\) position=Some\([1-9]") { throw 'Native audio playing position was not confirmed' }
         if ($nativeLog -notmatch "MEDIA_STATUS slide=Some\(2\) shape=$videoShape state=Some\(Paused\)") { throw 'Native video Pause was not confirmed' }
-        if ($rasterLog -match 'MEDIA_ACCEPTED') { throw 'Raster received embedded media action' }
-        Write-Output "OOXML_NATIVE_MEDIA OK native_profile=$nativeProfile video_position=true audio_position=true pause=true raster_static=true"
+        Write-Output "OOXML_NATIVE_MEDIA OK native_profile=$nativeProfile video_position=true audio_position=true pause=true dual_engine=true"
     }
     Write-Output "OOXML_MEDIA_LAB OK profile=$profile real_agents=$RealAgents evidence=$OutDir"
 } finally {

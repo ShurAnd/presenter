@@ -12,7 +12,6 @@ pub mod native;
 pub mod navigation;
 pub mod pdf;
 pub mod pse;
-pub mod raster;
 pub mod video;
 
 pub enum AgentOpenContext {
@@ -20,12 +19,6 @@ pub enum AgentOpenContext {
         kind: MaterialKind,
         display_mode: DisplayMode,
         file: FileMeta,
-        resolve: Receiver<Result<PathBuf, String>>,
-        pinned: bool,
-    },
-    Raster {
-        file: FileMeta,
-        spec: RasterOpenSpec,
         resolve: Receiver<Result<PathBuf, String>>,
         pinned: bool,
     },
@@ -55,7 +48,6 @@ pub fn submit(
         EngineKind::OoxmlPowerPoint => pse::PseAgentAdapter(context).try_submit(request),
         EngineKind::Pdf => pdf::PdfAgentAdapter(context).try_submit(request),
         EngineKind::Image => image::ImageAgentAdapter(context).try_submit(request),
-        EngineKind::Raster => raster::RasterAgentAdapter(context).try_submit(request),
         EngineKind::Video => video::VideoAgentAdapter(context).try_submit(request),
         EngineKind::None | EngineKind::Audio | EngineKind::Html => {
             PlayerSubmission::Unsupported(format!("Agent player adapter отсутствует: {engine:?}"))
@@ -96,22 +88,6 @@ pub fn open(
                 kind,
                 display_mode,
                 file,
-                resolve,
-                pinned,
-            );
-        }
-        AgentOpenContext::Raster {
-            file,
-            spec: raster,
-            resolve,
-            pinned,
-        } => {
-            context.show.begin_raster_open_with_generation(
-                generation,
-                operation_id,
-                show_id,
-                file,
-                raster,
                 resolve,
                 pinned,
             );

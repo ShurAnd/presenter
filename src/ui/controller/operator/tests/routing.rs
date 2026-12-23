@@ -244,7 +244,7 @@ use super::*;
             session_id: 1,
             show_id: 11,
             slide_sync: true,
-            chairman_control: false, raster_show: false, chairman_ack: false,
+            chairman_control: false, chairman_ack: false,
         }];
         let _ = show.start(1, meta(SHA), seeds);
         let mut timer = OperatorTimer::default();
@@ -282,7 +282,7 @@ use super::*;
             session_id: 2,
             show_id: 22,
             slide_sync: true,
-            chairman_control: false, raster_show: false, chairman_ack: false,
+            chairman_control: false, chairman_ack: false,
         }];
         let _ = show.start(2, meta(SHA), seeds);
         timer.tick(&crate::application::show::ShowSnapshot::from_coordinator(&show), t0 + Duration::from_secs(20));
@@ -472,7 +472,7 @@ use super::*;
         );
         let mut app = app();
         app.show
-            .set_next_display_mode(show_coordinator::LOCAL_TARGET, material::DisplayMode::Raster);
+            .set_next_display_mode(show_coordinator::LOCAL_TARGET, material::DisplayMode::Pse);
         app.session.items.push(Item {
             id: 505,
             name: "animated.pptx".into(),
@@ -501,8 +501,8 @@ use super::*;
         assert_eq!(app.session.show.as_ref().map(|show| show.id), Some(505));
         assert_eq!(
             app.show.next_display_mode(show_coordinator::LOCAL_TARGET),
-            material::DisplayMode::Raster,
-            "предупреждение не переключает Raster в Native"
+            material::DisplayMode::Pse,
+            "предупреждение не переключает PSE в Native"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -535,7 +535,7 @@ use super::*;
                 session_id: 1,
                 show_id: 600,
                 slide_sync: true,
-            chairman_control: false, raster_show: false, chairman_ack: false,
+            chairman_control: false, chairman_ack: false,
             }],
         );
         assert!(plan.close.is_empty());

@@ -156,7 +156,7 @@ fn trigger_accepts_current_participant_after_original_lease_member_is_removed() 
     let mut id = 300;
     let mut next = || { id += 1; id };
     c.active.as_mut().unwrap().participants.remove("a");
-    c.begin_operator_trigger(70, "current-raster".into(), trigger(), 7, 1, 20, 0, 1, now, &mut next).unwrap();
+    c.begin_operator_trigger(70, "current-second_pse".into(), trigger(), 7, 1, 20, 0, 1, now, &mut next).unwrap();
     c.complete_local_navigation(outcome(70, NavigationOutcome::TriggerStarted), now, &mut next).unwrap();
     assert!(c.begin_operator_trigger(71, "removed-native".into(), trigger(), 7, 1, 10, 0, 1, now, &mut next).is_err());
     c.active.as_mut().unwrap().participants.remove("b");

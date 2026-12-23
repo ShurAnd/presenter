@@ -758,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn q22_background_instead_of_raster_is_rejected() {
+    fn q22_background_instead_of_second_pse_is_rejected() {
         background_instead_of_material("q22");
     }
 

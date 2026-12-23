@@ -56,7 +56,7 @@ $env:PRESENTATOR_PROBE_RECONNECT = '2'
 powershell -ExecutionPolicy Bypass -File .\scripts\test_multi_agent_navigation.ps1 `
   -File .\tests\fixtures\ooxml\fixtures\many-slides.pptx `
   -SecondFile .\tests\fixtures\3.0\image_1920x1080.png `
-  -ThirdFile .\tests\fixtures\3.0\pptx_5_slides.pptx -AgentModes pse,raster
+  -ThirdFile .\tests\fixtures\3.0\pptx_5_slides.pptx -AgentModes pse,pse
 Remove-Item Env:PRESENTATOR_PROBE_RECONNECT
 ```
 
@@ -83,7 +83,7 @@ Remove-Item Env:PRESENTATOR_PROBE_RECONNECT
 5. Добавьте тот же объект повторно: Agent отвечает Cached без повторной передачи.
 6. Запустите показ, выполните Next/Previous/GoTo, Selective Sync, Close и Restore.
    Проверяйте desired и observed position отдельно.
-7. Проверьте Native/PSE/Raster по участнику, Chairman, индивидуальный/групповой Reset
+7. Проверьте Native/PSE по участнику, Chairman, индивидуальный/групповой Reset
    и сохранение Fleet после Reset.
 
 ## Отказы и ограничение кэша
@@ -142,7 +142,7 @@ capture failures и ресурсные samples (processes/RAM/threads/handles/vi
 только Lab допускает Open с painted/positioned evidence, сохраняя `BackgroundVisible=false`;
 production и Reset visibility guards этот Lab-допуск не используют. Два Native на одном desktop также
 конкурируют за глобальный Escape hotkey; для same-host Native серий используется смешанный
-`native,pse`/`native,raster` состав. Физические Agent с отдельными мониторами проверяются отдельно.
+`native,pse`/`pse,native,pse` состав. Физические Agent с отдельными мониторами проверяются отдельно.
 
 ## Что требует отдельной приёмки
 

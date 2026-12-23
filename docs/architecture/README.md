@@ -47,7 +47,7 @@ re-export в `src/` поддерживают существующие вызов
 - Material/Event — списки, мероприятие, подготовка и сохранение.
 - Playback — open/close/замена локального материала и generation.
 - Show/ShowCoordinator — группа, участники, цели, Chairman, Restore и Reset.
-- Preview/Raster — план, готовность, preparation/cancel и recovery.
+- Preview — миниатюры, просмотр и ограниченные workers.
 - Sync — desired set и per-Agent transfer/readiness.
 - Offline — export/import пакетов и terminal progress.
 - Audio — локальный playlist/policy.
@@ -58,7 +58,7 @@ re-export в `src/` поддерживают существующие вызов
 
 - `APPLICATION_API.md` и `APPLICATION_API_CONTRACT.json` — frontend contract.
 - `RUNTIME.md` — навигация, identity, Close, Reset и recovery.
-- `PSE.md` — OOXML player, Native/Raster, interactive и fixtures.
+- `PSE.md` — OOXML player, Native, interactive и fixtures.
 - `TAURI.md` — shells, hosts, IPC, resources и диагностические probes.
 - `FLEET.md` — Protocol 4, синхронизация и жизненный цикл соединений.
 - `../design/FLEET_SECURITY.md` — TLS, trust, секреты и security limits.

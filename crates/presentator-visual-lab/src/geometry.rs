@@ -330,7 +330,7 @@ mod tests {
     use super::*;
 
     fn engines() -> Vec<String> {
-        ["pse", "native", "raster"].into_iter().map(str::to_string).collect()
+        ["pse", "native", "pse"].into_iter().map(str::to_string).collect()
     }
 
     fn layout(width: i32, height: i32, dpi: u32) -> LabLayout {

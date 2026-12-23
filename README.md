@@ -27,7 +27,7 @@ Controller и Agent можно переключать после подтвер�
 
 ## Основные возможности
 
-- PSE/Native/Raster PowerPoint, PDFium/Hayro, Video/Image и локальный Audio;
+- PSE по умолчанию и Native PowerPoint, PDFium/Hayro, Video/Image и локальный Audio;
 - единая группа Agent с Next/Previous/GoTo и фактическими позициями;
 - embedded media, hyperlinks, scoped triggers и group/per-device controls;
 - Restore, Chairman, Force Finish/ForceReset и Selective Sync;

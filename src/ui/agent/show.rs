@@ -18,7 +18,6 @@ use fleet::protocol::{
     PresentationCommand, PresentationFocus, PresentationPhase, PresentationStatus, SceneKind,
     SceneState,
 };
-use fleet::raster::{RASTER_EXPORT_VERSION, RASTER_PROFILE_1920X1080};
 use presentator_engine_api::{
     EmbeddedMediaControl, EngineGeneration, EngineKind, PlaybackPosition, PlayerApply, PlayerCommand, PlayerEvent,
     PlayerEventKind, PlayerIdentity, PlayerOpen, PlayerOperationKind, PlayerRequest, PlayerScope,
@@ -49,10 +48,6 @@ const VIDEO_COMMAND_WAIT: Duration = Duration::from_secs(8);
 /// Позиция воспроизведения публикуется не чаще этого интервала. События
 /// состояния и Seek публикуются сразу.
 const VIDEO_POSITION_PUBLISH_INTERVAL: Duration = Duration::from_millis(350);
-/// Передача PNG может быть заметно дольше COM-перехода. Ожидание не считается
-/// завершённым переходом, а по истечении срока остаётся ручная синхронизация.
-const RASTER_GOTO_TIMEOUT: Duration = Duration::from_secs(30);
-const RASTER_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_EXPLICIT_INTENTS: usize = 32;
 const MAX_RELEASE_BACKLOG: usize = 64;
 const AGENT_SHOW_EVENT_QUEUE: usize = 128;
@@ -297,7 +292,6 @@ struct AgentPresentation {
     pinned: bool,
     pdf_release: Option<Receiver<()>>,
     image_release: Option<Receiver<()>>,
-    raster_release: Option<Receiver<()>>,
     video_release: Option<Receiver<()>>,
     /// Монотонная защита сетевых VideoControl от повторов и старых операций.
     video_last_operation: u64,
@@ -350,7 +344,6 @@ impl AgentPresentation {
             pinned,
             pdf_release: None,
             image_release: None,
-            raster_release: None,
             video_release: None,
             video_last_operation: 0,
             video_applied_operation: 0,
@@ -360,21 +353,6 @@ impl AgentPresentation {
             player: None,
         }
     }
-
-    fn is_raster(&self) -> bool {
-        self.display_mode == DisplayMode::Raster
-    }
-}
-
-/// Полный контекст Raster-команды, сохраняемый в очереди до освобождения
-/// предыдущего показа. Исходный PPTX в Raster не открывается.
-#[derive(Clone)]
-struct RasterOpenSpec {
-    profile: String,
-    export_version: u32,
-    initial_slide: u32,
-    total: Option<u32>,
-    resolver: fleet::agent::RasterResolver,
 }
 
 /// Open, ожидающий подтверждённого освобождения предыдущего показа.
@@ -390,7 +368,6 @@ struct QueuedOpen {
     file: FileMeta,
     resolve: Receiver<Result<PathBuf, String>>,
     pinned: bool,
-    raster: Option<RasterOpenSpec>,
 }
 
 /// Временный владелец pin до передачи в current/queued. Любой ранний выход
@@ -651,20 +628,6 @@ fn same_material(a: &FileMeta, b: &FileMeta) -> bool {
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
 }
 
-/// Количество слайдов для проверки GoTo относится только к текущему Raster
-/// runtime этого show_id. Для нового материала в очереди нельзя использовать
-/// total предыдущего runtime.
-fn raster_navigation_total(
-    current: Option<&AgentPresentation>,
-    raster_total: Option<u32>,
-    status_total: Option<u32>,
-    show_id: u64,
-) -> Option<u32> {
-    current
-        .filter(|current| current.show_id == show_id && current.is_raster() && !current.closing)
-        .and_then(|_| raster_total.or(status_total))
-}
-
 /// Результат доставки сцены. `Accepted` не равен `Applied`: при закрытии
 /// прежнего материала сцена ещё не может считаться фактически показанной.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -693,7 +656,6 @@ pub(crate) struct AgentShow {
     pse_preparing: Option<(u64, FileMeta, bool, Receiver<Result<PathBuf, String>>)>,
     pdf: Option<agent_pdf::PdfRuntime>,
     image: Option<agent_image::ImageRuntime>,
-    raster: Option<agent_raster::RasterRuntime>,
     video: Option<agent_video::VideoRuntime>,
     /// 6.6.3: команда видео, пришедшая до готовности VideoRuntime. Хранится
     /// только последнее намерение и только ограниченное время.
@@ -735,11 +697,6 @@ pub(crate) struct AgentShow {
     last_command_session: u64,
     last_command_epoch: u64,
     session_changed_at: Option<Instant>,
-    /// Raster не использует COM-переход: ожидание проверяется по фактически
-    /// показанному кадру и ограниченному таймеру повторных resolve.
-    raster_wait_slide: Option<u32>,
-    raster_retry_at: Instant,
-    raster_wait_deadline: Instant,
     /// Освобождения прежних показов, которые нельзя потерять при слиянии watch.
     releases: Vec<PresentationStatus>,
     com_seq: u64,
@@ -1760,7 +1717,6 @@ impl AgentShow {
             pse_preparing: None,
             pdf: None,
             image: None,
-            raster: None,
             video: None,
             pending_video_command: None,
             pending_video_mute: None,
@@ -1789,9 +1745,6 @@ impl AgentShow {
             last_command_session: 0,
             last_command_epoch: 0,
             session_changed_at: None,
-            raster_wait_slide: None,
-            raster_retry_at: Instant::now(),
-            raster_wait_deadline: Instant::now(),
             releases: Vec::new(),
             com_seq: 0,
             goto_request_seq: 0,
@@ -2227,26 +2180,10 @@ impl AgentShow {
                 let resolve = agent.resolve_material(file.clone());
                 self.pse_preparing = Some((operation_id, file, pinned, resolve));
             }
-            PresentationCommand::OpenRaster {
-                operation_id,
-                show_id,
-                file,
-                slide,
-                total_slides,
-                profile,
-                export_version,
-            } => {
-                self.session_changed_at = None;
-                self.open_raster(
-                    operation_id,
-                    show_id,
-                    file,
-                    slide,
-                    total_slides,
-                    profile,
-                    export_version,
-                    agent,
-                );
+            PresentationCommand::OpenRaster { operation_id, show_id, .. } => {
+                let error = "Raster удалён; используйте PSE или Native в новой команде";
+                jlog!("[AgentShow] RASTER_COMMAND_REJECTED operation={operation_id} show={show_id}");
+                agent.reject_presentation(session_id, operation_id, show_id, error.into());
             }
             PresentationCommand::Close { operation_id, show_id } => self.close(operation_id, show_id),
             PresentationCommand::ForceReset { operation_id, show_id } => {
@@ -2986,137 +2923,6 @@ impl AgentShow {
         self.open_material_mode(kind, operation_id, show_id, file, display_mode, agent);
     }
 
-    fn open_raster(
-        &mut self,
-        operation_id: u64,
-        show_id: u64,
-        file: FileMeta,
-        slide: u32,
-        total_slides: u32,
-        profile: String,
-        export_version: u32,
-        agent: &AgentHandle,
-    ) {
-        self.scene = None;
-        self.pending_scene_ack = None;
-        self.scene_closed_notice = None;
-        self.esc_at = None;
-        self.native_action_inflight.clear();
-        self.pending_video_command = None;
-        self.pending_video_mute = None;
-        self.video_position_published = None;
-        self.keep_stage_after_close = false;
-        self.stage_visible = true;
-        if MaterialKind::from_name(&file.name) != Some(MaterialKind::PowerPoint) {
-            self.reject_new_mode(
-                operation_id,
-                show_id,
-                file,
-                DisplayMode::Raster,
-                "Raster доступен только для PowerPoint".into(),
-            );
-            return;
-        }
-        if self.stopping {
-            self.reject_new_mode(
-                operation_id,
-                show_id,
-                file,
-                DisplayMode::Raster,
-                "показная подсистема Agent останавливается".into(),
-            );
-            return;
-        }
-        if show_id == 0 || operation_id == 0 {
-            self.reject_new_mode(
-                operation_id,
-                show_id,
-                file,
-                DisplayMode::Raster,
-                "нулевой идентификатор операции показа".into(),
-            );
-            return;
-        }
-        if profile != RASTER_PROFILE_1920X1080 || export_version != RASTER_EXPORT_VERSION {
-            self.reject_new_mode(
-                operation_id,
-                show_id,
-                file,
-                DisplayMode::Raster,
-                format!("Raster-профиль или версия экспорта не поддерживаются ({profile}, v{export_version})"),
-            );
-            return;
-        }
-        if total_slides == 0 || slide == 0 || slide > total_slides {
-            self.reject_new_mode(
-                operation_id,
-                show_id,
-                file,
-                DisplayMode::Raster,
-                "Raster содержит некорректную начальную позицию".into(),
-            );
-            return;
-        }
-        if self.is_repeated_open(operation_id, show_id, &file, DisplayMode::Raster) {
-            self.ack_existing(operation_id, show_id, file, DisplayMode::Raster);
-            return;
-        }
-        let manifest_total = self.cache.as_ref().and_then(|cache| {
-            let cache = cache.lock().unwrap_or_else(|error| error.into_inner());
-            cache
-                .raster_manifest(&file.sha256, &profile, export_version)
-                .map(|manifest| manifest.total_slides)
-        });
-        let total = Some(manifest_total.unwrap_or(total_slides));
-        let spec = RasterOpenSpec {
-            profile,
-            export_version,
-            initial_slide: slide,
-            total,
-            resolver: agent.raster_resolver(),
-        };
-        let (_never_tx, never_rx) = channel();
-        let com_gen = self.next_com_gen();
-        let identity = self.player_identity_parts(
-            operation_id,
-            show_id,
-            com_gen,
-            MaterialKind::PowerPoint,
-            DisplayMode::Raster,
-            &file,
-        );
-        let request = PlayerRequest {
-            identity,
-            command: PlayerCommand::Open(PlayerOpen {
-                material: MaterialKind::PowerPoint,
-                display_mode: DisplayMode::Raster,
-                target: PlaybackPosition {
-                    slide: Some(slide),
-                    ..PlaybackPosition::default()
-                },
-                total_slides: total,
-                suppress_auto_media: true,
-            }),
-            deadline: None,
-        };
-        let open = players::AgentOpenContext::Raster {
-            file: file.clone(),
-            spec,
-            resolve: never_rx,
-            pinned: false,
-        };
-        let receipt = players::submit(self, request, Some(open), Some(agent));
-        if !receipt.is_accepted() {
-            self.reject_new_mode(
-                operation_id,
-                show_id,
-                file,
-                DisplayMode::Raster,
-                format!("player adapter Raster Open отклонён: {receipt:?}"),
-            );
-        }
-    }
-
     fn open_material_mode(&mut self, kind: MaterialKind, operation_id: u64, show_id: u64, file: FileMeta, display_mode: DisplayMode, agent: &AgentHandle) {
         if self.stopping {
             self.reject_new(
@@ -3473,11 +3279,7 @@ impl AgentShow {
                 ready: self.status.phase == PresentationPhase::Shown,
                 ..Default::default()
             };
-            let frame = if current.is_raster() {
-                self.raster.as_ref().and_then(|raster| raster.frame()).map(|(page, frame, current_size)| {
-                    (Some(page as u32), frame, current_size)
-                })
-            } else if current.kind == MaterialKind::Pdf {
+            let frame = if current.kind == MaterialKind::Pdf {
                 self.pdf.as_ref().and_then(|pdf| {
                     render.requested = Some(pdf.requested_size());
                     pdf.frame(current.com_gen).map(|(page, frame, current_size)| {
@@ -3503,7 +3305,7 @@ impl AgentShow {
                 render.frame_id = frame.identity() as u64;
                 render.ready &= current_size;
             }
-            if matches!(current.kind, MaterialKind::Pdf | MaterialKind::Image) || current.is_raster() {
+            if matches!(current.kind, MaterialKind::Pdf | MaterialKind::Image) {
                 render.ready &= evidence.current_frame_painted;
             }
             render
@@ -3633,7 +3435,6 @@ impl AgentShow {
                     file,
                     resolve,
                     pinned: pin.keep(),
-                    raster: None,
                 });
                 self.dirty = true;
                 jlog!("[AgentShow] OPEN_QUEUED operation={operation_id} show={show_id} mode={display_mode:?} com_gen={com_gen}");
@@ -3666,159 +3467,6 @@ impl AgentShow {
         self.stage_top = Some(true);
         self.dirty = true;
         jlog!("[AgentShow] OPEN_ACCEPTED operation={operation_id} show={show_id} com_gen={com_gen}");
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn begin_raster_open_with_generation(
-        &mut self,
-        com_gen: u64,
-        operation_id: u64,
-        show_id: u64,
-        file: FileMeta,
-        spec: RasterOpenSpec,
-        resolve: Receiver<Result<PathBuf, String>>,
-        pinned: bool,
-    ) {
-        let pin = OpenPinGuard::new(self.cache.clone(), &file, pinned);
-        if let Err(error) = self.prepare_stage_for_player() {
-            self.reject_new_mode(operation_id, show_id, file, DisplayMode::Raster, error);
-            return;
-        }
-        self.reconcile_queued_open();
-        self.adopt_current_player();
-        let pending = self
-            .desired_goto
-            .take()
-            .filter(|request| request.show_id == show_id);
-        let identity = self.player_identity_parts(
-            operation_id,
-            show_id,
-            com_gen,
-            MaterialKind::PowerPoint,
-            DisplayMode::Raster,
-            &file,
-        );
-        let outcome = self.players.start(identity.clone());
-        match outcome.decision {
-            PlayerStartDecision::Existing => {
-                self.ack_existing(operation_id, show_id, file, DisplayMode::Raster);
-                return;
-            }
-            PlayerStartDecision::Conflict | PlayerStartDecision::Rejected => {
-                self.reject_new_mode(operation_id, show_id, file, DisplayMode::Raster, "player identity конфликтует с активным показом".into());
-                return;
-            }
-            PlayerStartDecision::Saturated => {
-                self.reject_new_mode(operation_id, show_id, file, DisplayMode::Raster, "player retirement storage исчерпан; Unknown resources сохранены".into());
-                return;
-            }
-            PlayerStartDecision::Queue => {
-                self.complete_cancelled_queued(outcome.cancelled_queued);
-                if outcome.close_current {
-                    if let Some(current) = self.current.as_ref() {
-                        let close_operation = current.close_operation;
-                        let current_show = current.show_id;
-                        self.begin_close(close_operation, current_show);
-                    }
-                }
-                self.queued_open = Some(QueuedOpen {
-                    identity,
-                    com_gen,
-                    operation_id,
-                    show_id,
-                    kind: MaterialKind::PowerPoint,
-                    display_mode: DisplayMode::Raster,
-                    file,
-                    resolve,
-                    pinned: pin.keep(),
-                    raster: Some(spec),
-                });
-                self.dirty = true;
-                jlog!("[AgentShow] OPEN_QUEUED operation={operation_id} show={show_id} mode=Raster com_gen={com_gen}");
-                return;
-            }
-            PlayerStartDecision::Start => {}
-        }
-        self.complete_cancelled_queued(outcome.cancelled_queued);
-        if self.current.is_none() && self.finishing.is_none() {
-            self.last_close_operation = 0;
-        }
-        if self.current.is_some() {
-            self.retire_current();
-        }
-        let initial = pending.map_or(spec.initial_slide, |request| request.slide);
-        let runtime = agent_raster::RasterRuntime::new(
-            com_gen,
-            &file,
-            spec.profile.clone(),
-            spec.export_version,
-            initial,
-            spec.total,
-            spec.resolver,
-            self.cache.clone(),
-        );
-        let runtime = match runtime {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                self.apply_player_event(identity.clone(), PlayerEventKind::Failed);
-                self.apply_player_event(identity, PlayerEventKind::ResourceNotCreated);
-                self.players.reap();
-                self.clear_material_keep_stage();
-                self.reset_status_preserving_seq();
-                self.status.operation_id = pending.map_or(operation_id, |request| request.operation_id);
-                self.status.show_id = show_id;
-                self.status.file = Some(file);
-                self.status.phase = PresentationPhase::Failed;
-                self.status.focus = PresentationFocus::NotApplicable;
-                self.status.display_mode = DisplayMode::Raster;
-                self.status.error = Some(format!("Raster не запущен: {error}"));
-                self.dirty = true;
-                jlog!("[AgentShow] RASTER_OPEN_FAILED show={show_id} reason={error}");
-                return;
-            }
-        };
-        self.apply_player_event(identity.clone(), PlayerEventKind::ResourceCreated { surface: None });
-        let total = runtime.total();
-        let mut current = AgentPresentation::with_mode(
-            operation_id,
-            show_id,
-            com_gen,
-            MaterialKind::PowerPoint,
-            DisplayMode::Raster,
-            file.clone(),
-            pin.keep(),
-        );
-        current.player = Some(identity);
-        current.open_started = true;
-        current.phase = PptPhase::Shown;
-        self.current = Some(current);
-        self.raster = Some(runtime);
-        self.reset_status_preserving_seq();
-        self.status.operation_id = pending.map_or(operation_id, |request| request.operation_id);
-        self.status.show_id = show_id;
-        self.status.file = Some(file);
-        self.status.phase = PresentationPhase::Starting;
-        self.status.focus = PresentationFocus::NotApplicable;
-        self.status.display_mode = DisplayMode::Raster;
-        self.status.total_slides = total;
-        self.status.error = Some(format!("Raster: готовится слайд {initial}"));
-        self.stage_visible = true;
-        self.stage_sent = true;
-        self.stage_top = Some(true);
-        let now = Instant::now();
-        self.raster_wait_slide = Some(initial);
-        self.raster_retry_at = now + RASTER_RETRY_INTERVAL;
-        self.raster_wait_deadline = now + RASTER_GOTO_TIMEOUT;
-        self.dirty = true;
-        jlog!(
-            "[AgentShow] RASTER_OPEN operation={} show={} com_gen={} slide={} profile={} v{}",
-            self.status.operation_id,
-            show_id,
-            com_gen,
-            initial,
-            spec.profile,
-            RASTER_EXPORT_VERSION
-        );
     }
 
     /// Убрать текущий показ с экрана до начала следующего. Пока runtime не
@@ -3864,12 +3512,10 @@ impl AgentShow {
             file,
             resolve,
             pinned,
-            None,
         );
     }
 
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     fn queue_open_mode(
         &mut self,
         operation_id: u64,
@@ -3879,31 +3525,18 @@ impl AgentShow {
         file: FileMeta,
         resolve: Receiver<Result<PathBuf, String>>,
         pinned: bool,
-        raster: Option<RasterOpenSpec>,
     ) {
         let com_gen = self.next_com_gen();
-        if let Some(spec) = raster {
-            self.begin_raster_open_with_generation(
-                com_gen,
-                operation_id,
-                show_id,
-                file,
-                spec,
-                resolve,
-                pinned,
-            );
-        } else {
-            self.begin_open_with_generation(
-                com_gen,
-                operation_id,
-                show_id,
-                kind,
-                display_mode,
-                file,
-                resolve,
-                pinned,
-            );
-        }
+        self.begin_open_with_generation(
+            com_gen,
+            operation_id,
+            show_id,
+            kind,
+            display_mode,
+            file,
+            resolve,
+            pinned,
+        );
     }
 
     /// Начать отложенный Open только после подтверждённого освобождения.
@@ -3917,29 +3550,6 @@ impl AgentShow {
         if expected.as_ref() != Some(&queued.identity) {
             self.queued_open = Some(queued);
             self.reconcile_queued_open();
-            return;
-        }
-        if queued.display_mode == DisplayMode::Raster {
-            let Some(spec) = queued.raster else {
-                self.unpin_file(&queued.file, queued.pinned);
-                self.reject_new_mode(
-                    queued.operation_id,
-                    queued.show_id,
-                    queued.file,
-                    DisplayMode::Raster,
-                    "Raster-контекст потерян".into(),
-                );
-                return;
-            };
-            self.begin_raster_open_with_generation(
-                queued.com_gen,
-                queued.operation_id,
-                queued.show_id,
-                queued.file,
-                spec,
-                queued.resolve,
-                queued.pinned,
-            );
             return;
         }
         self.begin_open_with_generation(
@@ -4373,8 +3983,6 @@ impl AgentShow {
                     self.status.phase = PresentationPhase::Failed;
                     self.status.error = Some(error);
                 }
-            } else if display_mode == DisplayMode::Raster {
-                self.stop_current_raster();
             } else {
                 players::close_native_backend(self, kind, false);
             }
@@ -4430,8 +4038,6 @@ impl AgentShow {
                         self.status.error = Some(error);
                     }
                 }
-            } else if display_mode == DisplayMode::Raster {
-                self.stop_finishing_raster();
             } else {
                 players::close_native_backend(self, kind, true);
             }
@@ -4497,26 +4103,6 @@ impl AgentShow {
             finishing.video_release = done;
         }
         if self.finishing.as_ref().is_some_and(|finishing| finishing.video_release.is_none()) {
-            self.release_finishing();
-        }
-    }
-
-    fn stop_current_raster(&mut self) {
-        let done = self.raster.take().and_then(|mut raster| raster.stop_async());
-        if let Some(current) = self.current.as_mut().filter(|current| current.is_raster()) {
-            current.raster_release = done;
-        }
-        if self.current.as_ref().is_some_and(|current| current.raster_release.is_none()) {
-            self.finish_current();
-        }
-    }
-
-    fn stop_finishing_raster(&mut self) {
-        let done = self.raster.take().and_then(|mut raster| raster.stop_async());
-        if let Some(finishing) = self.finishing.as_mut().filter(|finishing| finishing.is_raster()) {
-            finishing.raster_release = done;
-        }
-        if self.finishing.as_ref().is_some_and(|finishing| finishing.raster_release.is_none()) {
             self.release_finishing();
         }
     }
@@ -4615,66 +4201,6 @@ impl AgentShow {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     if finishing.failure.is_none() {
                         finishing.failure = Some("подтверждение освобождения предыдущего изображения потеряно".into());
-                    }
-                    Some(false)
-                }
-            }
-        });
-        match finishing_done {
-            Some(true) => self.release_finishing(),
-            Some(false) => {
-                let identity = self.finishing.as_ref().map(|finishing| {
-                    self.player_identity(finishing, finishing.close_operation)
-                });
-                if let Some(identity) = identity {
-                    self.player_worker_lost(identity);
-                }
-                self.dirty = true;
-            }
-            None => {}
-        }
-    }
-
-    fn poll_raster_release(&mut self) {
-        let current_done = self.current.as_mut().and_then(|current| {
-            let done = current.raster_release.as_ref()?.try_recv();
-            match done {
-                Ok(()) => Some(true),
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    if current.failure.is_none() {
-                        current.failure = Some(
-                            "подтверждение освобождения Raster потеряно; ресурсы остаются удержанными".into(),
-                        );
-                    }
-                    Some(false)
-                }
-            }
-        });
-        match current_done {
-            Some(true) => self.finish_current(),
-            Some(false) => {
-                let identity = self.current.as_ref().map(|current| {
-                    self.player_identity(current, current.close_operation)
-                });
-                if let Some(identity) = identity {
-                    self.player_worker_lost(identity);
-                }
-                self.status.phase = PresentationPhase::Failed;
-                self.status.error = self.current.as_ref().and_then(|current| current.failure.clone());
-                self.dirty = true;
-            }
-            None => {}
-        }
-        let finishing_done = self.finishing.as_mut().and_then(|finishing| {
-            let done = finishing.raster_release.as_ref()?.try_recv();
-            match done {
-                Ok(()) => Some(true),
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    if finishing.failure.is_none() {
-                        finishing.failure =
-                            Some("подтверждение освобождения предыдущего Raster потеряно".into());
                     }
                     Some(false)
                 }
@@ -4959,7 +4485,6 @@ impl AgentShow {
 
     fn clear_stage(&mut self) {
         self.reset_goto();
-        self.raster_wait_slide = None;
         self.status.current_slide = None;
         self.status.total_slides = None;
         self.status.click_index = None;
@@ -4974,7 +4499,6 @@ impl AgentShow {
     /// показывает фон, а не рабочий стол или управляющее окно.
     fn clear_material_keep_stage(&mut self) {
         self.reset_goto();
-        self.raster_wait_slide = None;
         self.status.current_slide = None;
         self.status.total_slides = None;
         self.status.click_index = None;
@@ -5263,11 +4787,9 @@ impl AgentShow {
         self.poll_event_delivery();
         self.poll_pdf();
         self.poll_image();
-        self.poll_raster();
         self.poll_video();
         self.poll_pdf_release();
         self.poll_image_release();
-        self.poll_raster_release();
         self.poll_video_release();
         self.promote_queued();
         self.poll_chairman_input();
@@ -5460,80 +4982,6 @@ impl AgentShow {
         self.current.as_ref().is_some_and(|current| {
             current.com_gen == gen && current.kind == MaterialKind::Image && !current.closing
         })
-    }
-
-    fn raster_target_matches(&self, gen: u64) -> bool {
-        self.current.as_ref().is_some_and(|current| {
-            current.com_gen == gen && current.is_raster() && !current.closing
-        })
-    }
-
-    fn poll_raster(&mut self) {
-        let Some(gen) = self
-            .current
-            .as_ref()
-            .filter(|current| current.is_raster())
-            .map(|current| current.com_gen)
-        else {
-            return;
-        };
-        let Some(mut raster) = self.raster.take() else { return };
-        let events = raster.poll(gen);
-        self.raster = Some(raster);
-        for event in events {
-            match event {
-                agent_raster::RasterEvent::Ready { total } => {
-                    if let Some(current) = self.current.as_ref() {
-                        let identity = self.player_identity(current, current.operation_id);
-                        self.apply_player_event(identity, PlayerEventKind::Opened);
-                    }
-                    jlog!("[AgentShow] RASTER_DECODED show={gen} wait={:?} total={total}", self.raster_wait_slide);
-                    if self.status.total_slides != Some(total) {
-                        self.status.total_slides = Some(total);
-                        self.dirty = true;
-                    }
-                }
-                agent_raster::RasterEvent::Failed { slide, error } => {
-                    jlog!("[AgentShow] RASTER_DECODE_FAILED show={gen} slide={slide} error={error}");
-                    let text = format!("Raster: слайд {slide} не готов: {error}");
-                    if self.status.error.as_deref() != Some(text.as_str()) {
-                        self.status.error = Some(text);
-                        self.dirty = true;
-                    }
-                }
-            }
-        }
-    }
-
-    fn raster_presented(&mut self, gen: u64, slide: u32, frame: crate::engines::image::frame::AgentFrame) {
-        if !ppt::stage_window_ready() || !self.raster_target_matches(gen) {
-            return;
-        }
-        let Some(confirmed) = self
-            .raster
-            .as_mut()
-            .and_then(|raster| raster.confirm_presented(slide, frame))
-        else {
-            return;
-        };
-        self.raster_wait_slide = None;
-        if let Some(current) = self.current.as_ref() {
-            let identity = self.player_identity(current, current.operation_id);
-            self.apply_player_event(identity.clone(), PlayerEventKind::FirstFrame);
-            self.apply_player_event(identity, PlayerEventKind::Shown);
-        }
-        self.status.current_slide = Some(confirmed);
-        self.status.click_index = None;
-        self.status.click_count = None;
-        if let Some(total) = self.raster.as_ref().and_then(agent_raster::RasterRuntime::total) {
-            self.status.total_slides = Some(total);
-        }
-        self.status.phase = PresentationPhase::Shown;
-        self.status.focus = PresentationFocus::NotApplicable;
-        self.status.display_mode = DisplayMode::Raster;
-        self.status.error = None;
-        self.dirty = true;
-        jlog!("[AgentShow] RASTER_PRESENTED show={gen} slide={confirmed}");
     }
 
     fn poll_image(&mut self) {
@@ -6166,12 +5614,8 @@ impl AgentShow {
             }
             return;
         }
-        if current.is_raster() {
-            self.tick_raster();
-            return;
-        }
         if self.current_retirement_conflicts() {
-            // Несовместимый backend ждёт release; совместимый PDF/Image/Raster
+            // Несовместимый backend ждёт release; совместимый PDF/Image
             // уже использует освобождённый platform slot и общий StageHost.
             return;
         }
@@ -6328,44 +5772,6 @@ impl AgentShow {
                 }
             }
         }
-    }
-
-    fn tick_raster(&mut self) {
-        let Some(current) = self.current.as_ref().filter(|current| current.is_raster()) else {
-            return;
-        };
-        let gen = current.com_gen;
-        if current.closing {
-            return;
-        }
-        if current.phase != PptPhase::Shown {
-            self.set_phase(gen, PptPhase::Shown);
-        }
-        let now = Instant::now();
-        if let Some(wait) = self.raster_wait_slide {
-            let shown = self.raster.as_ref().and_then(agent_raster::RasterRuntime::shown);
-            if shown == Some(wait) {
-                self.raster_wait_slide = None;
-            } else if now >= self.raster_wait_deadline {
-                let text = format!(
-                    "Raster: слайд {wait} не подготовлен за {} с; повторите синхронизацию",
-                    RASTER_GOTO_TIMEOUT.as_secs()
-                );
-                self.raster_wait_slide = None;
-                if self.status.phase == PresentationPhase::Starting {
-                    self.fail_current(text);
-                } else {
-                    self.status.error = Some(text);
-                    self.dirty = true;
-                }
-            } else if now >= self.raster_retry_at {
-                if let Some(raster) = self.raster.as_mut() {
-                    let _ = raster.request(wait);
-                }
-                self.raster_retry_at = now + RASTER_RETRY_INTERVAL;
-            }
-        }
-        // poll() повторяет ограниченное ожидание без создания COM-вызовов.
     }
 
     fn start_powerpoint(&mut self, gen: u64) {

@@ -263,7 +263,6 @@ fn mark_controller_selected_for_fullscreen(app: &mut App) {
             show_id: 9001,
             slide_sync: true,
             chairman_control: false,
-            raster_show: false,
             chairman_ack: false,
         }],
     );
@@ -281,7 +280,7 @@ fn stage51_remote_seed() -> show_coordinator::ParticipantSeed {
         session_id: 7,
         show_id: 10,
         slide_sync: true,
-        chairman_control: false, raster_show: false, chairman_ack: false,
+        chairman_control: false, chairman_ack: false,
     }
 }
 
@@ -291,7 +290,7 @@ fn stage51_local_seed(show_id: u64) -> show_coordinator::ParticipantSeed {
         session_id: 0,
         show_id,
         slide_sync: true,
-        chairman_control: false, raster_show: false, chairman_ack: false,
+        chairman_control: false, chairman_ack: false,
     }
 }
 

@@ -1,6 +1,6 @@
 # Интегрированные interactive fixtures
 
-Постоянные входы для Native/PSE/Raster hyperlink, trigger, animation и embedded media
+Постоянные входы для Native/PSE hyperlink, trigger, animation и embedded media
 сценариев. Это синтетические материалы без пользовательских настроек и секретов.
 
 | Файл | SHA-256 | Назначение |

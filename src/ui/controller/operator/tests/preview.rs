@@ -247,7 +247,7 @@ use super::*;
                 session_id: 1,
                 show_id: 700,
                 slide_sync: true,
-            chairman_control: false, raster_show: false, chairman_ack: false,
+            chairman_control: false, chairman_ack: false,
             }],
         );
         app.preview.select_material(&"a".repeat(64), "photo.png", "photo.png");

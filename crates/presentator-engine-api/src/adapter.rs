@@ -565,7 +565,7 @@ mod contract_tests {
             EngineKind::resolve(Some(MaterialKind::PowerPoint), DisplayMode::Pse),
             Ok(EngineKind::OoxmlPowerPoint)
         );
-        assert!(EngineKind::resolve(Some(MaterialKind::Pdf), DisplayMode::Raster).is_err());
+        assert!(EngineKind::resolve(Some(MaterialKind::Pdf), DisplayMode::Pse).is_err());
     }
 
     #[test]
@@ -721,13 +721,11 @@ mod contract_tests {
         fixture.shown();
         let native = identity(EngineKind::NativePowerPoint, 2);
         let pse = identity(EngineKind::OoxmlPowerPoint, 3);
-        let raster = identity(EngineKind::Raster, 4);
         assert_ne!(native.engine, pse.engine);
-        assert_ne!(native.engine, raster.engine);
-        let decision = fixture.slot.start(raster.clone());
+        let decision = fixture.slot.start(pse.clone());
         assert_eq!(decision.decision, PlayerStartDecision::Start);
         assert_eq!(decision.retire, Some(fixture.identity));
-        assert_eq!(fixture.slot.current().unwrap().identity().engine, EngineKind::Raster);
+        assert_eq!(fixture.slot.current().unwrap().identity().engine, EngineKind::OoxmlPowerPoint);
     }
 
     #[test]

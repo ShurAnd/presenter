@@ -1,5 +1,5 @@
 ﻿//! Типизированные эффекты, которые Application Runtime не может исполнить
-//! в своём потоке: COM, HWND, локальные движки, GPU/Raster preparation.
+//! в своём потоке: COM, HWND, локальные движки и preparation workers.
 //!
 //! Effect не считается исполненным после отправки. Legacy adapter выполняет
 //! его на допустимом потоке и возвращает типизированный результат. Runtime
@@ -97,16 +97,6 @@ pub enum PlatformEffect {
         control: VideoControl,
         expires_at: Instant,
     },
-    /// Повторная проверка Raster допустима только для того же материала/слайда.
-    RasterRecheck {
-        id: EffectId,
-        generation: u64,
-        group_id: u64,
-        material_sha256: String,
-        agent_id: String,
-        slide: u32,
-        expires_at: Instant,
-    },
     SceneMaterialStarted {
         id: EffectId,
         generation: u64,
@@ -192,7 +182,6 @@ impl PlatformEffect {
         match self {
             Self::CloseLocalGroup { id, .. }
             | Self::VideoControl { id, .. }
-            | Self::RasterRecheck { id, .. }
             | Self::SceneMaterialStarted { id, .. }
             | Self::LocalOpen { id, .. }
             | Self::LocalClose { id, .. }
@@ -207,7 +196,6 @@ impl PlatformEffect {
         match self {
             Self::CloseLocalGroup { generation, .. }
             | Self::VideoControl { generation, .. }
-            | Self::RasterRecheck { generation, .. }
             | Self::SceneMaterialStarted { generation, .. }
             | Self::LocalOpen { generation, .. }
             | Self::LocalClose { generation, .. }
@@ -222,7 +210,6 @@ impl PlatformEffect {
         match self {
             Self::CloseLocalGroup { expires_at, .. }
             | Self::VideoControl { expires_at, .. }
-            | Self::RasterRecheck { expires_at, .. }
             | Self::SceneMaterialStarted { expires_at, .. }
             | Self::LocalOpen { expires_at, .. }
             | Self::LocalClose { expires_at, .. }
@@ -237,7 +224,6 @@ impl PlatformEffect {
         match self {
             Self::CloseLocalGroup { .. } => "close_local_group",
             Self::VideoControl { .. } => "video_control",
-            Self::RasterRecheck { .. } => "raster_recheck",
             Self::SceneMaterialStarted { .. } => "scene_material_started",
             Self::LocalOpen { .. } => "local_open",
             Self::LocalClose { .. } => "local_close",

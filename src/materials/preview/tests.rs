@@ -87,54 +87,6 @@ use super::*;
         }
     }
 
-    fn only_raster_requests(engine: &mut PreviewEngine) {
-        engine.requests.retain(|key, _| key.is_raster());
-        engine
-            .states
-            .retain(|key, state| key.is_raster() || *state != PreviewState::Queued);
-    }
-
-    fn finish_raster_verify(engine: &mut PreviewEngine) -> PreviewKey {
-        let action = engine
-            .tick()
-            .into_iter()
-            .next()
-            .expect("VerifyRaster action");
-        match action {
-            PreviewAction::VerifyRaster {
-                generation,
-                request_id,
-                key,
-                path,
-                expected_size,
-                total_slides,
-            } => {
-                let result = verify_raster_image(
-                    &key,
-                    &path,
-                    expected_size,
-                    total_slides,
-                    &AtomicBool::new(false),
-                );
-                engine.on_raster_verified(generation, request_id, &key, result);
-                key
-            }
-            other => panic!("expected VerifyRaster, got {other:?}"),
-        }
-    }
-
-    fn export_raster_and_ready(engine: &mut PreviewEngine) -> PreviewKey {
-        let (generation, request_id, key, path) = next_export(engine);
-        assert!(key.is_raster());
-        assert_eq!(key.format, PreviewImageFormat::Png);
-        let (width, height) = fit_size(key.size, 16.0 / 9.0);
-        write_png(&path, width, height);
-        engine.on_export(generation, request_id, Ok(()));
-        let verified = finish_raster_verify(engine);
-        assert_eq!(verified, key);
-        key
-    }
-
     fn write_bytes(path: &Path, bytes: &[u8]) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();

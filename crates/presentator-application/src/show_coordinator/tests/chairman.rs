@@ -7,26 +7,25 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
         show_id,
         slide_sync: true,
         chairman_control: true,
-        raster_show: true,
         chairman_ack: false,
     }
 }
 
     #[test]
-    fn group_raster_pdf_and_chairman_keep_expected_availability() {
-        // Смешанная группа: Native-анимации ведут кнопки, Raster не мешает.
+    fn group_second_pse_pdf_and_chairman_keep_expected_availability() {
+        // Смешанная группа: Native-анимации ведут кнопки, PSE не мешает.
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         let modes = BTreeMap::from([
             ("a".to_string(), DisplayMode::Native),
-            ("b".to_string(), DisplayMode::Raster)
+            ("b".to_string(), DisplayMode::Pse)
         ]);
         c.start_with_modes(1, file(), vec![seed("a", 10), seed("b", 20)], &modes);
         enable_animation(&mut c, &["a"]);
         let mut native = status_click(10, 1, 0, 2, 0, 1);
         native.total_slides = Some(1);
         c.on_status("a", &native, now);
-        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        c.on_status("b", &second_pse_status(20, 1, 0, 1), now);
         assert_eq!(
             c.navigation_availability(),
             NavigationAvailability { prev: false, next: true }
@@ -39,11 +38,11 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
             NavigationAvailability { prev: true, next: false }
         );
 
-        // Raster без Native: обычные границы слайдов.
+        // PSE без Native: обычные границы слайдов.
         let mut c = ShowCoordinator::default();
-        let raster_modes = BTreeMap::from([("a".to_string(), DisplayMode::Raster)]);
-        c.start_with_modes(1, file(), vec![seed("a", 10)], &raster_modes);
-        let mut first = raster_status(10, 1, 0, 1);
+        let second_pse_modes = BTreeMap::from([("a".to_string(), DisplayMode::Pse)]);
+        c.start_with_modes(1, file(), vec![seed("a", 10)], &second_pse_modes);
+        let mut first = second_pse_status(10, 1, 0, 1);
         first.total_slides = Some(3);
         c.on_status("a", &first, now);
         assert_eq!(
@@ -56,7 +55,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
             id
         };
         c.go_to(3, now, &mut next).unwrap();
-        let mut last = raster_status(10, 3, 0, 2);
+        let mut last = second_pse_status(10, 3, 0, 2);
         last.total_slides = Some(3);
         c.on_status("a", &last, now);
         assert_eq!(
@@ -143,8 +142,8 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
             ],
             &BTreeMap::from([
                 ("a".to_string(), DisplayMode::Native),
-                ("b".to_string(), DisplayMode::Raster),
-                ("c".to_string(), DisplayMode::Raster),
+                ("b".to_string(), DisplayMode::Pse),
+                ("c".to_string(), DisplayMode::Pse),
             ])
         );
         c.authorize_session("a", 1);
@@ -152,19 +151,19 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
         c.authorize_session("c", 1);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
-        c.on_status("b", &raster_status(20, 1, 0, 1), now);
-        c.on_status("c", &raster_status(30, 1, 0, 1), now);
+        c.on_status("b", &second_pse_status(20, 1, 0, 1), now);
+        c.on_status("c", &second_pse_status(30, 1, 0, 1), now);
         complete_assignment(&mut c, "a", now).unwrap();
         let c_show = c.active().unwrap().participants["c"].show_id;
         assert!(c.begin_chairman_transfer("b", now).unwrap());
         assert_eq!(c.control_source(), ControlSource::Operator);
         assert_eq!(c.active().unwrap().participants["a"].display_mode, DisplayMode::Native);
-        assert_eq!(c.active().unwrap().participants["b"].display_mode, DisplayMode::Native);
+        assert_eq!(c.active().unwrap().participants["b"].display_mode, DisplayMode::Pse);
         assert!(
             c.active().unwrap().participants["a"].display_transition.is_none(),
             "бывший председатель остаётся Native без переключения"
         );
-        assert!(c.active().unwrap().participants["b"].display_transition.is_some());
+        assert!(c.active().unwrap().participants["b"].display_transition.is_none());
         assert!(c.active().unwrap().participants["c"].display_transition.is_none());
         assert_eq!(c.active().unwrap().participants["c"].show_id, c_show);
         complete_assignment(&mut c, "b", now).unwrap();
@@ -210,8 +209,8 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
             ],
             &BTreeMap::from([
                 ("a".to_string(), DisplayMode::Native),
-                ("b".to_string(), DisplayMode::Raster),
-                ("c".to_string(), DisplayMode::Raster),
+                ("b".to_string(), DisplayMode::Pse),
+                ("c".to_string(), DisplayMode::Pse),
             ])
         );
         for id in ["a", "b", "c"] {
@@ -219,8 +218,8 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
         }
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
-        c.on_status("b", &raster_status(20, 1, 0, 1), now);
-        c.on_status("c", &raster_status(30, 1, 0, 1), now);
+        c.on_status("b", &second_pse_status(20, 1, 0, 1), now);
+        c.on_status("c", &second_pse_status(30, 1, 0, 1), now);
         complete_assignment(&mut c, "a", now).unwrap();
         assert!(c.begin_chairman_transfer("b", now).unwrap());
         force_all_ready(&mut c);
@@ -309,7 +308,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
         let old_epoch = complete_assignment(&mut c, "a", now).unwrap();
         let modes = BTreeMap::from([
             ("a".to_string(), DisplayMode::Native),
-            ("b".to_string(), DisplayMode::Raster),
+            ("b".to_string(), DisplayMode::Pse),
         ]);
         let plan = c.start_with_modes(
             2,
@@ -327,7 +326,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
         );
         assert_eq!(
             c.active().unwrap().participants["b"].display_mode,
-            DisplayMode::Raster
+            DisplayMode::Pse
         );
         assert!(c.chairman_transfer().is_some());
         let new_epoch = complete_assignment(&mut c, "a", now).unwrap();
@@ -355,14 +354,14 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
             vec![chairman_legacy_seed("a", 10), seed("b", 20)],
             &BTreeMap::from([
                 ("a".to_string(), DisplayMode::Native),
-                ("b".to_string(), DisplayMode::Raster),
+                ("b".to_string(), DisplayMode::Pse),
             ])
         );
         c.authorize_session("a", 1);
         c.authorize_session("b", 1);
         let now = Instant::now();
         c.on_status("a", &status(10, 1, 0, 1), now);
-        c.on_status("b", &raster_status(20, 1, 0, 1), now);
+        c.on_status("b", &second_pse_status(20, 1, 0, 1), now);
         assert!(c.begin_chairman_transfer("a", now).unwrap());
         force_all_ready(&mut c);
         let state = c.chairman_prepare_tick(now).unwrap().unwrap();
@@ -532,13 +531,13 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn chairman_click_updates_native_steps_and_raster_slide_only() {
+    fn chairman_click_updates_native_steps_and_second_pse_slide_only() {
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         let modes = BTreeMap::from([
             ("a".to_string(), DisplayMode::Native),
             ("b".to_string(), DisplayMode::Native),
-            ("c".to_string(), DisplayMode::Raster),
+            ("c".to_string(), DisplayMode::Pse),
         ]);
         c.start_with_modes(
             1,
@@ -553,12 +552,8 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
         }
         c.on_status("a", &status_click(10, 1, 0, 3, 0, 1), now);
         c.on_status("b", &status_click(20, 1, 0, 3, 0, 1), now);
-        c.on_status("c", &raster_status(30, 1, 0, 1), now);
+        c.on_status("c", &second_pse_status(30, 1, 0, 1), now);
         complete_assignment(&mut c, "a", now).unwrap();
-        assert!(
-            c.request_display_mode("a", DisplayMode::Raster, now).is_err(),
-            "действующего председателя нельзя переключить в Raster"
-        );
         let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
         let mut id = 4200;
         let mut next = || { id += 1; id };
@@ -571,7 +566,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
         assert_eq!(
             plan.commands.len(),
             1,
-            "Raster не получает шаг анимации: {:?}",
+            "PSE не получает шаг анимации: {:?}",
             plan.commands
         );
         assert_eq!(plan.commands[0].agent_id, "b");
@@ -594,7 +589,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
             .commands
             .iter()
             .find(|command| command.agent_id == "c")
-            .expect("Raster получает новый слайд");
+            .expect("PSE получает новый слайд");
         assert_eq!(c_command.position, ShowPosition::Indexed(2));
         assert_eq!(c_command.click_index, None);
     }
@@ -697,13 +692,13 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
     }
 
     #[test]
-    fn chairman_media_executes_on_single_native_and_skips_raster() {
+    fn chairman_media_executes_on_single_native_and_skips_second_pse() {
         use presentator_fleet::protocol::{ChairmanMediaCommand, MediaControl};
         let mut c = ShowCoordinator::default();
         let now = Instant::now();
         let modes = BTreeMap::from([
             ("a".to_string(), DisplayMode::Native),
-            ("c".to_string(), DisplayMode::Raster),
+            ("c".to_string(), DisplayMode::Pse),
         ]);
         c.start_with_modes(
             1,
@@ -720,7 +715,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
             &status_with_media(10, 1, vec![media_obj(5, true)], 1),
             now
         );
-        c.on_status("c", &raster_status(30, 1, 0, 1), now);
+        c.on_status("c", &second_pse_status(30, 1, 0, 1), now);
         complete_assignment(&mut c, "a", now).unwrap();
         let epoch = c.chairman_state_for_agent("a").unwrap().authority_epoch;
         let mut id = 4320;
@@ -737,7 +732,7 @@ fn chairman_legacy_seed(id: &str, show_id: u64) -> ParticipantSeed {
         let plan = c
             .on_chairman_media_command("a", 1, &command, &mut next)
             .unwrap();
-        assert_eq!(plan.media.len(), 1, "Raster не получает MediaControl");
+        assert_eq!(plan.media.len(), 1, "PSE не получает MediaControl");
         assert_eq!(plan.media[0].agent_id, "a");
         assert_eq!(plan.media[0].control, MediaControl::Play);
     }

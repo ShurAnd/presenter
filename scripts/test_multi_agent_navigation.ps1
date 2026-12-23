@@ -40,7 +40,7 @@ $stamp = Get-Date -Format 'HHmmss'
 $controllerProfile = "nav132-$stamp-$PID"
 $profileRoot = Join-Path $env:APPDATA 'presenter\profiles'
 $controllerLog = Join-Path $profileRoot "$controllerProfile\presentator.log"
-[string[]]$modeList = if ($AgentModes) { @($AgentModes -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() }) } else { @('native', 'raster') }
+[string[]]$modeList = if ($AgentModes) { @($AgentModes -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() }) } else { @('native', 'pse') }
 [string[]]$agentProfiles = @(for ($index = 1; $index -le $modeList.Count; $index += 1) {
     "$controllerProfile-lab-agent-{0:D2}" -f $index
 })
@@ -309,7 +309,7 @@ try {
         [HyperlinkGroupInput]::mouse_event(0x04, 0, 0, 0, [UIntPtr]::Zero)
         [HyperlinkGroupInput]::SetWindowPos($controller.MainWindowHandle, [IntPtr]::new(-2), 0, 0, 0, 0, 0x53) | Out-Null
         Write-Output "HYPERLINK_GROUP_PHYSICAL_INPUT text=$LinkText shape=$ShapeId occurrence=$TextOccurrence x=$($target.x) y=$($target.y) foreground=$([HyperlinkGroupInput]::GetForegroundWindow()) controller=$($controller.MainWindowHandle)"
-        Wait-Until { (Read-Log $controllerLog) -match "OOXML_HYPERLINK_GROUP_OBSERVED stage=1 target=$TargetSlide" } $TimeoutSeconds 'Native+Raster did not observe hyperlink target'
+        Wait-Until { (Read-Log $controllerLog) -match "OOXML_HYPERLINK_GROUP_OBSERVED stage=1 target=$TargetSlide" } $TimeoutSeconds 'Native+PSE did not observe hyperlink target'
     }
     if ($Trigger) {
         Wait-Until { (Read-Log $controllerLog) -match 'OOXML_TRIGGER_INPUT_READY stage=1' } $TimeoutSeconds 'OOXML trigger input was not ready'

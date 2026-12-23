@@ -115,7 +115,7 @@ fn navigate(
             api.snapshot().playback.agent_navigation
         ));
     }
-    wait_group(api, agent_ids, expected_slide, expected_click, "integrated Native/Raster navigation")?;
+    wait_group(api, agent_ids, expected_slide, expected_click, "integrated Native/Pse navigation")?;
     embedded_log(&format!(
         "INTEGRATED144_NAV label={label} slide={expected_slide} click={expected_click:?} semantic={:?} position={actual:?} elapsed_ms={}",
         observation,
@@ -317,7 +317,7 @@ fn reopen_show(
             material_id: material_id.clone(),
             targets: vec![
                 ShowTarget { agent_id: agent_ids[0].clone(), display_mode: Some(DisplayModeDto::Native) },
-                ShowTarget { agent_id: agent_ids[1].clone(), display_mode: Some(DisplayModeDto::Raster) },
+                ShowTarget { agent_id: agent_ids[1].clone(), display_mode: Some(DisplayModeDto::Pse) },
             ],
         }
     };
@@ -608,7 +608,7 @@ fn run_r2(
     std::thread::sleep(std::time::Duration::from_millis(750));
     click_trigger(controller, api, agent_ids, external, 7, "InitiallyHiddenTrigger", false)?;
     goto(api, agent_ids, sequence, 1)?;
-    embedded_log("INTEGRATED144_ROUTE R2 pass native_complex=limited raster=static");
+    embedded_log("INTEGRATED144_ROUTE R2 pass native_complex=limited pse=static");
     Ok(())
 }
 
@@ -735,7 +735,7 @@ fn set_participation(
         return Err(format!("disabled Agent {agent_id} is still showing"));
     }
     if enabled {
-        let expected_mode = if agent_id == native_id(agent_ids) { DisplayModeDto::Native } else { DisplayModeDto::Raster };
+        let expected_mode = if agent_id == native_id(agent_ids) { DisplayModeDto::Native } else { DisplayModeDto::Pse };
         let actual_mode = api.snapshot().participation.agents.iter()
             .find(|agent| agent.agent_id == agent_id)
             .and_then(|agent| agent.actual_display_mode.clone());
@@ -760,11 +760,11 @@ fn run_r5(
     embedded_log("INTEGRATED144_ROUTE R5 begin");
     if !agent_ids.is_empty() {
         goto(api, agent_ids, sequence, 3)?;
-        let raster = agent_ids[1].clone();
-        set_participation(api, agent_ids, sequence, &raster, false, 3)?;
-        navigate(controller, api, &[agent_ids[0].clone()], sequence, UserCommand::Next, 3, Some(1), "r5-raster-disabled-next")?;
-        set_participation(api, agent_ids, sequence, &raster, true, 3)?;
-        wait_group(api, agent_ids, 3, None, "Raster rejoin current animation slide")?;
+        let pse = agent_ids[1].clone();
+        set_participation(api, agent_ids, sequence, &pse, false, 3)?;
+        navigate(controller, api, &[agent_ids[0].clone()], sequence, UserCommand::Next, 3, Some(1), "r5-pse-disabled-next")?;
+        set_participation(api, agent_ids, sequence, &pse, true, 3)?;
+        wait_group(api, agent_ids, 3, None, "Pse rejoin current animation slide")?;
         if !smoke() {
             goto(api, agent_ids, sequence, 5)?;
             let native = agent_ids[0].clone();
@@ -782,7 +782,7 @@ fn run_r5(
             snapshot.participation.agents.iter().any(|agent| agent.agent_id == native && !agent.connected)
         }, "integrated Native offline")?;
         embedded_submit(api, UserCommand::GoToSlide { slide: 8 }, sequence)?;
-        wait_group(api, &[agent_ids[1].clone()], 8, None, "OOXML/Raster target while Native offline")?;
+        wait_group(api, &[agent_ids[1].clone()], 8, None, "OOXML/Pse target while Native offline")?;
         let history = api.snapshot().playback.navigation_history.len();
         let generation_before = api.snapshot().playback.engine_generation.to_string();
         external.request(api, "native-start")?;

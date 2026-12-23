@@ -638,7 +638,7 @@ impl PseBridge {
             .len();
         if size == 0 || size > MAX_RESOURCE_BYTES {
             return Err(ApiError::invalid(
-                "PSE поддерживает PPTX размером 1 байт–256 МиБ; используйте Native или Raster для большего файла",
+                "PSE поддерживает PPTX размером 1 байт–256 МиБ; для большего файла выберите Native",
             ));
         }
         let mut file = std::fs::File::open(&path)

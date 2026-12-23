@@ -106,9 +106,8 @@ impl AgentApp {
         if crate::storage::profile::is_lab() {
             if let Ok(mode) = std::env::var("PRESENTATOR_LAB_AGENT_DISPLAY_MODE") {
                 cfg.agent.pptx_display_mode = match mode.to_ascii_lowercase().as_str() {
-                    "pse" => presentator_core::material::DisplayMode::Pse,
-                    "raster" => presentator_core::material::DisplayMode::Raster,
-                    _ => presentator_core::material::DisplayMode::Native,
+                    "native" => presentator_core::material::DisplayMode::Native,
+                    _ => presentator_core::material::DisplayMode::Pse,
                 };
                 presentator_diagnostics::jlog!(
                     "[Agent] PPTX_LAB_PREFERENCE mode={:?}",
@@ -627,11 +626,10 @@ impl AgentApp {
                 self.cache_bytes = bytes;
             }
             jlog!(
-                "[FleetAgent] OFFLINE_IMPORT_FINISHED added={} already={} failed={} raster={} cancelled={}",
+                "[FleetAgent] OFFLINE_IMPORT_FINISHED added={} already={} failed={} cancelled={}",
                 summary.added,
                 summary.already,
                 summary.failed,
-                summary.raster_added,
                 summary.cancelled
             );
         }
@@ -1686,15 +1684,10 @@ impl eframe::App for AgentApp {
                         }
                         if let Some(summary) = &import_snapshot.summary {
                             let text = format!(
-                                "Импорт: добавлено {}, уже было {}, не импортировано {}{}{}",
+                                "Импорт: добавлено {}, уже было {}, не импортировано {}{}",
                                 summary.added,
                                 summary.already,
                                 summary.failed,
-                                if summary.raster_added > 0 {
-                                    format!(", Raster-слайдов {}", summary.raster_added)
-                                } else {
-                                    String::new()
-                                },
                                 if summary.cancelled { ", отменено" } else { "" }
                             );
                             ui.label(RichText::new(text).size(11.5).color(ui_ink()));
