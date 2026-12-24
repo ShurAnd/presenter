@@ -225,6 +225,11 @@ outcome не запускает действие повторно. OOXML→Nativ
 - В №15.8.1 прежние показы и автоматические Close operations выделены в `RetiredShows`.
   Модуль владеет observation/release contract, bounded retry, reconnect/offline и безопасной очисткой;
   несколько retired ShowId одного Agent завершаются независимо, без потери deadline другого Close.
+- В №15.8.2 `Recovery` и `DisplayTransition` получили собственные модули и transition operations.
+  RetiredShows возвращает identity-bound observation, Recovery принимает решение о своём переходе;
+  reconnect передаёт незавершённую смену режима Recovery без параллельного Open. Explicit Restore
+  сохраняет блокирующие ShowId, поэтому late Idle последнего ресурса больше не оставляет AwaitingStatus
+  бессрочно. Production Harness подтверждает оба порядка release, terminal conflict и отсутствие replay.
 - Границы прежние: общий Runtime и Fleet Controller остаются SPOF; декомпозиция ShowController,
   независимый Emergency Controller и process isolation относятся к №15.8–15.12.
 

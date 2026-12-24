@@ -9,9 +9,10 @@ generation и handoff; `ShowRuntime` делегирует группу един�
 Координатор хранит desired target, состав активной группы, выбранные Native/PSE режимы,
 Chairman и групповые Restore/Reset решения. Каждый удалённый участник имеет собственный
 `AgentSession`; независимых одновременных групп нет. Controller не является участником Fleet.
-`RetiredShows` (`show_coordinator/retired.rs`) владеет записями прежних показов и их автоматическими
-Close operations; Coordinator только принимает решения replacement/exclude/remove и применяет
-результат retired policy к текущему recovery.
+`Recovery` (`show_coordinator/recovery.rs`) владеет переходами и операциями восстановления;
+`DisplayTransition` (`display_transition.rs`) — lifecycle смены Native/PSE. `RetiredShows`
+(`retired.rs`) владеет записями прежних показов, release evidence и их автоматическими Close operations;
+Coordinator координирует replacement/exclude/remove и общий NavigationPlan.
 
 ## AgentSession и независимые операции
 
@@ -29,8 +30,11 @@ WebView2/player resources — у Supervisor и StageHost на Agent.
 Close. Обе коллекции закрыты: регистрация, Restore прежнего runtime, observation, explicit/automatic
 Close, reconnect/offline, удаление Agent и pending routing проходят через узкие операции владельца.
 Read-only snapshots получают прежний `RetiredShow` iterator; второго списка ActiveShow или физического
-PlayerSlot не создаётся. `AgentSession` сохраняет recovery context и `close_operations` активного
-восстановления, но retired policy изменяет их только при построении/завершении адресного Close.
+PlayerSlot не создаётся. `AgentSession` хранит `RecoveryState`. Его `close_operations` — ShowId,
+блокирующие активное восстановление, и OperationId их recovery Close. Отдельная приватная map
+`RetiredShows::close_operations` принадлежит automatic Close неактивных Agent и хранит session,
+число отправок и backoff. Это разные ownership и retry policy; Recovery получает от RetiredShows
+только типизированный `RetiredObservation { kind, show_id }` и сам применяет свой переход.
 
 Observation принимается после session/ShowId/material SHA+size/state_seq/confirmed guards. `Idle` без
 FileMeta допустим для известного ShowId; `Failed`, timeout и disconnect не являются release. При
@@ -75,14 +79,34 @@ Preparing/Starting, новый state_seq и heartbeat его не продлев
 доказывает physical release. Rejected observation не меняет active recovery. Terminal Close timeout
 не оживает от повторных Shown/Preparing/Starting/Closing, reconnect или heartbeat; новый deadline и
 серия Close при этом не создаются. Подтверждённый legitimate late Idle удаляет своё retired evidence и
-разрешает один Open после освобождения остальных блокирующих ShowId независимо от OperationId. Явный Restore после такого timeout ждёт observation и
-повторяет Close известного ресурса перед Open. Duplicate/late ACK завершает запись только при полном
-session/show/operation совпадении.
+разрешает один Open после освобождения остальных блокирующих ShowId независимо от OperationId. Явный Restore после timeout/Failed сохраняет все известные блокирующие ShowId и разрешает новый retry budget.
+Непосредственный late Idle последнего из них переводит Recovery в WaitingMaterial без обязательного
+промежуточного Shown. Если вместо этого пришёл Shown известного ресурса, Recovery отправляет новый Close
+с новым OperationId и сроком 45 с; нулевой OperationId в recovery map до этого Close обозначает только
+сохранённый блокер. Неизвестный/неподтверждённый Idle не считается release, duplicate после завершения
+не создаёт Open. Duplicate/late ACK завершает запись только при полном session/show/operation совпадении.
 
 Snapshots создаются как read-only projections и публикуются через существующий dirty/revision путь.
 Dispatcher не клонирует ShowSnapshot. Групповой Start использует один planning snapshot, один индекс
 Fleet registry и один батч Open: число адресных lookup линейно по участникам, полный clone в цикле
 отсутствует. Потоки/Runtime на Agent не создаются.
+
+## Recovery и DisplayTransition
+
+`RecoveryState` централизует AwaitingStatus/WaitingMaterial/Opening/Navigating/Closing/Failed,
+OperationId/deadline, блокирующие Close, backoff, open attempts, terminal conflict и explicit Restore.
+Opening сохраняет исходный deadline 120 с через reconnect, recovery Close — самый ранний общий deadline
+45 с; телеметрия их не продлевает. Ожидания не расходуют retry, automatic Open ограничен тремя фактическими
+попытками на неизменную цель. Failed завершает automatic cycle; явный Restore создаёт разрешённый новый
+budget, не теряя resource blockers. Новый Runtime и второй Coordinator не создаются.
+
+`DisplayTransition` одного Agent владеет Preparing → ClosingOld → OpeningNew → Navigating → Failed,
+подтверждением запрошенного режима и восстановлением актуальной абсолютной цели. Close/Open используют
+прежние 30-секундные deadlines, подготовка — 60 с. Пока Recovery существует, выбор режима применяется его
+Open; при Shown в другом режиме общая policy сначала завершает Recovery и только затем создаёт
+DisplayTransition. Reconnect забирает незавершённый переход в Recovery с `resume_transition`; старые
+SessionId/ShowId/OperationId не завершают новый player. Close/ForceReset и новый материал отменяют старый
+переход. Автоматический PSE↔Native fallback и повтор одноразовых действий отсутствуют.
 
 ## Desired/Observed reconciliation
 

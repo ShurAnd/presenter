@@ -319,16 +319,17 @@ D01–D36, scale dispatch 1/3/10/24/50 и Visual Lab `reconciliation`. Посл�
 
 ### 15.8 — ShowController decomposition
 
-**Состояние:** реализован №15.8.1. `RetiredShows` в `show_coordinator/retired.rs` является
-единственным владельцем retired records и автоматических Close operations. Он централизует
-identity/release evidence, reconnect/offline cleanup, bounded retry и scoped pending routing.
-Исправлен независимый release нескольких ShowId одного Agent: Idle/Failed B не завершает Close A.
-Application suite: 417/417; M01–M16 покрыты новыми production-harness проверками и R03/T10–T18.
+**Состояние:** реализованы №15.8.1 и №15.8.2. `RetiredShows` владеет retired records,
+release evidence и автоматическими Close operations. `Recovery` и `DisplayTransition` выделены в
+одноимённые модули: первый централизует observations/transitions/deadlines/retry, второй — полный
+Native↔PSE lifecycle. Explicit Restore сохраняет известные блокирующие ShowId; непосредственный late Idle
+последнего ресурса разрешает один Open без промежуточного Shown. Application suite: 425/425;
+P01–P27 используют production Harness и существующие D/R/T regressions.
 
 Последовательность №15.8 зафиксирована как отдельные пакеты:
 
 1. **15.8.1 — Retired Shows и resource lifecycle isolation:** реализовано.
-2. **15.8.2 — Recovery и DisplayTransition:** не начат.
+2. **15.8.2 — Recovery и DisplayTransition:** реализовано.
 3. **15.8.3 — Navigation и interactive navigation:** не начат.
 4. **15.8.4 — Chairman, Video и Media:** не начат.
 5. **15.8.5 — ShowController, read-only projections и оставшееся дублирование:** не начат.

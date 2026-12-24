@@ -8,6 +8,11 @@
 
 ## 3.2.0 — текущая линия
 
+### Декомпозиция Recovery и DisplayTransition
+
+- `RecoveryState` и обработка recovery observations выделены в `show_coordinator/recovery.rs`; `DisplayTransition` владеет полным Native↔PSE lifecycle в `display_transition.rs`. `RetiredShows` возвращает типизированное release evidence с ShowId, а решение о recovery transition принимает Recovery; Application Runtime и reconciliation policy остаются единственными в своих границах.
+- Явный Restore после Close timeout/Failed сохраняет все известные блокирующие ShowId. Подтверждённый late Idle теперь освобождает последний ресурс и разрешает ровно один Open актуальной цели без промежуточного Shown; release одного из нескольких ресурсов не разрешает Open, duplicate Idle не создаёт повторных команд. Добавлены P01–P27 через production Harness; API 1, Protocol 4, deadlines 120/45 с и лимит трёх automatic Open сохранены.
+
 ### Декомпозиция retired lifecycle
 
 - `RetiredShows` стал единственным владельцем прежних ShowId, release evidence и bounded Close retry. Session/material/state_seq guards, reconnect/offline, cleanup и scoped pending routing инкапсулированы в `show_coordinator/retired.rs`; ActiveShow, решения replacement и групповые команды остаются в ShowCoordinator.

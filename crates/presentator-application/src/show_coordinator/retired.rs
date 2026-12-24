@@ -2,15 +2,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
 use presentator_core::material::{DisplayMode, MaterialKind, ShowPosition, LOCAL_TARGET};
-use presentator_diagnostics::jlog;
 use presentator_fleet::protocol::{FileMeta, PresentationPhase, PresentationStatus};
 
 use crate::agent_session::{AgentSession, ExpiredPresentation, PendingPresentationKind};
 use crate::reconciliation::material_matches;
 
+use super::recovery::RECOVERY_RETRY_DELAY;
 use super::{
-    apply_status, push_close, session_matches, Participant, ParticipantSeed, RecoveryPhase,
-    SlideCommand, StartPlan, CLOSE_CONFIRM_TIMEOUT, RECOVERY_RETRY_DELAY,
+    apply_status, push_close, session_matches, Participant, ParticipantSeed, SlideCommand, StartPlan,
 };
 
 const MAX_RETIRED_CLOSE_SENDS: u8 = 3;
@@ -24,16 +23,23 @@ pub struct RetiredShow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RetiredObservation {
+pub(crate) enum RetiredObservationKind {
     Ignored,
     AcceptedNonTerminal,
     AcceptedFailed,
     AcceptedRelease,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct RetiredRecoveryUpdate {
-    pub handled: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RetiredObservation {
+    pub kind: RetiredObservationKind,
+    pub show_id: u64,
+}
+
+impl RetiredObservation {
+    fn new(kind: RetiredObservationKind, status: &PresentationStatus) -> Self {
+        Self { kind, show_id: status.show_id }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -108,11 +114,11 @@ impl RetiredShows {
         let key = (agent_id.to_string(), status.show_id);
         let retired = self.records.get_mut(&key)?;
         if !status.confirmed {
-            return Some(RetiredObservation::Ignored);
+            return Some(RetiredObservation::new(RetiredObservationKind::Ignored, status));
         }
         let idle_without_file = status.phase == PresentationPhase::Idle && status.file.is_none();
         if !material_matches(&retired.material, status.file.as_ref()) && !idle_without_file {
-            return Some(RetiredObservation::Ignored);
+            return Some(RetiredObservation::new(RetiredObservationKind::Ignored, status));
         }
         let expected_material = (retired.material.sha256.as_str(), retired.material.size);
         if !session_matches(&mut retired.participant, status, trusted_session)
@@ -123,138 +129,18 @@ impl RetiredShows {
                 Some(expected_material),
             )
         {
-            return Some(RetiredObservation::Ignored);
+            return Some(RetiredObservation::new(RetiredObservationKind::Ignored, status));
         }
-        let observation = match status.phase {
-            PresentationPhase::Idle => RetiredObservation::AcceptedRelease,
-            PresentationPhase::Failed => RetiredObservation::AcceptedFailed,
-            _ => RetiredObservation::AcceptedNonTerminal,
+        let kind = match status.phase {
+            PresentationPhase::Idle => RetiredObservationKind::AcceptedRelease,
+            PresentationPhase::Failed => RetiredObservationKind::AcceptedFailed,
+            _ => RetiredObservationKind::AcceptedNonTerminal,
         };
-        if observation == RetiredObservation::AcceptedRelease {
+        if kind == RetiredObservationKind::AcceptedRelease {
             self.records.remove(&key);
             self.close_operations.remove(&key);
         }
-        Some(observation)
-    }
-
-    pub fn apply_release_or_failure(
-        &self,
-        observation: Option<RetiredObservation>,
-        participant: &mut AgentSession,
-        active_intent_seq: u64,
-        active_closing: bool,
-        status: &PresentationStatus,
-    ) -> RetiredRecoveryUpdate {
-        let retired_status = participant.show_id != status.show_id && observation.is_some();
-        if !retired_status {
-            return RetiredRecoveryUpdate::default();
-        }
-        if observation == Some(RetiredObservation::Ignored) {
-            return RetiredRecoveryUpdate { handled: true };
-        }
-        if observation == Some(RetiredObservation::AcceptedFailed) && !active_closing {
-            if !participant.recovery.as_ref().is_some_and(|recovery| {
-                recovery.close_operations.contains_key(&status.show_id)
-            }) {
-                return RetiredRecoveryUpdate { handled: true };
-            }
-            let error = status.error.clone().unwrap_or_else(|| {
-                "Recovery Close прежнего player завершился ошибкой; release не подтверждён".into()
-            });
-            participant.phase = PresentationPhase::Failed;
-            participant.actual_show_id = Some(status.show_id);
-            participant.actual_material = status.file.clone();
-            participant.actual_display_mode = Some(status.display_mode);
-            participant.current_position = None;
-            participant.observation_confirmed = true;
-            participant.error = Some(error.clone());
-            if let Some(recovery) = participant.recovery.as_mut() {
-                recovery.phase = RecoveryPhase::Failed;
-                recovery.operation_id = None;
-                recovery.operation_deadline = None;
-                recovery.retry_at = None;
-                recovery.error = Some(error);
-            }
-            return RetiredRecoveryUpdate { handled: true };
-        }
-        if observation == Some(RetiredObservation::AcceptedRelease) && !active_closing {
-            participant.online = true;
-            if let Some(recovery) = participant.recovery.as_mut() {
-                if recovery.intent_seq != active_intent_seq {
-                    jlog!(
-                        "[ShowCoordinator] RECOVERY_INTENT_ADVANCED agent={} old={} new={} source=retired_release",
-                        participant.agent_id,
-                        recovery.intent_seq,
-                        active_intent_seq
-                    );
-                }
-                recovery.session_id = status.session_id;
-                recovery.intent_seq = active_intent_seq;
-                let Some(released_operation) = recovery.close_operations.remove(&status.show_id) else {
-                    return RetiredRecoveryUpdate { handled: true };
-                };
-                if !recovery.close_operations.is_empty() {
-                    if recovery.operation_id == Some(released_operation) {
-                        recovery.operation_id = recovery.close_operations.values().next().copied();
-                    }
-                    return RetiredRecoveryUpdate { handled: true };
-                }
-                participant.phase = PresentationPhase::Idle;
-                participant.actual_show_id = None;
-                participant.actual_material = None;
-                participant.actual_display_mode = None;
-                participant.current_position = None;
-                participant.observation_confirmed = true;
-                recovery.phase = RecoveryPhase::WaitingMaterial;
-                recovery.operation_id = None;
-                recovery.operation_deadline = None;
-                recovery.retry_at = None;
-                recovery.error = None;
-                participant.error = None;
-            }
-            return RetiredRecoveryUpdate { handled: true };
-        }
-        if participant
-            .recovery
-            .as_ref()
-            .is_some_and(|recovery| recovery.phase == RecoveryPhase::Failed)
-        {
-            return RetiredRecoveryUpdate { handled: true };
-        }
-        RetiredRecoveryUpdate::default()
-    }
-
-    pub fn plan_recovery_close(
-        &self,
-        participant: &mut AgentSession,
-        status: &PresentationStatus,
-        now: Instant,
-        next_operation: &mut dyn FnMut() -> u64,
-    ) -> Option<SlideCommand> {
-        let recovery = participant.recovery.as_mut().expect("recovery status checked");
-        let mut command = None;
-        if !recovery.close_operations.contains_key(&status.show_id) {
-            let operation_id = next_operation();
-            let first_close = recovery.close_operations.is_empty();
-            recovery.close_operations.insert(status.show_id, operation_id);
-            if first_close {
-                recovery.operation_id = Some(operation_id);
-                recovery.operation_deadline = Some(now + CLOSE_CONFIRM_TIMEOUT);
-            }
-            command = Some(SlideCommand {
-                agent_id: participant.agent_id.clone(),
-                session_id: participant.session_id,
-                show_id: status.show_id,
-                operation_id,
-                position: ShowPosition::NotApplicable,
-                click_index: None,
-                absolute_click: false,
-            });
-        }
-        recovery.phase = RecoveryPhase::Closing;
-        recovery.error = Some("ожидается закрытие прежнего показа".into());
-        participant.error = recovery.error.clone();
-        command
+        Some(RetiredObservation::new(kind, status))
     }
 
     pub fn observe_initial_idle(&mut self, agent_id: &str, trusted_session: bool) -> bool {
