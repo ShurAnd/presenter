@@ -2128,3 +2128,210 @@ fn fix1572_t17_t18_failure_is_scoped_and_leaves_no_orphans() {
     assert_eq!(scenario.h.sink.for_agent("open", &Harness::agent(0)).len(), 1);
     assert!(scenario.h.participant(0).recovery.as_ref().unwrap().close_operations.is_empty());
 }
+
+fn p1581_other_retired(scenario: &Fix1572Recovery) -> (u64, FileMeta) {
+    let agent = Harness::agent(0);
+    scenario.h.runtime.service.retired()
+        .find(|retired| {
+            retired.participant.agent_id == agent && retired.participant.show_id != scenario.old.show_id
+        })
+        .map(|retired| (retired.participant.show_id, retired.material.clone()))
+        .expect("fixture must contain several retired shows for one Agent")
+}
+
+#[test]
+fn p1581_m01_m02_m05_m07_independent_idle_and_duplicate() {
+    let mut scenario = fix1572_recovery();
+    let agent = Harness::agent(0);
+    assert!(scenario.h.runtime.service.retired()
+        .filter(|retired| retired.participant.agent_id == agent)
+        .count() >= 3, "M01: fixture contains A, B and C");
+    let (other_show, other_material) = p1581_other_retired(&scenario);
+    let before = scenario.h.participant(0).recovery.as_ref().unwrap().clone();
+    let mut idle_other = scenario.live_old.clone();
+    idle_other.show_id = other_show;
+    idle_other.operation_id = scenario.close.operation_id.wrapping_add(1000);
+    idle_other.phase = PresentationPhase::Idle;
+    idle_other.file = Some(other_material);
+    idle_other.state_seq = 1;
+
+    scenario.h.sink.clear();
+    scenario.h.observe(0, &idle_other);
+    scenario.h.observe(0, &idle_other);
+    scenario.open_latest();
+
+    let after = scenario.h.participant(0).recovery.as_ref().unwrap();
+    assert_eq!(after.phase, RecoveryPhase::Closing);
+    assert_eq!(after.operation_id, before.operation_id);
+    assert_eq!(after.operation_deadline, before.operation_deadline);
+    assert_eq!(after.close_operations.get(&scenario.old.show_id), before.close_operations.get(&scenario.old.show_id));
+    assert!(!after.close_operations.contains_key(&other_show));
+    assert!(scenario.h.sink.for_agent("open", &agent).is_empty());
+    assert!(scenario.h.runtime.service.retired().any(|retired| {
+        retired.participant.agent_id == agent && retired.participant.show_id == scenario.old.show_id
+    }));
+
+    let idle_a = scenario.h.status(&scenario.close, PresentationPhase::Idle, None);
+    scenario.h.observe(0, &idle_a);
+    scenario.open_latest();
+    assert_eq!(scenario.h.sink.for_agent("open", &agent).len(), 1, "M05: late Idle A releases its own wait");
+    assert!(scenario.h.participant(0).recovery.as_ref().unwrap().close_operations.is_empty());
+}
+
+#[test]
+fn p1581_m03_failed_other_show_preserves_close_wait() {
+    let mut scenario = fix1572_recovery();
+    let (other_show, other_material) = p1581_other_retired(&scenario);
+    let before = scenario.h.participant(0).recovery.as_ref().unwrap().clone();
+    let mut failed = scenario.live_old.clone();
+    failed.show_id = other_show;
+    failed.phase = PresentationPhase::Failed;
+    failed.file = Some(other_material);
+    failed.error = Some("unrelated retired failure".into());
+    failed.state_seq = 1;
+    scenario.h.sink.clear();
+    scenario.h.observe(0, &failed);
+    scenario.open_latest();
+    let after = scenario.h.participant(0).recovery.as_ref().unwrap();
+    assert_eq!(after.phase, RecoveryPhase::Closing);
+    assert_eq!(after.operation_id, before.operation_id);
+    assert_eq!(after.operation_deadline, before.operation_deadline);
+    assert_eq!(after.close_operations, before.close_operations);
+    assert!(scenario.h.sink.for_agent("open", &Harness::agent(0)).is_empty());
+}
+
+#[test]
+fn p1581_m04_two_live_retired_shows_close_independently() {
+    let mut scenario = fix1572_recovery();
+    let agent = Harness::agent(0);
+    let (other_show, other_material) = p1581_other_retired(&scenario);
+    let before = scenario.h.participant(0).recovery.as_ref().unwrap().clone();
+    let mut shown_other = scenario.live_old.clone();
+    shown_other.show_id = other_show;
+    shown_other.file = Some(other_material);
+    shown_other.phase = PresentationPhase::Shown;
+    shown_other.state_seq = scenario.h.participant(0).state_seq + 1;
+    scenario.h.sink.clear();
+    scenario.h.observe(0, &shown_other);
+    let closes = scenario.h.sink.for_agent("close", &agent);
+    assert_eq!(closes.len(), 1);
+    assert_eq!(closes[0].show_id, other_show);
+    assert_ne!(closes[0].operation_id, scenario.close.operation_id);
+    let after = scenario.h.participant(0).recovery.as_ref().unwrap();
+    assert_eq!(after.operation_id, before.operation_id, "Shown B does not replace identity A");
+    assert_eq!(after.operation_deadline, before.operation_deadline);
+    assert!(after.close_operations.contains_key(&scenario.old.show_id));
+    assert!(after.close_operations.contains_key(&other_show));
+
+    let idle_a = scenario.h.status(&scenario.close, PresentationPhase::Idle, None);
+    scenario.h.observe(0, &idle_a);
+    scenario.open_latest();
+    let after_a = scenario.h.participant(0).recovery.as_ref().unwrap();
+    assert_eq!(after_a.phase, RecoveryPhase::Closing);
+    assert!(!after_a.close_operations.contains_key(&scenario.old.show_id));
+    assert!(after_a.close_operations.contains_key(&other_show));
+    assert!(scenario.h.sink.for_agent("open", &agent).is_empty());
+
+    shown_other.phase = PresentationPhase::Idle;
+    shown_other.file = None;
+    shown_other.state_seq += 1;
+    scenario.h.observe(0, &shown_other);
+    scenario.open_latest();
+    assert_eq!(scenario.h.sink.for_agent("open", &agent).len(), 1,
+        "recovery={:?} requests={} pending={}",
+        scenario.h.participant(0).recovery,
+        scenario.h.runtime.service.recovery_requests().len(),
+        scenario.h.pending(0));
+}
+
+#[test]
+fn p1581_m06_historical_idle_preserves_terminal_material_conflict() {
+    let mut scenario = fix1572_recovery();
+    let idle_a = scenario.h.status(&scenario.close, PresentationPhase::Idle, None);
+    scenario.h.observe(0, &idle_a);
+    scenario.open_latest();
+    let open = scenario.h.sink.for_agent("open", &Harness::agent(0)).last().cloned().unwrap();
+    let mut conflict = scenario.h.status(&open, PresentationPhase::Shown, Some(1));
+    conflict.file = Some(FileMeta { sha256: "e".repeat(64), ..material("other.pptx") });
+    scenario.h.observe(0, &conflict);
+    assert!(scenario.h.participant(0).recovery.as_ref().unwrap().terminal_conflict);
+
+    let (other_show, other_material) = p1581_other_retired(&scenario);
+    let mut idle_other = conflict.clone();
+    idle_other.show_id = other_show;
+    idle_other.phase = PresentationPhase::Idle;
+    idle_other.file = Some(other_material);
+    idle_other.state_seq += 1;
+    scenario.h.sink.clear();
+    scenario.h.observe(0, &idle_other);
+    scenario.open_latest();
+    let recovery = scenario.h.participant(0).recovery.as_ref().unwrap();
+    assert_eq!(recovery.phase, RecoveryPhase::Failed);
+    assert!(recovery.terminal_conflict);
+    assert!(scenario.h.sink.for_agent("open", &Harness::agent(0)).is_empty());
+}
+
+#[test]
+fn p1581_m08_reconnect_between_independent_releases() {
+    let mut scenario = fix1572_recovery();
+    let (other_show, other_material) = p1581_other_retired(&scenario);
+    let before = scenario.h.participant(0).recovery.as_ref().unwrap().clone();
+    let session = scenario.h.reconnect(0);
+    let mut idle_other = scenario.live_old.clone();
+    idle_other.session_id = session;
+    idle_other.show_id = other_show;
+    idle_other.phase = PresentationPhase::Idle;
+    idle_other.file = Some(other_material);
+    idle_other.state_seq = 1;
+    scenario.h.sink.clear();
+    scenario.h.observe(0, &idle_other);
+    scenario.open_latest();
+    let after = scenario.h.participant(0).recovery.as_ref().unwrap();
+    assert_eq!(after.phase, RecoveryPhase::Closing);
+    assert_eq!(after.operation_id, before.operation_id);
+    assert_eq!(after.operation_deadline, before.operation_deadline);
+    assert!(after.close_operations.contains_key(&scenario.old.show_id));
+    assert!(scenario.h.sink.for_agent("open", &Harness::agent(0)).is_empty());
+
+    let mut idle_a = scenario.h.status(&scenario.close, PresentationPhase::Idle, None);
+    idle_a.session_id = session;
+    scenario.h.observe(0, &idle_a);
+    scenario.open_latest();
+    assert_eq!(scenario.h.sink.for_agent("open", &Harness::agent(0)).len(), 1,
+        "recovery={:?} requests={} pending={}",
+        scenario.h.participant(0).recovery,
+        scenario.h.runtime.service.recovery_requests().len(),
+        scenario.h.pending(0));
+}
+
+#[test]
+fn p1581_m13_m14_replacement_and_remove_agent_are_scoped() {
+    let mut replacement = fix1572_recovery();
+    let (other_show, other_material) = p1581_other_retired(&replacement);
+    replacement.h.start_material("image.png");
+    let replacement_show = replacement.h.participant(0).show_id;
+    let mut idle_other = replacement.live_old.clone();
+    idle_other.show_id = other_show;
+    idle_other.phase = PresentationPhase::Idle;
+    idle_other.file = Some(other_material);
+    idle_other.state_seq += 1;
+    replacement.h.observe(0, &idle_other);
+    let idle_a = replacement.h.status(&replacement.close, PresentationPhase::Idle, None);
+    replacement.h.observe(0, &idle_a);
+    assert_eq!(replacement.h.participant(0).show_id, replacement_show);
+    assert_eq!(replacement.h.runtime.service.active().unwrap().material, material("image.png"));
+    assert!(replacement.h.sink.for_agent("close", &Harness::agent(0)).iter()
+        .all(|command| command.show_id != replacement_show));
+
+    let mut removed = fix1572_recovery();
+    let healthy_pending = removed.h.pending(1);
+    removed.h.runtime.handle_fleet_event(
+        &FleetEvent::AgentRemoved { agent_id: Harness::agent(0) },
+        &removed.h.registry,
+        removed.h.now,
+    );
+    assert!(removed.h.runtime.service.retired().all(|retired| retired.participant.agent_id != Harness::agent(0)));
+    assert!(removed.h.runtime.service.active().unwrap().participants.get(&Harness::agent(0)).is_none());
+    assert_eq!(removed.h.participant(1).phase, PresentationPhase::Shown);
+    assert_eq!(removed.h.pending(1), healthy_pending);
+}

@@ -110,7 +110,9 @@ Audio, Scene и Vinteo services. GUI отправляет команды и чи
 но не владеет COM, Fleet, файлами или показом.
 
 `ShowCoordinator` — единственный владелец активной группы, desired position,
-состава участников, retired runtimes, Chairman и групповых Restore/Reset решений.
+состава участников, Chairman и групповых Restore/Reset решений. `RetiredShows`
+(`show_coordinator/retired.rs`) владеет прежними runtime records, release evidence и Close retry;
+его адресная policy не позволяет терминальному статусу одного ShowId завершить ожидание другого.
 `AgentSession` (`agent_session.rs`) принадлежит каждому участнику и хранит его SessionId/ShowId,
 online/phase, фактические material/mode/position, navigation/recovery, Open/Close deadlines и ошибку.
 Общей изменяемой pending-map в ShowRuntime больше нет; snapshots остаются read-only projections.

@@ -6,9 +6,12 @@ Application Runtime исполняет команды в отдельном пр
 COM/filesystem/network вызовы напрямую. `PlaybackRuntime` владеет локальным open/close,
 generation и handoff; `ShowRuntime` делегирует группу единственному `ShowCoordinator`.
 
-Координатор хранит desired target, состав активной/retired группы, выбранные Native/PSE режимы,
+Координатор хранит desired target, состав активной группы, выбранные Native/PSE режимы,
 Chairman и групповые Restore/Reset решения. Каждый удалённый участник имеет собственный
 `AgentSession`; независимых одновременных групп нет. Controller не является участником Fleet.
+`RetiredShows` (`show_coordinator/retired.rs`) владеет записями прежних показов и их автоматическими
+Close operations; Coordinator только принимает решения replacement/exclude/remove и применяет
+результат retired policy к текущему recovery.
 
 ## AgentSession и независимые операции
 
@@ -19,6 +22,30 @@ material/display mode/position, navigation/recovery state, последней о
 только evidence прежнего физического показа. `Participant` — compatibility alias, не второй объект.
 Конфигурация/next preference остаётся групповой настройкой, network registry — у Fleet, а COM/HWND/
 WebView2/player resources — у Supervisor и StageHost на Agent.
+
+## RetiredShows и release evidence
+
+`RetiredShows` хранит пары `(AgentId, ShowId) → RetiredShow` и отдельные операции автоматического
+Close. Обе коллекции закрыты: регистрация, Restore прежнего runtime, observation, explicit/automatic
+Close, reconnect/offline, удаление Agent и pending routing проходят через узкие операции владельца.
+Read-only snapshots получают прежний `RetiredShow` iterator; второго списка ActiveShow или физического
+PlayerSlot не создаётся. `AgentSession` сохраняет recovery context и `close_operations` активного
+восстановления, но retired policy изменяет их только при построении/завершении адресного Close.
+
+Observation принимается после session/ShowId/material SHA+size/state_seq/confirmed guards. `Idle` без
+FileMeta допустим для известного ShowId; `Failed`, timeout и disconnect не являются release. При
+нескольких retired ShowId одного Agent удаление записи B не трогает OperationId/deadline Close A.
+Recovery получает `WaitingMaterial` только когда accepted Idle удалил соответствующий ожидающий ShowId
+и блокирующих Close больше не осталось; OperationId позднего legitimate Idle может отличаться.
+Повторный terminal идемпотентен, дополнительный live ShowId получает собственный Close OperationId
+без продления существующего deadline, automatic retry ограничен тремя отправками.
+
+Reconnect обновляет SessionId/state_seq прежних записей без утраты физической identity и подтверждённый
+status новой authority снова делает active участника online. Доверенный initial `Idle(show_id=0)` после
+restart очищает записи только этого Agent; явное удаление Agent очищает его records и Close operations.
+В остальных случаях запись потенциально живого ресурса сохраняется до адресного подтверждённого Idle.
+M01–M16 и исходные R03/T10–T18 проверяют независимые release/failure, reconnect, replacement, Reset,
+bounded retry и отсутствие orphan pending на production harness.
 
 Входящий путь: `FleetEvent → ShowRuntime → ShowService → ShowCoordinator → AgentSession`.
 Статус сначала проходит registry/session/ShowId/material/state_seq guards, затем меняет только своего
@@ -47,8 +74,8 @@ Preparing/Starting, новый state_seq и heartbeat его не продлев
 ограничен 45 с и предшествует новому Open. Failed завершает сетевую операцию с диагностикой, но не
 доказывает physical release. Rejected observation не меняет active recovery. Terminal Close timeout
 не оживает от повторных Shown/Preparing/Starting/Closing, reconnect или heartbeat; новый deadline и
-серия Close при этом не создаются. Подтверждённый legitimate late Idle удаляет retired evidence и
-разрешает один Open независимо от OperationId. Явный Restore после такого timeout ждёт observation и
+серия Close при этом не создаются. Подтверждённый legitimate late Idle удаляет своё retired evidence и
+разрешает один Open после освобождения остальных блокирующих ShowId независимо от OperationId. Явный Restore после такого timeout ждёт observation и
 повторяет Close известного ресурса перед Open. Duplicate/late ACK завершает запись только при полном
 session/show/operation совпадении.
 
@@ -93,7 +120,8 @@ ownership conflict: matching сетевой pending отменяется, исх
 сохраняются после deadline/reconnect, чужой player не закрывается. Неподтверждённый, stale или
 material-mismatched retired Idle не изменяет recovery и не удаляет evidence; подтверждённый legitimate
 Idle с FileMeta или без него завершает только соответствующий retired resource. Повторный Idle после
-release не создаёт duplicate Open, а `close_operations` очищается при release и новом явном recovery.
+release не создаёт duplicate Open; при release удаляется только matching `close_operations` entry,
+а после освобождения последнего блокирующего ShowId map пуста.
 D01–D36 проверяют production policy и dispatch, включая 1/3/10/24/50 simulated Agent с нулём команд
 при синхронизированной группе. Durable recovery store и автоматический reopen Operator после перезапуска
 не меняются.

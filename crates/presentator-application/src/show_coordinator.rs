@@ -1,4 +1,8 @@
 pub(crate) mod media;
+mod retired;
+
+pub use retired::RetiredShow;
+use retired::{RetiredObservation, RetiredShows};
 
 use presentator_diagnostics::jlog;
 use presentator_fleet::protocol::{
@@ -51,7 +55,6 @@ const DISPLAY_SWITCH_TIMEOUT: Duration = Duration::from_secs(30);
 const RECOVERY_RETRY_DELAY: Duration = Duration::from_secs(1);
 const RECOVERY_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_RECOVERY_OPENS: u8 = 3;
-const MAX_RETIRED_CLOSE_SENDS: u8 = 3;
 const CLOSE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(45);
 /// Подготовка режимов и позиции перед выдачей полномочий.
 const CHAIRMAN_PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -127,14 +130,6 @@ pub enum SlideSyncState {
     Recovering,
     WaitingMaterial,
     RecoveryFailed
-}
-
-#[derive(Clone, Copy, Debug)]
-struct RetiredCloseState {
-    session_id: u64,
-    operation_id: u64,
-    sends: u8,
-    retry_at: Option<Instant>
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,14 +322,6 @@ pub struct RecoveryState {
     pub restored: bool,
     /// Явный Restore/включение разрешает один Open до первого observation.
     pub explicit: bool
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RetiredObservation {
-    Ignored,
-    AcceptedNonTerminal,
-    AcceptedFailed,
-    AcceptedRelease,
 }
 
 impl RecoveryState {
@@ -1645,12 +1632,6 @@ fn normalize_animation_click(click: Option<i32>, count: Option<i32>) -> Option<i
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct RetiredShow {
-    pub material: FileMeta,
-    pub participant: AgentSession
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct StartPlan {
     pub close: Vec<SlideCommand>,
@@ -1676,10 +1657,7 @@ pub struct ShowCoordinator {
     /// Монотонная граница Close/ForceReset; не зависит от SessionId и wall clock.
     reset_epoch: u64,
     active: Option<ActiveShow>,
-    retired: BTreeMap<(String, u64), RetiredShow>,
-    /// Отправленный автоматический Close retired-показа. Повтор в той же
-    /// сессии допускается только после ограниченного числа неудачных отправок.
-    retired_close_ops: BTreeMap<(String, u64), RetiredCloseState>,
+    retired: RetiredShows,
     /// Текущая авторизованная сессия Agent. Статусы других сессий не применяются.
     authorized: BTreeMap<String, u64>,
     /// Единственный председатель активного мероприятия.
@@ -1746,10 +1724,11 @@ impl ShowCoordinator {
         let resource_origin = if identity_matches {
             ResourceOrigin::Desired
         } else if let Some(show_id) = observed.show_id {
-            let known = self
-                .retired
-                .get(&(agent_id.to_string(), show_id))
-                .is_some_and(|retired| material_matches(&retired.material, observed.material.as_ref()));
+            let known = self.retired.matches_resource(
+                agent_id,
+                show_id,
+                observed.material.as_ref(),
+            );
             if known {
                 ResourceOrigin::KnownPrevious
             } else if observed.material.is_some() && observed.phase != PresentationPhase::Idle {
@@ -3220,18 +3199,7 @@ impl ShowCoordinator {
                 }
             }
         }
-        // Прежний показ, ожидающий подтверждённого закрытия, можно закрыть
-        // командой в новую авторизованную сессию: show_id остаётся прежним,
-        // а Agent ответит Idle, если такого показа уже нет.
-        for retired in self.retired.values_mut() {
-            if retired.participant.agent_id == agent_id
-                && retired.participant.session_id != session_id
-            {
-                retired.participant.session_id = session_id;
-                retired.participant.online = true;
-                retired.participant.state_seq = 0;
-            }
-        }
+        self.retired.authorize_session(agent_id, session_id);
     }
 
     /// Fleet-сервер остановлен: соединения больше не авторизованы, но сведения
@@ -3249,11 +3217,7 @@ impl ShowCoordinator {
                 }
             }
         }
-        for retired in self.retired.values_mut() {
-            if retired.participant.agent_id != LOCAL_TARGET {
-                retired.participant.online = false;
-            }
-        }
+        self.retired.revoke_sessions();
     }
 
     pub fn set_target_selected(&mut self, agent_id: &str, selected: bool) {
@@ -3309,26 +3273,7 @@ impl ShowCoordinator {
         participant.phase = PresentationPhase::Closing;
         push_close(&mut plan, &participant);
         let close_sent = participant.online;
-        let key = (agent_id.to_string(), participant.show_id);
-        let session_id = participant.session_id;
-        self.retired.insert(
-            key.clone(),
-            RetiredShow {
-                material,
-                participant,
-            },
-        );
-        if close_sent {
-            self.retired_close_ops.insert(
-                key,
-                RetiredCloseState {
-                    session_id,
-                    operation_id: 0,
-                    sends: 1,
-                    retry_at: None,
-                },
-            );
-        }
+        self.retired.retire(material, participant, close_sent);
         self.selected_targets.remove(agent_id);
         presentator_diagnostics::jlog!(
             "[ShowCoordinator] PARTICIPANT_EXCLUDED agent={agent_id} group={} intent={intent_seq}",
@@ -3435,7 +3380,7 @@ impl ShowCoordinator {
     }
 
     pub fn retired(&self) -> impl Iterator<Item = &RetiredShow> {
-        self.retired.values()
+        self.retired.iter()
     }
 
     #[allow(dead_code)] // удобный Native-вход; UI использует start_with_mode
@@ -3586,25 +3531,12 @@ impl ShowCoordinator {
                     push_close(&mut plan, &participant);
                 }
                 // Если Close уже ушёл в start-плане, recovery-тик не должен
-                // дублировать его. Запись в retired_close_ops сохраняется до
+                // дублировать его. RetiredShows сохраняет операцию до
                 // подтверждённого Idle или смены авторизованной сессии.
                 let close_sent = (excluded || recovery_open_in_flight)
                     && participant.online
                     && participant.phase != PresentationPhase::Idle;
-                let key = (agent_id, participant.show_id);
-                let session_id = participant.session_id;
-                self.retired.insert(
-                    key.clone(),
-                    RetiredShow { material: old.material.clone(), participant }
-                );
-                if close_sent {
-                    self.retired_close_ops.insert(key, RetiredCloseState {
-                        session_id,
-                        operation_id: 0,
-                        sends: 1,
-                        retry_at: None
-                    });
-                }
+                self.retired.retire(old.material.clone(), participant, close_sent);
             }
         }
         let assigned_display_modes = seeds
@@ -4070,7 +4002,7 @@ impl ShowCoordinator {
         let runtime_instance = self.runtime_instance;
         let reset_epoch = self.reset_epoch;
         let trusted = self.authorized.get(agent_id) == Some(&status.session_id);
-        self.apply_retired_status(agent_id, status, trusted);
+        self.retired.observe(agent_id, status, trusted);
         if let Some(reason) = self.validate_chairman() {
             jlog!("[ShowCoordinator] CHAIRMAN_REVOKED_ON_VIDEO_STATUS reason={reason}");
         }
@@ -4472,25 +4404,7 @@ impl ShowCoordinator {
     /// Вернуть сведения о прежнем runtime, который нужно закрыть после
     /// восстановления. Close будет отправлен только известному show_id.
     pub fn restore_retired_show(&mut self, agent_id: &str, show_id: u64, material: FileMeta) {
-        if agent_id == LOCAL_TARGET || show_id == 0 {
-            return;
-        }
-        let seed = ParticipantSeed {
-            agent_id: agent_id.to_string(),
-            session_id: 0,
-            show_id,
-            slide_sync: true,
-            chairman_control: false,
-            chairman_ack: false
-        };
-        let mut participant = Participant::new(seed, DisplayMode::Native);
-        participant.online = false;
-        participant.phase = PresentationPhase::Preparing;
-        participant.actual_show_id = None;
-        participant.actual_material = None;
-        participant.recovery = None;
-        self.retired
-            .insert((agent_id.to_string(), show_id), RetiredShow { material, participant });
+        self.retired.restore(agent_id, show_id, material);
     }
 
     /// Обновить capability текущего Agent без изменения выбранного режима.
@@ -4509,11 +4423,7 @@ impl ShowCoordinator {
                 participant.chairman_ack = chairman_ack;
             }
         }
-        for retired in self.retired.values_mut() {
-            if retired.participant.agent_id == agent_id {
-                retired.participant.slide_sync = slide_sync;
-            }
-        }
+        self.retired.update_capabilities(agent_id, slide_sync);
     }
 
     pub fn apply_agent_capabilities(&mut self, record: &presentator_fleet::registry::AgentRecord) {
@@ -5063,29 +4973,9 @@ impl ShowCoordinator {
                 push_close(&mut plan, participant);
             }
         }
-        for retired in self.retired.values() {
-            push_close(&mut plan, &retired.participant);
-        }
-        // Явный Close уже отправляет команду retired-показу; recovery-тик не
-        // должен дублировать её, но при ошибке отправки сможет повторить.
-        let retired_closes: Vec<((String, u64), u64)> = self
-            .retired
-            .iter()
-            .filter(|((agent_id, _), retired)| {
-                agent_id != LOCAL_TARGET
-                    && retired.participant.online
-                    && retired.participant.phase != PresentationPhase::Idle
-            })
-            .map(|(key, retired)| (key.clone(), retired.participant.session_id))
-            .collect();
-        for (key, session_id) in retired_closes {
-            self.retired_close_ops.insert(key, RetiredCloseState {
-                session_id,
-                operation_id: 0,
-                sends: 1,
-                retry_at: None
-            });
-        }
+        let mut retired_plan = self.retired.close_all();
+        plan.close.append(&mut retired_plan.close);
+        plan.close_local |= retired_plan.close_local;
         self.finish_active_if_closed();
         plan
     }
@@ -5105,7 +4995,7 @@ impl ShowCoordinator {
         let material = active.material.clone();
         let intent_seq = active.intent_seq.saturating_add(1).max(1);
 
-        for (agent_id, mut participant) in active.participants {
+        for (_agent_id, mut participant) in active.participants {
             participant.pending = None;
             participant.inflight = None;
             participant.display_transition = None;
@@ -5127,21 +5017,8 @@ impl ShowCoordinator {
                 participant.phase = PresentationPhase::Closing;
             }
             push_close(&mut plan, &participant);
-            if participant.online && participant.phase != PresentationPhase::Idle {
-                self.retired_close_ops.insert(
-                    (agent_id.clone(), participant.show_id),
-                    RetiredCloseState {
-                        session_id: participant.session_id,
-                        operation_id: 0,
-                        sends: 1,
-                        retry_at: None
-                    }
-                );
-            }
-            self.retired.insert(
-                (agent_id, participant.show_id),
-                RetiredShow { material: material.clone(), participant }
-            );
+            let close_sent = participant.online && participant.phase != PresentationPhase::Idle;
+            self.retired.retire(material.clone(), participant, close_sent);
         }
         plan
     }
@@ -9463,13 +9340,7 @@ impl ShowCoordinator {
             && status.show_id == 0
             && status.file.is_none();
         if initial_idle {
-            let trusted = trusted_session || self.retired.iter().all(|((id, _), retired)| {
-                id != agent_id || !retired.participant.online
-            });
-            if trusted {
-                self.retired.retain(|(id, _), _| id != agent_id);
-                self.retired_close_ops.retain(|(id, _), _| id != agent_id);
-            }
+            self.retired.observe_initial_idle(agent_id, trusted_session);
         }
         if self.active.as_ref().is_some_and(|active| active.kind == Some(MaterialKind::Video)) {
             return self.on_video_status(agent_id, status, now, next_operation);
@@ -9560,7 +9431,7 @@ impl ShowCoordinator {
             return plan;
         }
 
-        self.apply_retired_status(agent_id, status, trusted_session);
+        self.retired.observe(agent_id, status, trusted_session);
         self.finish_active_if_closed();
         self.validate_chairman();
         plan
@@ -9787,11 +9658,7 @@ impl ShowCoordinator {
         let mut plan = NavigationPlan::default();
         // Один статус может подтвердить освобождение retired A и одновременно
         // дать фактическое состояние для восстановления активной группы B.
-        let retired_key = (agent_id.to_string(), status.show_id);
-        let retired_observation = self.retired.contains_key(&retired_key).then(|| {
-            self.apply_retired_status(agent_id, status, trusted_session)
-        });
-        let retired_release = retired_observation == Some(RetiredObservation::AcceptedRelease);
+        let retired_observation = self.retired.observe(agent_id, status, trusted_session);
         let retired_known = retired_observation == Some(RetiredObservation::AcceptedNonTerminal);
         let runtime_instance = self.runtime_instance;
         let reset_epoch = self.reset_epoch;
@@ -9819,61 +9686,17 @@ impl ShowCoordinator {
             return plan;
         }
         let retired_status = participant.show_id != status.show_id && retired_observation.is_some();
-        if retired_status && retired_observation == Some(RetiredObservation::Ignored) {
-            return plan;
-        }
-        if retired_status && retired_observation == Some(RetiredObservation::AcceptedFailed) && !active.closing {
-            let error = status.error.clone().unwrap_or_else(|| {
-                "Recovery Close прежнего player завершился ошибкой; release не подтверждён".into()
-            });
-            participant.phase = PresentationPhase::Failed;
-            participant.actual_show_id = Some(status.show_id);
-            participant.actual_material = status.file.clone();
-            participant.actual_display_mode = Some(status.display_mode);
-            participant.current_position = None;
-            participant.observation_confirmed = true;
-            participant.error = Some(error.clone());
-            if let Some(recovery) = participant.recovery.as_mut() {
-                recovery.phase = RecoveryPhase::Failed;
-                recovery.operation_id = None;
-                recovery.operation_deadline = None;
-                recovery.retry_at = None;
-                recovery.error = Some(error);
+        let retired_update = self.retired.apply_release_or_failure(
+            retired_observation,
+            participant,
+            active.intent_seq,
+            active.closing,
+            status,
+        );
+        if retired_update.handled {
+            if retired_observation == Some(RetiredObservation::AcceptedRelease) {
+                self.finish_active_if_closed();
             }
-            return plan;
-        }
-        if retired_release && participant.show_id != status.show_id && !active.closing {
-            // Освобождение A не доказывает отсутствие B и не отменяет Open B.
-            // Recovery B получает текущий intent даже если другой Agent уже начал
-            // следующий Restore: прежний intent не должен навсегда блокировать pump.
-            if let Some(recovery) = participant.recovery.as_mut() {
-                if recovery.intent_seq != active.intent_seq {
-                    jlog!(
-                        "[ShowCoordinator] RECOVERY_INTENT_ADVANCED agent={agent_id} old={} new={} source=retired_release",
-                        recovery.intent_seq,
-                        active.intent_seq
-                    );
-                }
-                recovery.session_id = status.session_id;
-                recovery.intent_seq = active.intent_seq;
-                recovery.close_operations.remove(&status.show_id);
-                participant.phase = PresentationPhase::Idle;
-                participant.actual_show_id = None;
-                participant.actual_material = None;
-                participant.actual_display_mode = None;
-                participant.current_position = None;
-                participant.observation_confirmed = true;
-                recovery.phase = RecoveryPhase::WaitingMaterial;
-                recovery.operation_id = None;
-                recovery.operation_deadline = None;
-                recovery.retry_at = None;
-                recovery.error = None;
-                participant.error = None;
-            }
-            self.finish_active_if_closed();
-            return plan;
-        }
-        if retired_status && participant.recovery.as_ref().is_some_and(|recovery| recovery.phase == RecoveryPhase::Failed) {
             return plan;
         }
         if participant.show_id != status.show_id
@@ -9922,25 +9745,14 @@ impl ShowCoordinator {
             return plan;
         }
         if retired_known && !active.closing && status.phase != PresentationPhase::Idle && participant.show_id != status.show_id {
-            let recovery = participant.recovery.as_mut().expect("recovery status checked");
-            if !recovery.close_operations.contains_key(&status.show_id) {
-                let operation_id = next_operation();
-                recovery.close_operations.insert(status.show_id, operation_id);
-                recovery.operation_id = Some(operation_id);
-                recovery.operation_deadline = Some(now + CLOSE_CONFIRM_TIMEOUT);
-                plan.close.push(SlideCommand {
-                    agent_id: participant.agent_id.clone(),
-                    session_id: participant.session_id,
-                    show_id: status.show_id,
-                    operation_id,
-                    position: ShowPosition::NotApplicable,
-                    click_index: None,
-                    absolute_click: false,
-                });
+            if let Some(close) = self.retired.plan_recovery_close(
+                participant,
+                status,
+                now,
+                next_operation,
+            ) {
+                plan.close.push(close);
             }
-            recovery.phase = RecoveryPhase::Closing;
-            recovery.error = Some("ожидается закрытие прежнего показа".into());
-            participant.error = recovery.error.clone();
             return plan;
         }
         let restored = participant
@@ -10276,43 +10088,6 @@ impl ShowCoordinator {
         plan
     }
 
-    fn apply_retired_status(
-        &mut self,
-        agent_id: &str,
-        status: &PresentationStatus,
-        trusted_session: bool,
-    ) -> RetiredObservation {
-        if !status.confirmed {
-            return RetiredObservation::Ignored;
-        }
-        let key = (agent_id.to_string(), status.show_id);
-        let Some(retired) = self.retired.get_mut(&key) else { return RetiredObservation::Ignored };
-        let idle_without_file = status.phase == PresentationPhase::Idle && status.file.is_none();
-        if !material_matches(&retired.material, status.file.as_ref()) && !idle_without_file {
-            return RetiredObservation::Ignored;
-        }
-        let expected_material = (retired.material.sha256.as_str(), retired.material.size);
-        if !session_matches(&mut retired.participant, status, trusted_session)
-            || !apply_status(
-                &mut retired.participant,
-                status,
-                MaterialKind::from_name(&retired.material.name),
-                Some(expected_material),
-            )
-        {
-            return RetiredObservation::Ignored;
-        }
-        match status.phase {
-            PresentationPhase::Idle => {
-                self.retired.remove(&key);
-                self.retired_close_ops.remove(&key);
-                RetiredObservation::AcceptedRelease
-            }
-            PresentationPhase::Failed => RetiredObservation::AcceptedFailed,
-            _ => RetiredObservation::AcceptedNonTerminal,
-        }
-    }
-
     /// Автоматическое закрытие retired-показов Agent, исключённого из активной
     /// группы. Работает и во время закрытия активной группы: исключённый Agent
     /// мог переподключиться уже после отправки общего Close. Повтор в той же
@@ -10327,85 +10102,14 @@ impl ShowCoordinator {
             .as_ref()
             .map(|active| active.participants.keys().cloned().collect())
             .unwrap_or_default();
-        let mut pending = Vec::new();
-        for ((agent_id, show_id), retired) in &self.retired {
-            if retired.participant.agent_id == LOCAL_TARGET
-                || active_ids.contains(agent_id)
-                || !retired.participant.online
-                || retired.participant.phase == PresentationPhase::Idle
-            {
-                continue;
-            }
-            let session_id = retired.participant.session_id;
-            let key = (agent_id.clone(), *show_id);
-            let sends = match self.retired_close_ops.get(&key) {
-                Some(state) if state.session_id == session_id => {
-                    if state.sends >= MAX_RETIRED_CLOSE_SENDS
-                        || !state.retry_at.is_some_and(|deadline| now >= deadline)
-                    {
-                        continue;
-                    }
-                    state.sends.saturating_add(1)
-                }
-                _ => 1
-            };
-            pending.push((key, session_id, sends));
-        }
-        let mut commands = Vec::with_capacity(pending.len());
-        for ((agent_id, show_id), session_id, sends) in pending {
-            let operation_id = next_operation();
-            let key = (agent_id.clone(), show_id);
-            self.retired_close_ops.insert(key.clone(), RetiredCloseState {
-                session_id,
-                operation_id,
-                sends,
-                retry_at: None
-            });
-            if let Some(retired) = self.retired.get_mut(&key) {
-                retired.participant.error = None;
-            }
-            commands.push(SlideCommand {
-                agent_id,
-                session_id,
-                show_id,
-                operation_id,
-                position: ShowPosition::NotApplicable,
-                click_index: None,
-                absolute_click: false
-            });
-        }
-        commands
+        self.retired.close_requests(now, &active_ids, next_operation)
     }
 
     /// Синхронная или асинхронная отправка Close retired-показу отклонена:
     /// разрешаем ограниченный повтор. После исчерпания попыток ошибка остаётся видимой,
     /// а повтор возможен явной командой закрытия.
     pub fn on_retired_close_failed(&mut self, command: &SlideCommand, now: Instant) {
-        let key = (command.agent_id.clone(), command.show_id);
-        let Some(state) = self.retired_close_ops.get_mut(&key) else { return };
-        if state.session_id != command.session_id {
-            return;
-        }
-        if command.operation_id != 0
-            && state.operation_id != 0
-            && state.operation_id != command.operation_id
-        {
-            return;
-        }
-        if state.sends >= MAX_RETIRED_CLOSE_SENDS {
-            state.retry_at = None;
-            if let Some(retired) = self.retired.get_mut(&key) {
-                retired.participant.error.get_or_insert_with(|| {
-                    "не удалось отправить Close; повторите закрытие вручную".into()
-                });
-            }
-            if let Some(retired) = self.retired.get_mut(&key) {
-                retired.participant.online = false;
-                retired.participant.phase = PresentationPhase::Failed;
-            }
-        } else {
-            state.retry_at = Some(now + RECOVERY_RETRY_DELAY);
-        }
+        self.retired.close_failed(command, now);
         self.finish_active_if_closed();
     }
 
@@ -10634,23 +10338,12 @@ impl ShowCoordinator {
             participant.error.get_or_insert_with(|| {
                 "закрытие показа не подтверждено Agent".into()
             });
-            let key = (agent_id, participant.show_id);
-            self.retired_close_ops.remove(&key);
-            self.retired.insert(
-                key,
-                RetiredShow {
-                    material: material.clone(),
-                    participant,
-                },
-            );
+            self.retired.retire_unconfirmed(material.clone(), participant);
         }
         // Локальный Idle не является намерением оператора завершить группу.
         // Активное мероприятие снимается только после явного Close либо замены.
         // Unconfirmed ресурсы остаются в retired и не блокируют следующий Start.
-        let retired_pending = self.retired.values().any(|retired| {
-            retired.participant.online
-                && retired.participant.phase != PresentationPhase::Idle
-        });
+        let retired_pending = self.retired.has_online_unreleased();
         if !retired_pending
             && active.participants.values().all(|participant| {
                 participant.phase == PresentationPhase::Idle && participant.recovery.is_none()
@@ -10790,8 +10483,7 @@ impl ShowCoordinator {
                 self.active = None;
             }
         }
-        self.retired.retain(|(id, _), _| id != agent_id);
-        self.retired_close_ops.retain(|(id, _), _| id != agent_id);
+        self.retired.remove_agent(agent_id);
     }
 
     pub fn on_offline(&mut self, agent_id: &str, session_id: u64) {
@@ -10843,11 +10535,7 @@ impl ShowCoordinator {
                 }
             }
         }
-        for retired in self.retired.values_mut() {
-            if retired.participant.agent_id == agent_id && retired.participant.session_id == session_id {
-                retired.participant.online = false;
-            }
-        }
+        self.retired.mark_offline(agent_id, session_id);
     }
 
     pub fn expire(&mut self, now: Instant) {
@@ -11351,8 +11039,8 @@ impl ShowCoordinator {
         agent_id: &str,
         show_id: u64,
     ) -> Option<&mut AgentSession> {
-        if let Some(retired) = self.retired.get_mut(&(agent_id.to_string(), show_id)) {
-            return Some(&mut retired.participant);
+        if let Some(participant) = self.retired.session_mut(agent_id, show_id) {
+            return Some(participant);
         }
         self.active
             .as_mut()?
@@ -11392,20 +11080,7 @@ impl ShowCoordinator {
             return participant.cancel_presentation(session_id, show_id, operation_id);
         }
         self.retired
-            .values_mut()
-            .find(|retired| {
-                retired.participant.agent_id == agent_id
-                    && retired.participant.matches_presentation(
-                        session_id,
-                        show_id,
-                        operation_id,
-                    )
-            })
-            .is_some_and(|retired| {
-                retired
-                    .participant
-                    .cancel_presentation(session_id, show_id, operation_id)
-            })
+            .cancel_presentation(agent_id, session_id, show_id, operation_id)
     }
 
     #[cfg(test)]
@@ -11424,17 +11099,7 @@ impl ShowCoordinator {
         {
             return participant.complete_presentation(status);
         }
-        self.retired
-            .values_mut()
-            .find(|retired| {
-                retired.participant.agent_id == agent_id
-                    && retired.participant.matches_presentation(
-                        status.session_id,
-                        status.show_id,
-                        status.operation_id,
-                    )
-            })
-            .is_some_and(|retired| retired.participant.complete_presentation(status))
+        self.retired.complete_presentation(status, agent_id)
     }
 
     pub(crate) fn reject_presentation(
@@ -11454,14 +11119,12 @@ impl ShowCoordinator {
                 participant.reject_presentation(session_id, show_id, operation_id)
             })
             .or_else(|| {
-                self.retired
-                    .values_mut()
-                    .filter(|retired| retired.participant.agent_id == agent_id)
-                    .find_map(|retired| {
-                        retired
-                            .participant
-                            .reject_presentation(session_id, show_id, operation_id)
-                    })
+                self.retired.reject_presentation(
+                    agent_id,
+                    session_id,
+                    show_id,
+                    operation_id,
+                )
             });
         let Some(kind) = kind else { return false };
         match kind {
@@ -11541,11 +11204,7 @@ impl ShowCoordinator {
                 .flat_map(|participant| participant.expire_presentations(now))
                 .collect()
         });
-        expired.extend(
-            self.retired
-                .values_mut()
-                .flat_map(|retired| retired.participant.expire_presentations(now)),
-        );
+        expired.extend(self.retired.expire_presentations(now));
         expired
     }
 
@@ -11560,11 +11219,7 @@ impl ShowCoordinator {
                     .sum::<usize>()
             })
             .unwrap_or(0)
-            + self
-                .retired
-                .values()
-                .map(|retired| retired.participant.pending_presentation_count())
-                .sum::<usize>()
+            + self.retired.pending_presentation_count()
     }
 
     pub(crate) fn clear_pending_presentations(&mut self) {
@@ -11573,9 +11228,7 @@ impl ShowCoordinator {
                 participant.clear_presentations();
             }
         }
-        for retired in self.retired.values_mut() {
-            retired.participant.clear_presentations();
-        }
+        self.retired.clear_presentations();
     }
 
     fn invalidate_stale_network_pending(&mut self, agent_id: &str, session_id: u64) {
@@ -11586,15 +11239,8 @@ impl ShowCoordinator {
         {
             participant.invalidate_stale_network_pending(session_id);
         }
-        for retired in self
-            .retired
-            .values_mut()
-            .filter(|retired| retired.participant.agent_id == agent_id)
-        {
-            retired
-                .participant
-                .invalidate_stale_network_pending(session_id);
-        }
+        self.retired
+            .invalidate_stale_network_pending(agent_id, session_id);
     }
 
     pub(crate) fn open_dispatch_failed(&mut self, command: &OpenCommand, error: String) {

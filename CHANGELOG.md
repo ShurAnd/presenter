@@ -8,6 +8,11 @@
 
 ## 3.2.0 — текущая линия
 
+### Декомпозиция retired lifecycle
+
+- `RetiredShows` стал единственным владельцем прежних ShowId, release evidence и bounded Close retry. Session/material/state_seq guards, reconnect/offline, cleanup и scoped pending routing инкапсулированы в `show_coordinator/retired.rs`; ActiveShow, решения replacement и групповые команды остаются в ShowCoordinator.
+- Терминальный результат одного retired ShowId больше не завершает ожидание другого: Idle/Failed B сохраняет OperationId/deadline Close A, а Open актуального материала разрешается только после release всех блокирующих ресурсов. Добавлены M01–M16; поведение API 1, Protocol 4, Restore, ForceReset и Close сохранено.
+
 ### Desired/Observed reconciliation и Unified Recovery
 
 - Добавлены read-only Desired/Observed projections и чистый identity-bound `ReconciliationPlan`. ShowCoordinator остаётся владельцем намерения, AgentSession — наблюдения; reconnect, явный Restore, recovery Open, DisplayTransition и VideoRecovery используют общую policy без второго Runtime или wire-протокола.
