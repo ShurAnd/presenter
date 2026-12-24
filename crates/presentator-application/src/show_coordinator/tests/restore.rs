@@ -368,6 +368,8 @@ use super::*;
         let mut next = || 9900;
         let plan = c.on_status_reconciled("a", &status(10, 1, 0, 1), now, &mut next);
         assert!(plan.open.is_empty(), "старый runtime сначала известен как retired");
+        assert_eq!(plan.close.len(), 1);
+        c.on_status_reconciled("a", &idle_without_file(10, plan.close[0].operation_id, 2), now, &mut next);
         assert!(c.recovery_requests().iter().any(|request| {
             request.agent_id == "a" && request.show_id == 30 && request.file == other_file()
         }));

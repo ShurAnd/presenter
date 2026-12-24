@@ -161,6 +161,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.p
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite dual-pse
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite agent-session -Configuration Release
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite reconciliation -Configuration Release
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite automatic-reconciliation -Configuration Release
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite render
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite lifecycle
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite full -Configuration Release
@@ -172,7 +173,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_production_re
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_production_render.ps1 -File .\tests\fixtures\3.0\image_1920x1080.png -RunId prod-image
 ```
 
-`quick`, `dual-pse`, `agent-session`, `reconciliation`, `render`, `lifecycle`, `full`, `switching-stress` и `performance` — JSON в
+`quick`, `dual-pse`, `agent-session`, `reconciliation`, `automatic-reconciliation`, `render`, `lifecycle`, `full`, `switching-stress` и `performance` — JSON в
 `tests/fixtures/visual-lab/`. `-Build` выполняет одну сборку перед запуском; без него бинарники
 не пересобираются. `full` объединяет quick/render/lifecycle, добавляет последовательности
 мерцания, Video motion, 21 переключение и negative control. `switching-stress` разворачивается
@@ -191,7 +192,11 @@ Restore, групповой Close и Background/release. При смене `show
 `reconciliation` сохраняет participation отключённого PSE, продолжает Next и смену на Image на двух
 исправных Agent, затем выполняет **restart процесса** первого Agent с новой Fleet SessionId и явный Restore.
 Capture проверяет актуальный material/ShowId, отсутствие возврата старого PPTX, индивидуальный Reset,
-работу остальных, повторный Restore и финальный Background/release. Restart не считается сохранением
+работу остальных, повторный Restore и финальный Background/release. `automatic-reconciliation` выполняет
+тот же restart первого PSE Agent, но без Restore/ForceReset/повторного Start/GoTo/participation между
+авторизацией новой сессии и capture: приложение само восстанавливает актуальный Image, затем сценарий
+проверяет следующий PPTX, Next всех трёх Agent и финальный Background/release. Lab-only `wait_shown`
+использует существующие snapshot/render expectations и не отправляет команду восстановления. Restart не считается сохранением
 живого player; для этого требуется отдельный network reconnect сценарий. Во время disconnect Lab
 сохраняет offline участника в desired ActiveShow, но ожидает material readiness/Shown/render identity
 только от connected Agent; после восстановления процесса снова требуются все участники.

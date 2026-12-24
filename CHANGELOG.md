@@ -13,6 +13,7 @@
 - Добавлены read-only Desired/Observed projections и чистый identity-bound `ReconciliationPlan`. ShowCoordinator остаётся владельцем намерения, AgentSession — наблюдения; reconnect, явный Restore, recovery Open, DisplayTransition и VideoRecovery используют общую policy без второго Runtime или wire-протокола.
 - Heartbeat/state_seq не перезапускают recovery, pending/backoff не расходуют попытки, автоматический Open ограничен тремя попытками. Reset/participation guards сохранены; чужой SHA при совпадающих SessionId/ShowId/OperationId больше не подтверждает desired Open, а неподтверждённый retired Idle не удаляет evidence.
 - Добавлены D01–D36, измерение решений/команд для 1/3/10/24/50 simulated Agent и Visual Lab `reconciliation` с сохранением participation, честно обозначенным restart Agent, индивидуальным Reset/Restore и финальным release.
+- FIX 15.7.1: reconnect сохраняет retry budget и исходный scoped Opening deadline; повторные Preparing/Starting, heartbeat и смена SessionId не продлевают восстановление. Automatic recovery при Shown исполняет только решение общей `reconcile()` policy. Terminal material conflict отменяет orphan pending и не превращается в retryable timeout. Известный прежний player закрывается до Open актуального материала; добавлен Visual Lab `automatic-reconciliation` без явного Restore.
 
 ### Независимые AgentSession
 

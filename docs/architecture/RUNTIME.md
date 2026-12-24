@@ -41,7 +41,11 @@ Open ожидает terminal observation до 120 с, Close — до 45 с, на
 и не превращается в Accepted/Completed. Новая SessionId инвалидирует только stale network pending
 этого Agent. Desired ShowId/mode и неподтверждённые physical resource records сохраняются, recovery
 использует absolute position и не повторяет Next/Previous/triggers/hyperlinks/media actions.
-Duplicate/late ACK завершает запись только при полном session/show/operation совпадении.
+Recovery Opening имеет собственный scoped deadline 120 с, сохраняемый при reconnect. Повтор одинакового
+Preparing/Starting, новый state_seq и heartbeat его не продлевают; истечение даёт диагностируемый Failed
+без повторного Open поверх неподтверждённого живого player. Recovery Close известного прежнего player
+ограничен 45 с и предшествует новому Open. Duplicate/late ACK завершает запись только при полном
+session/show/operation совпадении.
 
 Snapshots создаются как read-only projections и публикуются через существующий dirty/revision путь.
 Dispatcher не клонирует ShowSnapshot. Групповой Start использует один planning snapshot, один индекс
@@ -63,15 +67,26 @@ reset epoch, содержательной observed revision и объяснён�
 старые session/show/material/intent/reset не исполняются. Тот же policy используется VideoRecovery;
 DisplayTransition и retired Close остаются специализированными исполнителями с ownership guards.
 
+Общая policy является authoritative для automatic recovery при Shown: `AlreadySynchronized`, `Limited`,
+`Unconfirmed`, `ManualRecoveryRequired` и `RecoveryFailed` не создают команд; `CorrectAbsolutePosition`
+однажды исполняется через существующие PendingSlide/send_pending. Подтверждённый matching Open/navigation
+удаляется из observed bookkeeping, а действующий pending не дублируется. Обычная sequential navigation,
+явная синхронизация и специализированный DisplayTransition этим recovery-исполнителем не заменяются.
+
 Ожидание connection/material/observation/pending/backoff не расходует попытку. Автоматический Open
 использует только существующие `open_attempts`/`attempts`, backoff и лимит 3; второго retry budget и
-постоянного polling loop нет. Terminal `Failed` останавливает автоматический цикл, явный Restore создаёт
+постоянного polling loop нет. Смена транспортной SessionId сохраняет счётчик для неизменной цели Agent/
+Group/Show/material/mode; heartbeat и state_seq его не сбрасывают. Новый материал и явный Restore создают
+допустимый новый бюджет. Terminal `Failed` останавливает автоматический цикл, явный Restore создаёт
 разрешённую новую попытку. Close/ForceReset увеличивают reset boundary; исключённый участник не получает
 план, а явное восстановление участия получает новый ShowId. Неизвестный чужой показ требует ручного
 решения, известный retired resource закрывается через прежний release path.
 
 Material-scoped completion не позволяет чужому SHA завершить desired Open даже при совпавших
-SessionId/ShowId/OperationId. Неподтверждённый retired Idle не изменяет и не удаляет evidence;
+SessionId/ShowId/OperationId. Несовпадение SHA или размера во время recovery Open является terminal
+ownership conflict: matching сетевой pending отменяется, исходная причина и запрет автоматического Open
+сохраняются после deadline/reconnect, чужой player не закрывается. Неподтверждённый retired Idle не
+изменяет и не удаляет evidence;
 подтверждённый legitimate Idle по-прежнему завершает только соответствующий retired resource.
 D01–D36 проверяют production policy и dispatch, включая 1/3/10/24/50 simulated Agent с нулём команд
 при синхронизированной группе. Durable recovery store и автоматический reopen Operator после перезапуска

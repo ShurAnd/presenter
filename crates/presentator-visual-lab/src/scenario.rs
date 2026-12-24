@@ -92,6 +92,9 @@ pub enum Action {
     Restore {
         participant: Option<String>,
     },
+    WaitShown {
+        participant: Option<String>,
+    },
     Reconnect {
         participant: String,
     },
@@ -140,6 +143,7 @@ impl Action {
             Self::Observe { .. } => "observe",
             Self::ForceReset { .. } => "force_reset",
             Self::Restore { .. } => "restore",
+            Self::WaitShown { .. } => "wait_shown",
             Self::Reconnect { .. } => "reconnect",
             Self::DisconnectAgent { .. } => "disconnect_agent",
             Self::RestoreAgentProcess { .. } => "restore_agent_process",
@@ -605,6 +609,28 @@ mod tests {
         assert!(steps.iter().any(|step| matches!(step.action, Action::Restore { participant: Some(_) })));
         assert!(steps.iter().any(|step| matches!(step.action, Action::ForceReset { participant: Some(_) })));
         assert!(steps.iter().all(|step| !matches!(step.action, Action::SetAgentParticipation { .. })));
+        assert!(steps.iter().any(|step| matches!(step.action, Action::Close)));
+    }
+
+    #[test]
+    fn automatic_reconciliation_observes_recovery_without_compensating_commands() {
+        let file: ScenarioFile = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/visual-lab/automatic-reconciliation.json"
+        ))
+        .unwrap();
+        validate(&file).unwrap();
+        let steps = &file.scenarios[0].steps;
+        let restart = steps.iter().position(|step| step.id == "restart-first-pse").unwrap();
+        let recovered = steps.iter().position(|step| step.id == "automatic-current-image").unwrap();
+        assert!(steps[..restart].iter().any(|step| matches!(step.action, Action::DisconnectAgent { .. })));
+        assert!(steps[restart + 1..recovered].iter().all(|step| matches!(step.action, Action::WaitShown { .. })));
+        assert!(steps[..=recovered].iter().all(|step| !matches!(
+            step.action,
+            Action::Restore { .. }
+                | Action::ForceReset { .. }
+                | Action::SetAgentParticipation { .. }
+        )));
+        assert!(steps[recovered + 1..].iter().any(|step| matches!(step.action, Action::Start { .. })));
         assert!(steps.iter().any(|step| matches!(step.action, Action::Close)));
     }
 }

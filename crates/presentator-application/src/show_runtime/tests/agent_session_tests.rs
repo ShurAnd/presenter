@@ -3,7 +3,7 @@ use crate::agent_session::{
     AgentSession, PendingPresentationKind, MAX_PENDING_PRESENTATIONS_PER_AGENT,
 };
 use crate::reconciliation::ReconciliationDecision;
-use crate::show_coordinator::{DisplayTransitionPhase, RecoveryPhase};
+use crate::show_coordinator::{DisplayTransitionPhase, RecoveryPhase, SlideSyncState};
 use presentator_fleet::protocol::{AgentCapabilities, ChairmanAuthorityState, PresentationStatus};
 use presentator_fleet::registry::{AgentConnectionState, AgentRecord};
 use presentator_fleet::FleetEvent;
@@ -532,6 +532,11 @@ impl Harness {
     fn dispatch_recovery(&mut self, index: usize) {
         let agent_id = Self::agent(index);
         self.runtime.restore(Some(&agent_id), self.now, &self.registry).unwrap();
+        self.dispatch_automatic_recovery(index);
+    }
+
+    fn dispatch_automatic_recovery(&mut self, index: usize) {
+        let agent_id = Self::agent(index);
         let request = self
             .runtime
             .service
@@ -546,6 +551,13 @@ impl Harness {
             .recovery_open_plan(&request, self.now, &mut next);
         self.runtime
             .dispatch_plan(plan, &self.registry, self.now, &mut next);
+    }
+
+    fn observe_initial_idle(&mut self, index: usize) {
+        let mut status = PresentationStatus::idle();
+        status.session_id = self.participant(index).session_id;
+        status.confirmed = true;
+        self.observe(index, &status);
     }
 
     fn complete_reset(&mut self, index: usize) {
@@ -1441,4 +1453,377 @@ fn d36_runtime_scale_1_3_10_24_50_heartbeats_form_zero_commands() {
         assert_eq!(commands, 0, "count={count}");
         eprintln!("D36_SCALE agents={count} decisions={decisions} commands={commands}");
     }
+}
+
+
+#[test]
+fn fix1571_f01_f02_f03_reconnected_opening_has_bounded_lifecycle() {
+    for phase in [PresentationPhase::Preparing, PresentationPhase::Starting, PresentationPhase::Closing] {
+        let mut h = Harness::new(2);
+        h.start();
+        let original = h.open(0);
+        let initial = h.status(&original, phase, None);
+        h.observe(0, &initial);
+        h.shown(1);
+        h.disconnect(0);
+        let mut session = h.reconnect(0);
+        let mut resumed = h.status(&original, phase, None);
+        resumed.session_id = session;
+        h.observe(0, &resumed);
+        h.sink.clear();
+        for round in 0..4 {
+            resumed.state_seq += 1;
+            h.observe(0, &resumed);
+            if round == 1 {
+                h.disconnect(0);
+                session = h.reconnect(0);
+                resumed.session_id = session;
+                h.observe(0, &resumed);
+            }
+            h.runtime.handle_fleet_event(
+                &FleetEvent::AgentActivity {
+                    agent_id: Harness::agent(0),
+                    session_id: session,
+                    heartbeat: true,
+                },
+                &h.registry,
+                h.now,
+            );
+        }
+        h.runtime.tick(h.now + Duration::from_secs(121), &h.registry);
+        assert_eq!(h.participant(0).recovery.as_ref().unwrap().phase, RecoveryPhase::Failed, "phase={phase:?}");
+        assert!(h.participant(0).error.is_some(), "phase={phase:?}");
+        assert_eq!(h.pending(0), 0, "phase={phase:?}");
+        assert!(h.sink.for_agent("open", &Harness::agent(0)).is_empty(), "phase={phase:?}");
+        assert_eq!(h.participant(1).phase, PresentationPhase::Shown, "phase={phase:?}");
+        h.runtime.tick(h.now + Duration::from_secs(300), &h.registry);
+        assert!(h.sink.for_agent("open", &Harness::agent(0)).is_empty(), "phase={phase:?}");
+    }
+}
+
+#[test]
+fn fix1571_f11_f12_f13_reconnect_does_not_renew_automatic_open_budget() {
+    let mut h = Harness::new(2);
+    h.start();
+    h.show_all();
+    h.sink.clear();
+    let mut opens = 0;
+    for attempt in 0..5 {
+        h.disconnect(0);
+        h.reconnect(0);
+        h.observe_initial_idle(0);
+        h.now += Duration::from_secs(2);
+        if h.runtime.service.recovery_requests().is_empty() {
+            break;
+        }
+        h.dispatch_automatic_recovery(0);
+        opens += 1;
+        let open = h.open(0);
+        h.reject(0, &open, "unstable connection");
+        h.runtime.handle_fleet_event(
+            &FleetEvent::AgentActivity {
+                agent_id: Harness::agent(0),
+                session_id: open.session_id,
+                heartbeat: true,
+            },
+            &h.registry,
+            h.now,
+        );
+        if attempt >= 2 {
+            assert_eq!(h.participant(0).recovery.as_ref().unwrap().phase, RecoveryPhase::Failed);
+        }
+    }
+    assert_eq!(opens, 3);
+    assert_eq!(h.participant(0).recovery.as_ref().unwrap().open_attempts, 3);
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+    h.dispatch_recovery(0);
+    assert_eq!(h.sink.for_agent("open", &Harness::agent(0)).len(), 4);
+    assert_eq!(h.participant(0).recovery.as_ref().unwrap().open_attempts, 1);
+}
+
+#[test]
+fn fix1571_f15_f16_f23_material_conflict_survives_deadline_and_reconnect() {
+    let mut h = Harness::new(2);
+    h.start();
+    h.show_all();
+    h.disconnect(0);
+    h.reconnect(0);
+    h.observe_initial_idle(0);
+    h.dispatch_automatic_recovery(0);
+    let open = h.open(0);
+    let mut wrong = h.status(&open, PresentationPhase::Shown, Some(1));
+    wrong.file = Some(FileMeta { size: h.material.size + 1, ..h.material.clone() });
+    h.observe(0, &wrong);
+    assert_eq!(h.participant(0).recovery.as_ref().unwrap().phase, RecoveryPhase::Failed);
+    let conflict = h.participant(0).error.clone();
+    h.sink.clear();
+    h.runtime.tick(h.now + Duration::from_secs(121), &h.registry);
+    assert_eq!(h.participant(0).recovery.as_ref().unwrap().phase, RecoveryPhase::Failed);
+    assert_eq!(h.participant(0).error, conflict);
+    assert_eq!(h.pending(0), 0);
+    h.observe(0, &wrong);
+    h.runtime.tick(h.now + Duration::from_secs(300), &h.registry);
+    assert!(h.sink.for_agent("open", &Harness::agent(0)).is_empty());
+    h.disconnect(0);
+    h.reconnect(0);
+    wrong.session_id = h.participant(0).session_id;
+    h.observe(0, &wrong);
+    h.runtime.tick(h.now + Duration::from_secs(301), &h.registry);
+    assert_eq!(h.participant(0).recovery.as_ref().unwrap().phase, RecoveryPhase::Failed);
+    assert_eq!(h.participant(0).error, conflict);
+    assert!(h.sink.for_agent("open", &Harness::agent(0)).is_empty());
+    assert!(h.sink.for_agent("close", &Harness::agent(0)).is_empty());
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn fix1571_policy_recovery_failed_cannot_be_bypassed_by_late_shown() {
+    let mut h = Harness::new(1);
+    h.start();
+    h.shown(0);
+    h.disconnect(0);
+    h.reconnect(0);
+    h.observe_initial_idle(0);
+    h.dispatch_automatic_recovery(0);
+    let mut open = h.open(0);
+    h.reject(0, &open, "recovery failed");
+    for _ in 1..3 {
+        h.now += Duration::from_secs(2);
+        h.dispatch_automatic_recovery(0);
+        open = h.open(0);
+        h.reject(0, &open, "recovery failed");
+    }
+    assert_eq!(h.participant(0).recovery.as_ref().unwrap().phase, RecoveryPhase::Failed);
+    let late = h.status(&open, PresentationPhase::Shown, Some(4));
+    h.sink.clear();
+    h.observe(0, &late);
+    assert!(h.sink.commands().is_empty());
+    assert_eq!(h.participant(0).recovery.as_ref().unwrap().phase, RecoveryPhase::Failed);
+}
+
+
+#[test]
+fn fix1571_f04_f18_legitimate_late_shown_preserves_live_player() {
+    let mut h = Harness::new(2);
+    h.start();
+    let original = h.open(0);
+    let starting = h.status(&original, PresentationPhase::Starting, None);
+    h.observe(0, &starting);
+    h.shown(1);
+    h.disconnect(0);
+    let session = h.reconnect(0);
+    let original_show = h.participant(0).show_id;
+    let mut shown = h.status(&original, PresentationPhase::Shown, Some(1));
+    shown.session_id = session;
+    h.sink.clear();
+    h.observe(0, &shown);
+    assert!(h.sink.commands().is_empty());
+    assert!(h.participant(0).recovery.is_none());
+    assert_eq!(h.participant(0).show_id, original_show);
+    assert_eq!(h.participant(0).actual_show_id, Some(original_show));
+    assert_eq!(h.pending(0), 0);
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn fix1571_f05_close_and_reset_cancel_recovery_wait() {
+    let mut close = Harness::new(1);
+    close.start();
+    close.disconnect(0);
+    close.reconnect(0);
+    close.observe_initial_idle(0);
+    close.dispatch_automatic_recovery(0);
+    close.sink.clear();
+    close.close();
+    assert!(close.runtime.service.recovery_requests().is_empty());
+    assert_eq!(close.sink.for_agent("close", &Harness::agent(0)).len(), 1);
+
+    let mut reset = Harness::new(1);
+    reset.start();
+    reset.disconnect(0);
+    reset.reconnect(0);
+    reset.observe_initial_idle(0);
+    reset.dispatch_automatic_recovery(0);
+    reset.sink.clear();
+    reset.runtime.force_reset_agent(&Harness::agent(0), &reset.registry, reset.now).unwrap();
+    assert!(reset.runtime.service.active().and_then(|active| active.participants.get(&Harness::agent(0))).is_none());
+    assert!(reset.runtime.service.recovery_requests().is_empty());
+}
+
+#[test]
+fn fix1571_f06_f09_f10_f24_policy_controls_absolute_correction() {
+    let mut h = Harness::new(2);
+    h.start();
+    h.show_all();
+    h.runtime.go_to(5, h.now, &h.registry).unwrap();
+    for index in 0..2 {
+        let navigation = h.sink.for_agent("pse_go_to", &Harness::agent(index)).last().cloned().unwrap();
+        h.acknowledge_navigation(&navigation, index, 5);
+    }
+    h.disconnect(0);
+    let session = h.reconnect(0);
+    let old_open = RecordedCommand {
+        session_id: session,
+        operation_id: 0,
+        ..h.open(0)
+    };
+    let resumed = h.status(&old_open, PresentationPhase::Shown, Some(2));
+    h.sink.clear();
+    h.observe(0, &resumed);
+    let corrections = h.sink.for_agent("pse_go_to", &Harness::agent(0));
+    assert_eq!(corrections.len(), 1);
+    assert_eq!(corrections[0].position, Some(5));
+    assert!(h.sink.for_agent("open", &Harness::agent(0)).is_empty());
+    assert!(h.sink.for_agent("native", &Harness::agent(0)).is_empty());
+    for _ in 0..4 {
+        h.observe(0, &resumed);
+    }
+    assert_eq!(h.sink.for_agent("pse_go_to", &Harness::agent(0)).len(), 1);
+    h.acknowledge_navigation(&corrections[0], 0, 5);
+    h.sink.clear();
+    h.observe(0, &resumed);
+    assert!(h.participant(0).recovery.is_none());
+    assert!(h.sink.for_agent("pse_go_to", &Harness::agent(0)).is_empty());
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn fix1571_f07_limited_capability_forbids_recovery_correction() {
+    let mut h = Harness::new(1);
+    h.start();
+    h.shown(0);
+    h.disconnect(0);
+    let session = h.reconnect(0);
+    let mut record = h.registry.get(&Harness::agent(0)).unwrap().clone();
+    record.capabilities.slide_sync = false;
+    h.registry.upsert(record.clone());
+    h.runtime.handle_fleet_event(&FleetEvent::AgentUpsert(record), &h.registry, h.now);
+    let old_open = RecordedCommand { session_id: session, operation_id: 0, ..h.open(0) };
+    let resumed = h.status(&old_open, PresentationPhase::Shown, Some(4));
+    h.sink.clear();
+    h.observe(0, &resumed);
+    assert!(h.sink.commands().is_empty());
+    assert_eq!(h.participant(0).recovery.as_ref().unwrap().phase, RecoveryPhase::Failed);
+    assert_ne!(h.participant(0).state(1), SlideSyncState::Synchronized);
+}
+
+#[test]
+fn fix1571_f14_new_material_receives_new_recovery_budget() {
+    let mut h = Harness::new(1);
+    h.start();
+    h.shown(0);
+    h.disconnect(0);
+    h.start_material("image.png");
+    h.reconnect(0);
+    h.observe_initial_idle(0);
+    h.sink.clear();
+    h.dispatch_automatic_recovery(0);
+    let open = h.open(0);
+    assert_eq!(open.file, Some(material("image.png")));
+    assert_eq!(h.participant(0).recovery.as_ref().unwrap().open_attempts, 1);
+}
+
+#[test]
+fn fix1571_f19_reconnect_applies_only_latest_of_a_b_c_d() {
+    let mut h = Harness::new(2);
+    h.start();
+    h.show_all();
+    let old = h.open(0);
+    h.disconnect(0);
+    h.start_material("image.png");
+    h.start_material("document.pdf");
+    h.start_material("other.pptx");
+    h.shown(1);
+    let latest = h.material.clone();
+    let latest_show = h.show(0);
+    let session = h.reconnect(0);
+    let mut live_old = h.status(&old, PresentationPhase::Shown, Some(1));
+    live_old.session_id = session;
+    h.sink.clear();
+    h.observe(0, &live_old);
+    h.runtime.tick(h.now + Duration::from_secs(1), &h.registry);
+    let closes = h.sink.for_agent("close", &Harness::agent(0));
+    assert_eq!(closes.len(), 1, "известный живой A закрывается перед D");
+    assert!(h.sink.for_agent("open", &Harness::agent(0)).is_empty(), "Open D ждёт release A");
+    h.acknowledge_close(0);
+    if h.runtime.service.recovery_requests().iter().any(|request| request.agent_id == Harness::agent(0)) {
+        h.dispatch_automatic_recovery(0);
+    }
+    let opens = h.sink.for_agent("open", &Harness::agent(0));
+    assert_eq!(opens.len(), 1);
+    assert_eq!(opens[0].file.as_ref(), Some(&latest));
+    assert_eq!(opens[0].show_id, latest_show);
+    assert!(h.sink.for_agent("open", &Harness::agent(1)).is_empty());
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn fix1571_f20_force_reset_blocks_late_shown_and_heartbeats() {
+    let mut h = Harness::new(2);
+    h.start();
+    h.show_all();
+    let old = h.open(0);
+    h.runtime.force_reset_agent(&Harness::agent(0), &h.registry, h.now).unwrap();
+    h.complete_reset(0);
+    h.disconnect(0);
+    let session = h.reconnect(0);
+    h.sink.clear();
+    let mut late = h.status(&old, PresentationPhase::Shown, Some(1));
+    late.session_id = session;
+    h.observe(0, &late);
+    for _ in 0..4 {
+        h.runtime.handle_fleet_event(
+            &FleetEvent::AgentActivity {
+                agent_id: Harness::agent(0),
+                session_id: session,
+                heartbeat: true,
+            },
+            &h.registry,
+            h.now,
+        );
+        h.runtime.tick(h.now, &h.registry);
+    }
+    assert!(h.sink.commands().is_empty());
+    assert!(h.runtime.service.active().and_then(|active| active.participants.get(&Harness::agent(0))).is_none());
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn fix1571_f21_video_recovery_is_bounded_across_reconnect() {
+    let mut h = Harness::new(2);
+    h.start_material("movie.mp4");
+    h.show_all();
+    h.sink.clear();
+    h.disconnect(0);
+    h.reconnect(0);
+    h.observe_initial_idle(0);
+    let open = h.open(0);
+    h.reject(0, &open, "video open failed");
+    assert_eq!(h.participant(0).video_recovery.as_ref().unwrap().phase, crate::show_coordinator::VideoRecoveryPhase::Failed);
+    for _ in 0..4 {
+        h.disconnect(0);
+        h.reconnect(0);
+        h.observe_initial_idle(0);
+        h.now += Duration::from_secs(2);
+        h.runtime.tick(h.now, &h.registry);
+    }
+    assert_eq!(h.sink.for_agent("open", &Harness::agent(0)).len(), 1);
+    assert_eq!(h.pending(0), 0);
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+
+    let mut opening = Harness::new(1);
+    opening.start_material("movie.mp4");
+    let original = opening.open(0);
+    let preparing = opening.status(&original, PresentationPhase::Preparing, None);
+    opening.observe(0, &preparing);
+    opening.disconnect(0);
+    let session = opening.reconnect(0);
+    let mut resumed = preparing;
+    resumed.session_id = session;
+    opening.observe(0, &resumed);
+    opening.sink.clear();
+    opening.runtime.tick(opening.now + Duration::from_secs(121), &opening.registry);
+    assert_eq!(opening.participant(0).video_recovery.as_ref().unwrap().phase, crate::show_coordinator::VideoRecoveryPhase::Failed);
+    assert!(opening.sink.commands().is_empty());
+    assert_eq!(opening.pending(0), 0);
 }

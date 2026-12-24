@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "suite": "automatic-reconciliation",
+  "continue_on_error": false,
+  "scenarios": [
+    {
+      "id": "automatic-reconciliation",
+      "steps": [
+        { "id": "ready", "type": "wait_ready" },
+        { "id": "add-pptx", "type": "add_material", "params": { "path": "tests/fixtures/3.0/pptx_5_slides.pptx", "name": "pptx" }, "timeout_ms": 90000 },
+        { "id": "start-pptx", "type": "start", "params": { "material": "pptx" }, "timeout_ms": 90000 },
+        { "id": "pptx-active", "type": "capture", "params": { "name": "pptx-active", "participant": null, "assertion": { "kind": "different", "reference": "assets/background.png", "cover": true, "expected_page": 1 } } },
+        { "id": "goto-2", "type": "go_to", "params": { "slide": 2 }, "timeout_ms": 30000 },
+        { "id": "disconnect-first-pse", "type": "disconnect_agent", "params": { "participant": "agent-01", "during": "shown" }, "timeout_ms": 60000, "expect": "Agent 01 is disconnected without disabling participation; healthy Agents remain controlled" },
+        { "id": "healthy-next", "type": "next", "timeout_ms": 30000 },
+        { "id": "healthy-settled", "type": "observe", "params": { "duration_ms": 500 } },
+        { "id": "native-continues", "type": "capture", "params": { "name": "native-continues", "participant": "agent-02", "assertion": { "kind": "different", "reference": "assets/background.png", "cover": true, "expected_page": 3 } } },
+        { "id": "pse-continues", "type": "capture", "params": { "name": "pse-continues", "participant": "agent-03", "assertion": { "kind": "different", "reference": "assets/background.png", "cover": true, "expected_page": 3 } } },
+        { "id": "add-image", "type": "add_material", "params": { "path": "tests/fixtures/3.0/image_1920x1080.png", "name": "image" } },
+        { "id": "start-image", "type": "start", "params": { "material": "image" }, "timeout_ms": 60000 },
+        { "id": "image-native", "type": "capture", "params": { "name": "image-native", "participant": "agent-02", "assertion": { "kind": "reference", "reference": "tests/fixtures/3.0/image_1920x1080.png", "cover": false, "require_full_viewport": true } } },
+        { "id": "image-pse", "type": "capture", "params": { "name": "image-pse", "participant": "agent-03", "assertion": { "kind": "reference", "reference": "tests/fixtures/3.0/image_1920x1080.png", "cover": false, "require_full_viewport": true } } },
+        { "id": "restart-first-pse", "type": "restore_agent_process", "params": { "participant": "agent-01" }, "timeout_ms": 60000, "expect": "New PID and authorized SessionId; no Restore, Start, Reset, GoTo or participation command follows before automatic recovery" },
+        { "id": "automatic-settled", "type": "wait_shown", "params": { "participant": "agent-01" }, "timeout_ms": 90000, "expect": "Observation only: wait for existing FileSync and Runtime recovery without operator commands" },
+        { "id": "automatic-current-image", "type": "capture", "params": { "name": "automatic-current-image", "participant": "agent-01", "assertion": { "kind": "reference", "reference": "tests/fixtures/3.0/image_1920x1080.png", "cover": false, "require_full_viewport": true } }, "timeout_ms": 90000, "expect": "Application recovery automatically opens only the current Image with current ShowId/SHA; stale PPTX does not satisfy render identity" },
+        { "id": "next-show-pptx", "type": "start", "params": { "material": "pptx" }, "timeout_ms": 90000 },
+        { "id": "next-show-all", "type": "capture", "params": { "name": "next-show-all", "participant": null, "assertion": { "kind": "different", "reference": "assets/background.png", "cover": true, "expected_page": 1 } } },
+        { "id": "next", "type": "next", "timeout_ms": 30000 },
+        { "id": "next-confirmed", "type": "capture", "params": { "name": "next-confirmed", "participant": null, "assertion": { "kind": "different", "reference": "assets/background.png", "cover": true, "expected_page": 2 } } },
+        { "id": "close", "type": "close", "timeout_ms": 60000 },
+        { "id": "final-background", "type": "capture", "params": { "name": "final-background", "participant": null, "assertion": { "kind": "reference", "reference": "assets/background.png", "cover": true, "expect_released": true } } }
+      ]
+    }
+  ]
+}

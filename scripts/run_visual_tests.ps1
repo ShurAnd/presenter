@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 param(
-    [ValidateSet('quick', 'dual-pse', 'agent-session', 'reconciliation', 'render', 'lifecycle', 'full', 'switching-stress', 'performance', 'fault-injection')]
+    [ValidateSet('quick', 'dual-pse', 'agent-session', 'reconciliation', 'automatic-reconciliation', 'render', 'lifecycle', 'full', 'switching-stress', 'performance', 'fault-injection')]
     [string]$Suite = 'quick',
 
     [ValidateSet('Debug', 'Release')]

@@ -49,6 +49,7 @@ const DISPLAY_PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Закрытие/открытие runtime при переключении режима.
 const DISPLAY_SWITCH_TIMEOUT: Duration = Duration::from_secs(30);
 const RECOVERY_RETRY_DELAY: Duration = Duration::from_secs(1);
+const RECOVERY_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_RECOVERY_OPENS: u8 = 3;
 const MAX_RETIRED_CLOSE_SENDS: u8 = 3;
 const CLOSE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(45);
@@ -281,6 +282,7 @@ pub struct VideoRecovery {
     pub operation_id: Option<u64>,
     pub attempts: u8,
     pub retry_at: Option<Instant>,
+    pub operation_deadline: Option<Instant>,
     pub error: Option<String>,
     /// Явный Restore разрешает один новый запуск после terminal failure.
     pub explicit: bool
@@ -295,6 +297,7 @@ impl VideoRecovery {
             operation_id: None,
             attempts: 0,
             retry_at: None,
+            operation_deadline: None,
             error: None,
             explicit: false
         }
@@ -310,6 +313,10 @@ pub struct RecoveryState {
     pub operation_id: Option<u64>,
     pub close_operations: BTreeMap<u64, u64>,
     pub retry_at: Option<Instant>,
+    /// Единый срок конкретного Opening, включая продолжение после reconnect.
+    pub operation_deadline: Option<Instant>,
+    /// Ownership conflict не превращается в retryable timeout.
+    pub terminal_conflict: bool,
     pub error: Option<String>,
     /// Потеря связи произошла во время управляемого переключения режима.
     /// Idle с тем же show_id после такой потери означает отсутствующий runtime,
@@ -332,6 +339,8 @@ impl RecoveryState {
             operation_id: None,
             close_operations: BTreeMap::new(),
             retry_at: None,
+            operation_deadline: None,
+            terminal_conflict: false,
             error: None,
             resume_transition: false,
             restored: false,
@@ -3146,14 +3155,8 @@ impl ShowCoordinator {
             if let Some(participant) = active.participants.get_mut(agent_id) {
                 if participant.session_id != session_id {
                     let interrupted_transition = participant.display_transition.take().is_some();
-                    let previous_resume = participant
-                        .recovery
-                        .as_ref()
-                        .is_some_and(|recovery| recovery.resume_transition);
-                    let previous_restored = participant
-                        .recovery
-                        .as_ref()
-                        .is_some_and(|recovery| recovery.restored);
+                    let previous_recovery = participant.recovery.take();
+                    let previous_video_recovery = participant.video_recovery.take();
                     participant.session_id = session_id;
                     participant.state_seq = 0;
                     participant.observation_confirmed = false;
@@ -3166,7 +3169,10 @@ impl ShowCoordinator {
                     participant.actual_show_id = None;
                     participant.actual_material = None;
                     participant.last_status_error = None;
-                    participant.error = None;
+                    participant.error = previous_recovery
+                        .as_ref()
+                        .filter(|recovery| recovery.phase == RecoveryPhase::Failed)
+                        .and_then(|recovery| recovery.error.clone());
                     // Незавершённый переход старой сессии не считается
                     // подтверждённым. Его операцию Close/Open поглощает recovery,
                     // поэтому второй автомат переключения не создаётся.
@@ -3174,23 +3180,33 @@ impl ShowCoordinator {
                     participant.online = false;
                     participant.video.status = None;
                     participant.video.muted_pending = None;
-                    // Видео восстанавливается отдельным VideoRecovery: без
-                    // позиции слайда и без автоматического Start.
+                    // Reconnect меняет транспортную authority, но не identity цели
+                    // и не выдаёт новый автоматический retry budget.
                     participant.video_recovery = (video_active
                         && !participant.locally_closed)
                         .then(|| {
-                            let mut recovery = VideoRecovery::new(
-                                session_id,
-                                intent_seq,
-                                Instant::now()
-                            );
-                            recovery.phase = VideoRecoveryPhase::WaitingStatus;
+                            let mut recovery = previous_video_recovery.unwrap_or_else(|| {
+                                VideoRecovery::new(session_id, intent_seq, Instant::now())
+                            });
+                            recovery.session_id = session_id;
+                            recovery.intent_seq = intent_seq;
+                            if !matches!(recovery.phase, VideoRecoveryPhase::Opening | VideoRecoveryPhase::Failed) {
+                                recovery.phase = VideoRecoveryPhase::WaitingStatus;
+                            }
                             recovery
                         });
                     participant.recovery = (!video_active && !participant.locally_closed).then(|| {
-                        let mut recovery = RecoveryState::new(session_id, intent_seq);
-                        recovery.resume_transition = interrupted_transition || previous_resume;
-                        recovery.restored = previous_restored;
+                        let mut recovery = previous_recovery.unwrap_or_else(|| {
+                            RecoveryState::new(session_id, intent_seq)
+                        });
+                        recovery.session_id = session_id;
+                        recovery.intent_seq = intent_seq;
+                        recovery.resume_transition |= interrupted_transition;
+                        if !matches!(recovery.phase, RecoveryPhase::Opening | RecoveryPhase::Closing | RecoveryPhase::Failed) {
+                            recovery.phase = RecoveryPhase::AwaitingStatus;
+                            recovery.operation_id = None;
+                            recovery.operation_deadline = None;
+                        }
                         recovery
                     });
                 }
@@ -4179,9 +4195,12 @@ impl ShowCoordinator {
                     }
                 }
                 PresentationPhase::Preparing | PresentationPhase::Starting => {
-                    recovery.phase = VideoRecoveryPhase::Opening;
-                    recovery.operation_id = Some(status.operation_id);
-                    recovery.error = None;
+                    if recovery.phase != VideoRecoveryPhase::Failed {
+                        recovery.phase = VideoRecoveryPhase::Opening;
+                        recovery.operation_id = Some(status.operation_id);
+                        recovery.operation_deadline.get_or_insert(now + RECOVERY_OPEN_TIMEOUT);
+                        recovery.error = None;
+                    }
                 }
                 PresentationPhase::Shown => {
                     video_prepared = status
@@ -4195,10 +4214,14 @@ impl ShowCoordinator {
                 PresentationPhase::Failed => {
                     recovery.phase = VideoRecoveryPhase::Failed;
                     recovery.operation_id = None;
+                    recovery.operation_deadline = None;
                     recovery.error = status.error.clone();
                 }
                 PresentationPhase::Closing => {
-                    recovery.phase = VideoRecoveryPhase::Opening;
+                    if recovery.phase != VideoRecoveryPhase::Failed {
+                        recovery.phase = VideoRecoveryPhase::Opening;
+                        recovery.operation_deadline.get_or_insert(now + RECOVERY_OPEN_TIMEOUT);
+                    }
                 }
                 PresentationPhase::Idle => {}
             }
@@ -4677,6 +4700,8 @@ impl ShowCoordinator {
                 recovery.open_attempts = 0;
                 recovery.operation_id = None;
                 recovery.retry_at = None;
+                recovery.operation_deadline = None;
+                recovery.terminal_conflict = false;
                 recovery.error = None;
             }
             return Ok(());
@@ -5531,6 +5556,7 @@ impl ShowCoordinator {
                     operation_id: Some(operation_id),
                     attempts: 1,
                     retry_at: Some(now + RECOVERY_RETRY_DELAY),
+                    operation_deadline: Some(now + RECOVERY_OPEN_TIMEOUT),
                     error: None,
                     explicit: false
                 });
@@ -8010,6 +8036,8 @@ impl ShowCoordinator {
                     recovery.open_attempts = 0;
                     recovery.operation_id = None;
                     recovery.retry_at = None;
+                    recovery.operation_deadline = None;
+                    recovery.terminal_conflict = false;
                     recovery.error = None;
                             participant.pending = None;
                     participant.inflight = None;
@@ -9798,6 +9826,21 @@ impl ShowCoordinator {
                 }
                 recovery.session_id = status.session_id;
                 recovery.intent_seq = active.intent_seq;
+                if recovery.close_operations.contains_key(&status.show_id) {
+                    recovery.close_operations.remove(&status.show_id);
+                    participant.phase = PresentationPhase::Idle;
+                    participant.actual_show_id = None;
+                    participant.actual_material = None;
+                    participant.actual_display_mode = None;
+                    participant.current_position = None;
+                    participant.observation_confirmed = true;
+                    recovery.phase = RecoveryPhase::WaitingMaterial;
+                    recovery.operation_id = None;
+                    recovery.operation_deadline = None;
+                    recovery.retry_at = None;
+                    recovery.error = None;
+                    participant.error = None;
+                }
             }
             self.finish_active_if_closed();
             return plan;
@@ -9822,10 +9865,13 @@ impl ShowCoordinator {
             participant.error = Some(
                 "Agent подтвердил другой материал для recovery OperationId; желаемый Open не выполнен".into(),
             );
+            participant.cancel_presentation(status.session_id, status.show_id, status.operation_id);
             if let Some(recovery) = participant.recovery.as_mut() {
                 recovery.phase = RecoveryPhase::Failed;
                 recovery.operation_id = None;
                 recovery.retry_at = None;
+                recovery.operation_deadline = None;
+                recovery.terminal_conflict = true;
                 recovery.error = participant.error.clone();
             }
             jlog!(
@@ -9833,6 +9879,28 @@ impl ShowCoordinator {
                 status.show_id,
                 status.operation_id
             );
+            return plan;
+        }
+        if retired_known && !active.closing && status.phase != PresentationPhase::Idle && participant.show_id != status.show_id {
+            let recovery = participant.recovery.as_mut().expect("recovery status checked");
+            if !recovery.close_operations.contains_key(&status.show_id) {
+                let operation_id = next_operation();
+                recovery.close_operations.insert(status.show_id, operation_id);
+                recovery.operation_id = Some(operation_id);
+                recovery.operation_deadline = Some(now + CLOSE_CONFIRM_TIMEOUT);
+                plan.close.push(SlideCommand {
+                    agent_id: participant.agent_id.clone(),
+                    session_id: participant.session_id,
+                    show_id: status.show_id,
+                    operation_id,
+                    position: ShowPosition::NotApplicable,
+                    click_index: None,
+                    absolute_click: false,
+                });
+            }
+            recovery.phase = RecoveryPhase::Closing;
+            recovery.error = Some("ожидается закрытие прежнего показа".into());
+            participant.error = recovery.error.clone();
             return plan;
         }
         let restored = participant
@@ -9848,27 +9916,18 @@ impl ShowCoordinator {
                 && status.file.is_some()
                 && !same;
             if foreign {
-                if retired_known {
-                    // Это известный прежний runtime: сначала закрываем его,
-                    // активный показ не открываем поверх.
-                    if let Some(recovery) = participant.recovery.as_mut() {
-                        recovery.phase = RecoveryPhase::WaitingMaterial;
-                        recovery.error = Some("ожидается закрытие прежнего показа".into());
-                    }
-                } else {
-                    if let Some(recovery) = participant.recovery.as_mut() {
-                        recovery.phase = RecoveryPhase::Failed;
-                        recovery.error =
-                            Some("на устройстве другой показ; требуется ручная синхронизация".into());
-                    }
-                    participant.error =
+                if let Some(recovery) = participant.recovery.as_mut() {
+                    recovery.phase = RecoveryPhase::Failed;
+                    recovery.error =
                         Some("на устройстве другой показ; требуется ручная синхронизация".into());
-                    jlog!(
-                        "[ShowCoordinator] RESTORE_CONFLICT agent={agent_id} show={} file={}",
-                        status.show_id,
-                        status.file.as_ref().map_or("?", |file| file.name.as_str())
-                    );
                 }
+                participant.error =
+                    Some("на устройстве другой показ; требуется ручная синхронизация".into());
+                jlog!(
+                    "[ShowCoordinator] RESTORE_CONFLICT agent={agent_id} show={} file={}",
+                    status.show_id,
+                    status.file.as_ref().map_or("?", |file| file.name.as_str())
+                );
                 return plan;
             }
             if same && status.show_id != 0 {
@@ -9972,31 +10031,43 @@ impl ShowCoordinator {
             return plan;
         }
 
+        if participant.recovery.as_ref().is_some_and(|recovery| recovery.terminal_conflict) {
+            participant.error = participant.recovery.as_ref().and_then(|recovery| recovery.error.clone());
+            return plan;
+        }
+
         if desired && status.phase == PresentationPhase::Shown {
             participant.locally_closed = false;
             active.started_at.get_or_insert(now);
+            let decision = desired_before_status.as_ref().map(|desired| {
+                let mut observed = participant.observed_state(true);
+                let completed_operation = participant.recovery.as_ref().and_then(|recovery| {
+                    (matches!(recovery.phase, RecoveryPhase::Opening | RecoveryPhase::Navigating)
+                        && recovery.operation_id == Some(status.operation_id))
+                        .then_some(recovery.operation_id)
+                        .flatten()
+                });
+                observed.active_operations.retain(|operation| Some(*operation) != completed_operation);
+                let recovery = participant.recovery.as_ref();
+                let context = RecoveryContext {
+                    material_ready: true,
+                    open_requested: false,
+                    failed: recovery.is_some_and(|recovery| recovery.phase == RecoveryPhase::Failed),
+                    explicit_restore: recovery.is_some_and(|recovery| recovery.explicit),
+                    attempts: recovery.map_or(0, |recovery| recovery.open_attempts),
+                    retry_at: None,
+                    pending_operation: None,
+                    resource_origin: ResourceOrigin::Desired,
+                    waiting_for_resource_release: false,
+                };
+                reconcile(desired, &observed, &context, now).decision
+            });
+            if let Some(recovery) = participant.recovery.as_mut() {
+                recovery.operation_deadline = None;
+            }
             if status.error.is_none()
                 && participant.actual_display_mode != Some(participant.display_mode)
             {
-                let decision = desired_before_status.as_ref().map(|desired| {
-                    let mut observed = participant.observed_state(true);
-                    // Подтверждённый Shown актуального material завершает прежний
-                    // Open; старая navigation bookkeeping не является новой целью.
-                    observed.active_operations.clear();
-                    let recovery = participant.recovery.as_ref();
-                    let context = RecoveryContext {
-                        material_ready: true,
-                        open_requested: false,
-                        failed: false,
-                        explicit_restore: recovery.is_some_and(|recovery| recovery.explicit),
-                        attempts: recovery.map_or(0, |recovery| recovery.open_attempts),
-                        retry_at: None,
-                        pending_operation: None,
-                        resource_origin: ResourceOrigin::Desired,
-                        waiting_for_resource_release: false,
-                    };
-                    reconcile(desired, &observed, &context, now).decision
-                });
                 if decision != Some(ReconciliationDecision::RestoreDisplay) {
                     participant.error = Some("DisplayMode recovery не подтверждён общей policy".into());
                     if let Some(recovery) = participant.recovery.as_mut() {
@@ -10025,113 +10096,89 @@ impl ShowCoordinator {
                 );
                 return plan;
             }
-            let fatal_error = if status.focus == PresentationFocus::Unconfirmed {
-                None
-            } else {
-                status.error.clone()
-            };
-            if let Some(error) = fatal_error {
-                participant.error = Some(error.clone());
-                if let Some(recovery) = participant.recovery.as_mut() {
-                    recovery.phase = RecoveryPhase::Navigating;
-                    recovery.error = Some(error);
+            match decision {
+                Some(ReconciliationDecision::AlreadySynchronized) => {
+                    participant.pending = None;
+                    participant.inflight = None;
+                    participant.recovery = None;
                 }
-                if let ShowPosition::Indexed(number) = target {
-                    if participant.current_position != Some(target)
-                        && participant.pending.is_none()
-                    {
+                Some(ReconciliationDecision::CorrectAbsolutePosition) => {
+                    if let ShowPosition::Indexed(number) = target {
                         let operation_id = next_operation();
-                        let timeout = SLIDE_CONFIRM_TIMEOUT;
                         participant.pending = Some(PendingSlide {
                             operation_id,
                             target_slide: number,
                             target_click: recovery_click,
-                            absolute_click: recovery_click.is_some()
-                                && participant.absolute_click,
+                            absolute_click: recovery_click.is_some() && participant.absolute_click,
                             sent: false,
                             accepted: false,
-                            deadline: now + timeout,
+                            deadline: now + SLIDE_CONFIRM_TIMEOUT,
                             error: None,
-                            force: false
+                            force: false,
                         });
+                        if let Some(recovery) = participant.recovery.as_mut() {
+                            recovery.phase = RecoveryPhase::Navigating;
+                            recovery.operation_id = Some(operation_id);
+                        }
+                        send_pending(participant, &mut plan);
                     }
-                    let operation_id = participant.pending.as_ref().map(|pending| pending.operation_id);
+                }
+                Some(ReconciliationDecision::WaitForPendingOperation) => {
+                    let operation_id = participant
+                        .pending
+                        .as_ref()
+                        .map(|pending| pending.operation_id)
+                        .or_else(|| participant.inflight.map(|inflight| inflight.0));
                     if let Some(recovery) = participant.recovery.as_mut() {
+                        recovery.phase = RecoveryPhase::Navigating;
                         recovery.operation_id = operation_id;
                     }
                     send_pending(participant, &mut plan);
-                    if participant.position_matches(number, recovery_click)
-                        && participant.pending.is_none()
-                        && participant.inflight.is_none()
-                    {
-                        if let Some(recovery) = participant.recovery.as_mut() {
-                            recovery.phase = RecoveryPhase::Failed;
-                            recovery.error = Some(
-                                "Показ подтверждён с ошибкой; требуется повторная синхронизация".into()
-                            );
-                        }
+                }
+                Some(ReconciliationDecision::Unconfirmed)
+                    if desired_before_status.as_ref().is_some_and(|desired| {
+                        desired.animation == AnimationGoal::Unknown
+                    }) && status.error.is_none() =>
+                {
+                    // Слайд подтверждён, но OOXML→Native animation mapping неизвестен.
+                    // Recovery завершается без заявки Synced; visual_phase_unknown сохраняется.
+                    participant.pending = None;
+                    participant.inflight = None;
+                    participant.recovery = None;
+                }
+                Some(
+                    ReconciliationDecision::Limited
+                    | ReconciliationDecision::Unconfirmed
+                    | ReconciliationDecision::ManualRecoveryRequired
+                    | ReconciliationDecision::RecoveryFailed,
+                ) => {
+                    let reason = match decision {
+                        Some(ReconciliationDecision::Limited) => "Agent не поддерживает требуемую абсолютную коррекцию",
+                        Some(ReconciliationDecision::Unconfirmed) => "позиция или animation phase не подтверждены",
+                        Some(ReconciliationDecision::ManualRecoveryRequired) => "требуется ручное восстановление",
+                        _ => "автоматическое восстановление остановлено до явного Restore",
+                    };
+                    let error = participant
+                        .recovery
+                        .as_ref()
+                        .and_then(|recovery| recovery.error.clone())
+                        .or_else(|| status.error.clone())
+                        .unwrap_or_else(|| reason.into());
+                    participant.error = Some(error.clone());
+                    if let Some(recovery) = participant.recovery.as_mut() {
+                        recovery.phase = RecoveryPhase::Failed;
+                        recovery.operation_id = None;
+                        recovery.error = Some(error);
                     }
                 }
-                self.finish_active_if_closed();
-                return plan;
-            }
-            match target {
-                ShowPosition::Single => {
-                    if participant.current_position == Some(ShowPosition::Single) {
-                        participant.pending = None;
-                        participant.inflight = None;
-                        participant.recovery = None;
+                _ => {
+                    participant.error = Some("Общая policy не разрешила автоматическое действие для Shown".into());
+                    if let Some(recovery) = participant.recovery.as_mut() {
+                        recovery.phase = RecoveryPhase::Failed;
+                        recovery.operation_id = None;
+                        recovery.error = participant.error.clone();
                     }
                 }
-                ShowPosition::Indexed(number) => {
-                    if !participant.slide_sync {
-                        participant.pending = None;
-                        participant.inflight = None;
-                        participant.error = Some("Agent не поддерживает синхронизацию позиции".into());
-                        if let Some(recovery) = participant.recovery.as_mut() {
-                            recovery.phase = RecoveryPhase::Failed;
-                            recovery.error = participant.error.clone();
-                        }
-                    } else if participant.position_matches(number, recovery_click)
-                        && participant.inflight.is_none()
-                        && participant.pending.is_none()
-                    {
-                        participant.recovery = None;
-                    } else {
-                        if participant.pending.is_none()
-                            && (!participant.position_matches(number, recovery_click)
-                                || participant.inflight.is_some())
-                        {
-                            let operation_id = next_operation();
-                            let timeout = SLIDE_CONFIRM_TIMEOUT;
-                            participant.pending = Some(PendingSlide {
-                                operation_id,
-                                target_slide: number,
-                                target_click: recovery_click,
-                                absolute_click: recovery_click.is_some()
-                                    && participant.absolute_click,
-                                sent: false,
-                                accepted: false,
-                                deadline: now + timeout,
-                                error: None,
-                                force: false
-                            });
-                        }
-                        let operation_id = participant.pending.as_ref().map(|pending| pending.operation_id);
-                        if let Some(recovery) = participant.recovery.as_mut() {
-                            recovery.phase = RecoveryPhase::Navigating;
-                            recovery.operation_id = operation_id;
-                        }
-                        send_pending(participant, &mut plan);
-                        if participant.position_matches(number, recovery_click)
-                            && participant.pending.is_none()
-                            && participant.inflight.is_none()
-                        {
-                            participant.recovery = None;
-                        }
-                    }
-                }
-                ShowPosition::NotApplicable => participant.recovery = None,
             }
         } else if desired && matches!(status.phase, PresentationPhase::Preparing | PresentationPhase::Starting | PresentationPhase::Closing) {
             // Agent продолжил исходный Open через reconnect: второй Open не нужен.
@@ -10144,10 +10191,13 @@ impl ShowCoordinator {
                 participant.error = Some(error.clone());
             }
             if let Some(recovery) = participant.recovery.as_mut() {
-                recovery.phase = RecoveryPhase::Opening;
-                recovery.operation_id = Some(status.operation_id);
-                if status_error.is_some() {
-                    recovery.error = status_error;
+                if recovery.phase != RecoveryPhase::Failed {
+                    recovery.phase = RecoveryPhase::Opening;
+                    recovery.operation_id = Some(status.operation_id);
+                    recovery.operation_deadline.get_or_insert(now + RECOVERY_OPEN_TIMEOUT);
+                    if status_error.is_some() {
+                        recovery.error = status_error;
+                    }
                 }
             }
         } else {
@@ -10160,10 +10210,15 @@ impl ShowCoordinator {
                 participant.pending = None;
                 participant.inflight = None;
                 if let Some(recovery) = participant.recovery.as_mut() {
-                    recovery.phase = RecoveryPhase::WaitingMaterial;
-                    recovery.operation_id = None;
-                    recovery.retry_at = (status.phase == PresentationPhase::Failed).then_some(now + RECOVERY_RETRY_DELAY);
-                    recovery.error = status.error.clone();
+                    if recovery.phase != RecoveryPhase::Failed {
+                        recovery.phase = RecoveryPhase::WaitingMaterial;
+                        recovery.operation_id = None;
+                        recovery.operation_deadline = None;
+                        if status.phase == PresentationPhase::Failed {
+                            recovery.retry_at = Some(now + RECOVERY_RETRY_DELAY);
+                        }
+                        recovery.error = status.error.clone();
+                    }
                 }
             }
         }
@@ -10389,12 +10444,14 @@ impl ShowCoordinator {
                         recovery.phase = RecoveryPhase::Failed;
                         recovery.operation_id = None;
                         recovery.retry_at = None;
+                        recovery.operation_deadline = None;
                         recovery.error = Some(reconciliation.reason.into());
                     }
                     if let Some(recovery) = participant.video_recovery.as_mut() {
                         recovery.phase = VideoRecoveryPhase::Failed;
                         recovery.operation_id = None;
                         recovery.retry_at = None;
+                        recovery.operation_deadline = None;
                         recovery.error = Some(reconciliation.reason.into());
                     }
                 }
@@ -10430,6 +10487,7 @@ impl ShowCoordinator {
             recovery.operation_id = Some(operation_id);
             recovery.attempts = recovery.attempts.saturating_add(1);
             recovery.retry_at = Some(now + RECOVERY_RETRY_DELAY);
+            recovery.operation_deadline = Some(now + RECOVERY_OPEN_TIMEOUT);
             recovery.error = None;
             recovery.explicit = false;
         } else {
@@ -10441,6 +10499,7 @@ impl ShowCoordinator {
             recovery.operation_id = Some(operation_id);
             recovery.open_attempts = recovery.open_attempts.saturating_add(1);
             recovery.retry_at = None;
+            recovery.operation_deadline = Some(now + RECOVERY_OPEN_TIMEOUT);
             recovery.error = None;
             recovery.explicit = false;
         }
@@ -10594,6 +10653,11 @@ impl ShowCoordinator {
             return;
         }
         if participant.recovery.as_ref().is_some_and(|recovery| {
+            recovery.terminal_conflict || (recovery.phase == RecoveryPhase::Failed && operation_id.is_none())
+        }) {
+            return;
+        }
+        if participant.recovery.as_ref().is_some_and(|recovery| {
             operation_id.is_some_and(|operation_id| recovery.operation_id != Some(operation_id))
         }) {
             return;
@@ -10607,6 +10671,7 @@ impl ShowCoordinator {
                 }
                 recovery.phase = VideoRecoveryPhase::Failed;
                 recovery.operation_id = None;
+                recovery.operation_deadline = None;
                 recovery.error = Some(error.clone());
             }
         }
@@ -10617,6 +10682,7 @@ impl ShowCoordinator {
         participant.error = Some(error.clone());
         if let Some(recovery) = participant.recovery.as_mut() {
             recovery.operation_id = None;
+            recovery.operation_deadline = None;
             recovery.error = Some(error);
             if recovery.open_attempts < MAX_RECOVERY_OPENS {
                 recovery.phase = RecoveryPhase::WaitingMaterial;
@@ -10755,6 +10821,45 @@ impl ShowCoordinator {
                         recovery.phase = RecoveryPhase::Failed;
                         recovery.error = pending.error.clone();
                     }
+                }
+            }
+            let recovery_expired = participant.recovery.as_ref().is_some_and(|recovery| {
+                matches!(recovery.phase, RecoveryPhase::Opening | RecoveryPhase::Closing)
+                    && recovery.operation_deadline.is_some_and(|deadline| now >= deadline)
+            });
+            if recovery_expired {
+                let closing = participant.recovery.as_ref().is_some_and(|recovery| recovery.phase == RecoveryPhase::Closing);
+                let error = if closing {
+                    "Recovery Close прежнего player не подтверждён за 45 с; новый Open не отправлен".to_string()
+                } else {
+                    "Recovery Opening не завершился за 120 с; повторный Open не отправлен".to_string()
+                };
+                participant.phase = PresentationPhase::Failed;
+                participant.pending = None;
+                participant.inflight = None;
+                participant.error = Some(error.clone());
+                if let Some(recovery) = participant.recovery.as_mut() {
+                    recovery.phase = RecoveryPhase::Failed;
+                    recovery.operation_id = None;
+                    recovery.operation_deadline = None;
+                    recovery.retry_at = None;
+                    recovery.error = Some(error);
+                }
+            }
+            let video_expired = participant.video_recovery.as_ref().is_some_and(|recovery| {
+                recovery.phase == VideoRecoveryPhase::Opening
+                    && recovery.operation_deadline.is_some_and(|deadline| now >= deadline)
+            });
+            if video_expired {
+                let error = "VideoRecovery Opening не завершился за 120 с; повторный Open не отправлен".to_string();
+                participant.phase = PresentationPhase::Failed;
+                participant.error = Some(error.clone());
+                if let Some(recovery) = participant.video_recovery.as_mut() {
+                    recovery.phase = VideoRecoveryPhase::Failed;
+                    recovery.operation_id = None;
+                    recovery.operation_deadline = None;
+                    recovery.retry_at = None;
+                    recovery.error = Some(error);
                 }
             }
         }

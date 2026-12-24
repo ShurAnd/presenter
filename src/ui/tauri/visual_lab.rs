@@ -1310,6 +1310,14 @@ impl ScenarioControl for VisualScenarioAdapter {
                 result
             }
             Action::Restore { participant } => self.restore(participant.as_deref(), timeout),
+            Action::WaitShown { participant } => {
+                self.wait_shown(timeout)?;
+                self.remember_render_generations(participant.as_deref(), timeout)?;
+                Ok(StepEvidence {
+                    actual: format!("Shown/render identity observed for {participant:?} without a command"),
+                    ..Default::default()
+                })
+            }
             Action::Reconnect { participant } => {
                 let result = self.reconnect(participant, timeout);
                 if result.is_ok() {

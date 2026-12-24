@@ -159,7 +159,12 @@ fn d10_material_change_during_reconnect_supersedes_old_target() {
     let mut old = status(10, 1, 0, 2);
     old.session_id = 2;
     let mut next = || 100;
-    c.on_status_reconciled("a", &old, now, &mut next);
+    let closing = c.on_status_reconciled("a", &old, now, &mut next);
+    assert_eq!(closing.close.len(), 1);
+    assert!(closing.open.is_empty());
+    let mut released = idle_without_file(10, closing.close[0].operation_id, 3);
+    released.session_id = 2;
+    c.on_status_reconciled("a", &released, now, &mut next);
     let opened = open(&mut c, now, &mut next);
     assert_eq!(opened.open.len(), 1);
     assert_eq!(opened.open[0].file, other_file());
@@ -268,7 +273,7 @@ fn d17_recovery_wrong_material_is_diagnostic_not_successful_open() {
     assert!(plan.open.is_empty() && plan.commands.is_empty());
     assert_eq!(participant.actual_material, Some(other_file()));
     assert_eq!(participant.recovery.as_ref().unwrap().phase, RecoveryPhase::Failed);
-    assert!(participant.matches_presentation(2, 10, operation), "чужой SHA не завершает desired Open");
+    assert!(!participant.matches_presentation(2, 10, operation), "terminal conflict отменяет сетевой pending без успешного Open");
     assert_ne!(decision(&c, true), ReconciliationDecision::AlreadySynchronized);
 }
 

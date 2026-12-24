@@ -623,16 +623,17 @@ use super::*;
         old.session_id = 2;
         let waiting = c.on_status_reconciled("a", &old, now, &mut next);
         assert!(waiting.commands.is_empty() && waiting.open.is_empty());
+        assert_eq!(waiting.close.len(), 1);
         assert_eq!(
             c.active().unwrap().participants["a"].recovery.as_ref().unwrap().phase,
-            RecoveryPhase::WaitingMaterial
+            RecoveryPhase::Closing
         );
 
         let changed = c.go_to(6, now, &mut next).unwrap();
         assert!(changed.commands.is_empty(), "GoTo старому show_id не отправляется");
         assert_eq!(c.active().unwrap().target_slide, ShowPosition::Indexed(6));
         let participant = &c.active().unwrap().participants["a"];
-        assert_eq!(participant.recovery.as_ref().unwrap().phase, RecoveryPhase::WaitingMaterial);
+        assert_eq!(participant.recovery.as_ref().unwrap().phase, RecoveryPhase::Closing);
         assert!(participant.pending.is_none());
 
         // Поздний Shown прежнего материала не превращает ожидание в Navigating.
@@ -642,8 +643,12 @@ use super::*;
         assert!(late.commands.is_empty());
         assert_eq!(
             c.active().unwrap().participants["a"].recovery.as_ref().unwrap().phase,
-            RecoveryPhase::WaitingMaterial
+            RecoveryPhase::Closing
         );
+        assert!(late.close.is_empty());
+        let mut released = idle_without_file(10, waiting.close[0].operation_id, 4);
+        released.session_id = 2;
+        c.on_status_reconciled("a", &released, now, &mut next);
 
         let request = c.recovery_requests().pop().expect("ожидание актуального материала");
         assert_eq!(request.intent_seq, c.active().unwrap().intent_seq);
