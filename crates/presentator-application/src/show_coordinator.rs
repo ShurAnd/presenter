@@ -329,6 +329,14 @@ pub struct RecoveryState {
     pub explicit: bool
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetiredObservation {
+    Ignored,
+    AcceptedNonTerminal,
+    AcceptedFailed,
+    AcceptedRelease,
+}
+
 impl RecoveryState {
     fn new(session_id: u64, intent_seq: u64) -> Self {
         Self {
@@ -5294,8 +5302,13 @@ impl ShowCoordinator {
                         || participant.last_status_error.is_some()
                 } else if let Some(recovery) = participant.recovery.as_mut() {
                     if recovery.phase == RecoveryPhase::Failed {
+                        let reclose_known_resource = !recovery.close_operations.is_empty();
                         *recovery = RecoveryState::new(participant.session_id, active.intent_seq);
-                        recovery.phase = RecoveryPhase::WaitingMaterial;
+                        recovery.phase = if reclose_known_resource {
+                            RecoveryPhase::AwaitingStatus
+                        } else {
+                            RecoveryPhase::WaitingMaterial
+                        };
                         participant.pending = None;
                         participant.inflight = None;
                         participant.error = None;
@@ -9774,19 +9787,12 @@ impl ShowCoordinator {
         let mut plan = NavigationPlan::default();
         // Один статус может подтвердить освобождение retired A и одновременно
         // дать фактическое состояние для восстановления активной группы B.
-        let retired_release = status.confirmed
-            && matches!(status.phase, PresentationPhase::Idle | PresentationPhase::Failed)
-            && self.retired.contains_key(&(agent_id.to_string(), status.show_id));
-        let retired_known = self
-            .retired
-            .get(&(agent_id.to_string(), status.show_id))
-            .is_some_and(|retired| {
-                status
-                    .file
-                    .as_ref()
-                    .is_none_or(|file| same_material(&retired.material, Some(file)))
-            });
-        self.apply_retired_status(agent_id, status, trusted_session);
+        let retired_key = (agent_id.to_string(), status.show_id);
+        let retired_observation = self.retired.contains_key(&retired_key).then(|| {
+            self.apply_retired_status(agent_id, status, trusted_session)
+        });
+        let retired_release = retired_observation == Some(RetiredObservation::AcceptedRelease);
+        let retired_known = retired_observation == Some(RetiredObservation::AcceptedNonTerminal);
         let runtime_instance = self.runtime_instance;
         let reset_epoch = self.reset_epoch;
         let recovery_click = self.active.as_ref().and_then(|active| {
@@ -9812,6 +9818,30 @@ impl ShowCoordinator {
         if !session_matches(participant, status, trusted_session) {
             return plan;
         }
+        let retired_status = participant.show_id != status.show_id && retired_observation.is_some();
+        if retired_status && retired_observation == Some(RetiredObservation::Ignored) {
+            return plan;
+        }
+        if retired_status && retired_observation == Some(RetiredObservation::AcceptedFailed) && !active.closing {
+            let error = status.error.clone().unwrap_or_else(|| {
+                "Recovery Close прежнего player завершился ошибкой; release не подтверждён".into()
+            });
+            participant.phase = PresentationPhase::Failed;
+            participant.actual_show_id = Some(status.show_id);
+            participant.actual_material = status.file.clone();
+            participant.actual_display_mode = Some(status.display_mode);
+            participant.current_position = None;
+            participant.observation_confirmed = true;
+            participant.error = Some(error.clone());
+            if let Some(recovery) = participant.recovery.as_mut() {
+                recovery.phase = RecoveryPhase::Failed;
+                recovery.operation_id = None;
+                recovery.operation_deadline = None;
+                recovery.retry_at = None;
+                recovery.error = Some(error);
+            }
+            return plan;
+        }
         if retired_release && participant.show_id != status.show_id && !active.closing {
             // Освобождение A не доказывает отсутствие B и не отменяет Open B.
             // Recovery B получает текущий intent даже если другой Agent уже начал
@@ -9826,23 +9856,33 @@ impl ShowCoordinator {
                 }
                 recovery.session_id = status.session_id;
                 recovery.intent_seq = active.intent_seq;
-                if recovery.close_operations.contains_key(&status.show_id) {
-                    recovery.close_operations.remove(&status.show_id);
-                    participant.phase = PresentationPhase::Idle;
-                    participant.actual_show_id = None;
-                    participant.actual_material = None;
-                    participant.actual_display_mode = None;
-                    participant.current_position = None;
-                    participant.observation_confirmed = true;
-                    recovery.phase = RecoveryPhase::WaitingMaterial;
-                    recovery.operation_id = None;
-                    recovery.operation_deadline = None;
-                    recovery.retry_at = None;
-                    recovery.error = None;
-                    participant.error = None;
-                }
+                recovery.close_operations.remove(&status.show_id);
+                participant.phase = PresentationPhase::Idle;
+                participant.actual_show_id = None;
+                participant.actual_material = None;
+                participant.actual_display_mode = None;
+                participant.current_position = None;
+                participant.observation_confirmed = true;
+                recovery.phase = RecoveryPhase::WaitingMaterial;
+                recovery.operation_id = None;
+                recovery.operation_deadline = None;
+                recovery.retry_at = None;
+                recovery.error = None;
+                participant.error = None;
             }
             self.finish_active_if_closed();
+            return plan;
+        }
+        if retired_status && participant.recovery.as_ref().is_some_and(|recovery| recovery.phase == RecoveryPhase::Failed) {
+            return plan;
+        }
+        if participant.show_id != status.show_id
+            && status.phase == PresentationPhase::Idle
+            && status.show_id != 0
+            && !retired_status
+            && !active.closing
+            && !participant.recovery.as_ref().is_some_and(|recovery| recovery.restored)
+        {
             return plan;
         }
         let actual_kind = status.file.as_ref().and_then(|file| MaterialKind::from_name(&file.name)).or(active.kind);
@@ -10236,15 +10276,20 @@ impl ShowCoordinator {
         plan
     }
 
-    fn apply_retired_status(&mut self, agent_id: &str, status: &PresentationStatus, trusted_session: bool) {
+    fn apply_retired_status(
+        &mut self,
+        agent_id: &str,
+        status: &PresentationStatus,
+        trusted_session: bool,
+    ) -> RetiredObservation {
         if !status.confirmed {
-            return;
+            return RetiredObservation::Ignored;
         }
         let key = (agent_id.to_string(), status.show_id);
-        let Some(retired) = self.retired.get_mut(&key) else { return };
-        let idle_without_file = status.phase == PresentationPhase::Idle && status.file.is_none() && status.confirmed;
-        if !same_material(&retired.material, status.file.as_ref()) && !idle_without_file {
-            return;
+        let Some(retired) = self.retired.get_mut(&key) else { return RetiredObservation::Ignored };
+        let idle_without_file = status.phase == PresentationPhase::Idle && status.file.is_none();
+        if !material_matches(&retired.material, status.file.as_ref()) && !idle_without_file {
+            return RetiredObservation::Ignored;
         }
         let expected_material = (retired.material.sha256.as_str(), retired.material.size);
         if !session_matches(&mut retired.participant, status, trusted_session)
@@ -10255,11 +10300,16 @@ impl ShowCoordinator {
                 Some(expected_material),
             )
         {
-            return;
+            return RetiredObservation::Ignored;
         }
-        if status.phase == PresentationPhase::Idle {
-            self.retired.remove(&key);
-            self.retired_close_ops.remove(&key);
+        match status.phase {
+            PresentationPhase::Idle => {
+                self.retired.remove(&key);
+                self.retired_close_ops.remove(&key);
+                RetiredObservation::AcceptedRelease
+            }
+            PresentationPhase::Failed => RetiredObservation::AcceptedFailed,
+            _ => RetiredObservation::AcceptedNonTerminal,
         }
     }
 

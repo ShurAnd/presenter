@@ -44,7 +44,12 @@ Open ожидает terminal observation до 120 с, Close — до 45 с, на
 Recovery Opening имеет собственный scoped deadline 120 с, сохраняемый при reconnect. Повтор одинакового
 Preparing/Starting, новый state_seq и heartbeat его не продлевают; истечение даёт диагностируемый Failed
 без повторного Open поверх неподтверждённого живого player. Recovery Close известного прежнего player
-ограничен 45 с и предшествует новому Open. Duplicate/late ACK завершает запись только при полном
+ограничен 45 с и предшествует новому Open. Failed завершает сетевую операцию с диагностикой, но не
+доказывает physical release. Rejected observation не меняет active recovery. Terminal Close timeout
+не оживает от повторных Shown/Preparing/Starting/Closing, reconnect или heartbeat; новый deadline и
+серия Close при этом не создаются. Подтверждённый legitimate late Idle удаляет retired evidence и
+разрешает один Open независимо от OperationId. Явный Restore после такого timeout ждёт observation и
+повторяет Close известного ресурса перед Open. Duplicate/late ACK завершает запись только при полном
 session/show/operation совпадении.
 
 Snapshots создаются как read-only projections и публикуются через существующий dirty/revision путь.
@@ -85,9 +90,10 @@ Group/Show/material/mode; heartbeat и state_seq его не сбрасываю�
 Material-scoped completion не позволяет чужому SHA завершить desired Open даже при совпавших
 SessionId/ShowId/OperationId. Несовпадение SHA или размера во время recovery Open является terminal
 ownership conflict: matching сетевой pending отменяется, исходная причина и запрет автоматического Open
-сохраняются после deadline/reconnect, чужой player не закрывается. Неподтверждённый retired Idle не
-изменяет и не удаляет evidence;
-подтверждённый legitimate Idle по-прежнему завершает только соответствующий retired resource.
+сохраняются после deadline/reconnect, чужой player не закрывается. Неподтверждённый, stale или
+material-mismatched retired Idle не изменяет recovery и не удаляет evidence; подтверждённый legitimate
+Idle с FileMeta или без него завершает только соответствующий retired resource. Повторный Idle после
+release не создаёт duplicate Open, а `close_operations` очищается при release и новом явном recovery.
 D01–D36 проверяют production policy и dispatch, включая 1/3/10/24/50 simulated Agent с нулём команд
 при синхронизированной группе. Durable recovery store и автоматический reopen Operator после перезапуска
 не меняются.

@@ -1827,3 +1827,304 @@ fn fix1571_f21_video_recovery_is_bounded_across_reconnect() {
     assert!(opening.sink.commands().is_empty());
     assert_eq!(opening.pending(0), 0);
 }
+
+
+struct Fix1572Recovery {
+    h: Harness,
+    old: RecordedCommand,
+    close: RecordedCommand,
+    live_old: PresentationStatus,
+}
+
+fn fix1572_recovery() -> Fix1572Recovery {
+    let mut h = Harness::new(2);
+    h.start();
+    h.show_all();
+    let old = h.open(0);
+    h.disconnect(0);
+    h.start_material("image.png");
+    h.start_material("document.pdf");
+    h.start_material("other.pptx");
+    h.shown(1);
+    let session = h.reconnect(0);
+    let mut live_old = h.status(&old, PresentationPhase::Shown, Some(1));
+    live_old.session_id = session;
+    h.sink.clear();
+    h.observe(0, &live_old);
+    h.runtime.tick(h.now + Duration::from_secs(1), &h.registry);
+    let close = h.sink.for_agent("close", &Harness::agent(0)).last().cloned().unwrap();
+    assert!(h.sink.for_agent("open", &Harness::agent(0)).is_empty());
+    Fix1572Recovery { h, old, close, live_old }
+}
+
+impl Fix1572Recovery {
+    fn failed_close(&mut self) -> PresentationStatus {
+        let mut failed = self.h.status(&self.close, PresentationPhase::Failed, None);
+        failed.file = self.old.file.clone();
+        failed.error = Some("retired close failed".into());
+        self.h.observe(0, &failed);
+        failed
+    }
+
+    fn expire_close(&mut self) {
+        self.h.now += Duration::from_secs(46);
+        self.h.runtime.tick(self.h.now, &self.h.registry);
+        let recovery = self.h.participant(0).recovery.as_ref().unwrap();
+        assert_eq!(recovery.phase, RecoveryPhase::Failed);
+        assert_eq!(recovery.operation_id, None);
+        assert_eq!(recovery.operation_deadline, None);
+        assert!(recovery.error.as_deref().unwrap().contains("45"));
+    }
+
+    fn open_latest(&mut self) {
+        if self.h.runtime.service.recovery_requests().iter().any(|request| request.agent_id == Harness::agent(0)) {
+            self.h.dispatch_automatic_recovery(0);
+        }
+    }
+
+    fn assert_no_new_player_commands(&self) {
+        assert!(self.h.sink.for_agent("open", &Harness::agent(0)).is_empty());
+        assert!(self.h.sink.for_agent("go_to", &Harness::agent(0)).is_empty());
+    }
+}
+
+#[test]
+fn fix1572_t01_retired_failed_is_not_release() {
+    let mut scenario = fix1572_recovery();
+    scenario.failed_close();
+    assert!(scenario.h.runtime.service.retired().any(|retired| retired.participant.agent_id == Harness::agent(0)));
+    assert_ne!(scenario.h.participant(0).phase, PresentationPhase::Idle);
+    assert_ne!(scenario.h.participant(0).observation_confirmed && scenario.h.participant(0).actual_show_id.is_none(), true);
+    assert_eq!(scenario.h.participant(0).recovery.as_ref().unwrap().phase, RecoveryPhase::Failed);
+    assert!(scenario.h.participant(0).error.as_deref().unwrap().contains("retired close failed"));
+    assert_eq!(scenario.h.pending(0), 0);
+}
+
+#[test]
+fn fix1572_t02_retired_failed_does_not_open_latest() {
+    let mut scenario = fix1572_recovery();
+    scenario.failed_close();
+    scenario.h.runtime.tick(scenario.h.now + Duration::from_secs(2), &scenario.h.registry);
+    scenario.open_latest();
+    scenario.assert_no_new_player_commands();
+    assert_eq!(scenario.h.sink.for_agent("close", &Harness::agent(0)).len(), 1);
+    assert_eq!(scenario.h.participant(1).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn fix1572_t03_t04_rejected_retired_idle_preserves_recovery() {
+    for case in ["stale", "material", "size", "session", "show"] {
+        let mut scenario = fix1572_recovery();
+        let deadline = scenario.h.participant(0).recovery.as_ref().unwrap().operation_deadline;
+        let mut idle = scenario.h.status(&scenario.close, PresentationPhase::Idle, None);
+        match case {
+            "stale" => idle.state_seq = scenario.h.runtime.service.retired()
+                .find(|retired| retired.participant.agent_id == Harness::agent(0))
+                .unwrap().participant.state_seq - 1,
+            "material" => idle.file = Some(material("image.png")),
+            "size" => idle.file = Some(FileMeta { size: 2, ..material("deck.pptx") }),
+            "session" => idle.session_id += 10_000,
+            "show" => idle.show_id += 10_000,
+            _ => unreachable!(),
+        }
+        scenario.h.sink.clear();
+        scenario.h.observe(0, &idle);
+        scenario.open_latest();
+        assert!(scenario.h.runtime.service.retired().any(|retired| retired.participant.agent_id == Harness::agent(0)), "case={case}");
+        assert_eq!(scenario.h.participant(0).recovery.as_ref().unwrap().phase, RecoveryPhase::Closing, "case={case}");
+        assert_eq!(scenario.h.participant(0).recovery.as_ref().unwrap().operation_deadline, deadline, "case={case}");
+        scenario.assert_no_new_player_commands();
+    }
+}
+
+#[test]
+fn fix1572_t05_unconfirmed_idle_preserves_evidence() {
+    let mut scenario = fix1572_recovery();
+    let mut idle = scenario.h.status(&scenario.close, PresentationPhase::Idle, None);
+    idle.confirmed = false;
+    scenario.h.sink.clear();
+    scenario.h.observe(0, &idle);
+    scenario.open_latest();
+    assert!(scenario.h.runtime.service.retired().any(|retired| retired.participant.agent_id == Harness::agent(0)));
+    assert_eq!(scenario.h.participant(0).recovery.as_ref().unwrap().phase, RecoveryPhase::Closing);
+    scenario.assert_no_new_player_commands();
+}
+
+#[test]
+fn fix1572_t06_t07_t08_accepted_idle_releases_once() {
+    for with_file in [true, false] {
+        let mut scenario = fix1572_recovery();
+        let mut idle = scenario.h.status(&scenario.close, PresentationPhase::Idle, None);
+        if with_file {
+            idle.file = scenario.old.file.clone();
+        }
+        scenario.h.observe(0, &idle);
+        scenario.open_latest();
+        let opens = scenario.h.sink.for_agent("open", &Harness::agent(0));
+        assert_eq!(opens.len(), 1, "with_file={with_file}");
+        assert_eq!(opens[0].file, Some(material("other.pptx")));
+        assert!(scenario.h.runtime.service.retired().all(|retired| retired.participant.agent_id != Harness::agent(0) || retired.participant.show_id != scenario.old.show_id));
+        scenario.h.sink.clear();
+        scenario.h.observe(0, &idle);
+        scenario.open_latest();
+        scenario.assert_no_new_player_commands();
+    }
+
+    let mut restarted = fix1572_recovery();
+    restarted.h.sink.clear();
+    restarted.h.observe_initial_idle(0);
+    restarted.open_latest();
+    assert_eq!(restarted.h.sink.for_agent("open", &Harness::agent(0)).len(), 1);
+    assert!(restarted.h.runtime.service.retired().all(|retired| retired.participant.agent_id != Harness::agent(0)));
+}
+
+#[test]
+fn fix1572_t09_close_timeout_is_terminal_and_bounded() {
+    let mut scenario = fix1572_recovery();
+    scenario.expire_close();
+    scenario.open_latest();
+    scenario.assert_no_new_player_commands();
+    assert_eq!(scenario.h.sink.for_agent("close", &Harness::agent(0)).len(), 1);
+    assert_eq!(scenario.h.pending(0), 0);
+}
+
+#[test]
+fn fix1572_t10_t11_late_telemetry_does_not_revive_terminal_close() {
+    for phase in [PresentationPhase::Shown, PresentationPhase::Preparing, PresentationPhase::Starting, PresentationPhase::Closing] {
+        let mut scenario = fix1572_recovery();
+        scenario.expire_close();
+        let original_error = scenario.h.participant(0).recovery.as_ref().unwrap().error.clone();
+        scenario.h.sink.clear();
+        for _ in 0..3 {
+            let mut late = scenario.h.status(&scenario.old, phase, Some(1));
+            late.session_id = scenario.close.session_id;
+            scenario.h.observe(0, &late);
+            scenario.h.runtime.tick(scenario.h.now + Duration::from_secs(1), &scenario.h.registry);
+        }
+        let recovery = scenario.h.participant(0).recovery.as_ref().unwrap();
+        assert_eq!(recovery.phase, RecoveryPhase::Failed, "phase={phase:?}");
+        assert_eq!(recovery.operation_deadline, None, "phase={phase:?}");
+        assert_eq!(recovery.error, original_error, "phase={phase:?}");
+        assert!(scenario.h.sink.commands().is_empty(), "phase={phase:?}");
+        assert!(scenario.h.runtime.service.retired().any(|retired| retired.participant.agent_id == Harness::agent(0)));
+    }
+}
+
+#[test]
+fn fix1572_t12_reconnect_and_heartbeat_preserve_terminal_close() {
+    let mut scenario = fix1572_recovery();
+    scenario.expire_close();
+    let session = scenario.h.reconnect(0);
+    scenario.h.sink.clear();
+    let mut late = scenario.live_old.clone();
+    late.session_id = session;
+    late.state_seq += 1;
+    scenario.h.observe(0, &late);
+    scenario.h.runtime.handle_fleet_event(&FleetEvent::AgentActivity {
+        agent_id: Harness::agent(0), session_id: session, heartbeat: true,
+    }, &scenario.h.registry, scenario.h.now);
+    scenario.h.runtime.tick(scenario.h.now + Duration::from_secs(1), &scenario.h.registry);
+    assert_eq!(scenario.h.participant(0).recovery.as_ref().unwrap().phase, RecoveryPhase::Failed);
+    assert!(scenario.h.sink.commands().is_empty());
+}
+
+#[test]
+fn fix1572_t13_repeated_closing_does_not_extend_deadline() {
+    let mut scenario = fix1572_recovery();
+    let deadline = scenario.h.participant(0).recovery.as_ref().unwrap().operation_deadline;
+    scenario.h.sink.clear();
+    for elapsed in [2, 3, 4] {
+        let mut closing = scenario.h.status(&scenario.old, PresentationPhase::Closing, None);
+        closing.session_id = scenario.close.session_id;
+        scenario.h.observe(0, &closing);
+        scenario.h.runtime.tick(scenario.h.now + Duration::from_secs(elapsed), &scenario.h.registry);
+        assert_eq!(scenario.h.participant(0).recovery.as_ref().unwrap().operation_deadline, deadline);
+    }
+    assert!(scenario.h.sink.commands().is_empty());
+}
+
+#[test]
+fn fix1572_t14_late_legitimate_release_after_timeout_is_accepted() {
+    let mut scenario = fix1572_recovery();
+    scenario.expire_close();
+    let mut idle = scenario.h.status(&scenario.close, PresentationPhase::Idle, None);
+    idle.operation_id = idle.operation_id.wrapping_add(1000);
+    scenario.h.sink.clear();
+    scenario.h.observe(0, &idle);
+    scenario.open_latest();
+    assert_eq!(scenario.h.sink.for_agent("open", &Harness::agent(0)).len(), 1);
+    assert!(scenario.h.runtime.service.retired().all(|retired| retired.participant.agent_id != Harness::agent(0) || retired.participant.show_id != scenario.old.show_id));
+    assert!(scenario.h.participant(0).recovery.as_ref().unwrap().close_operations.is_empty());
+}
+
+#[test]
+fn fix1572_t15_force_reset_after_timeout_remains_available() {
+    let mut scenario = fix1572_recovery();
+    scenario.expire_close();
+    scenario.h.sink.clear();
+    scenario.h.runtime.force_reset_agent(&Harness::agent(0), &scenario.h.registry, scenario.h.now).unwrap();
+    assert_eq!(scenario.h.sink.for_agent("reset", &Harness::agent(0)).len(), 4);
+    assert!(scenario.h.sink.for_agent("reset", &Harness::agent(1)).is_empty());
+    scenario.h.complete_reset(0);
+    assert_eq!(scenario.h.pending(0), 0);
+    assert_eq!(scenario.h.participant(1).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn fix1572_t16_restore_after_timeout_recloses_known_resource() {
+    for terminal in ["failed", "timeout"] {
+        let mut scenario = fix1572_recovery();
+        if terminal == "failed" {
+            scenario.failed_close();
+        } else {
+            scenario.expire_close();
+        }
+        scenario.h.sink.clear();
+        scenario.h.runtime.restore(Some(&Harness::agent(0)), scenario.h.now, &scenario.h.registry).unwrap();
+        assert!(scenario.h.runtime.service.recovery_requests().iter().all(|request| request.agent_id != Harness::agent(0)));
+        let mut live = scenario.h.status(&scenario.old, PresentationPhase::Shown, Some(1));
+        live.session_id = scenario.close.session_id;
+        scenario.h.observe(0, &live);
+        assert_eq!(scenario.h.sink.for_agent("close", &Harness::agent(0)).len(), 1, "terminal={terminal}");
+        assert!(scenario.h.sink.for_agent("open", &Harness::agent(0)).is_empty(), "terminal={terminal}");
+        scenario.h.acknowledge_close(0);
+        scenario.open_latest();
+        assert_eq!(scenario.h.sink.for_agent("open", &Harness::agent(0)).len(), 1, "terminal={terminal}");
+    }
+
+    let mut new_start = fix1572_recovery();
+    new_start.expire_close();
+    new_start.h.start_material("image.png");
+    let opens = new_start.h.sink.for_agent("open", &Harness::agent(0));
+    assert_eq!(opens.len(), 1);
+    assert_eq!(opens[0].file, Some(material("image.png")));
+    assert!(new_start.h.pending(0) <= MAX_PENDING_PRESENTATIONS_PER_AGENT * 4);
+}
+
+#[test]
+fn fix1572_t17_t18_failure_is_scoped_and_leaves_no_orphans() {
+    let mut scenario = fix1572_recovery();
+    scenario.expire_close();
+    let pending_before = scenario.h.pending(0);
+    let healthy_pending_before = scenario.h.pending(1);
+    for _ in 0..5 {
+        let mut late = scenario.live_old.clone();
+        late.state_seq += 1;
+        scenario.h.observe(0, &late);
+        scenario.h.runtime.tick(scenario.h.now + Duration::from_secs(1), &scenario.h.registry);
+    }
+    assert_eq!(scenario.h.sink.for_agent("close", &Harness::agent(0)).len(), 1);
+    assert!(scenario.h.sink.for_agent("open", &Harness::agent(0)).is_empty());
+    assert!(scenario.h.sink.for_agent("go_to", &Harness::agent(0)).is_empty());
+    assert!(scenario.h.sink.for_agent("reset", &Harness::agent(0)).is_empty());
+    assert_eq!(scenario.h.pending(0), pending_before);
+    assert_eq!(scenario.h.participant(0).pending_presentation_count(), 0);
+    assert_eq!(scenario.h.runtime.service.retired().find(|retired| retired.participant.agent_id == Harness::agent(0) && retired.participant.show_id == scenario.old.show_id).unwrap().participant.pending_presentation_count(), 0);
+    assert_eq!(scenario.h.participant(0).recovery.as_ref().unwrap().close_operations.len(), 1);
+    assert_eq!(scenario.h.participant(1).phase, PresentationPhase::Shown);
+    assert_eq!(scenario.h.pending(1), healthy_pending_before);
+    scenario.h.acknowledge_close(0);
+    scenario.open_latest();
+    assert_eq!(scenario.h.sink.for_agent("open", &Harness::agent(0)).len(), 1);
+    assert!(scenario.h.participant(0).recovery.as_ref().unwrap().close_operations.is_empty());
+}
