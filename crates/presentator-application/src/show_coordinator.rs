@@ -14,6 +14,8 @@ use presentator_core::material::{
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use crate::agent_session::PendingPresentationKind;
+
 use crate::playback::{
     AgentNavigationPhase, AgentNavigationSnapshot, CorrectionReason, EngineGeneration, EngineKind, LocalNavigationOutcome,
     NavigationIntentSnapshot, NavigationOutcome, NavigationPosition, NavigationSynchronization,
@@ -3968,6 +3970,7 @@ impl ShowCoordinator {
         if status.state_seq != 0 && participant.state_seq > status.state_seq {
             return plan;
         }
+        participant.complete_presentation(status);
         participant.session_id = status.session_id;
         participant.state_seq = participant.state_seq.max(status.state_seq);
         participant.phase = status.phase;
@@ -10017,8 +10020,8 @@ impl ShowCoordinator {
         commands
     }
 
-    /// Синхронная отправка Close retired-показу не удалась: разрешаем
-    /// ограниченный повтор. После исчерпания попыток ошибка остаётся видимой,
+    /// Синхронная или асинхронная отправка Close retired-показу отклонена:
+    /// разрешаем ограниченный повтор. После исчерпания попыток ошибка остаётся видимой,
     /// а повтор возможен явной командой закрытия.
     pub fn on_retired_close_failed(&mut self, command: &SlideCommand, now: Instant) {
         let key = (command.agent_id.clone(), command.show_id);
@@ -10887,6 +10890,7 @@ impl ShowCoordinator {
             })
     }
 
+    #[cfg(test)]
     pub(crate) fn complete_presentation(&mut self, status: &PresentationStatus, agent_id: &str) -> bool {
         if let Some(participant) = self
             .active
@@ -10921,8 +10925,91 @@ impl ShowCoordinator {
         session_id: u64,
         show_id: u64,
         operation_id: u64,
+        error: String,
+        now: Instant,
     ) -> bool {
-        self.cancel_presentation(agent_id, session_id, show_id, operation_id)
+        let kind = self
+            .active
+            .as_mut()
+            .and_then(|active| active.participants.get_mut(agent_id))
+            .and_then(|participant| {
+                participant.reject_presentation(session_id, show_id, operation_id)
+            })
+            .or_else(|| {
+                self.retired
+                    .values_mut()
+                    .filter(|retired| retired.participant.agent_id == agent_id)
+                    .find_map(|retired| {
+                        retired
+                            .participant
+                            .reject_presentation(session_id, show_id, operation_id)
+                    })
+            });
+        let Some(kind) = kind else { return false };
+        match kind {
+            PendingPresentationKind::Open => {
+                let transition_open = self.active.as_ref().is_some_and(|active| {
+                    active.participants.get(agent_id).is_some_and(|participant| {
+                        participant.display_transition.as_ref().is_some_and(|transition| {
+                            transition.phase == DisplayTransitionPhase::OpeningNew
+                                && transition.new_show_id == show_id
+                                && transition.open_operation == operation_id
+                        })
+                    })
+                });
+                if transition_open {
+                    self.fail_transition(agent_id, error);
+                } else if self.recovery_open_matches(agent_id, session_id, show_id, operation_id) {
+                    self.on_recovery_open_error(
+                        agent_id,
+                        session_id,
+                        show_id,
+                        operation_id,
+                        error,
+                    );
+                } else {
+                    self.apply_open_error(
+                        agent_id,
+                        session_id,
+                        show_id,
+                        Some(operation_id),
+                        error,
+                    );
+                }
+            }
+            PendingPresentationKind::Close => {
+                let transition_close = self.active.as_ref().is_some_and(|active| {
+                    active.participants.get(agent_id).is_some_and(|participant| {
+                        participant.display_transition.as_ref().is_some_and(|transition| {
+                            transition.phase == DisplayTransitionPhase::ClosingOld
+                                && transition.old_show_id == show_id
+                                && transition.close_operation == operation_id
+                        })
+                    })
+                });
+                if transition_close {
+                    self.transition_close_failed(agent_id, error);
+                } else {
+                    let command = SlideCommand {
+                        agent_id: agent_id.to_string(),
+                        session_id,
+                        show_id,
+                        operation_id,
+                        position: ShowPosition::NotApplicable,
+                        click_index: None,
+                        absolute_click: false,
+                    };
+                    self.on_retired_close_failed(&command, now);
+                    self.on_close_timeout(
+                        agent_id,
+                        session_id,
+                        show_id,
+                        format!("Close отклонён; освобождение ресурса не подтверждено: {error}"),
+                    );
+                }
+            }
+        }
+        true
     }
 
     pub(crate) fn expire_pending_presentations(
@@ -11191,6 +11278,7 @@ fn apply_status(participant: &mut Participant, status: &PresentationStatus, kind
             participant.inflight = None;
         }
     }
+    participant.complete_presentation(status);
     true
 }
 

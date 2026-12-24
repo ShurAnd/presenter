@@ -12,6 +12,7 @@
 
 - Состояние observed/show/session/navigation/recovery и ожидания Open/Close перенесены в per-Agent `AgentSession` внутри единственного Application Runtime. Общая `ShowRuntime::pending_presentations` удалена; Participant сохранён только как совместимый псевдоним проекции.
 - Dispatch резервирует ограниченную операцию конкретного Agent до неблокирующей отправки, проверяет SessionId/ShowId/OperationId и локализует timeout/overflow/transport error. Reconnect отзывает stale network pending только этого Agent без replay одноразовых действий и без потери retired release evidence.
+- Асинхронный `PresentationRejected` завершает matching Open/Close через ordinary, recovery или display-transition владельца; active Close остаётся Unconfirmed, retired Close получает ограниченный retry. Dispatch failure сопоставляется также по ShowId, включая одновременные active/retired `Close=0`. Pending снимается только подтверждённым статусом, принятым authoritative guards; R01–R18 закрепляют rejection, identity и независимость подключённого неотвечающего Agent.
 - Групповой Start использует один planning snapshot, HashMap lookup и один батч адресных команд. Добавлены A01–A25, симуляции 1/2/10/24/50 и Visual Lab `agent-session` с disconnect, продолжением показа здоровых Agent, новой SessionId, Restore, индивидуальным Reset и подтверждённым Background.
 
 ### Два движка PowerPoint

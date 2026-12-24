@@ -2,6 +2,7 @@ use super::super::*;
 use crate::agent_session::{
     AgentSession, PendingPresentationKind, MAX_PENDING_PRESENTATIONS_PER_AGENT,
 };
+use crate::show_coordinator::{DisplayTransitionPhase, RecoveryPhase};
 use presentator_fleet::protocol::{AgentCapabilities, ChairmanAuthorityState, PresentationStatus};
 use presentator_fleet::registry::{AgentConnectionState, AgentRecord};
 use presentator_fleet::FleetEvent;
@@ -26,6 +27,7 @@ struct RecordingSink {
     commands: RefCell<Vec<RecordedCommand>>,
     attempts: RefCell<Vec<RecordedCommand>>,
     failures: RefCell<BTreeMap<(String, &'static str), String>>,
+    show_failures: RefCell<BTreeMap<(String, &'static str, u64), String>>,
 }
 
 impl RecordingSink {
@@ -38,6 +40,12 @@ impl RecordingSink {
         self.failures
             .borrow_mut()
             .insert((agent_id.into(), kind), error.into());
+    }
+
+    fn fail_show(&self, agent_id: &str, kind: &'static str, show_id: u64, error: &str) {
+        self.show_failures
+            .borrow_mut()
+            .insert((agent_id.into(), kind, show_id), error.into());
     }
 
     fn commands(&self) -> Vec<RecordedCommand> {
@@ -55,12 +63,19 @@ impl RecordingSink {
 
     fn execute(&self, command: RecordedCommand) -> Result<(), String> {
         self.attempts.borrow_mut().push(command.clone());
-        if let Some(error) = self
-            .failures
+        let error = self
+            .show_failures
             .borrow()
-            .get(&(command.agent_id.clone(), command.kind))
-        {
-            return Err(error.clone());
+            .get(&(command.agent_id.clone(), command.kind, command.show_id))
+            .cloned()
+            .or_else(|| {
+                self.failures
+                    .borrow()
+                    .get(&(command.agent_id.clone(), command.kind))
+                    .cloned()
+            });
+        if let Some(error) = error {
+            return Err(error);
         }
         self.commands.borrow_mut().push(command);
         Ok(())
@@ -416,6 +431,20 @@ impl Harness {
             &FleetEvent::PresentationState {
                 agent_id: Self::agent(index),
                 status: status.clone(),
+            },
+            &self.registry,
+            self.now,
+        );
+    }
+
+    fn reject(&mut self, index: usize, command: &RecordedCommand, error: &str) {
+        self.runtime.handle_fleet_event(
+            &FleetEvent::PresentationRejected {
+                agent_id: Self::agent(index),
+                session_id: command.session_id,
+                operation_id: command.operation_id,
+                show_id: command.show_id,
+                error: error.into(),
             },
             &self.registry,
             self.now,
@@ -1031,6 +1060,301 @@ fn a25_terminal_event_is_not_lost_when_peer_queue_is_full() {
     h.observe(0, &terminal);
     assert_eq!(h.pending(0), MAX_PENDING_PRESENTATIONS_PER_AGENT - 1);
     assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn r01_async_ordinary_open_rejection_has_terminal_outcome() {
+    let mut h = Harness::new(3);
+    h.start();
+    let rejected = h.open(0);
+    h.reject(0, &rejected, "agent command queue full");
+    h.reject(0, &rejected, "duplicate rejection");
+    h.shown(1);
+    h.shown(2);
+    h.runtime.tick(h.now + Duration::from_secs(121), &h.registry);
+    assert_eq!(h.pending(0), 0);
+    assert_eq!(h.participant(0).phase, PresentationPhase::Failed);
+    assert!(h.participant(0).error.as_deref().unwrap().contains("queue full"));
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+    assert_eq!(h.participant(2).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn r02_async_ordinary_close_rejection_is_unconfirmed_not_release() {
+    let mut h = Harness::new(2);
+    h.start();
+    h.show_all();
+    h.close();
+    let rejected = h.sink.for_agent("close", &Harness::agent(0)).last().cloned().unwrap();
+    h.reject(0, &rejected, "close queue full");
+    let rejected_retired = h.runtime.service.retired().find(|retired| retired.participant.agent_id == Harness::agent(0)).unwrap();
+    assert_eq!(rejected_retired.participant.phase, PresentationPhase::Failed);
+    assert!(rejected_retired.participant.error.as_deref().unwrap().contains("close queue full"));
+    h.acknowledge_close(1);
+    assert_eq!(h.runtime.service.pending_presentation_count(), 0);
+    assert!(h.runtime.service.active().is_none());
+    let retired = h.runtime.service.retired().find(|retired| retired.participant.agent_id == Harness::agent(0)).unwrap();
+    assert_eq!(retired.participant.phase, PresentationPhase::Failed);
+}
+
+#[test]
+fn r03_async_retired_close_rejection_keeps_bounded_retry() {
+    let mut h = Harness::new(2);
+    h.start();
+    h.show_all();
+    h.sink.clear();
+    h.runtime.exclude_participant(&Harness::agent(0), h.now, &h.registry).unwrap();
+    let rejected = h.sink.for_agent("close", &Harness::agent(0)).last().cloned().unwrap();
+    h.reject(0, &rejected, "retired close queue full");
+    assert_eq!(h.pending(0), 0);
+    h.sink.clear();
+    h.runtime.tick(h.now + Duration::from_secs(3), &h.registry);
+    assert_eq!(h.sink.for_agent("close", &Harness::agent(0)).len(), 1);
+    assert!(h.runtime.service.retired().any(|retired| retired.participant.agent_id == Harness::agent(0)));
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn r04_r05_r06_rejections_respect_terminal_session_and_show_identity() {
+    let mut h = Harness::new(1);
+    h.start();
+    let old = h.open(0);
+    h.shown(0);
+    h.reject(0, &old, "late rejection after Shown");
+    assert_eq!(h.participant(0).phase, PresentationPhase::Shown);
+    assert!(h.participant(0).error.is_none());
+
+    h.start_material("image.png");
+    let current = h.open(0);
+    let mut stale_session = current.clone();
+    stale_session.session_id += 100;
+    h.reject(0, &stale_session, "stale session");
+    assert_eq!(h.pending(0), 1);
+    h.reject(0, &old, "stale show");
+    assert_eq!(h.pending(0), 1);
+    assert_eq!(h.participant(0).show_id, current.show_id);
+}
+
+fn close_identity_case(failed_show: usize) {
+    let mut h = Harness::new(1);
+    h.start();
+    h.shown(0);
+    let old_show = h.show(0);
+    h.start_material("image.png");
+    let new_show = h.show(0);
+    let session = Harness::session(0);
+    let agent = Harness::agent(0);
+    let failed_show = if failed_show == 0 { old_show } else { new_show };
+    h.sink.fail_show(&agent, "close", failed_show, "targeted close failure");
+    h.close();
+    let accepted_show = if failed_show == old_show { new_show } else { old_show };
+    assert!(h.runtime.service.pending_presentation_count() >= 2);
+    let status = PresentationStatus {
+        session_id: session,
+        show_id: accepted_show,
+        operation_id: 0,
+        phase: PresentationPhase::Idle,
+        confirmed: true,
+        ..PresentationStatus::idle()
+    };
+    assert!(h.runtime.service.complete_presentation(&agent, &status));
+    assert_eq!(h.pending(0), 1, "только active Open должен остаться");
+}
+
+#[test]
+fn r07_close_zero_failure_only_retired_preserves_active() {
+    close_identity_case(0);
+}
+
+#[test]
+fn r08_close_zero_failure_only_active_preserves_retired() {
+    close_identity_case(1);
+}
+
+#[test]
+fn r09_stale_state_seq_does_not_complete_current_open() {
+    let mut h = Harness::new(1);
+    h.start();
+    let command = h.open(0);
+    let mut starting = h.status(&command, PresentationPhase::Starting, None);
+    starting.state_seq = 10;
+    h.observe(0, &starting);
+    let mut stale = h.status(&command, PresentationPhase::Shown, Some(1));
+    stale.state_seq = 9;
+    h.observe(0, &stale);
+    assert_eq!(h.pending(0), 1);
+    assert_eq!(h.participant(0).phase, PresentationPhase::Starting);
+    assert_eq!(h.participant(0).current_position, None);
+    let mut wrong_operation = h.status(&command, PresentationPhase::Shown, Some(1));
+    wrong_operation.state_seq = 11;
+    wrong_operation.operation_id += 100;
+    h.observe(0, &wrong_operation);
+    assert_eq!(h.pending(0), 1, "unsolicited Shown не завершает чужой OperationId");
+}
+
+#[test]
+fn r10_unconfirmed_status_does_not_complete_open() {
+    let mut h = Harness::new(1);
+    h.start();
+    let command = h.open(0);
+    let mut unconfirmed = h.status(&command, PresentationPhase::Shown, Some(1));
+    unconfirmed.confirmed = false;
+    h.observe(0, &unconfirmed);
+    assert_eq!(h.pending(0), 1);
+    assert!(!h.participant(0).online);
+}
+
+#[test]
+fn r11_wrong_material_does_not_complete_open() {
+    let mut h = Harness::new(1);
+    h.start();
+    let command = h.open(0);
+    let mut wrong = h.status(&command, PresentationPhase::Shown, Some(1));
+    wrong.file = Some(material("other.pptx"));
+    h.observe(0, &wrong);
+    assert_eq!(h.pending(0), 1);
+    assert_eq!(h.participant(0).phase, PresentationPhase::Preparing);
+    assert_ne!(h.participant(0).actual_material, wrong.file);
+}
+
+#[test]
+fn r12_duplicate_terminal_event_is_idempotent() {
+    let mut h = Harness::new(2);
+    h.start();
+    let command = h.open(0);
+    let mut failed = h.status(&command, PresentationPhase::Failed, None);
+    failed.error = Some("open failed".into());
+    h.observe(0, &failed);
+    h.observe(0, &failed);
+    h.shown(1);
+    assert_eq!(h.pending(0), 0);
+    assert_eq!(h.participant(0).phase, PresentationPhase::Failed);
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn r13_r14_r15_r16_unresponsive_agent_does_not_block_peers_or_next_start() {
+    let mut h = Harness::new(3);
+    h.start();
+    h.shown(1);
+    h.shown(2);
+    h.sink.clear();
+    h.runtime.go_to(2, h.now, &h.registry).unwrap();
+    for index in [1, 2] {
+        let navigation = h.sink.for_agent("pse_go_to", &Harness::agent(index)).last().cloned().unwrap();
+        h.acknowledge_navigation(&navigation, index, 2);
+    }
+    assert!(h.sink.for_agent("pse_go_to", &Harness::agent(0)).is_empty());
+    h.runtime.tick(h.now + Duration::from_secs(121), &h.registry);
+    assert_eq!(h.participant(0).phase, PresentationPhase::Failed);
+    assert_eq!(h.pending(0), 0);
+    assert_eq!(h.participant(1).current_position, Some(ShowPosition::Indexed(2)));
+    assert_eq!(h.participant(2).current_position, Some(ShowPosition::Indexed(2)));
+
+    h.start_material("image.png");
+    h.shown(1);
+    h.shown(2);
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+    assert_eq!(h.participant(2).phase, PresentationPhase::Shown);
+    h.sink.clear();
+    h.runtime.force_reset_agent(&Harness::agent(0), &h.registry, h.now).unwrap();
+    let resets = h.sink.for_agent("reset", &Harness::agent(0));
+    assert_eq!(resets.len(), 2, "active и прежний unconfirmed resource сбрасываются раздельно");
+    for reset in resets {
+        let idle = h.status(&reset, PresentationPhase::Idle, None);
+        h.observe(0, &idle);
+    }
+    assert_eq!(h.sink.for_agent("reset", &Harness::agent(1)).len(), 0);
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+    assert_eq!(h.participant(2).phase, PresentationPhase::Shown);
+    h.close();
+    for index in [1, 2] {
+        let closes = h.sink.for_agent("close", &Harness::agent(index));
+        assert_eq!(closes.len(), 2, "active и retired Close подтверждаются раздельно");
+        for close in closes {
+            let idle = h.status(&close, PresentationPhase::Idle, None);
+            h.observe(index, &idle);
+        }
+    }
+    assert_eq!(h.runtime.service.pending_presentation_count(), 0);
+}
+
+#[test]
+fn r17_late_legitimate_retired_idle_releases_only_retired_resource() {
+    let mut h = Harness::new(2);
+    h.start();
+    h.show_all();
+    h.sink.clear();
+    h.runtime.exclude_participant(&Harness::agent(0), h.now, &h.registry).unwrap();
+    let close = h.sink.for_agent("close", &Harness::agent(0)).last().cloned().unwrap();
+    let idle = h.status(&close, PresentationPhase::Idle, None);
+    h.observe(0, &idle);
+    assert_eq!(h.pending(0), 0);
+    assert!(h.runtime.service.retired().all(|retired| retired.participant.agent_id != Harness::agent(0)));
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn r18_terminal_failed_and_timeout_leave_no_pending() {
+    let mut h = Harness::new(3);
+    h.start();
+    let command = h.open(0);
+    let mut failed = h.status(&command, PresentationPhase::Failed, None);
+    failed.error = Some("terminal failure".into());
+    h.observe(0, &failed);
+    h.shown(1);
+    h.runtime.tick(h.now + Duration::from_secs(121), &h.registry);
+    assert_eq!(h.participant(2).phase, PresentationPhase::Failed);
+    assert_eq!(h.runtime.service.pending_presentation_count(), 0);
+}
+
+#[test]
+fn async_recovery_and_display_transition_rejections_keep_existing_contract() {
+    let mut recovery = Harness::new(2);
+    recovery.start();
+    recovery.show_all();
+    recovery.runtime.force_reset_agent(&Harness::agent(0), &recovery.registry, recovery.now).unwrap();
+    recovery.complete_reset(0);
+    recovery.sink.clear();
+    recovery.dispatch_recovery(0);
+    let open = recovery.open(0);
+    recovery.reject(0, &open, "recovery queue full");
+    assert_eq!(recovery.pending(0), 0);
+    assert!(recovery.participant(0).recovery.as_ref().is_some_and(|state| {
+        matches!(state.phase, RecoveryPhase::WaitingMaterial | RecoveryPhase::Failed)
+    }));
+    assert_eq!(recovery.participant(1).phase, PresentationPhase::Shown);
+
+    let mut transition_close = Harness::new(1);
+    transition_close.start();
+    transition_close.shown(0);
+    transition_close.runtime.request_display_mode(&Harness::agent(0), DisplayMode::Native, transition_close.now).unwrap();
+    let mut next = || next_presentation_id();
+    let close = transition_close.runtime.service.transition_close_command(&Harness::agent(0), transition_close.now, &mut next).unwrap().unwrap();
+    let mut plan = NavigationPlan::default();
+    plan.close.push(close);
+    transition_close.runtime.dispatch_plan(plan, &transition_close.registry, transition_close.now, &mut next);
+    let close = transition_close.sink.for_agent("close", &Harness::agent(0)).last().cloned().unwrap();
+    transition_close.reject(0, &close, "transition close queue full");
+    assert_eq!(transition_close.pending(0), 0);
+    assert_eq!(transition_close.participant(0).display_transition.as_ref().unwrap().phase, DisplayTransitionPhase::Failed);
+
+    let mut transition_open = Harness::new(1);
+    transition_open.start();
+    transition_open.shown(0);
+    transition_open.runtime.request_display_mode(&Harness::agent(0), DisplayMode::Native, transition_open.now).unwrap();
+    let mut next = || next_presentation_id();
+    let close = transition_open.runtime.service.transition_close_command(&Harness::agent(0), transition_open.now, &mut next).unwrap().unwrap();
+    let mut plan = NavigationPlan::default();
+    plan.close.push(close);
+    transition_open.runtime.dispatch_plan(plan, &transition_open.registry, transition_open.now, &mut next);
+    let close = transition_open.sink.for_agent("close", &Harness::agent(0)).last().cloned().unwrap();
+    let idle = transition_open.status(&close, PresentationPhase::Idle, None);
+    transition_open.observe(0, &idle);
+    let open = transition_open.open(0);
+    transition_open.reject(0, &open, "transition open queue full");
+    assert_eq!(transition_open.pending(0), 0);
+    assert_eq!(transition_open.participant(0).display_transition.as_ref().unwrap().phase, DisplayTransitionPhase::Failed);
 }
 
 #[test]

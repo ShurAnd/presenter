@@ -1748,24 +1748,6 @@ impl ShowRuntime {
                 );
             }
         }
-        if let presentator_fleet::FleetEvent::PresentationState { agent_id, status } = event {
-            self.service.complete_presentation(agent_id, status);
-        }
-        if let presentator_fleet::FleetEvent::PresentationRejected {
-            agent_id,
-            session_id,
-            operation_id,
-            show_id,
-            ..
-        } = event
-        {
-            self.service.reject_presentation(
-                agent_id,
-                *session_id,
-                *show_id,
-                *operation_id,
-            );
-        }
         if let presentator_fleet::FleetEvent::ChairmanAuthorityDelivery { result, .. } = event {
             if result.is_ok() {
                 self.dirty = true;
@@ -2262,6 +2244,7 @@ impl ShowRuntime {
             } else if let Some(failure) = result.failures.iter().find(|failure| {
                 failure.kind == "native"
                     && failure.agent_id == command.agent_id
+                    && failure.show_id == command.show_id
                     && failure.operation_id == command.operation_id
             }) {
                 Err(failure.error.clone())
@@ -2280,6 +2263,7 @@ impl ShowRuntime {
                 if let Some(failure) = result.failures.iter().find(|failure| {
                     failure.kind == "close"
                         && failure.agent_id == command.agent_id
+                        && failure.show_id == command.show_id
                         && failure.operation_id == command.operation_id
                 }) {
                     self.service.cancel_presentation(
@@ -2301,20 +2285,23 @@ impl ShowRuntime {
                 }
             }
         }
-        for command in plan.open.iter().chain(plan.transition_open.iter()) {
-            if let Some(failure) = result.failures.iter().find(|failure| {
-                (failure.kind == "open" || failure.kind == "transition")
-                    && failure.agent_id == command.agent_id
-                    && failure.operation_id == command.operation_id
-            }) {
-                self.service.cancel_presentation(
-                    &command.agent_id,
-                    command.session_id,
-                    command.show_id,
-                    command.operation_id,
-                );
-                self.service
-                    .open_dispatch_failed(command, failure.error.clone());
+        for (kind, commands) in [("open", &plan.open), ("transition", &plan.transition_open)] {
+            for command in commands {
+                if let Some(failure) = result.failures.iter().find(|failure| {
+                    failure.kind == kind
+                        && failure.agent_id == command.agent_id
+                        && failure.show_id == command.show_id
+                        && failure.operation_id == command.operation_id
+                }) {
+                    self.service.cancel_presentation(
+                        &command.agent_id,
+                        command.session_id,
+                        command.show_id,
+                        command.operation_id,
+                    );
+                    self.service
+                        .open_dispatch_failed(command, failure.error.clone());
+                }
             }
         }
         for failure in &result.failures {

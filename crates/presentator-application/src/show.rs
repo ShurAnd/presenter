@@ -18,7 +18,7 @@ use presentator_fleet::{AgentRegistry, FleetEvent};
 use presentator_core::material::{DisplayMode, MaterialKind, NavigationAvailability, ShowPosition};
 use crate::show_coordinator::{
     ChairmanNavigationDisposition, ChairmanNavigationOutcome, CloseSummary, ControlSource,
-    DisplayTransitionPhase, NavigationPlan, OpenCommand, Participant, RecoveryPhase, RestoreResult,
+    DisplayTransitionPhase, NavigationPlan, OpenCommand, Participant, RestoreResult,
     RetiredShow, ShowCoordinator, SlideCommand, SlideSyncState, StartPlan, VideoSeekView,
 };
 
@@ -998,6 +998,7 @@ impl ShowService {
             .cancel_presentation(agent_id, session_id, show_id, operation_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn complete_presentation(
         &mut self,
         agent_id: &str,
@@ -1012,9 +1013,17 @@ impl ShowService {
         session_id: u64,
         show_id: u64,
         operation_id: u64,
+        error: String,
+        now: Instant,
     ) -> bool {
-        self.mutate()
-            .reject_presentation(agent_id, session_id, show_id, operation_id)
+        self.mutate().reject_presentation(
+            agent_id,
+            session_id,
+            show_id,
+            operation_id,
+            error,
+            now,
+        )
     }
 
     pub(crate) fn expire_pending_presentations(
@@ -1093,48 +1102,14 @@ impl ShowService {
                 if !session_matches(registry, agent_id, *session_id) {
                     return outcome;
                 }
-                let (recovery_open, transition_open, transition_close) = self
-                    .active()
-                    .and_then(|active| active.participants.get(agent_id))
-                    .map(|participant| {
-                        let recovery_open = participant.recovery.as_ref().is_some_and(|recovery| {
-                            recovery.phase == RecoveryPhase::Opening
-                                && recovery
-                                    .operation_id
-                                    .is_none_or(|current| current == *operation_id)
-                        });
-                        let transition_open = participant
-                            .display_transition
-                            .as_ref()
-                            .is_some_and(|transition| {
-                                transition.phase == DisplayTransitionPhase::OpeningNew
-                                    && transition.open_operation == *operation_id
-                            });
-                        let transition_close = participant
-                            .display_transition
-                            .as_ref()
-                            .is_some_and(|transition| {
-                                transition.phase == DisplayTransitionPhase::ClosingOld
-                                    && transition.close_operation == *operation_id
-                            });
-                        (recovery_open, transition_open, transition_close)
-                    })
-                    .unwrap_or((false, false, false));
-                if recovery_open {
-                    self.mutate().on_recovery_open_error(
-                        agent_id,
-                        *session_id,
-                        *show_id,
-                        *operation_id,
-                        error.clone(),
-                    );
-                }
-                if transition_open {
-                    self.mutate().fail_transition(agent_id, error.clone());
-                }
-                if transition_close {
-                    self.mutate().transition_close_failed(agent_id, error.clone());
-                }
+                self.reject_presentation(
+                    agent_id,
+                    *session_id,
+                    *show_id,
+                    *operation_id,
+                    error.clone(),
+                    now,
+                );
                 self.mutate()
                     .video_command_rejected(agent_id, *operation_id, error.clone());
                 self.mutate().native_action_dispatch_result(

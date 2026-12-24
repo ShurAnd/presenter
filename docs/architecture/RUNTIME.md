@@ -22,10 +22,18 @@ WebView2/player resources — у Supervisor и StageHost на Agent.
 
 Входящий путь: `FleetEvent → ShowRuntime → ShowService → ShowCoordinator → AgentSession`.
 Статус сначала проходит registry/session/ShowId/material/state_seq guards, затем меняет только своего
-владельца и возвращает NavigationPlan. Исходящий путь: пользовательский intent или recovery →
+владельца и возвращает NavigationPlan. Подтверждённый terminal статус снимает matching Open/Close
+pending в том же authoritative-обработчике; unconfirmed, stale state_seq и чужой material сохраняют
+текущие pending/deadline. Поздний legitimate retired Idle завершает свой Close до удаления retired record.
+Исходящий путь: пользовательский intent или recovery →
 NavigationPlan → `ShowRuntime::dispatch_plan` → `FleetCommandSink` → bounded ControllerHandle.
 До отправки Open/Close резервируется операция в AgentSession; transport error/overflow отменяет
-резервацию и записывает адресный Failed/Unconfirmed. Отправка других получателей продолжается,
+резервацию и записывает адресный Failed/Unconfirmed. Dispatch failure сопоставляется по
+kind/AgentId/ShowId/OperationId, поэтому active и retired `Close=0` не перехватывают ошибки друг друга.
+Асинхронный `PresentationRejected` атомарно снимает только matching pending и по его kind завершает
+ordinary/recovery/display-transition операцию. Обычный Open получает Failed, обычный Close — Unconfirmed
+без release evidence, retired Close сохраняет bounded retry; повторный и stale rejection терминального
+или нового показа ничего не завершают. Отправка других получателей продолжается,
 сетевого ACK внутри обхода группы нет.
 
 Open ожидает terminal observation до 120 с, Close — до 45 с, навигация использует прежние 5 с.

@@ -236,6 +236,9 @@ impl AgentSession {
     }
 
     pub(crate) fn complete_presentation(&mut self, status: &PresentationStatus) -> bool {
+        if !status.confirmed {
+            return false;
+        }
         let Some(pending) = self.pending_presentations.get(&status.operation_id) else {
             return false;
         };
@@ -256,6 +259,22 @@ impl AgentSession {
             self.pending_presentations.remove(&status.operation_id);
         }
         completed
+    }
+
+    pub(crate) fn reject_presentation(
+        &mut self,
+        session_id: u64,
+        show_id: u64,
+        operation_id: u64,
+    ) -> Option<PendingPresentationKind> {
+        let kind = self.pending_presentations.get(&operation_id).and_then(|pending| {
+            (pending.session_id == session_id && pending.show_id == show_id)
+                .then_some(pending.kind)
+        });
+        if kind.is_some() {
+            self.pending_presentations.remove(&operation_id);
+        }
+        kind
     }
 
     pub(crate) fn expire_presentations(&mut self, now: Instant) -> Vec<ExpiredPresentation> {
