@@ -202,6 +202,12 @@ pub struct StressReport {
 }
 
 impl StressReport {
+    pub fn record_start(&mut self, repeated: bool) {
+        if repeated {
+            self.repeated_commands = self.repeated_commands.saturating_add(1);
+        }
+    }
+
     pub fn finish(&mut self) {
         self.start.finish();
         self.close.finish();
@@ -278,6 +284,10 @@ pub struct Results {
     pub finished_at_ms: u64,
     pub elapsed_ms: u64,
     pub process_restarts: u32,
+    #[serde(default)]
+    pub intentional_duplicate_starts: u32,
+    #[serde(default)]
+    pub automatic_retries: Option<u32>,
     pub repeated_actions: u32,
     pub timeouts: u32,
     pub waiting_ms: u64,
@@ -302,6 +312,8 @@ impl Results {
             finished_at_ms: 0,
             elapsed_ms: 0,
             process_restarts: 0,
+            intentional_duplicate_starts: 0,
+            automatic_retries: Some(0),
             repeated_actions: 0,
             timeouts: 0,
             waiting_ms: 0,
@@ -321,9 +333,25 @@ impl Results {
             .iter()
             .flat_map(|scenario| &scenario.steps)
             .collect();
+        self.process_restarts = self.performance.stress.process_restarts;
+        self.intentional_duplicate_starts = self.performance.stress.repeated_commands;
+        let automatic_retries = steps
+            .iter()
+            .filter_map(|step| step.identities.get("automatic_retries"))
+            .filter_map(|value| value.parse::<u32>().ok())
+            .fold(0u32, |total, value| total.saturating_add(value));
+        self.automatic_retries = Some(automatic_retries);
+        self.repeated_actions = self
+            .intentional_duplicate_starts
+            .saturating_add(automatic_retries);
         self.timeouts = steps
             .iter()
-            .filter(|step| step.status == OutcomeStatus::Unconfirmed)
+            .filter(|step| {
+                step.diagnostic.as_deref().is_some_and(|diagnostic| {
+                    let diagnostic = diagnostic.to_lowercase();
+                    diagnostic.contains("timeout") || diagnostic.contains("таймаут")
+                })
+            })
             .count() as u32;
         self.waiting_ms = steps.iter().map(|step| step.elapsed_ms).sum();
         self.counts = StatusCounts::default();
@@ -394,6 +422,107 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn metric_step(
+        id: &str,
+        status: OutcomeStatus,
+        diagnostic: Option<&str>,
+        automatic_retries: Option<u32>,
+    ) -> StepResult {
+        StepResult {
+            id: id.into(),
+            action: "capture".into(),
+            expected: "capture".into(),
+            status,
+            required: true,
+            category: ResultCategory::None,
+            actual: String::new(),
+            elapsed_ms: 0,
+            identities: automatic_retries
+                .map(|value| ("automatic_retries".into(), value.to_string()))
+                .into_iter()
+                .collect(),
+            diagnostic: diagnostic.map(str::to_string),
+            screenshots: Vec::new(),
+            visual_assertions: Vec::new(),
+        }
+    }
+
+    fn with_step(results: &mut Results, step: StepResult) {
+        results.scenarios.push(ScenarioResult {
+            id: "metrics".into(),
+            status: step.status,
+            elapsed_ms: 0,
+            steps: vec![step],
+            diagnostic: None,
+        });
+    }
+
+    #[test]
+    fn s01_regular_start_is_not_an_intentional_duplicate() {
+        let mut stress = StressReport::default();
+        stress.record_start(false);
+        assert_eq!(stress.repeated_commands, 0);
+    }
+
+    #[test]
+    fn s02_intentional_duplicate_start_is_counted_separately() {
+        let mut stress = StressReport::default();
+        stress.record_start(true);
+        assert_eq!(stress.repeated_commands, 1);
+    }
+
+    #[test]
+    fn s03_observed_automatic_capture_retries_are_aggregated() {
+        let mut results = Results::new("run".into(), "metrics".into(), PerformanceReport::default());
+        with_step(
+            &mut results,
+            metric_step("retry", OutcomeStatus::Recovered, None, Some(2)),
+        );
+        results.finish(std::time::Instant::now());
+        assert_eq!(results.automatic_retries, Some(2));
+        assert_eq!(results.intentional_duplicate_starts, 0);
+        assert_eq!(results.repeated_actions, 2);
+    }
+
+    #[test]
+    fn s04_metric_categories_and_json_are_consistent() {
+        let mut performance = PerformanceReport::default();
+        performance.stress.record_start(false);
+        performance.stress.record_start(true);
+        performance.stress.process_restarts = 1;
+        let mut results = Results::new("run".into(), "metrics".into(), performance);
+        with_step(
+            &mut results,
+            metric_step("retry", OutcomeStatus::Recovered, Some("capture timeout"), Some(1)),
+        );
+        results.finish(std::time::Instant::now());
+        assert_eq!(results.intentional_duplicate_starts, 1);
+        assert_eq!(results.automatic_retries, Some(1));
+        assert_eq!(results.process_restarts, 1);
+        assert_eq!(results.repeated_actions, 2);
+        assert_eq!(results.timeouts, 1);
+        let json = serde_json::to_value(results).unwrap();
+        assert_eq!(json["intentional_duplicate_starts"], 1);
+        assert_eq!(json["automatic_retries"], 1);
+        assert_eq!(json["process_restarts"], 1);
+        assert_eq!(json["repeated_actions"], 2);
+        assert_eq!(json["timeouts"], 1);
+    }
+
+    #[test]
+    fn s05_zero_measurement_is_distinct_from_unavailable_legacy_data() {
+        let results = Results::new("run".into(), "metrics".into(), PerformanceReport::default());
+        assert_eq!(results.automatic_retries, Some(0));
+        let mut json = serde_json::to_value(results).unwrap();
+        assert_eq!(json["automatic_retries"], 0);
+        json.as_object_mut().unwrap().remove("automatic_retries");
+        json.as_object_mut()
+            .unwrap()
+            .remove("intentional_duplicate_starts");
+        let legacy: Results = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.automatic_retries, None);
+    }
 
     #[test]
     fn unconfirmed_is_not_hidden_by_unknown_and_all_counts_survive() {

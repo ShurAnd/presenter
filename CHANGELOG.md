@@ -20,6 +20,8 @@
 - PSE detach больше не подтверждает release через `finally`: frontend передаёт фактический cleanup result, ошибки destroy/media/constructor оставляют lease и дают Failed/Unconfirmed. Успешный React cleanup завершает matching Close ровно один раз; Application API 1 и identity guards сохранены. Agent синхронно скрывает PSE surface после identity check и до освобождения lease.
 - Устранено удержание завершённых PSE поколений через `document.mousemove`: chrome cleanup теперь вызывает `presentationToolbar.dispose()`, снимая listener и auto-hide timer. Добавлены fail-first regression через production `buildViewerChrome` и сопровождаемый vendored patch с обновлённым dist.
 - Visual Lab собирает process creation/name, GDI/USER counters и lifecycle snapshots, поддерживает Preview-only серии и согласованный StageHost primary после Reset; switching-stress дополнен initial/warm/switch-10 и idle-30/60 замерами.
+- Синхронный отказ PSE-конструктора сохраняет неподтверждённый cleanup при повторных Close/detach, а load rejection обрабатывается без unhandled rejection и оставшегося 60-секундного timer. Независимый новый player сохраняет штатный Open/Close/release.
+- Visual Lab разделяет намеренные duplicate Start, автоматические capture retries, process restarts и timeouts; прежние `repeated_commands`/`repeated_actions` сохранены с документированной семантикой, а отсутствие измерения retries отличается от нуля.
 
 ### Обслуживание репозитория
 

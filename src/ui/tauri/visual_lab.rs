@@ -1154,13 +1154,7 @@ impl ScenarioControl for VisualScenarioAdapter {
                     elapsed,
                     !*repeated,
                 );
-                if *repeated {
-                    self.performance.stress.repeated_commands = self
-                        .performance
-                        .stress
-                        .repeated_commands
-                        .saturating_add(1);
-                }
+                self.performance.stress.record_start(*repeated);
                 result
             }
             Action::Preview { material } => {

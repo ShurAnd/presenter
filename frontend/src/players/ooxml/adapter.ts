@@ -38,6 +38,7 @@ class LoadCancelled extends Error {
 export class OoxmlAdapter {
   static readonly MAX_FILE_BYTES = MAX_FILE_BYTES;
 
+  private readonly createViewer: typeof createPptxViewer;
   private host: HTMLElement | null = null;
   private viewer: PptxViewerInstance | null = null;
   private cleanupError: Error | null = null;
@@ -72,6 +73,10 @@ export class OoxmlAdapter {
     lastAction: 'closed',
     media: [],
   };
+
+  constructor(createViewer: typeof createPptxViewer = createPptxViewer) {
+    this.createViewer = createViewer;
+  }
 
   onCanvasActivate: (() => void) | null = null;
   onExternalLinkBlocked: (() => void) | null = null;
@@ -309,10 +314,14 @@ export class OoxmlAdapter {
       }, LOAD_TIMEOUT_MS);
       this.pendingLoad = { generation, resolve, reject, timer };
     });
+    const loadOutcome = loadPromise.then(
+      () => null,
+      (error: unknown) => error instanceof Error ? error : new Error(String(error)),
+    );
 
     let viewer: PptxViewerInstance | null = null;
     try {
-      viewer = createPptxViewer(this.host, {
+      viewer = this.createViewer(this.host, {
         source: bytes,
         editable: false,
         readOnly: true,
@@ -361,7 +370,8 @@ export class OoxmlAdapter {
         },
       });
       this.viewer = viewer;
-      await loadPromise;
+      const loadError = await loadOutcome;
+      if (loadError) throw loadError;
       if (generation !== this.generation) throw new LoadCancelled();
       viewer.enterInContainerPresentation();
       if (targetSlide !== undefined && targetSlide > 1) {
@@ -411,6 +421,7 @@ export class OoxmlAdapter {
       let cleanupFailure = this.cleanupError;
       if (viewer === null) {
         cleanupFailure ??= new Error('OOXML viewer constructor did not return an instance; release unconfirmed');
+        this.cleanupError = cleanupFailure;
       }
       if (this.viewer === viewer) {
         try {

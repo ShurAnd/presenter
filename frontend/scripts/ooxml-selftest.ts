@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import type { PlaybackDto } from '../src/types';
 import type { OoxmlAdapter } from '../src/players/ooxml/adapter';
+import type { PptxViewerInstance } from 'pptx-vanilla-viewer';
 import type { AdapterState, OoxmlPlayerOperation, OoxmlPlayerSession } from '../src/players/ooxml/types';
 
 const values = new Map<string, string>();
@@ -269,6 +270,7 @@ const makeElement = (owner?: unknown): HTMLElement => {
 };
 Object.defineProperties(globalThis, {
   window: { configurable: true, value: { setTimeout, clearTimeout } },
+  requestAnimationFrame: { configurable: true, value: (callback: FrameRequestCallback) => setTimeout(() => callback(performance.now()), 0) },
   MutationObserver: { configurable: true, value: class { observe() {} disconnect() {} } },
   ResizeObserver: { configurable: true, value: class { observe() {} disconnect() {} } },
 });
@@ -290,6 +292,137 @@ const documentDouble: Record<PropertyKey, unknown> = {
 documentDouble.head = makeElement(documentDouble);
 documentDouble.body = makeElement(documentDouble);
 documentDouble.documentElement = makeElement(documentDouble);
+
+const activeWindowTimers = new Set<unknown>();
+const originalWindowSetTimeout = window.setTimeout;
+const originalWindowClearTimeout = window.clearTimeout;
+window.setTimeout = ((handler: TimerHandler, timeout = 0, ...args: unknown[]) => {
+  let timer: unknown;
+  timer = originalWindowSetTimeout(() => {
+    activeWindowTimers.delete(timer);
+    if (typeof handler === 'function') handler(...args);
+  }, timeout, ...args);
+  activeWindowTimers.add(timer);
+  return timer;
+}) as typeof window.setTimeout;
+window.clearTimeout = ((timer: number) => {
+  activeWindowTimers.delete(timer);
+  originalWindowClearTimeout(timer);
+}) as typeof window.clearTimeout;
+
+const pptxBytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04]);
+const constructorFailures: string[] = [];
+const unhandledRejections: unknown[] = [];
+const onUnhandledRejection = (reason: unknown) => { unhandledRejections.push(reason); };
+process.on('unhandledRejection', onUnhandledRejection);
+const constructorCase = async (id: string, run: () => Promise<void>) => {
+  try {
+    await run();
+    console.log(`${id} PASS`);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    constructorFailures.push(`${id}: ${message}`);
+    console.error(`${id} FAIL: ${message}`);
+  }
+};
+let constructorEngine: OoxmlAdapter | null = null;
+const constructorInternals = () => constructorEngine as unknown as {
+  pendingLoad: unknown;
+  stateTimer: number | null;
+};
+const makeOpenHost = (): HTMLElement => {
+  const host = makeElement();
+  const stage = makeElement() as unknown as {
+    children: unknown[];
+    getBoundingClientRect: () => Record<string, number>;
+  };
+  stage.children = [makeElement()];
+  stage.getBoundingClientRect = () => ({ x: 0, y: 0, top: 0, left: 0, width: 1280, height: 720, right: 1280, bottom: 720 });
+  (host as unknown as { querySelector: (selector: string) => unknown }).querySelector = (selector) => selector === '.pptxv-stage' ? stage : null;
+  return host;
+};
+const makeSuccessfulEngine = () => {
+  let destroyed = 0;
+  const runtime = {
+    slideIndex: 0,
+    slideCount: 1,
+    stepIndex: 0,
+    stepCount: null,
+    phase: 'ready',
+    animationRunning: false,
+    isComplete: false,
+    isSeededCompleted: false,
+    presenting: true,
+    endOfShow: false,
+  };
+  const engine = new OoxmlAdapter((_host, options) => {
+    const viewer = {
+      destroy: () => { destroyed += 1; },
+      getSlideCount: () => 1,
+      getCurrentSlide: () => 0,
+      getPresentationState: () => runtime,
+      enterInContainerPresentation: () => undefined,
+    } as unknown as PptxViewerInstance;
+    queueMicrotask(() => options?.onLoad?.());
+    return viewer;
+  });
+  engine.bind(makeOpenHost());
+  return { engine, destroyed: () => destroyed };
+};
+
+await constructorCase('C01', async () => {
+  constructorEngine = new OoxmlAdapter(() => { throw new Error('constructor boom'); });
+  constructorEngine.bind(makeElement());
+  await assert.rejects(
+    constructorEngine.open(pptxBytes),
+    /constructor boom; PSE cleanup: OOXML viewer constructor did not return an instance; release unconfirmed/,
+  );
+});
+await constructorCase('C02', async () => {
+  assert.ok(constructorEngine);
+  const results: unknown[] = [];
+  await detachOoxmlAfterCleanup(constructorEngine, {
+    ooxmlDetach: async (_playerInstance, cleanup) => { results.push(cleanup); },
+  }, 'constructor-failure');
+  assert.equal(results.length, 1);
+  assert.equal((results[0] as { result: string }).result, 'failed');
+  assert.match((results[0] as { error: string }).error, /release unconfirmed/);
+});
+await constructorCase('C03', async () => {
+  assert.ok(constructorEngine);
+  await assert.rejects(constructorEngine.close(), /release unconfirmed/);
+});
+await constructorCase('C05', async () => {
+  assert.ok(constructorEngine);
+  assert.equal(constructorInternals().pendingLoad, null);
+  assert.equal(constructorInternals().stateTimer, null);
+  assert.equal(activeWindowTimers.size, 0, 'constructor failure оставил load timer');
+});
+await constructorCase('C06', async () => {
+  const { engine, destroyed } = makeSuccessfulEngine();
+  await engine.open(pptxBytes);
+  const results: unknown[] = [];
+  await detachOoxmlAfterCleanup(engine, {
+    ooxmlDetach: async (_playerInstance, cleanup) => { results.push(cleanup); },
+  }, 'successful-open');
+  assert.deepEqual(results, [{ result: 'released' }]);
+  assert.equal(destroyed(), 1);
+});
+await constructorCase('C07', async () => {
+  assert.ok(constructorEngine);
+  await assert.rejects(constructorEngine.close(), /release unconfirmed/);
+  const { engine } = makeSuccessfulEngine();
+  await engine.open(pptxBytes);
+  await engine.close();
+  assert.equal(engine.getState().phase, 'closed');
+});
+await constructorCase('C04', async () => {
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.deepEqual(unhandledRejections, [], 'constructor failure создал unhandled rejection');
+});
+process.off('unhandledRejection', onUnhandledRejection);
+assert.deepEqual(constructorFailures, []);
+
 const { buildViewerChrome } = await import('../vendor/ooxml/pptx-vanilla-viewer/src/viewer/ui/chrome');
 const chromeOptions = new Proxy({
   showToolbar: false,

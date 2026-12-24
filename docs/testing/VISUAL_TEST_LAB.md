@@ -189,7 +189,14 @@ Restore. Действия доступны только внутри актив�
 Один Operator и три Agent используются для всех сценариев набора, без перезапуска процессов между обычными шагами.
 
 Каждый шаг имеет уникальный ID, timeout, expected/actual, elapsed_ms, identities, диагностику и
-ссылки на PNG. Команды отправляются через существующий Application API; Next/Previous/MediaAction
+ссылки на PNG. Верхнеуровневый `intentional_duplicate_starts` считает только явные
+`Start { repeated: true }`; сохранённое `performance.stress.repeated_commands` содержит то же
+значение для совместимости. `automatic_retries` измеряет автоматические повторы capture после
+ошибки: `0` означает измеренное отсутствие, а `null` при чтении старого отчёта — отсутствие
+измерения. `process_restarts` копируется из фактических восстановлений процессов LabManager,
+`timeouts` — из диагностики timeout. Прежнее `repeated_actions` сохранено как сумма намеренных
+duplicate Start и automatic retries, а не как независимо измеренная категория.
+Команды отправляются через существующий Application API; Next/Previous/MediaAction
 не повторяются после неопределённого результата. Ожидания используют snapshots и manifest с
 deadline, а не длинные фиксированные паузы. Shown требует точного active-набора ожидаемых AgentId и
 ненулевых ShowId, поэтому Shown прежнего материала не подтверждает частично присоединённую группу.

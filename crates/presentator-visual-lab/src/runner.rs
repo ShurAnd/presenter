@@ -243,6 +243,7 @@ fn execute_step(
             let deadline = capture_started + timeout;
             let mut last: Option<StepFailure> = None;
             let mut capture_attempts = 0u32;
+            let mut automatic_retries = 0u32;
             loop {
                 match crate::capture::capture(&request) {
                     Ok(outcome) => {
@@ -273,6 +274,12 @@ fn execute_step(
                                     .insert("recovery_frames".into(), frames.clone());
                             }
                         }
+                        if automatic_retries > 0 {
+                            evidence.identities.insert(
+                                "automatic_retries".into(),
+                                automatic_retries.to_string(),
+                            );
+                        }
                         assessments.extend(outcome.assessments);
                         break Ok(evidence);
                     }
@@ -302,8 +309,16 @@ fn execute_step(
                             deadline
                         };
                         if terminal || Instant::now() >= deadline {
-                            break Err(last.expect("capture failure"));
+                            let mut failure = last.expect("capture failure");
+                            if automatic_retries > 0 {
+                                failure.evidence.identities.insert(
+                                    "automatic_retries".into(),
+                                    automatic_retries.to_string(),
+                                );
+                            }
+                            break Err(failure);
                         }
+                        automatic_retries = automatic_retries.saturating_add(1);
                         std::thread::sleep(Duration::from_millis(100));
                     }
                 }
@@ -682,10 +697,14 @@ fn safe_component(value: &str) -> String {
 fn write_summary(run_dir: &Path, results: &Results) -> Result<(), String> {
     let mut text = format!("# Visual Lab {} — {:?}\n\n", results.suite, results.status);
     text.push_str(&format!(
-        "run_id: `{}`; elapsed_ms: {}; restarts: {}; repeated_actions: {}; timeouts: {}.\n\n",
+        "run_id: `{}`; elapsed_ms: {}; process_restarts: {}; intentional_duplicate_starts: {}; automatic_retries: {}; repeated_actions (total): {}; timeouts: {}.\n\n",
         results.run_id,
         results.elapsed_ms,
         results.process_restarts,
+        results.intentional_duplicate_starts,
+        results
+            .automatic_retries
+            .map_or_else(|| "unavailable".into(), |value| value.to_string()),
         results.repeated_actions,
         results.timeouts
     ));
