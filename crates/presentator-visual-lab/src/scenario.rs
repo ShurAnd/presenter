@@ -577,4 +577,18 @@ mod tests {
             3
         );
     }
+
+    #[test]
+    fn agent_session_fixture_covers_fault_restore_and_release() {
+        let file: ScenarioFile = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/visual-lab/agent-session.json"
+        ))
+        .unwrap();
+        validate(&file).unwrap();
+        let steps: Vec<_> = file.scenarios.iter().flat_map(|scenario| &scenario.steps).collect();
+        assert!(steps.iter().any(|step| matches!(step.action, Action::DisconnectAgent { .. })));
+        assert!(steps.iter().any(|step| matches!(step.action, Action::RestoreAgentProcess { .. })));
+        assert!(steps.iter().any(|step| matches!(step.action, Action::ForceReset { participant: Some(_) })));
+        assert!(steps.iter().any(|step| matches!(step.action, Action::Close)));
+    }
 }

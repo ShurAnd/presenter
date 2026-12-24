@@ -44,6 +44,9 @@ pub struct ShowDispatch {
     pub open_failed: usize,
     pub close_sent: usize,
     pub close_failed: usize,
+    /// Детерминированные счётчики группового Start; для остальных маршрутов 0.
+    pub planning_snapshots: usize,
+    pub planning_lookups: usize,
 }
 
 /// Наблюдение адаптера о текущем показе. Это не команда: runtime использует

@@ -8,6 +8,12 @@
 
 ## 3.2.0 — текущая линия
 
+### Независимые AgentSession
+
+- Состояние observed/show/session/navigation/recovery и ожидания Open/Close перенесены в per-Agent `AgentSession` внутри единственного Application Runtime. Общая `ShowRuntime::pending_presentations` удалена; Participant сохранён только как совместимый псевдоним проекции.
+- Dispatch резервирует ограниченную операцию конкретного Agent до неблокирующей отправки, проверяет SessionId/ShowId/OperationId и локализует timeout/overflow/transport error. Reconnect отзывает stale network pending только этого Agent без replay одноразовых действий и без потери retired release evidence.
+- Групповой Start использует один planning snapshot, HashMap lookup и один батч адресных команд. Добавлены A01–A25, симуляции 1/2/10/24/50 и Visual Lab `agent-session` с disconnect, продолжением показа здоровых Agent, новой SessionId, Restore, индивидуальным Reset и подтверждённым Background.
+
 ### Два движка PowerPoint
 
 - Raster как движок PPTX полностью удалён: production показ использует PSE (по умолчанию) или Native PowerPoint. Удалены подготовка и передача PNG-копий слайдов, отдельные readiness, runtime effects и элементы интерфейса Raster.

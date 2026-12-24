@@ -13,7 +13,7 @@
 | SWITCH-001 | P0 | Recovery/Visual Lab | `Video → reconnect → PPTX` (`switching-stress/switch-061`): `p1553-stress-r1` оставил PSE Agent в Preparing без нового Open; `p1553-stress-r2`/fault-r3 дали participant_count_mismatch на границе присоединения. Сохранять UNCONFIRMED до доказанного Start/Shown/release; не приравнивать успешный isolated replay к исправлению | OPEN |
 | QUEUE-002 | P2 | Engines/Queues | Ограничить PDF/Image/Video result channels с сохранением terminal release и latest-frame semantics | OPEN |
 | FLEET-004 | P0 | Fleet Controller | Не останавливать весь Controller при критическом FleetEvent overflow; обеспечить per-Agent terminal buffers/resync и тест paused Runtime | OPEN |
-| ARCH-001 | P1 | Architecture v3 | Выполнять поэтапную миграцию по `architecture/ROADMAP_V3.md`; исходники, доказательства и границы отказов — `architecture/ARCHITECTURE_V3.md` | OPEN |
+| ARCH-001 | P1 | Architecture v3 | Продолжить миграцию после реализованного №15.6 по `architecture/ROADMAP_V3.md`; AgentSession/observed/pending владельцы выделены, следующий контракт — Desired/Observed №15.7 | OPEN |
 | TEST-001 | P2 | Native diagnostics | Восстановить SHA-matching `Presentator_1421_coordinates.json` и `Presentator_143_media_coordinates.json`; в исходном дереве они отсутствовали, runners принимают явный `-CoordinatesFile` | BLOCKED |
 | PHYS-1447 | P0 | Приёмка №14.4.7 | На физических Agent проверить duplicate Start/Preparing, PSE↔Image, PDF→PPTX→Image, Close ошибок, оба Reset, Restore, Chairman и новый Start | OWNER PENDING |
 | FAULT-001 | P1 | Lifecycle | Выполнить физические серии отказов движков при переключении материалов; детерминированные Supervisor faults реализованы, навсегда зависший in-process COM/WebView требует process isolation | OPEN |
@@ -36,7 +36,7 @@
 | NATIVE-003 | P2 | Native triggers/media | Сложные triggers, произвольная групповая trigger sync и typed Chairman media/trigger input не поддержаны | LIMITED |
 | FLEET-001 | P1 | Fleet transfer | Проверить реальные большие файлы до 10 ГиБ, докачку при повторных обрывах, управление под нагрузкой и Wi-Fi latency | OWNER PENDING |
 | FLEET-002 | P1 | Fleet enrollment | Проверить `.fleet`/clipboard, ручное подтверждение, trust после restart и замену сертификата на физических устройствах | OWNER PENDING |
-| FLEET-003 | P2 | Fleet scale | Подтвердить масштабную группу, Selective Sync, Offline/Reconnect, ForceReset недоступного Agent и отсутствие блокировки группы | OWNER PENDING |
+| FLEET-003 | P2 | Fleet scale | Детерминированные AgentSession 1/2/10/24/50 проходят; подтвердить масштабную физическую группу, Selective Sync, Offline/Reconnect и ForceReset недоступного Agent | OWNER PENDING |
 | OFFLINE-001 | P2 | Offline import | Проверить реальный носитель, частичные ошибки, pinned objects, большие пакеты и внешние зависимости PPTX на другом компьютере | OWNER PENDING |
 | VINTEO-001 | P2 | Vinteo | Повторить текущую приёмку на реальном кодеке, включая reconnect, favorites и смену настроек; не выполнять команды активной конференции без разрешения | OWNER PENDING |
 | VINTEO-002 | P1 | Vinteo lifecycle | Разобрать 7 воспроизводимых FAIL остановки worker, freshness, смены адреса/устройства и сохранения настроек; дополнительный intermittent `unresolved_belongs_to_origin_not_login` требует race-диагностики, однократный PASS не закрывает проблему | FAIL |

@@ -1,0 +1,1078 @@
+use super::super::*;
+use crate::agent_session::{
+    AgentSession, PendingPresentationKind, MAX_PENDING_PRESENTATIONS_PER_AGENT,
+};
+use presentator_fleet::protocol::{AgentCapabilities, ChairmanAuthorityState, PresentationStatus};
+use presentator_fleet::registry::{AgentConnectionState, AgentRecord};
+use presentator_fleet::FleetEvent;
+use std::cell::RefCell;
+use std::path::Path;
+use std::sync::mpsc::Receiver;
+
+#[derive(Clone, Debug)]
+struct RecordedCommand {
+    kind: &'static str,
+    agent_id: String,
+    session_id: u64,
+    operation_id: u64,
+    show_id: u64,
+    position: Option<u32>,
+    mode: Option<DisplayMode>,
+    file: Option<FileMeta>,
+}
+
+#[derive(Default)]
+struct RecordingSink {
+    commands: RefCell<Vec<RecordedCommand>>,
+    attempts: RefCell<Vec<RecordedCommand>>,
+    failures: RefCell<BTreeMap<(String, &'static str), String>>,
+}
+
+impl RecordingSink {
+    fn clear(&self) {
+        self.commands.borrow_mut().clear();
+        self.attempts.borrow_mut().clear();
+    }
+
+    fn fail(&self, agent_id: &str, kind: &'static str, error: &str) {
+        self.failures
+            .borrow_mut()
+            .insert((agent_id.into(), kind), error.into());
+    }
+
+    fn commands(&self) -> Vec<RecordedCommand> {
+        self.commands.borrow().clone()
+    }
+
+    fn for_agent(&self, kind: &str, agent_id: &str) -> Vec<RecordedCommand> {
+        self.commands
+            .borrow()
+            .iter()
+            .filter(|command| command.kind == kind && command.agent_id == agent_id)
+            .cloned()
+            .collect()
+    }
+
+    fn execute(&self, command: RecordedCommand) -> Result<(), String> {
+        self.attempts.borrow_mut().push(command.clone());
+        if let Some(error) = self
+            .failures
+            .borrow()
+            .get(&(command.agent_id.clone(), command.kind))
+        {
+            return Err(error.clone());
+        }
+        self.commands.borrow_mut().push(command);
+        Ok(())
+    }
+}
+
+fn recorded(
+    kind: &'static str,
+    agent_id: &str,
+    session_id: u64,
+    operation_id: u64,
+    show_id: u64,
+) -> RecordedCommand {
+    RecordedCommand {
+        kind,
+        agent_id: agent_id.into(),
+        session_id,
+        operation_id,
+        show_id,
+        position: None,
+        mode: None,
+        file: None,
+    }
+}
+
+impl FleetCommandSink for RecordingSink {
+    fn media_control(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        _presentation_sha256: &str,
+        _slide: u32,
+        _shape_id: i32,
+        _control: MediaControl,
+        _media: Option<presentator_core::interactive::MediaIdentity>,
+    ) -> Result<(), String> {
+        self.execute(recorded("media", agent_id, session_id, operation_id, show_id))
+    }
+
+    fn native_action(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        _action: NativeAction,
+    ) -> Result<(), String> {
+        self.execute(recorded("native", agent_id, session_id, operation_id, show_id))
+    }
+
+    fn video_control(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        _control: VideoControl,
+    ) -> Result<(), String> {
+        self.execute(recorded("video", agent_id, session_id, operation_id, show_id))
+    }
+
+    fn go_to_slide(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        position: u32,
+    ) -> Result<(), String> {
+        let mut command = recorded("go_to", agent_id, session_id, operation_id, show_id);
+        command.position = Some(position);
+        self.execute(command)
+    }
+
+    fn pse_go_to(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        position: u32,
+        _semantic_step: Option<i32>,
+    ) -> Result<(), String> {
+        let mut command = recorded("pse_go_to", agent_id, session_id, operation_id, show_id);
+        command.position = Some(position);
+        self.execute(command)
+    }
+
+    fn go_to_click(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        position: u32,
+        _click: i32,
+        _absolute_click: bool,
+    ) -> Result<(), String> {
+        let mut command = recorded("go_to_click", agent_id, session_id, operation_id, show_id);
+        command.position = Some(position);
+        self.execute(command)
+    }
+
+    fn open_presentation(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+        file: &FileMeta,
+        display_mode: DisplayMode,
+        slide: Option<u32>,
+        _total_slides: Option<u32>,
+    ) -> Result<(), String> {
+        let mut command = recorded("open", agent_id, session_id, operation_id, show_id);
+        command.position = slide;
+        command.mode = Some(display_mode);
+        command.file = Some(file.clone());
+        self.execute(command)
+    }
+
+    fn close_presentation(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+    ) -> Result<(), String> {
+        self.execute(recorded("close", agent_id, session_id, operation_id, show_id))
+    }
+
+    fn force_reset(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+    ) -> Result<(), String> {
+        self.execute(recorded("reset", agent_id, session_id, operation_id, show_id))
+    }
+
+    fn chairman_authority(
+        &self,
+        _agent_id: &str,
+        _session_id: u64,
+        _state: Option<&ChairmanAuthorityState>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn show_return(
+        &self,
+        _agent_id: &str,
+        _session_id: u64,
+        _state: Option<&ShowReturnState>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct TestFileLock;
+impl presentator_storage::ports::FileLockGuard for TestFileLock {}
+
+#[derive(Clone, Copy)]
+struct TestFileLocks;
+
+impl presentator_storage::ports::FileLockProvider for TestFileLocks {
+    fn acquire(
+        &self,
+        _path: &Path,
+    ) -> Result<Box<dyn presentator_storage::ports::FileLockGuard>, String> {
+        Ok(Box::new(TestFileLock))
+    }
+
+    fn acquire_with(
+        &self,
+        _path: &Path,
+        _wait: Duration,
+    ) -> Result<Box<dyn presentator_storage::ports::FileLockGuard>, String> {
+        Ok(Box::new(TestFileLock))
+    }
+}
+
+struct Harness {
+    runtime: ShowRuntime,
+    sink: Arc<RecordingSink>,
+    registry: AgentRegistry,
+    recovery: crate::recovery::RecoveryService,
+    _effects: Receiver<PlatformEffect>,
+    now: Instant,
+    modes: BTreeMap<String, DisplayMode>,
+    count: usize,
+    group_id: u64,
+    show_base: u64,
+    material: FileMeta,
+    sequences: BTreeMap<String, u64>,
+}
+
+impl Harness {
+    fn new(count: usize) -> Self {
+        let (effects, receiver) = std::sync::mpsc::sync_channel(256);
+        let mut runtime = ShowRuntime::new(effects);
+        let sink = Arc::new(RecordingSink::default());
+        runtime.test_dispatch_sink = Some(sink.clone());
+        let mut registry = AgentRegistry::default();
+        let mut modes = BTreeMap::new();
+        for index in 0..count {
+            let agent_id = Self::agent(index);
+            let mut record = AgentRecord::new(&agent_id, &agent_id);
+            record.state = AgentConnectionState::Online;
+            record.session_id = Self::session(index);
+            record.capabilities = AgentCapabilities {
+                slide_sync: true,
+                slide_animations: false,
+                native_action: true,
+                absolute_click: true,
+                embedded_media: true,
+                embedded_media_mute: true,
+                ..AgentCapabilities::default()
+            };
+            record.preferred_display_mode = DisplayMode::Pse;
+            registry.upsert(record);
+            modes.insert(agent_id, DisplayMode::Pse);
+        }
+        Self {
+            runtime,
+            sink,
+            registry,
+            recovery: crate::recovery::RecoveryService::disabled("agent session test", Arc::new(TestFileLocks)),
+            _effects: receiver,
+            now: Instant::now(),
+            modes,
+            count,
+            group_id: 0,
+            show_base: 0,
+            material: material("deck.pptx"),
+            sequences: BTreeMap::new(),
+        }
+    }
+
+    fn agent(index: usize) -> String {
+        format!("agent-{index:02}")
+    }
+
+    fn session(index: usize) -> u64 {
+        index as u64 + 1
+    }
+
+    fn show(&self, index: usize) -> u64 {
+        self.show_base + index as u64 + 1
+    }
+
+    fn seed(&self, index: usize) -> ParticipantSeed {
+        ParticipantSeed {
+            agent_id: Self::agent(index),
+            session_id: self
+                .registry
+                .get(&Self::agent(index))
+                .map_or(Self::session(index), |record| record.session_id),
+            show_id: self.show(index),
+            slide_sync: true,
+            chairman_control: false,
+            chairman_ack: false,
+        }
+    }
+
+    fn start(&mut self) -> ShowDispatch {
+        self.start_material("deck.pptx")
+    }
+
+    fn start_material(&mut self, name: &str) -> ShowDispatch {
+        self.group_id += 1;
+        self.show_base += 1000;
+        self.material = material(name);
+        self.sink.clear();
+        let seeds = (0..self.count).map(|index| self.seed(index)).collect();
+        self.runtime
+            .start(
+                self.group_id,
+                self.material.clone(),
+                seeds,
+                &self.modes,
+                &mut self.recovery,
+                None,
+                &self.registry,
+                self.now,
+            )
+            .unwrap()
+            .1
+    }
+
+    fn participant(&self, index: usize) -> &AgentSession {
+        self.runtime
+            .service
+            .active()
+            .and_then(|active| active.participants.get(&Self::agent(index)))
+            .unwrap_or_else(|| panic!("{} is not active", Self::agent(index)))
+    }
+
+    fn pending(&self, index: usize) -> usize {
+        let agent_id = Self::agent(index);
+        self.runtime
+            .service
+            .active()
+            .and_then(|active| active.participants.get(&agent_id))
+            .map(AgentSession::pending_presentation_count)
+            .unwrap_or(0)
+            + self
+                .runtime
+                .service
+                .retired()
+                .filter(|retired| retired.participant.agent_id == agent_id)
+                .map(|retired| retired.participant.pending_presentation_count())
+                .sum::<usize>()
+    }
+
+    fn open(&self, index: usize) -> RecordedCommand {
+        self.sink
+            .for_agent("open", &Self::agent(index))
+            .last()
+            .cloned()
+            .unwrap_or_else(|| panic!("no Open for {}", Self::agent(index)))
+    }
+
+    fn status(&mut self, command: &RecordedCommand, phase: PresentationPhase, slide: Option<u32>) -> PresentationStatus {
+        let sequence = self.sequences.entry(command.agent_id.clone()).or_insert(0);
+        *sequence += 1;
+        let mut status = PresentationStatus::idle();
+        status.session_id = command.session_id;
+        status.operation_id = command.operation_id;
+        status.show_id = command.show_id;
+        status.phase = phase;
+        status.confirmed = true;
+        status.current_slide = slide;
+        status.total_slides = Some(5);
+        status.state_seq = *sequence;
+        status.display_mode = command.mode.unwrap_or_else(|| {
+            self.modes
+                .get(&command.agent_id)
+                .copied()
+                .unwrap_or(DisplayMode::Pse)
+        });
+        if phase != PresentationPhase::Idle {
+            status.file = Some(command.file.clone().unwrap_or_else(|| self.material.clone()));
+        }
+        status
+    }
+
+    fn observe(&mut self, index: usize, status: &PresentationStatus) {
+        self.runtime.handle_fleet_event(
+            &FleetEvent::PresentationState {
+                agent_id: Self::agent(index),
+                status: status.clone(),
+            },
+            &self.registry,
+            self.now,
+        );
+    }
+
+    fn shown(&mut self, index: usize) {
+        let command = self.open(index);
+        let status = self.status(&command, PresentationPhase::Shown, Some(1));
+        self.observe(index, &status);
+    }
+
+    fn show_all(&mut self) {
+        for index in 0..self.count {
+            self.shown(index);
+        }
+    }
+
+    fn acknowledge_navigation(&mut self, command: &RecordedCommand, index: usize, slide: u32) {
+        let status = self.status(command, PresentationPhase::Shown, Some(slide));
+        self.observe(index, &status);
+    }
+
+    fn disconnect(&mut self, index: usize) {
+        let agent_id = Self::agent(index);
+        let session_id = self.registry.get(&agent_id).unwrap().session_id;
+        self.registry.offline(&agent_id, session_id, "test disconnect");
+        self.runtime.handle_fleet_event(
+            &FleetEvent::AgentOffline {
+                agent_id,
+                session_id,
+                error: "test disconnect".into(),
+            },
+            &self.registry,
+            self.now,
+        );
+    }
+
+    fn reconnect(&mut self, index: usize) -> u64 {
+        let agent_id = Self::agent(index);
+        let previous = self.runtime.service.active()
+            .and_then(|active| active.participants.get(&agent_id))
+            .map(|participant| participant.session_id)
+            .unwrap_or_else(|| Self::session(index));
+        let session_id = previous + 100;
+        let mut record = self.registry.get(&agent_id).cloned().unwrap_or_else(|| {
+            AgentRecord::new(&agent_id, &agent_id)
+        });
+        record.state = AgentConnectionState::Online;
+        record.session_id = session_id;
+        record.capabilities.slide_sync = true;
+        self.registry.upsert(record);
+        self.runtime.handle_fleet_event(
+            &FleetEvent::AgentActivity {
+                agent_id,
+                session_id,
+                heartbeat: false,
+            },
+            &self.registry,
+            self.now,
+        );
+        session_id
+    }
+
+    fn close(&mut self) -> ShowDispatch {
+        self.sink.clear();
+        self.runtime
+            .close(None, &mut self.recovery, &self.registry, self.now)
+            .unwrap()
+            .1
+    }
+
+    fn acknowledge_close(&mut self, index: usize) {
+        let command = self
+            .sink
+            .for_agent("close", &Self::agent(index))
+            .last()
+            .cloned()
+            .unwrap();
+        let status = self.status(&command, PresentationPhase::Idle, None);
+        self.observe(index, &status);
+    }
+
+    fn dispatch_recovery(&mut self, index: usize) {
+        let agent_id = Self::agent(index);
+        self.runtime.restore(Some(&agent_id), self.now, &self.registry).unwrap();
+        let request = self
+            .runtime
+            .service
+            .recovery_requests()
+            .into_iter()
+            .find(|request| request.agent_id == agent_id)
+            .expect("recovery Open request");
+        let mut next = || next_presentation_id();
+        let plan = self
+            .runtime
+            .service
+            .recovery_open_plan(&request, self.now, &mut next);
+        self.runtime
+            .dispatch_plan(plan, &self.registry, self.now, &mut next);
+    }
+
+    fn complete_reset(&mut self, index: usize) {
+        let command = self
+            .sink
+            .for_agent("reset", &Self::agent(index))
+            .last()
+            .cloned()
+            .unwrap();
+        let status = self.status(&command, PresentationPhase::Idle, None);
+        self.observe(index, &status);
+    }
+
+    fn complete_local_reset(&mut self) {
+        let local = self
+            .runtime
+            .emergency
+            .values()
+            .filter_map(|reset| reset.local.as_ref())
+            .last()
+            .map(|local| (local.effect_id, local.generation));
+        if let Some((id, generation)) = local {
+            self.runtime.complete_effect(PlatformEffectResult {
+                id,
+                generation,
+                status: EffectStatus::BackgroundVisible,
+                error: None,
+            });
+        }
+    }
+}
+
+fn material(name: &str) -> FileMeta {
+    let byte = match name {
+        "deck.pptx" => 'a',
+        "image.png" => 'b',
+        "document.pdf" => 'c',
+        _ => 'd',
+    };
+    FileMeta {
+        sha256: byte.to_string().repeat(64),
+        size: 1,
+        name: name.into(),
+    }
+}
+
+#[test]
+fn a01_one_normal_agent_completes_open() {
+    let mut h = Harness::new(1);
+    let dispatch = h.start();
+    assert_eq!(dispatch.open_sent, 1);
+    assert_eq!(h.pending(0), 1);
+    h.shown(0);
+    assert_eq!(h.pending(0), 0);
+    assert_eq!(h.participant(0).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn a02_two_agents_acknowledge_independently() {
+    let mut h = Harness::new(2);
+    h.start();
+    h.shown(1);
+    assert_eq!(h.pending(0), 1);
+    assert_eq!(h.pending(1), 0);
+    h.shown(0);
+    assert_eq!(h.runtime.service.pending_presentation_count(), 0);
+}
+
+#[test]
+fn a03_unanswered_start_fails_only_one_of_three() {
+    let mut h = Harness::new(3);
+    h.start();
+    h.shown(1);
+    h.shown(2);
+    h.runtime.tick(h.now + Duration::from_secs(121), &h.registry);
+    assert_eq!(h.participant(0).phase, PresentationPhase::Failed);
+    assert!(h.participant(0).error.is_some());
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+    assert_eq!(h.participant(2).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn a04_unanswered_close_preserves_unconfirmed_resource() {
+    let mut h = Harness::new(3);
+    h.start();
+    h.show_all();
+    h.close();
+    h.acknowledge_close(1);
+    h.acknowledge_close(2);
+    h.runtime.tick(h.now + Duration::from_secs(46), &h.registry);
+    assert!(h.runtime.service.active().is_none());
+    let retired: Vec<_> = h.runtime.service.retired().collect();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].participant.agent_id, Harness::agent(0));
+    assert!(retired[0].participant.error.is_some());
+    assert_ne!(retired[0].participant.phase, PresentationPhase::Idle);
+}
+
+#[test]
+fn close_operation_zero_completion_uses_full_show_identity() {
+    let mut h = Harness::new(1);
+    h.start();
+    h.shown(0);
+    let old_show = h.show(0);
+    h.start_material("image.png");
+    let new_show = h.show(0);
+    let session = Harness::session(0);
+    h.runtime.service.track_presentation(
+        &Harness::agent(0),
+        session,
+        old_show,
+        0,
+        PendingPresentationKind::Close,
+        h.now + Duration::from_secs(30),
+    ).unwrap();
+    h.runtime.service.track_presentation(
+        &Harness::agent(0),
+        session,
+        new_show,
+        0,
+        PendingPresentationKind::Close,
+        h.now + Duration::from_secs(30),
+    ).unwrap();
+    assert_eq!(h.pending(0), 3, "retired Close=0, active Close=0 и active Open");
+
+    let mut status = PresentationStatus::idle();
+    status.session_id = session;
+    status.show_id = old_show;
+    status.operation_id = 0;
+    status.phase = PresentationPhase::Idle;
+    assert!(h.runtime.service.complete_presentation(&Harness::agent(0), &status));
+    assert_eq!(h.pending(0), 2);
+    assert!(h.participant(0).matches_presentation(session, new_show, 0));
+
+    status.show_id = new_show;
+    assert!(h.runtime.service.complete_presentation(&Harness::agent(0), &status));
+    assert_eq!(h.pending(0), 1, "новый Open остаётся независимым");
+}
+
+#[test]
+fn a05_starting_agent_does_not_block_shown_agent_navigation() {
+    let mut h = Harness::new(2);
+    h.start();
+    let opening = h.open(0);
+    let starting = h.status(&opening, PresentationPhase::Starting, None);
+    h.observe(0, &starting);
+    h.shown(1);
+    h.sink.clear();
+    h.runtime.go_to(2, h.now, &h.registry).unwrap();
+    assert!(h.sink.for_agent("pse_go_to", &Harness::agent(0)).is_empty());
+    assert_eq!(h.sink.for_agent("pse_go_to", &Harness::agent(1)).len(), 1);
+}
+
+#[test]
+fn a06_failed_agent_does_not_fail_healthy_peer() {
+    let mut h = Harness::new(2);
+    h.start();
+    let command = h.open(0);
+    let mut failed = h.status(&command, PresentationPhase::Failed, None);
+    failed.error = Some("native launch failed".into());
+    h.observe(0, &failed);
+    h.shown(1);
+    h.sink.clear();
+    h.runtime.go_to(2, h.now, &h.registry).unwrap();
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+    assert!(h.participant(1).error.is_none());
+    assert_eq!(h.sink.for_agent("pse_go_to", &Harness::agent(1)).len(), 1);
+}
+
+#[test]
+fn a07_unconfirmed_agent_keeps_diagnostic_error() {
+    let mut h = Harness::new(2);
+    h.start();
+    h.shown(1);
+    h.runtime.tick(h.now + Duration::from_secs(121), &h.registry);
+    assert!(h.participant(0).error.as_deref().unwrap().contains("срок"));
+    assert_eq!(h.participant(0).phase, PresentationPhase::Failed);
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn a08_slow_first_ack_does_not_block_second_navigation() {
+    let mut h = Harness::new(2);
+    h.start();
+    h.shown(1);
+    h.sink.clear();
+    h.runtime.go_to(2, h.now, &h.registry).unwrap();
+    assert_eq!(h.sink.for_agent("pse_go_to", &Harness::agent(1)).len(), 1);
+    assert_eq!(h.pending(0), 1);
+    assert_eq!(h.participant(1).current_position, Some(ShowPosition::Indexed(1)));
+}
+
+#[test]
+fn a09_disconnect_during_start_keeps_peer_operational() {
+    let mut h = Harness::new(2);
+    h.start();
+    h.disconnect(0);
+    h.shown(1);
+    h.sink.clear();
+    h.runtime.go_to(2, h.now, &h.registry).unwrap();
+    assert!(!h.participant(0).online);
+    assert_eq!(h.sink.for_agent("pse_go_to", &Harness::agent(1)).len(), 1);
+}
+
+#[test]
+fn a10_disconnect_during_close_is_not_release_evidence() {
+    let mut h = Harness::new(2);
+    h.start();
+    h.show_all();
+    h.close();
+    h.disconnect(0);
+    h.acknowledge_close(1);
+    assert!(!h.participant(0).online);
+    assert_ne!(h.participant(0).phase, PresentationPhase::Idle);
+    assert!(h.runtime.service.active().is_some());
+}
+
+#[test]
+fn a11_reconnect_invalidates_only_old_session_pending() {
+    let mut h = Harness::new(2);
+    h.start();
+    h.disconnect(0);
+    let session = h.reconnect(0);
+    assert_eq!(h.participant(0).session_id, session);
+    assert_eq!(h.pending(0), 0);
+    assert_eq!(h.pending(1), 1);
+    assert_eq!(h.participant(1).session_id, Harness::session(1));
+}
+
+#[test]
+fn a12_late_old_session_ack_cannot_complete_new_operation() {
+    let mut h = Harness::new(1);
+    h.start();
+    let old = h.open(0);
+    h.disconnect(0);
+    let session = h.reconnect(0);
+    h.runtime.service.track_presentation(
+        &Harness::agent(0),
+        session,
+        old.show_id,
+        old.operation_id + 10_000,
+        PendingPresentationKind::Open,
+        h.now + Duration::from_secs(30),
+    ).unwrap();
+    let stale = h.status(&old, PresentationPhase::Shown, Some(4));
+    h.observe(0, &stale);
+    assert!(h.participant(0).matches_presentation(
+        session,
+        old.show_id,
+        old.operation_id + 10_000,
+    ));
+    assert_ne!(h.participant(0).current_position, Some(ShowPosition::Indexed(4)));
+}
+
+#[test]
+fn a13_late_old_show_event_does_not_change_new_material() {
+    let mut h = Harness::new(1);
+    h.start();
+    let old = h.open(0);
+    h.shown(0);
+    h.start_material("image.png");
+    let new_show = h.participant(0).show_id;
+    let stale = h.status(&old, PresentationPhase::Shown, Some(4));
+    h.observe(0, &stale);
+    assert_eq!(h.participant(0).show_id, new_show);
+    assert_ne!(h.participant(0).actual_show_id, Some(old.show_id));
+    assert_ne!(h.participant(0).current_position, Some(ShowPosition::Indexed(4)));
+    assert_eq!(h.pending(0), 1);
+}
+
+#[test]
+fn a14_duplicate_ack_is_idempotent() {
+    let mut h = Harness::new(2);
+    h.start();
+    h.shown(1);
+    h.shown(0);
+    let command = h.open(0);
+    let duplicate = h.status(&command, PresentationPhase::Shown, Some(1));
+    h.sink.clear();
+    h.observe(0, &duplicate);
+    assert_eq!(h.pending(0), 0);
+    assert_eq!(h.pending(1), 0);
+    assert!(h.sink.commands().is_empty());
+}
+
+#[test]
+fn a15_individual_force_reset_targets_only_one_agent() {
+    let mut h = Harness::new(3);
+    h.start();
+    h.show_all();
+    h.sink.clear();
+    let dispatch = h.runtime.force_reset_agent(&Harness::agent(0), &h.registry, h.now).unwrap();
+    assert_eq!(dispatch.sent, 1);
+    assert_eq!(h.sink.for_agent("reset", &Harness::agent(0)).len(), 1);
+    assert!(h.sink.for_agent("reset", &Harness::agent(1)).is_empty());
+    assert!(h.sink.for_agent("reset", &Harness::agent(2)).is_empty());
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+    assert_eq!(h.participant(2).phase, PresentationPhase::Shown);
+    h.complete_reset(0);
+    assert!(h.runtime.service.active().is_some());
+}
+
+#[test]
+fn a16_group_reset_reports_partial_terminal_result() {
+    let mut h = Harness::new(3);
+    h.start();
+    h.show_all();
+    h.sink.clear();
+    h.sink.fail(&Harness::agent(1), "reset", "reset queue full");
+    let dispatch = h.runtime.force_reset_show(&h.registry, h.now);
+    assert_eq!(dispatch.sent, 2);
+    assert_eq!(dispatch.failed, 1);
+    h.complete_local_reset();
+    h.complete_reset(0);
+    h.complete_reset(2);
+    let reset = h.runtime.emergency.values().last().unwrap();
+    assert_ne!(reset.state, "confirmed");
+    assert!(reset.targets.values().any(|target| target.state == "failed"));
+    assert!(reset.targets.values().any(|target| target.state == "confirmed"));
+}
+
+#[test]
+fn a17_individual_restore_uses_current_show_material_and_mode() {
+    let mut h = Harness::new(2);
+    h.start();
+    h.show_all();
+    h.runtime.force_reset_agent(&Harness::agent(0), &h.registry, h.now).unwrap();
+    h.complete_reset(0);
+    h.sink.clear();
+    h.dispatch_recovery(0);
+    let open = h.open(0);
+    assert_eq!(open.file, Some(h.material.clone()));
+    assert_eq!(open.mode, Some(DisplayMode::Pse));
+    assert_eq!(open.show_id, h.participant(0).show_id);
+    assert!(h.sink.for_agent("open", &Harness::agent(1)).is_empty());
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn a18_participation_exclusion_does_not_close_group() {
+    let mut h = Harness::new(3);
+    h.start();
+    h.show_all();
+    h.sink.clear();
+    h.runtime.exclude_participant(&Harness::agent(1), h.now, &h.registry).unwrap();
+    assert_eq!(h.sink.for_agent("close", &Harness::agent(1)).len(), 1);
+    assert!(h.sink.for_agent("close", &Harness::agent(0)).is_empty());
+    assert_eq!(h.participant(0).phase, PresentationPhase::Shown);
+    assert_eq!(h.participant(2).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn a19_confirmation_queue_overflow_rejects_only_one_agent() {
+    let mut h = Harness::new(2);
+    h.start();
+    for offset in 0..(MAX_PENDING_PRESENTATIONS_PER_AGENT - 1) as u64 {
+        h.runtime.service.track_presentation(
+            &Harness::agent(0),
+            Harness::session(0),
+            h.show(0),
+            50_000 + offset,
+            PendingPresentationKind::Open,
+            h.now + Duration::from_secs(30),
+        ).unwrap();
+    }
+    h.sink.clear();
+    let mut plan = NavigationPlan::default();
+    for index in 0..2 {
+        plan.open.push(OpenCommand {
+            agent_id: Harness::agent(index),
+            session_id: Harness::session(index),
+            show_id: h.show(index),
+            operation_id: 70_000 + index as u64,
+            intent_seq: h.group_id,
+            file: h.material.clone(),
+            display_mode: DisplayMode::Pse,
+            slide: Some(1),
+            total_slides: Some(5),
+        });
+    }
+    let mut next = || next_presentation_id();
+    h.runtime.dispatch_plan(plan, &h.registry, h.now, &mut next);
+    assert!(h.sink.attempts.borrow().iter().all(|command| command.agent_id != Harness::agent(0)));
+    assert_eq!(h.sink.for_agent("open", &Harness::agent(1)).len(), 1);
+    assert!(h.participant(0).error.as_deref().unwrap().contains("заполнена"));
+    assert_eq!(h.pending(0), MAX_PENDING_PRESENTATIONS_PER_AGENT);
+}
+
+#[test]
+fn a20_reconnect_does_not_replay_completed_next() {
+    let mut h = Harness::new(2);
+    h.start();
+    h.show_all();
+    h.runtime.go_to(2, h.now, &h.registry).unwrap();
+    let navigation = h.sink.for_agent("pse_go_to", &Harness::agent(0)).last().cloned().unwrap();
+    h.acknowledge_navigation(&navigation, 0, 2);
+    h.disconnect(0);
+    h.reconnect(0);
+    h.sink.clear();
+    let resumed = RecordedCommand {
+        operation_id: 0,
+        ..navigation
+    };
+    let status = h.status(&resumed, PresentationPhase::Shown, Some(2));
+    h.observe(0, &status);
+    assert!(h.sink.commands().is_empty());
+    assert_eq!(h.participant(0).current_position, Some(ShowPosition::Indexed(2)));
+}
+
+#[test]
+fn a21_navigation_sequences_are_independent() {
+    let mut h = Harness::new(2);
+    h.start();
+    h.show_all();
+    h.runtime.go_to(2, h.now, &h.registry).unwrap();
+    let first_a = h.sink.for_agent("pse_go_to", &Harness::agent(0)).last().cloned().unwrap();
+    let first_b = h.sink.for_agent("pse_go_to", &Harness::agent(1)).last().cloned().unwrap();
+    h.acknowledge_navigation(&first_b, 1, 2);
+    h.sink.clear();
+    h.runtime.go_to(3, h.now, &h.registry).unwrap();
+    assert_eq!(h.sink.for_agent("pse_go_to", &Harness::agent(0)).len(), 1);
+    assert_eq!(h.sink.for_agent("pse_go_to", &Harness::agent(1)).len(), 1);
+    let second_a = h.sink.for_agent("pse_go_to", &Harness::agent(0)).last().cloned().unwrap();
+    let second_b = h.sink.for_agent("pse_go_to", &Harness::agent(1)).last().cloned().unwrap();
+    assert_ne!(second_a.operation_id, second_b.operation_id);
+    h.acknowledge_navigation(&first_a, 0, 2);
+    assert_eq!(h.participant(0).pending.as_ref().unwrap().operation_id, second_a.operation_id);
+    assert_eq!(h.participant(0).inflight.map(|inflight| inflight.0), Some(second_a.operation_id));
+    h.acknowledge_navigation(&second_a, 0, 3);
+    assert!(h.participant(0).pending.is_none());
+    assert_eq!(h.participant(0).current_position, Some(ShowPosition::Indexed(3)));
+}
+
+#[test]
+fn a22_mixed_pse_native_keep_individual_engine_identity() {
+    let mut h = Harness::new(3);
+    h.modes.insert(Harness::agent(1), DisplayMode::Native);
+    h.start();
+    h.show_all();
+    h.sink.clear();
+    h.runtime.go_to(2, h.now, &h.registry).unwrap();
+    assert_eq!(h.sink.for_agent("pse_go_to", &Harness::agent(0)).len(), 1);
+    assert_eq!(h.sink.for_agent("go_to", &Harness::agent(1)).len(), 1);
+    assert_eq!(h.sink.for_agent("pse_go_to", &Harness::agent(2)).len(), 1);
+    assert_eq!(h.participant(0).actual_display_mode, Some(DisplayMode::Pse));
+    assert_eq!(h.participant(1).actual_display_mode, Some(DisplayMode::Native));
+}
+
+#[test]
+fn a23_material_change_does_not_propagate_one_agent_failure() {
+    let mut h = Harness::new(3);
+    h.start();
+    h.show_all();
+    h.sink.fail(&Harness::agent(0), "open", "agent unavailable");
+    let dispatch = h.start_material("image.png");
+    assert_eq!(dispatch.open_sent, 2);
+    assert_eq!(dispatch.open_failed, 1);
+    assert_eq!(h.participant(1).phase, PresentationPhase::Preparing);
+    assert_eq!(h.participant(2).phase, PresentationPhase::Preparing);
+    assert!(h.participant(1).error.is_none());
+    assert!(h.participant(2).error.is_none());
+    h.shown(1);
+    h.shown(2);
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+    assert_eq!(h.participant(2).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn a24_repeated_reconnect_does_not_accumulate_pending() {
+    let mut h = Harness::new(1);
+    h.start();
+    for _ in 0..12 {
+        h.disconnect(0);
+        let session = h.reconnect(0);
+        assert_eq!(h.pending(0), 0);
+        h.runtime.service.track_presentation(
+            &Harness::agent(0),
+            session,
+            h.show(0),
+            next_presentation_id(),
+            PendingPresentationKind::Open,
+            h.now + Duration::from_secs(30),
+        ).unwrap();
+        assert_eq!(h.pending(0), 1);
+    }
+    assert_eq!(h.pending(0), 1);
+    h.disconnect(0);
+    h.reconnect(0);
+    assert_eq!(h.pending(0), 0);
+}
+
+#[test]
+fn a25_terminal_event_is_not_lost_when_peer_queue_is_full() {
+    let mut h = Harness::new(2);
+    h.start();
+    for offset in 0..(MAX_PENDING_PRESENTATIONS_PER_AGENT - 1) as u64 {
+        h.runtime.service.track_presentation(
+            &Harness::agent(0),
+            Harness::session(0),
+            h.show(0),
+            80_000 + offset,
+            PendingPresentationKind::Open,
+            h.now + Duration::from_secs(30),
+        ).unwrap();
+    }
+    h.shown(1);
+    assert_eq!(h.pending(1), 0);
+    assert_eq!(h.pending(0), MAX_PENDING_PRESENTATIONS_PER_AGENT);
+    let terminal = PresentationStatus {
+        operation_id: 80_000,
+        ..h.status(&h.open(0), PresentationPhase::Failed, None)
+    };
+    h.observe(0, &terminal);
+    assert_eq!(h.pending(0), MAX_PENDING_PRESENTATIONS_PER_AGENT - 1);
+    assert_eq!(h.participant(1).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn simulated_agent_sessions_1_2_10_24_50_have_linear_start_and_bounded_lifecycle() {
+    for count in [1usize, 2, 10, 24, 50] {
+        let mut h = Harness::new(count);
+        let dispatch = h.start();
+        assert_eq!(dispatch.open_sent, count, "count={count}");
+        assert_eq!(dispatch.planning_snapshots, 1, "count={count}");
+        assert_eq!(dispatch.planning_lookups, 4 * count, "count={count}");
+        assert_eq!(h.runtime.service.active().unwrap().participants.len(), count);
+        assert_eq!(h.runtime.service.pending_presentation_count(), count);
+
+        for index in (0..count).rev() {
+            h.shown(index);
+            assert_eq!(h.pending(index), 0);
+        }
+        let disconnected = count / 3;
+        for index in 0..disconnected {
+            h.disconnect(index);
+            assert!(!h.participant(index).online);
+        }
+        let reset_index = count - 1;
+        h.sink.clear();
+        h.runtime.force_reset_agent(&Harness::agent(reset_index), &h.registry, h.now).unwrap();
+        assert_eq!(h.sink.commands().iter().filter(|command| command.kind == "reset").count(), 1);
+        h.complete_reset(reset_index);
+        for index in 0..disconnected {
+            h.reconnect(index);
+            assert_eq!(h.pending(index), 0);
+        }
+        h.runtime.tick(h.now + Duration::from_secs(121), &h.registry);
+        assert!(h.runtime.service.pending_presentation_count() <= count);
+        for index in 0..count {
+            h.runtime.handle_fleet_event(
+                &FleetEvent::AgentRemoved { agent_id: Harness::agent(index) },
+                &h.registry,
+                h.now,
+            );
+        }
+        assert!(h.runtime.service.active().is_none(), "count={count}");
+        assert_eq!(h.runtime.service.retired().count(), 0, "count={count}");
+        assert_eq!(h.runtime.service.pending_presentation_count(), 0, "count={count}");
+    }
+}

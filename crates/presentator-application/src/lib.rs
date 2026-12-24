@@ -8,6 +8,7 @@
 //! исполняет GUI на допустимом потоке. Runtime не импортирует egui и не зависит
 //! от перерисовки окна.
 
+pub mod agent_session;
 pub mod audio;
 pub mod commands;
 pub mod effects;

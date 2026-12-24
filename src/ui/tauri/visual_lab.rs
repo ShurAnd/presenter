@@ -63,6 +63,7 @@ pub(super) fn run_scenario(
         expected_agents: layout.participants.len().saturating_sub(1),
         expected_agent_ids: Vec::new(),
         render_generations: Default::default(),
+        disconnected_sessions: HashMap::new(),
         last_command: None,
         last_command_at_ms: None,
         metric_sampler: Default::default(),
@@ -133,6 +134,7 @@ struct VisualScenarioAdapter {
     /// Локальные player generations различаются после индивидуального Restore.
     /// Хранится только одна актуальная пара ShowId/generation на Agent.
     render_generations: HashMap<String, (u64, u64)>,
+    disconnected_sessions: HashMap<String, u64>,
     last_command: Option<String>,
     last_command_at_ms: Option<u64>,
     metric_sampler: super::visual_lab_metrics::MetricSampler,
@@ -235,6 +237,12 @@ impl VisualScenarioAdapter {
             .participants
             .iter()
             .filter(|entry| entry.agent_id.is_some())
+            .filter(|entry| {
+                participant.is_some()
+                    || entry.agent_id.as_ref().is_some_and(|agent_id| {
+                        self.expected_agent_ids.contains(agent_id)
+                    })
+            })
             .filter(|entry| participant.is_none_or(|selected| selected == entry.participant_id))
             .collect();
         if participants.is_empty()
@@ -263,6 +271,12 @@ impl VisualScenarioAdapter {
             .participants
             .iter()
             .filter(|entry| entry.agent_id.is_some())
+            .filter(|entry| {
+                participant.is_some()
+                    || entry.agent_id.as_ref().is_some_and(|agent_id| {
+                        self.expected_agent_ids.contains(agent_id)
+                    })
+            })
             .filter(|entry| participant.is_none_or(|selected| selected == entry.participant_id))
             .collect();
         if participants.is_empty()
@@ -290,6 +304,10 @@ impl VisualScenarioAdapter {
         for entry in manifest.participants.iter().filter(|entry| {
             entry.agent_id.is_some()
                 && participant.is_none_or(|selected| selected == entry.participant_id)
+                && (participant.is_some()
+                    || entry.agent_id.as_ref().is_some_and(|agent_id| {
+                        self.expected_agent_ids.contains(agent_id)
+                    }))
         }) {
             if entry.process_state == "failed" {
                 return Err(StepFailure::unknown(format!(
@@ -894,6 +912,18 @@ impl VisualScenarioAdapter {
     ) -> Result<StepEvidence, StepFailure> {
         let started = Instant::now();
         let agent_id = self.participant_agent_id(participant)?;
+        let previous_session = self
+            .api
+            .snapshot()
+            .fleet
+            .agents
+            .iter()
+            .find(|agent| agent.agent_id == agent_id)
+            .map(|agent| agent.session_id.to_u64())
+            .filter(|session| *session != 0)
+            .ok_or_else(|| StepFailure::fail("неизвестна SessionId до disconnect"))?;
+        self.disconnected_sessions
+            .insert(agent_id.clone(), previous_session);
         let controller = self
             .shell
             .controller()
@@ -963,6 +993,11 @@ impl VisualScenarioAdapter {
         timeout: Duration,
     ) -> Result<StepEvidence, StepFailure> {
         let agent_id = self.participant_agent_id(participant)?;
+        let previous_session = self
+            .disconnected_sessions
+            .get(&agent_id)
+            .copied()
+            .ok_or_else(|| StepFailure::fail("SessionId до disconnect не сохранена"))?;
         let controller = self
             .shell
             .controller()
@@ -970,20 +1005,46 @@ impl VisualScenarioAdapter {
         let (previous, current) = controller
             .restore_lab_agent(participant, timeout)
             .map_err(StepFailure::fail)?;
-        self.wait(timeout, "restored Agent authorized", |snapshot| {
-            snapshot
+        self.wait(timeout, "restored Agent authorized with new SessionId", |snapshot| {
+            let authorized = snapshot
                 .participation
                 .agents
                 .iter()
                 .find(|agent| agent.agent_id == agent_id)
-                .is_some_and(|agent| agent.connected && agent.authorized)
-                .then_some(())
+                .is_some_and(|agent| agent.connected && agent.authorized);
+            let session_changed = snapshot
+                .fleet
+                .agents
+                .iter()
+                .find(|agent| agent.agent_id == agent_id)
+                .is_some_and(|agent| {
+                    let session = agent.session_id.to_u64();
+                    session != 0 && session != previous_session
+                });
+            (authorized && session_changed).then_some(())
         })?;
+        let current_session = self
+            .api
+            .snapshot()
+            .fleet
+            .agents
+            .iter()
+            .find(|agent| agent.agent_id == agent_id)
+            .map(|agent| agent.session_id.to_u64())
+            .unwrap_or(0);
+        self.disconnected_sessions.remove(&agent_id);
         self.performance.stress.process_restarts = self.performance.stress.process_restarts.saturating_add(1);
-        Ok(StepEvidence {
-            actual: format!("{participant} process restored: previous_pid={previous} current_pid={current}"),
+        let mut evidence = StepEvidence {
+            actual: format!(
+                "{participant} process restored: previous_pid={previous} current_pid={current}; SessionId {previous_session} -> {current_session}"
+            ),
             ..Default::default()
-        })
+        };
+        evidence.identities.extend([
+            ("previous_session_id".into(), previous_session.to_string()),
+            ("session_id".into(), current_session.to_string()),
+        ]);
+        Ok(evidence)
     }
 
     fn set_agent_participation(
@@ -1006,6 +1067,16 @@ impl VisualScenarioAdapter {
                 .is_some_and(|agent| agent.show_enabled == enabled && (enabled || !agent.participating))
                 .then_some(())
         })?;
+        let agent_id = self.participant_agent_id(participant)?;
+        if enabled {
+            if !self.expected_agent_ids.contains(&agent_id) {
+                self.expected_agent_ids.push(agent_id);
+                self.expected_agent_ids.sort();
+            }
+        } else {
+            self.expected_agent_ids.retain(|expected| expected != &agent_id);
+        }
+        self.expected_agents = self.expected_agent_ids.len();
         Ok(StepEvidence {
             actual: format!("{participant} show_enabled={enabled}"),
             ..Default::default()

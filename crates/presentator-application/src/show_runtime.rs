@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use presentator_fleet::protocol::{
-    FileMeta, MediaControl, NativeAction, PresentationPhase, PresentationStatus, ShowReturnState,
+    FileMeta, MediaControl, NativeAction, PresentationPhase, ShowReturnState,
     VideoControl,
 };
 use presentator_recovery::{
@@ -18,6 +18,7 @@ use presentator_recovery::{
 };
 use presentator_fleet::{AgentRegistry, ControllerHandle};
 use presentator_core::material::{DisplayMode, MaterialKind, ShowPosition};
+use crate::agent_session::PendingPresentationKind;
 use crate::show_coordinator::{
     ChairmanNavigationOutcome, NavigationPlan, OpenCommand, ParticipantSeed, SlideCommand, StartPlan,
 };
@@ -29,27 +30,13 @@ use super::show::{
     next_presentation_id, reserve_presentation_id_above, ShowService, ShowSnapshot,
 };
 use super::show_dispatch::{
-    execute_actions, DispatchParticipant, DispatchView, FleetCommandSink,
+    execute_actions, DispatchFailure, DispatchParticipant, DispatchView, FleetCommandSink,
 };
 
 const PRESENTATION_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 const PRESENTATION_CLOSE_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_PENDING_EFFECTS: usize = 64;
 const EFFECT_CONFIRM_DEADLINE: Duration = Duration::from_secs(5);
-
-#[derive(Clone, Debug)]
-struct PendingPresentation {
-    session_id: u64,
-    show_id: u64,
-    kind: PendingKind,
-    result_deadline: Instant,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PendingKind {
-    Open,
-    Close,
-}
 
 const FORCE_RESET_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_EMERGENCY_RESETS: usize = 16;
@@ -113,9 +100,10 @@ pub struct ShowRuntime {
     service: ShowService,
     effects: SyncSender<PlatformEffect>,
     handle: Option<Arc<ControllerHandle>>,
+    #[cfg(test)]
+    test_dispatch_sink: Option<Arc<dyn FleetCommandSink>>,
     generation: u64,
     pending_effects: BTreeMap<EffectId, PendingEffect>,
-    pending_presentations: BTreeMap<(String, u64), PendingPresentation>,
     ppt_closing: bool,
     last_effect_error: Option<String>,
     last_effect_status: Option<String>,
@@ -144,9 +132,10 @@ impl ShowRuntime {
             service: ShowService::default(),
             effects,
             handle: None,
+            #[cfg(test)]
+            test_dispatch_sink: None,
             generation: 0,
             pending_effects: BTreeMap::new(),
-            pending_presentations: BTreeMap::new(),
             ppt_closing: false,
             last_effect_error: None,
             last_effect_status: None,
@@ -256,7 +245,7 @@ impl ShowRuntime {
         snapshot.auto_plan = self.auto_plan;
         snapshot.platform_error = self.last_effect_error.clone();
         snapshot.last_effect_status = self.last_effect_status.clone();
-        snapshot.pending_confirmations = self.pending_presentations.len()
+        snapshot.pending_confirmations = self.service.pending_presentation_count()
             + self
                 .emergency
                 .values()
@@ -307,7 +296,7 @@ impl ShowRuntime {
         }
         self.handle = handle;
         self.generation = generation;
-        self.pending_presentations.clear();
+        self.service.clear_pending_presentations();
         self.return_sent.clear();
         if self.last_effect_status.is_some() {
             self.dirty = true;
@@ -347,11 +336,18 @@ impl ShowRuntime {
             self.service
                 .authorize_session(&seed.agent_id, seed.session_id);
         }
+        let mut planning_lookups = 0usize;
+        let registry_records: HashMap<&str, _> = registry
+            .agents()
+            .iter()
+            .map(|record| (record.agent_id.as_str(), record))
+            .collect();
         for seed in &seeds {
             if seed.agent_id == crate::show_coordinator::LOCAL_TARGET {
                 continue;
             }
-            let Some(record) = registry.get(&seed.agent_id) else {
+            planning_lookups += 1;
+            let Some(record) = registry_records.get(seed.agent_id.as_str()).copied() else {
                 presentator_diagnostics::jlog!(
                     "[ShowRuntime] SHOW_CAPABILITIES_SKIPPED group={} agent={} session={} reason=no_registry_record",
                     group_id,
@@ -381,9 +377,10 @@ impl ShowRuntime {
             }
             self.apply_agent_capabilities(record);
         }
-        let capability_snapshot = self.service.snapshot();
+        let start_snapshot = self.service.snapshot();
         for seed in &seeds {
-            let Some(participant) = capability_snapshot.participants.get(&seed.agent_id) else {
+            planning_lookups += 1;
+            let Some(participant) = start_snapshot.participants.get(&seed.agent_id) else {
                 continue;
             };
             presentator_diagnostics::jlog!(
@@ -400,7 +397,7 @@ impl ShowRuntime {
                 participant.chairman_video
             );
         }
-        let saved = recovery_snapshot(&self.service.snapshot(), hint, false, None);
+        let saved = recovery_snapshot(&start_snapshot, hint, false, None);
         if let Err(error) = recovery.save_critical(saved.as_ref(), false) {
             self.service.rollback(transaction);
             self.recovery_hint = previous_hint;
@@ -408,17 +405,32 @@ impl ShowRuntime {
         }
         self.service.commit(transaction);
         let mut next = || next_presentation_id();
-        let mut dispatch = ShowDispatch::default();
+        let mut dispatch = ShowDispatch {
+            planning_snapshots: 1,
+            ..ShowDispatch::default()
+        };
         let mut close_plan = NavigationPlan::default();
         close_plan.close = plan.close.clone();
         self.dispatch_plan(close_plan, registry, now, &mut next);
         dispatch.close_sent = self.last_dispatch_sent;
         dispatch.close_failed = self.last_dispatch_failed;
+        let kind = MaterialKind::from_name(&material.name);
+        let total_slides = match kind {
+            Some(MaterialKind::PowerPoint | MaterialKind::Pdf) => self
+                .recovery_hint
+                .as_ref()
+                .and_then(|hint| hint.total_slides)
+                .or(start_snapshot.total_slides),
+            _ => None,
+        };
+        let intent_seq = start_snapshot.intent_seq;
+        let mut open_plan = NavigationPlan::default();
         for seed in &seeds {
             if seed.agent_id == crate::show_coordinator::LOCAL_TARGET {
                 continue;
             }
-            let Some(record) = registry.get(&seed.agent_id) else {
+            planning_lookups += 1;
+            let Some(record) = registry_records.get(seed.agent_id.as_str()).copied() else {
                 dispatch.open_failed += 1;
                 continue;
             };
@@ -429,27 +441,17 @@ impl ShowRuntime {
                 dispatch.open_failed += 1;
                 continue;
             }
-            let mode = self
-                .service
-                .snapshot()
+            planning_lookups += 1;
+            let mode = start_snapshot
                 .participants
                 .get(&seed.agent_id)
                 .map_or(DisplayMode::Native, |participant| participant.display_mode);
-            let kind = MaterialKind::from_name(&material.name);
-            let total_slides = match kind {
-                Some(MaterialKind::PowerPoint | MaterialKind::Pdf) => self
-                    .recovery_hint
-                    .as_ref()
-                    .and_then(|hint| hint.total_slides)
-                    .or_else(|| self.service.snapshot().total_slides),
-                _ => None,
-            };
             let command = OpenCommand {
                 agent_id: seed.agent_id.clone(),
                 session_id: seed.session_id,
                 show_id: seed.show_id,
-                operation_id: next_presentation_id(),
-                intent_seq: self.service.snapshot().intent_seq,
+                operation_id: next(),
+                intent_seq,
                 file: material.clone(),
                 display_mode: mode,
                 slide: (mode == DisplayMode::Pse).then_some(1),
@@ -462,12 +464,12 @@ impl ShowRuntime {
                 command.slide,
                 command.total_slides
             );
-            let mut plan = NavigationPlan::default();
-            plan.open.push(command);
-            self.dispatch_plan(plan, registry, now, &mut next);
-            dispatch.open_sent += self.last_dispatch_sent;
-            dispatch.open_failed += self.last_dispatch_failed;
+            open_plan.open.push(command);
         }
+        self.dispatch_plan(open_plan, registry, now, &mut next);
+        dispatch.open_sent = self.last_dispatch_sent;
+        dispatch.open_failed += self.last_dispatch_failed;
+        dispatch.planning_lookups = planning_lookups;
         dispatch.sent = dispatch.open_sent + dispatch.close_sent;
         dispatch.failed = dispatch.open_failed + dispatch.close_failed;
         let effect_id = self.allocate_effect();
@@ -540,6 +542,7 @@ impl ShowRuntime {
                 open_failed: 0,
                 close_sent: self.last_dispatch_sent,
                 close_failed: self.last_dispatch_failed,
+                ..ShowDispatch::default()
             },
         ))
     }
@@ -599,6 +602,7 @@ impl ShowRuntime {
                 open_failed: 0,
                 close_sent: self.last_dispatch_sent,
                 close_failed: self.last_dispatch_failed,
+                ..ShowDispatch::default()
             },
         ))
     }
@@ -761,6 +765,17 @@ impl ShowRuntime {
             local,
         };
         let mut dispatch = ShowDispatch::default();
+        #[cfg(test)]
+        let test_sink = self.test_dispatch_sink.clone();
+        let sink = self
+            .handle
+            .as_deref()
+            .map(|handle| handle as &dyn FleetCommandSink);
+        #[cfg(test)]
+        let sink = test_sink
+            .as_deref()
+            .map(|sink| sink as &dyn FleetCommandSink)
+            .or(sink);
         for ((target_agent, show_id), (session_id, _)) in targets {
             let operation_id = next_presentation_id();
             let online = registry.get(&target_agent).is_some_and(|record| {
@@ -768,16 +783,9 @@ impl ShowRuntime {
                     && record.session_id == session_id
             });
             let result = if online {
-                self.handle.as_ref().map_or_else(
+                sink.map_or_else(
                     || Err("Fleet-сервер не запущен".to_string()),
-                    |handle| {
-                        handle.force_reset_presentation(
-                            target_agent.clone(),
-                            session_id,
-                            operation_id,
-                            show_id,
-                        )
-                    },
+                    |sink| sink.force_reset(&target_agent, session_id, operation_id, show_id),
                 )
             } else {
                 Err("Agent недоступен".into())
@@ -1741,23 +1749,22 @@ impl ShowRuntime {
             }
         }
         if let presentator_fleet::FleetEvent::PresentationState { agent_id, status } = event {
-            let key = (agent_id.clone(), status.operation_id);
-            if let Some(pending) = self.pending_presentations.get_mut(&key) {
-                if pending.session_id == status.session_id && pending.show_id == status.show_id {
-                    if presentation_completed(status, pending.kind) {
-                        self.pending_presentations.remove(&key);
-                    }
-                }
-            }
+            self.service.complete_presentation(agent_id, status);
         }
         if let presentator_fleet::FleetEvent::PresentationRejected {
             agent_id,
+            session_id,
             operation_id,
+            show_id,
             ..
         } = event
         {
-            self.pending_presentations
-                .remove(&(agent_id.clone(), *operation_id));
+            self.service.reject_presentation(
+                agent_id,
+                *session_id,
+                *show_id,
+                *operation_id,
+            );
         }
         if let presentator_fleet::FleetEvent::ChairmanAuthorityDelivery { result, .. } = event {
             if result.is_ok() {
@@ -2078,25 +2085,15 @@ impl ShowRuntime {
     }
 
     fn expire_pending(&mut self, registry: &AgentRegistry, now: Instant) {
-        let mut expired = Vec::new();
-        for ((agent_id, operation_id), pending) in &self.pending_presentations {
-            if now < pending.result_deadline {
-                continue;
-            }
-            expired.push((
-                agent_id.clone(),
-                *operation_id,
-                pending.session_id,
-                pending.show_id,
-                pending.kind,
-            ));
-        }
-        for (agent_id, operation_id, session_id, show_id, kind) in expired {
-            self.pending_presentations
-                .remove(&(agent_id.clone(), operation_id));
+        let expired = self.service.expire_pending_presentations(now);
+        for pending in expired {
+            let agent_id = pending.agent_id;
+            let operation_id = pending.operation_id;
+            let session_id = pending.session_id;
+            let show_id = pending.show_id;
             let error = "истёк срок подтверждения Agent".to_string();
-            match kind {
-                PendingKind::Open => {
+            match pending.kind {
+                PendingPresentationKind::Open => {
                     let recovery = self.service.recovery_open_timeout(
                         &agent_id,
                         session_id,
@@ -2117,7 +2114,7 @@ impl ShowRuntime {
                         }
                     }
                 }
-                PendingKind::Close => {
+                PendingPresentationKind::Close => {
                     self.service.on_close_timeout(
                         &agent_id,
                         session_id,
@@ -2146,33 +2143,102 @@ impl ShowRuntime {
         now: Instant,
         next_operation: &mut dyn FnMut() -> u64,
     ) {
-        let snapshot = self.service.snapshot();
         let view = DispatchView {
             ppt_closing: self.ppt_closing,
-            powerpoint: snapshot.kind == Some(MaterialKind::PowerPoint),
-            participants: snapshot
-                .participants
-                .values()
-                .map(|participant| DispatchParticipant {
-                    agent_id: participant.agent_id.clone(),
-                    display_mode: participant.display_mode,
-                    animation_sync: participant.animation_sync,
+            powerpoint: self
+                .service
+                .active()
+                .is_some_and(|active| active.kind == Some(MaterialKind::PowerPoint)),
+            participants: self
+                .service
+                .active()
+                .map(|active| {
+                    active
+                        .participants
+                        .values()
+                        .map(|participant| {
+                            (
+                                participant.agent_id.clone(),
+                                DispatchParticipant {
+                                    agent_id: participant.agent_id.clone(),
+                                    display_mode: participant.display_mode,
+                                    animation_sync: participant.animation_sync,
+                                },
+                            )
+                        })
+                        .collect()
                 })
-                .collect(),
+                .unwrap_or_default(),
             sessions: registry
                 .agents()
                 .iter()
                 .map(|record| (record.agent_id.clone(), record.session_id))
                 .collect(),
         };
+        let mut early_failures = Vec::new();
+        let mut close = Vec::with_capacity(plan.close.len());
+        for command in &plan.close {
+            match self.service.track_presentation(
+                &command.agent_id,
+                command.session_id,
+                command.show_id,
+                command.operation_id,
+                PendingPresentationKind::Close,
+                now + PRESENTATION_CLOSE_TIMEOUT,
+            ) {
+                Ok(()) => close.push(command.clone()),
+                Err(error) => early_failures.push(DispatchFailure {
+                    kind: "close",
+                    agent_id: command.agent_id.clone(),
+                    operation_id: command.operation_id,
+                    show_id: command.show_id,
+                    error,
+                    video_failure: false,
+                }),
+            }
+        }
+        let mut open = Vec::with_capacity(plan.open.len());
+        let mut transition_open = Vec::with_capacity(plan.transition_open.len());
+        for (kind, commands, accepted) in [
+            ("open", &plan.open, &mut open),
+            ("transition", &plan.transition_open, &mut transition_open),
+        ] {
+            for command in commands {
+                match self.service.track_presentation(
+                    &command.agent_id,
+                    command.session_id,
+                    command.show_id,
+                    command.operation_id,
+                    PendingPresentationKind::Open,
+                    now + PRESENTATION_OPEN_TIMEOUT,
+                ) {
+                    Ok(()) => accepted.push(command.clone()),
+                    Err(error) => early_failures.push(DispatchFailure {
+                        kind,
+                        agent_id: command.agent_id.clone(),
+                        operation_id: command.operation_id,
+                        show_id: command.show_id,
+                        error,
+                        video_failure: false,
+                    }),
+                }
+            }
+        }
+        #[cfg(test)]
+        let test_sink = self.test_dispatch_sink.clone();
         let sink = self
             .handle
             .as_deref()
             .map(|handle| handle as &dyn FleetCommandSink);
-        let result = execute_actions(
-            &plan.close,
-            &plan.open,
-            &plan.transition_open,
+        #[cfg(test)]
+        let sink = test_sink
+            .as_deref()
+            .map(|sink| sink as &dyn FleetCommandSink)
+            .or(sink);
+        let mut result = execute_actions(
+            &close,
+            &open,
+            &transition_open,
             &plan.media,
             &plan.native_actions,
             &plan.video,
@@ -2180,6 +2246,7 @@ impl ShowRuntime {
             &view,
             sink,
         );
+        result.failures.extend(early_failures);
         self.last_media_dispatch_failed = result
             .failures
             .iter()
@@ -2210,48 +2277,45 @@ impl ShowRuntime {
         }
         if !plan.close.is_empty() {
             for command in &plan.close {
-                if result.failures.iter().any(|failure| {
+                if let Some(failure) = result.failures.iter().find(|failure| {
                     failure.kind == "close"
                         && failure.agent_id == command.agent_id
                         && failure.operation_id == command.operation_id
                 }) {
+                    self.service.cancel_presentation(
+                        &command.agent_id,
+                        command.session_id,
+                        command.show_id,
+                        command.operation_id,
+                    );
                     self.service.on_retired_close_failed(command, now);
                     self.service.on_close_timeout(
                         &command.agent_id,
                         command.session_id,
                         command.show_id,
-                        "не удалось отправить Close; результат не подтверждён".into(),
-                    );
-                } else {
-                    self.pending_presentations.insert(
-                        (command.agent_id.clone(), command.operation_id),
-                        PendingPresentation {
-                            session_id: command.session_id,
-                            show_id: command.show_id,
-                            kind: PendingKind::Close,
-                            result_deadline: now + PRESENTATION_CLOSE_TIMEOUT,
-                        },
+                        format!(
+                            "не удалось отправить Close; результат не подтверждён: {}",
+                            failure.error
+                        ),
                     );
                 }
             }
         }
         for command in plan.open.iter().chain(plan.transition_open.iter()) {
-            if result.failures.iter().any(|failure| {
+            if let Some(failure) = result.failures.iter().find(|failure| {
                 (failure.kind == "open" || failure.kind == "transition")
                     && failure.agent_id == command.agent_id
                     && failure.operation_id == command.operation_id
             }) {
-                continue;
+                self.service.cancel_presentation(
+                    &command.agent_id,
+                    command.session_id,
+                    command.show_id,
+                    command.operation_id,
+                );
+                self.service
+                    .open_dispatch_failed(command, failure.error.clone());
             }
-            self.pending_presentations.insert(
-                (command.agent_id.clone(), command.operation_id),
-                PendingPresentation {
-                    session_id: command.session_id,
-                    show_id: command.show_id,
-                    kind: PendingKind::Open,
-                    result_deadline: now + PRESENTATION_OPEN_TIMEOUT,
-                },
-            );
         }
         for failure in &result.failures {
             presentator_diagnostics::jlog!(
@@ -2513,22 +2577,12 @@ fn emergency_view(reset: &EmergencyReset) -> EmergencyResetView {
     }
 }
 
-fn presentation_completed(status: &PresentationStatus, kind: PendingKind) -> bool {
-    match kind {
-        PendingKind::Open => matches!(
-            status.phase,
-            PresentationPhase::Shown | PresentationPhase::Failed | PresentationPhase::Idle
-        ),
-        PendingKind::Close => matches!(
-            status.phase,
-            PresentationPhase::Idle | PresentationPhase::Failed
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use presentator_fleet::protocol::PresentationStatus;
+
+    mod agent_session_tests;
 
     fn reset(target_state: Option<&str>, local_state: Option<&str>) -> EmergencyReset {
         let now = Instant::now();
@@ -2700,22 +2754,34 @@ mod tests {
     fn reset_retains_dispatched_operations_until_terminal_or_deadline() {
         let (effects, _rx) = std::sync::mpsc::sync_channel(1);
         let mut runtime = ShowRuntime::new(effects);
-        runtime.pending_presentations.insert(
-            ("a".into(), 100),
-            PendingPresentation {
+        runtime.service.start_with_modes(
+            5,
+            FileMeta { sha256: "a".repeat(64), size: 1, name: "deck.pptx".into() },
+            vec![ParticipantSeed {
+                agent_id: "a".into(),
                 session_id: 3,
                 show_id: 10,
-                kind: PendingKind::Open,
-                result_deadline: Instant::now() + Duration::from_secs(1),
-            },
+                slide_sync: true,
+                chairman_control: false,
+                chairman_ack: false,
+            }],
+            &BTreeMap::new(),
         );
+        runtime.service.track_presentation(
+            "a",
+            3,
+            10,
+            100,
+            PendingPresentationKind::Open,
+            Instant::now() + Duration::from_secs(1),
+        ).unwrap();
         runtime.pending_effects.insert(500, PendingEffect {
             generation: 7,
             kind: "open".into(),
             deadline: Instant::now() + Duration::from_secs(1),
         });
         runtime.force_reset_show(&AgentRegistry::default(), Instant::now());
-        assert!(runtime.pending_presentations.contains_key(&("a".into(), 100)));
+        assert_eq!(runtime.service.pending_presentation_count(), 1);
         assert!(runtime.pending_effects.contains_key(&500));
     }
 

@@ -785,10 +785,13 @@ fn run_in(dir: &std::path::Path, state_path: std::path::PathBuf) -> Result<Strin
             participants: after_goto
                 .participants
                 .values()
-                .map(|participant| crate::show_dispatch::DispatchParticipant {
-                    agent_id: participant.agent_id.clone(),
-                    display_mode: participant.display_mode,
-                    animation_sync: participant.animation_sync,
+                .map(|participant| {
+                    let participant = crate::show_dispatch::DispatchParticipant {
+                        agent_id: participant.agent_id.clone(),
+                        display_mode: participant.display_mode,
+                        animation_sync: participant.animation_sync,
+                    };
+                    (participant.agent_id.clone(), participant)
                 })
                 .collect(),
             sessions: after_goto
@@ -6164,6 +6167,16 @@ impl crate::show_dispatch::FleetCommandSink for RecordingSink {
             operation_id,
             show_id,
         });
+        Ok(())
+    }
+
+    fn force_reset(
+        &self,
+        _agent_id: &str,
+        _session_id: u64,
+        _operation_id: u64,
+        _show_id: u64,
+    ) -> Result<(), String> {
         Ok(())
     }
 

@@ -968,6 +968,77 @@ impl ShowService {
         self.mutate().authorize_session(agent_id, session_id);
     }
 
+    pub(crate) fn track_presentation(
+        &mut self,
+        agent_id: &str,
+        session_id: u64,
+        show_id: u64,
+        operation_id: u64,
+        kind: crate::agent_session::PendingPresentationKind,
+        result_deadline: Instant,
+    ) -> Result<(), String> {
+        self.mutate().track_presentation(
+            agent_id,
+            session_id,
+            show_id,
+            operation_id,
+            kind,
+            result_deadline,
+        )
+    }
+
+    pub(crate) fn cancel_presentation(
+        &mut self,
+        agent_id: &str,
+        session_id: u64,
+        show_id: u64,
+        operation_id: u64,
+    ) -> bool {
+        self.mutate()
+            .cancel_presentation(agent_id, session_id, show_id, operation_id)
+    }
+
+    pub(crate) fn complete_presentation(
+        &mut self,
+        agent_id: &str,
+        status: &presentator_fleet::protocol::PresentationStatus,
+    ) -> bool {
+        self.mutate().complete_presentation(status, agent_id)
+    }
+
+    pub(crate) fn reject_presentation(
+        &mut self,
+        agent_id: &str,
+        session_id: u64,
+        show_id: u64,
+        operation_id: u64,
+    ) -> bool {
+        self.mutate()
+            .reject_presentation(agent_id, session_id, show_id, operation_id)
+    }
+
+    pub(crate) fn expire_pending_presentations(
+        &mut self,
+        now: Instant,
+    ) -> Vec<crate::agent_session::ExpiredPresentation> {
+        if self.coordinator.pending_presentation_count() == 0 {
+            return Vec::new();
+        }
+        self.mutate().expire_pending_presentations(now)
+    }
+
+    pub(crate) fn clear_pending_presentations(&mut self) {
+        self.mutate().clear_pending_presentations();
+    }
+
+    pub(crate) fn open_dispatch_failed(&mut self, command: &OpenCommand, error: String) {
+        self.mutate().open_dispatch_failed(command, error);
+    }
+
+    pub(crate) fn pending_presentation_count(&self) -> usize {
+        self.coordinator.pending_presentation_count()
+    }
+
     pub fn on_status_reconciled(
         &mut self,
         agent_id: &str,

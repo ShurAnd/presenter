@@ -274,6 +274,14 @@ OWNER PENDING. Далее последовательно выполняются 
 
 ### 15.6 — Independent AgentSession
 
+**Состояние:** реализовано. `Participant` преобразован в `AgentSession` без второй state machine;
+observed/session/navigation/recovery и bounded Open/Close pending принадлежат объекту конкретного
+участника. ShowRuntime только резервирует/завершает операции через ShowService и исполняет планы Fleet.
+Reconnect инвалидирует stale network pending своего Agent, сохраняя desired ShowId/mode и retired evidence.
+Start использует один planning snapshot и адресные HashMap lookup. A01–A25 и 1/2/10/24/50 simulations
+проверяют независимые ACK, timeout, reconnect, Reset/Restore, overflow и отсутствие накопления.
+Visual Lab дополнена сценарием `agent-session`; физическая приёмка остаётся отдельной.
+
 - **Цель/границы:** отдельный observed/pending/session/reconnect owner на Agent; чистые state objects на
   существующем Application Runtime, без actor thread на устройство.
 - **Зависимости:** №15.5.5.

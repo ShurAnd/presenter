@@ -1,4 +1,5 @@
 use super::*;
+use presentator_fleet::protocol::MediaObjectStatus;
 
     fn file() -> FileMeta {
         FileMeta { sha256: "a".repeat(64), size: 1, name: "deck.pptx".into() }

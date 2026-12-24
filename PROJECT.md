@@ -59,7 +59,7 @@ manifest содержит раздельные readiness, `PASS/RECOVERED/FAIL/U
 историю нарушений. Native Close проверяет состояние документа после `View.Exit` и не вызывает
 `Saved/Close` для подтверждённо закрытого документа; реальный зависший COM остаётся Unconfirmed.
 
-`run_visual_tests.ps1` запускает quick/dual-pse/render/lifecycle/full JSON-сценарии через Application API;
+`run_visual_tests.ps1` запускает quick/dual-pse/agent-session/render/lifecycle/full JSON-сценарии через Application API;
 стандартный состав — PSE, Native, PSE.
 Lab-only capture сохраняет PNG и render evidence с material/show/generation/page/frame identity;
 assertions дополняют видимость проверками содержимого, качества и generation. `results.json`,
@@ -109,10 +109,14 @@ Stop, Close и поздние callbacks не должны влиять на сл
 Audio, Scene и Vinteo services. GUI отправляет команды и читает snapshots/events,
 но не владеет COM, Fleet, файлами или показом.
 
-`ShowCoordinator` — единственный владелец активной группы, desired/observed position,
-участников, retired runtimes, Native/PSE, Chairman, recovery и Restore.
+`ShowCoordinator` — единственный владелец активной группы, desired position,
+состава участников, retired runtimes, Chairman и групповых Restore/Reset решений.
+`AgentSession` (`agent_session.rs`) принадлежит каждому участнику и хранит его SessionId/ShowId,
+online/phase, фактические material/mode/position, navigation/recovery, Open/Close deadlines и ошибку.
+Общей изменяемой pending-map в ShowRuntime больше нет; snapshots остаются read-only projections.
 Локальный FIFO и per-Agent bounded queues отделяют быстрый ввод от медленных устройств.
-Absolute recovery используется вместо replay устаревших relative actions.
+Absolute recovery используется вместо replay устаревших relative actions. Групповой Start принимает
+решение по одному planning snapshot и отправляет адресные Open одним планом без ожидания ACK.
 
 Повторный Start текущего материала идемпотентен. Close ограничен по времени и может
 завершиться честным Unconfirmed. ForceReset инвалидирует старый lifecycle, отзывает

@@ -6,9 +6,39 @@ Application Runtime исполняет команды в отдельном пр
 COM/filesystem/network вызовы напрямую. `PlaybackRuntime` владеет локальным open/close,
 generation и handoff; `ShowRuntime` делегирует группу единственному `ShowCoordinator`.
 
-Координатор хранит desired target, observed participant state, selected/active/retired,
-Native/PSE режимы, Chairman, operation progress и recovery. Независимых
-одновременных групп нет. Controller не является участником Fleet.
+Координатор хранит desired target, состав активной/retired группы, выбранные Native/PSE режимы,
+Chairman и групповые Restore/Reset решения. Каждый удалённый участник имеет собственный
+`AgentSession`; независимых одновременных групп нет. Controller не является участником Fleet.
+
+## AgentSession и независимые операции
+
+`crates/presentator-application/src/agent_session.rs` — чистый изменяемый объект конкретного
+участника. Он владеет AgentId/SessionId/ShowId, online и прикладной фазой, фактическими
+material/display mode/position, navigation/recovery state, последней ошибкой и ограниченным
+набором ожидающих Open/Close с индивидуальными OperationId/deadline. Retired AgentSession хранит
+только evidence прежнего физического показа. `Participant` — compatibility alias, не второй объект.
+Конфигурация/next preference остаётся групповой настройкой, network registry — у Fleet, а COM/HWND/
+WebView2/player resources — у Supervisor и StageHost на Agent.
+
+Входящий путь: `FleetEvent → ShowRuntime → ShowService → ShowCoordinator → AgentSession`.
+Статус сначала проходит registry/session/ShowId/material/state_seq guards, затем меняет только своего
+владельца и возвращает NavigationPlan. Исходящий путь: пользовательский intent или recovery →
+NavigationPlan → `ShowRuntime::dispatch_plan` → `FleetCommandSink` → bounded ControllerHandle.
+До отправки Open/Close резервируется операция в AgentSession; transport error/overflow отменяет
+резервацию и записывает адресный Failed/Unconfirmed. Отправка других получателей продолжается,
+сетевого ACK внутри обхода группы нет.
+
+Open ожидает terminal observation до 120 с, Close — до 45 с, навигация использует прежние 5 с.
+На один логический показ допускается не более 8 Open/Close pending; Full не вытесняет старую операцию
+и не превращается в Accepted/Completed. Новая SessionId инвалидирует только stale network pending
+этого Agent. Desired ShowId/mode и неподтверждённые physical resource records сохраняются, recovery
+использует absolute position и не повторяет Next/Previous/triggers/hyperlinks/media actions.
+Duplicate/late ACK завершает запись только при полном session/show/operation совпадении.
+
+Snapshots создаются как read-only projections и публикуются через существующий dirty/revision путь.
+Dispatcher не клонирует ShowSnapshot. Групповой Start использует один planning snapshot, один индекс
+Fleet registry и один батч Open: число адресных lookup линейно по участникам, полный clone в цикле
+отсутствует. Потоки/Runtime на Agent не создаются.
 
 ## PlayerSlot и evidence
 

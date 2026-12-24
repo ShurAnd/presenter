@@ -39,6 +39,23 @@ Supervisor mailbox до обычного Agent Runtime poll. Callback испол
 блокирующий player call не прерывается in-process и получает честный Unconfirmed при отсутствии
 фактического release.
 
+### Application AgentSession поверх Fleet session
+
+Fleet registry остаётся авторитетным владельцем сетевого AgentRecord, authorization и текущей
+transport SessionId. Application `AgentSession` хранит прикладную привязку этой SessionId к ShowId,
+observed state и pending Open/Close; сетевые handles, HMAC, heartbeat и reconnect worker туда не
+копируются. `AgentActivity` новой сессии проходит `authorize_session`, отзывает native/media и
+network pending старой сессии только этого Agent и создаёт существующий recovery request по мере
+необходимости. `AgentOffline` не является Closed/ResourceReleased.
+
+PresentationState и PresentationRejected завершают ожидание только при совпадении AgentId,
+SessionId, ShowId и OperationId. Поздний ACK старой сессии или старого ShowId не меняет новую
+AgentSession. Open/Close отправляются адресно через неблокирующий ControllerHandle; отказ одного
+получателя возвращается в его AgentSession, остальные команды плана исполняются. Групповой Start
+использует один planning snapshot и не ждёт ACK между получателями. ForceReset проходит тот же
+внутренний FleetCommandSink, а его групповой emergency journal отличает confirmed, failed,
+unavailable и unconfirmed targets без общего ложного успеха.
+
 ## Синхронизация материалов
 
 Controller — единственный источник списка материалов. SyncService формирует desired set,

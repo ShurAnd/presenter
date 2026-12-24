@@ -1,6 +1,6 @@
 # Architecture v3 — аудит отказоустойчивости и технический проект
 
-Статус: аудит исходного состояния и проект дальнейшей миграции; реализация №15.1–15.5 отмечена в §2.1–2.7.
+Статус: аудит исходного состояния и проект дальнейшей миграции; реализация №15.1–15.6 отмечена в §2.1–2.8.
 База аудита: `1c38a369c05c2f346e4a862594095c3406e6579d`, ветка `v3.2`.
 Версии Application API 1, Fleet Protocol 4, `.fleet` 2 и `.presentatorpack` 1 сохраняются.
 
@@ -205,6 +205,23 @@ outcome не запускает действие повторно. OOXML→Nativ
   аппаратной приёмкой/roadmap; Supervisor сам и in-process backend нельзя принудительно
   реанимировать при hard hang.
 
+### 2.8. Состояние после реализации №15.6
+
+- `Participant` эволюционировал в чистый per-Agent `AgentSession`. Ему принадлежат session/show
+  binding, observed material/mode/phase/position, navigation/recovery, ошибки и bounded Open/Close
+  operations с индивидуальными deadline. Общая изменяемая `ShowRuntime::pending_presentations`
+  удалена; compatibility alias и snapshots не содержат самостоятельного business state.
+- FleetEvent применяется через ShowService к одному AgentSession с identity guards. Dispatcher до
+  отправки резервирует операцию владельца; timeout, transport rejection и per-Agent Full не отменяют
+  команды здоровых участников и не создают ложный terminal. Новый SessionId инвалидирует только
+  stale network pending этого Agent, retired physical evidence сохраняется.
+- Групповой Start использует один planning snapshot, индекс registry и адресные HashMap lookup,
+  без полного clone на участника. Детерминированные A01–A25 и 1/2/10/24/50 simulations используют
+  production Coordinator/Runtime/dispatch. Visual Lab `agent-session` добавляет реальный disconnect,
+  продолжение работы двух Agent, новую SessionId, Restore и индивидуальный Reset.
+- Границы прежние: общий Runtime и Fleet Controller остаются SPOF; DesiredShowState, unified
+  reconciliation, независимый Emergency Controller и process isolation относятся к №15.7–15.12.
+
 ## 3. Фактическая архитектура
 
 ### 3.1. Направления зависимостей и обратные пути
@@ -260,8 +277,8 @@ transport snapshot → FleetService registry → ShowCoordinator session → tra
 | Event delivery | `EventHubInner`, per-subscriber очереди (`event_dispatch.rs:70`) | Runtime→512 channel→Legacy/subscribers→snapshot | Subscriber 1..1024; overflow→EventGap→resync (`event_dispatch.rs:38`) | Медленный frontend не останавливает Runtime; слабое место — не доставка, а работа самого Runtime |
 | Platform effects | Pending effects в Runtime/Playback/Show; `TrustedEffectDispatcher.pending` (`crates/presentator-api/src/trusted.rs:151`) | Runtime→EffectHost→Stage/Ooxml/material workers→Runtime | Effect 64, Stage 64, material 64; cancel/deadline перед исполнением (`composition.rs:177`) | Синхронный adapter может задержать весь EffectHost; `EffectHost.stop()` делает join (`composition.rs:104`) |
 | ShowService | Транзакции/revision и read-only Deref единственного Coordinator (`show.rs:185`) | Только Application Runtime; команды Coordinator→NavigationPlan | Clone Coordinator для rollback (`show.rs:280`); нет собственного IO | Не второй владелец в production, но snapshot в debug содержит transitional test coordinator (`show.rs:122`) |
-| ShowRuntime | Fleet dispatch, pending presentations/effects, emergency (`show_runtime.rs:103`) | Application Runtime; NavigationPlan→ControllerHandle; FleetEvent→Coordinator | Open 120 с (+90 с Raster), Close 45 с, Reset 5 с (`show_runtime.rs:35`, `54`) | Slow Agent не ждётся синхронно; глобальные pending/emergency maps и общий transport остаются SPOF |
-| ShowCoordinator | Active group, desired target, observed Participant, retired, Chairman, Restore (`show_coordinator.rs:1177`, `1974`) | Чистая синхронная state machine в Runtime; input intent/status→NavigationPlan | Без собственных blocking IO; navigation 5 с, Close 45 с, recovery максимум 3 Open (`show_coordinator.rs:32`) | Ошибка/паника в ней поражает Runtime; 11 598 строк смешивают несколько lifecycle |
+| ShowRuntime | Fleet dispatch, effects и emergency journal (`show_runtime.rs`) | Application Runtime; NavigationPlan→ControllerHandle; FleetEvent→Coordinator/AgentSession | Open 120 с и Close 45 с принадлежат AgentSession, Reset 5 с | Slow Agent не ждётся синхронно; общий transport и групповой emergency journal остаются SPOF |
+| ShowCoordinator | Active group, desired target, AgentSession/retired, Chairman, Restore (`show_coordinator.rs`) | Чистая синхронная state machine в Runtime; input intent/status→NavigationPlan | Без собственных blocking IO; navigation 5 с, recovery максимум 3 Open | Ошибка/паника в общем Runtime поражает группу; per-Agent отказы не меняют чужие AgentSession |
 | PlaybackRuntime | Локальный current/pending_open/closing/suppression/generation (`playback_runtime.rs:110`) | Application Runtime→PlatformEffect→Stage/Ooxml | Open 120 с, Close 45 с, control 5 с; cancel до adapter call (`playback_runtime.rs:28`) | Unconfirmed сохраняется и не даёт silently reopen; отказ от конфликтующего ресурса без supervisor невозможен |
 | Material/Event | Список, пути, SHA, preparation/readiness; `MaterialService.records`, `EventService` (`materials.rs:110`) | Runtime→MaterialEffect→2 Tauri material workers→result reserve | Preparation slot 120 с; cancel меняет generation, уже выполняющийся IO не прерывается (`material_runtime.rs:140`) | Error материала не обязан останавливать другие; worker зависает до внешнего вызова, slot получает timeout, но ресурс остаётся unknown |
 | Preview / Raster | Preview target/selection/thumbnail needs; `PreviewService`, `RasterService` (`preview.rs:128`) | Runtime read-only plan→PreviewHost 30-мс loop→PreviewWorker/PdfPreview/PPT preview | Preview generation отбрасывает stale; отмена best effort (`src/ui/tauri/preview_host.rs:66`) | `PreviewService.error` не используется Start planning; зависший thumbnail не должен запрещать remote Start, но общий PPT COM связывает preview с Native |
@@ -292,16 +309,16 @@ transport snapshot → FleetService registry → ShowCoordinator session → tra
 |---|---|---|
 | `RuntimeInstanceId` | ApplicationHandle / AgentRuntimeHandle (`runtime.rs:179`, `src/ui/agent/runtime.rs:431`) | API requests, frontend snapshots, PSE requests; stale identity отбрасывается |
 | `GroupId` | `ActiveShow.group_id` | PlaybackRuntime identity, Stage lease, PSE operation; группа одна |
-| `ShowId` | ShowCoordinator Participant после Start; process allocator `next_presentation_id` (`show.rs:25`) | AgentPresentation, PSE Lease, frontend session, retired map; Agent использует собственный `com_gen` для различения restart |
-| `OperationId` | Создатель команды/Runtime OperationRegistry | Coordinator pending/inflight/native tracking, ShowRuntime pending, Agent status/flights, PSE effect; `0` ещё используется как специальное значение Close/recovery |
+| `ShowId` | ShowCoordinator AgentSession после Start; process allocator `next_presentation_id` (`show.rs`) | AgentPresentation, PSE Lease, frontend session, retired map; Agent использует собственный `com_gen` для различения restart |
+| `OperationId` | Создатель команды/Runtime OperationRegistry | AgentSession pending/recovery, group intent ledgers, emergency journal, Agent status/flights, PSE effect; `0` ещё используется как специальное значение Close/recovery |
 | `SessionId` | Fleet session + FleetService registry | Coordinator.authorized, Participant.session_id, AgentHandle.current_session, AgentShow.last_command_session; копии требуют reconcile, а не независимого выбора |
 | `EngineGeneration` | PlaybackRuntime локально; AgentShow.next_com_gen на Agent | ActiveShow.local_engine_generation, Stage lease, PSE lease/player operations; identity guards обязательны |
 | Material identity | MaterialService SHA/size/name | ActiveShow.material, Participant.actual_material, AgentPresentation.file, PSE lease; SHA остаётся главным content identity |
 | `AuthorityEpoch` | ShowCoordinator | ChairmanAuthorityState, AgentShow authority, PSE lease/interactions; не смешивать с intent_seq |
 | `current/finishing/queued_open` | AgentShow | PseBridge lease/player и реальные windows создают дополнительные состояния; это источник нескольких подтверждённых дефектов |
 | `retired` | ShowCoordinator | ShowRuntime pending_close, AgentShow.finishing, adapter ledger; удалять дубли только после эквивалентных доказательств |
-| `desired/observed position` | ShowCoordinator.ActiveShow target и Participant observations | PlaybackRuntime target/position, AgentShow status, OOXML Adapter state; observation не должно само становиться новым пользовательским intent |
-| Deadlines | Владелец соответствующей операции | ActiveShow.close, Participant pending/recovery, ShowRuntime pending/emergency, PlaybackRuntime, Agent flights/resets; timeout не освобождает ресурс |
+| `desired/observed position` | ShowCoordinator.ActiveShow target и AgentSession observations | PlaybackRuntime target/position, AgentShow status, OOXML Adapter state; observation не должно само становиться новым пользовательским intent |
+| Deadlines | Владелец соответствующей операции | ActiveShow.close, AgentSession pending/recovery, emergency journal, PlaybackRuntime, Agent flights/resets; timeout не освобождает ресурс |
 | `active`, `stage_visible`, `bg_shown` | AgentShow | NativeStage.visible/painted и Win32 actual state; `is_painted` не равно доказанной видимости/отсутствию перекрытия |
 
 Нельзя удалять identity guards ради упрощения. Нужно уменьшить число решений, принимаемых копиями:

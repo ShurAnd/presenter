@@ -102,6 +102,14 @@ pub trait FleetCommandSink {
         show_id: u64,
     ) -> Result<(), String>;
 
+    fn force_reset(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+    ) -> Result<(), String>;
+
     fn chairman_authority(
         &self,
         agent_id: &str,
@@ -257,6 +265,21 @@ impl FleetCommandSink for ControllerHandle {
         )
     }
 
+    fn force_reset(
+        &self,
+        agent_id: &str,
+        session_id: u64,
+        operation_id: u64,
+        show_id: u64,
+    ) -> Result<(), String> {
+        self.force_reset_presentation(
+            agent_id.to_string(),
+            session_id,
+            operation_id,
+            show_id,
+        )
+    }
+
     fn chairman_authority(
         &self,
         agent_id: &str,
@@ -291,13 +314,13 @@ pub struct DispatchParticipant {
 pub struct DispatchView {
     pub ppt_closing: bool,
     pub powerpoint: bool,
-    pub participants: Vec<DispatchParticipant>,
+    pub participants: HashMap<String, DispatchParticipant>,
     pub sessions: HashMap<String, u64>,
 }
 
 impl DispatchView {
     fn participant(&self, agent_id: &str) -> Option<&DispatchParticipant> {
-        self.participants.iter().find(|participant| participant.agent_id == agent_id)
+        self.participants.get(agent_id)
     }
 }
 

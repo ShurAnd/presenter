@@ -159,6 +159,7 @@ Application API или Fleet Protocol.
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite quick
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite dual-pse
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite agent-session -Configuration Release
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite render
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite lifecycle
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite full -Configuration Release
@@ -170,7 +171,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_production_re
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test_production_render.ps1 -File .\tests\fixtures\3.0\image_1920x1080.png -RunId prod-image
 ```
 
-`quick`, `dual-pse`, `render`, `lifecycle`, `full`, `switching-stress` и `performance` — JSON в
+`quick`, `dual-pse`, `agent-session`, `render`, `lifecycle`, `full`, `switching-stress` и `performance` — JSON в
 `tests/fixtures/visual-lab/`. `-Build` выполняет одну сборку перед запуском; без него бинарники
 не пересобираются. `full` объединяет quick/render/lifecycle, добавляет последовательности
 мерцания, Video motion, 21 переключение и negative control. `switching-stress` разворачивается
@@ -180,6 +181,12 @@ Close/Reset/Restore/reconnect и resource samples на initial, после пе�
 только `SelectPreviewMaterial` и не создаёт Show/players, что позволяет изолировать Controller preview.
 `dual-pse` использует двух независимых PSE и Native: сравнивает кадр PSE, выполняет навигацию,
 индивидуальный Reset/Restore, reconnect второго PSE, PPTX→PDF→Image→PPTX, Group Reset и release.
+`agent-session` отключает один PSE через LabManager, исключает его из текущего участия и продолжает
+Next и Image на здоровых PSE/Native. После восстановления процесса runner требует новую ненулевую
+Fleet SessionId, сохраняет прежнюю/новую identity в StepEvidence и выполняет явный Restore текущего
+материала. Затем проверяются PDF, индивидуальный Reset без остановки двух других Agent, повторный
+Restore, групповой Close и Background/release. При смене `show_enabled` Lab пересчитывает ожидаемый
+активный набор только для своих assertions; production participation и Application API не меняются.
 Для короткой серии используется `-Suite switching-stress -Transitions 20`; сохранённый сценарий
 без параметра по-прежнему выполняет 100 переходов.
 `performance` выполняет три 10-секундных idle измерения после прогрева. `fault-injection`
