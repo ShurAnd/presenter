@@ -114,6 +114,10 @@ Audio, Scene и Vinteo services. GUI отправляет команды и чи
 `AgentSession` (`agent_session.rs`) принадлежит каждому участнику и хранит его SessionId/ShowId,
 online/phase, фактические material/mode/position, navigation/recovery, Open/Close deadlines и ошибку.
 Общей изменяемой pending-map в ShowRuntime больше нет; snapshots остаются read-only projections.
+`reconciliation.rs` сравнивает read-only Desired/Observed projections и возвращает identity-bound план
+без IO. Recovery Open и VideoRecovery используют общий policy; содержательная observed revision не зависит
+от heartbeat/state_seq, автоматический Open ограничен тремя попытками, а Reset/Close имеют monotonic epoch.
+Чужой material не завершает desired Open, неподтверждённый retired Idle не удаляет resource evidence.
 Локальный FIFO и per-Agent bounded queues отделяют быстрый ввод от медленных устройств.
 Absolute recovery используется вместо replay устаревших relative actions. Групповой Start принимает
 решение по одному planning snapshot и отправляет адресные Open одним планом без ожидания ACK.

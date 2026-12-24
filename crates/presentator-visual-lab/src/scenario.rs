@@ -591,4 +591,20 @@ mod tests {
         assert!(steps.iter().any(|step| matches!(step.action, Action::ForceReset { participant: Some(_) })));
         assert!(steps.iter().any(|step| matches!(step.action, Action::Close)));
     }
+
+    #[test]
+    fn reconciliation_fixture_preserves_participation_and_checks_reset_release() {
+        let file: ScenarioFile = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/visual-lab/reconciliation.json"
+        ))
+        .unwrap();
+        validate(&file).unwrap();
+        let steps: Vec<_> = file.scenarios.iter().flat_map(|scenario| &scenario.steps).collect();
+        assert!(steps.iter().any(|step| matches!(step.action, Action::DisconnectAgent { .. })));
+        assert!(steps.iter().any(|step| matches!(step.action, Action::RestoreAgentProcess { .. })));
+        assert!(steps.iter().any(|step| matches!(step.action, Action::Restore { participant: Some(_) })));
+        assert!(steps.iter().any(|step| matches!(step.action, Action::ForceReset { participant: Some(_) })));
+        assert!(steps.iter().all(|step| !matches!(step.action, Action::SetAgentParticipation { .. })));
+        assert!(steps.iter().any(|step| matches!(step.action, Action::Close)));
+    }
 }

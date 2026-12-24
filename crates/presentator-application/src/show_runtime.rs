@@ -296,6 +296,7 @@ impl ShowRuntime {
         }
         self.handle = handle;
         self.generation = generation;
+        self.service.set_runtime_instance(generation);
         self.service.clear_pending_presentations();
         self.return_sent.clear();
         if self.last_effect_status.is_some() {
@@ -695,7 +696,7 @@ impl ShowRuntime {
             targets.len()
         );
         // Pending Agent operations сохраняются до фактического terminal result.
-        let _ = self.service.exclude_participant(agent_id, now);
+        let _ = self.service.force_reset_participant(agent_id, now);
         let _ = self.service.validate_chairman();
         for ((_, show_id), (session_id, display_mode)) in &targets {
             self.reset_excluded.insert(

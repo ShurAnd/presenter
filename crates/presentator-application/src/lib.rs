@@ -27,6 +27,7 @@ pub mod playback_runtime;
 pub mod preview;
 pub mod probe;
 pub mod recovery;
+pub mod reconciliation;
 pub mod runtime;
 pub mod scheduler;
 pub mod show;

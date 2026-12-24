@@ -406,6 +406,7 @@ use presentator_fleet::protocol::MediaObjectStatus;
     mod participants;
         mod video;
     mod reconnect;
+    mod reconciliation;
     mod restore;
     mod chairman;
     mod chairman_recovery;

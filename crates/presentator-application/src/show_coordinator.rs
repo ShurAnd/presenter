@@ -15,6 +15,11 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::agent_session::PendingPresentationKind;
+use crate::reconciliation::{
+    reconcile, material_matches, AnimationGoal, DesiredShowState, ReconciliationDecision,
+    ReconciliationPlan, RecoveryContext, RecoveryPermission,
+    ResourceOrigin, ShowIntent,
+};
 
 use crate::playback::{
     AgentNavigationPhase, AgentNavigationSnapshot, CorrectionReason, EngineGeneration, EngineKind, LocalNavigationOutcome,
@@ -276,7 +281,9 @@ pub struct VideoRecovery {
     pub operation_id: Option<u64>,
     pub attempts: u8,
     pub retry_at: Option<Instant>,
-    pub error: Option<String>
+    pub error: Option<String>,
+    /// Явный Restore разрешает один новый запуск после terminal failure.
+    pub explicit: bool
 }
 
 impl VideoRecovery {
@@ -288,7 +295,8 @@ impl VideoRecovery {
             operation_id: None,
             attempts: 0,
             retry_at: None,
-            error: None
+            error: None,
+            explicit: false
         }
     }
 }
@@ -309,7 +317,9 @@ pub struct RecoveryState {
     pub resume_transition: bool,
     /// Состояние восстановлено после перезапуска Controller. Позволяет один раз
     /// согласовать неизвестный runtime или выдать новому runtime новый show_id.
-    pub restored: bool
+    pub restored: bool,
+    /// Явный Restore/включение разрешает один Open до первого observation.
+    pub explicit: bool
 }
 
 impl RecoveryState {
@@ -324,7 +334,8 @@ impl RecoveryState {
             retry_at: None,
             error: None,
             resume_transition: false,
-            restored: false
+            restored: false,
+            explicit: false
         }
     }
 }
@@ -1643,6 +1654,10 @@ pub struct CloseSummary {
 #[derive(Clone, Debug, Default)]
 pub struct ShowCoordinator {
     selected_targets: HashSet<String>,
+    /// Поколение действующего Runtime/Fleet handle для identity recovery plan.
+    runtime_instance: u64,
+    /// Монотонная граница Close/ForceReset; не зависит от SessionId и wall clock.
+    reset_epoch: u64,
     active: Option<ActiveShow>,
     retired: BTreeMap<(String, u64), RetiredShow>,
     /// Отправленный автоматический Close retired-показа. Повтор в той же
@@ -1678,6 +1693,98 @@ pub struct ShowCoordinator {
 impl ShowCoordinator {
     pub fn selected_targets(&self) -> &HashSet<String> {
         &self.selected_targets
+    }
+
+    pub(crate) fn set_runtime_instance(&mut self, runtime_instance: u64) {
+        self.runtime_instance = runtime_instance;
+    }
+
+    fn desired_state(&self, agent_id: &str) -> Option<DesiredShowState> {
+        let active = self.active.as_ref()?;
+        let participant = active.participants.get(agent_id)?;
+        Some(desired_projection(
+            self.runtime_instance,
+            self.reset_epoch,
+            active,
+            participant,
+        ))
+    }
+
+    pub fn reconciliation_plan(
+        &self,
+        agent_id: &str,
+        material_ready: bool,
+        now: Instant,
+    ) -> Option<ReconciliationPlan> {
+        let desired = self.desired_state(agent_id)?;
+        let active = self.active.as_ref()?;
+        let participant = active.participants.get(agent_id)?;
+        let session_authority = self
+            .authorized
+            .get(agent_id)
+            .is_none_or(|session_id| *session_id == participant.session_id);
+        let observed = participant.observed_state(session_authority);
+        let identity_matches = observed.show_id == Some(participant.show_id)
+            && material_matches(&active.material, observed.material.as_ref());
+        let resource_origin = if identity_matches {
+            ResourceOrigin::Desired
+        } else if let Some(show_id) = observed.show_id {
+            let known = self
+                .retired
+                .get(&(agent_id.to_string(), show_id))
+                .is_some_and(|retired| material_matches(&retired.material, observed.material.as_ref()));
+            if known {
+                ResourceOrigin::KnownPrevious
+            } else if observed.material.is_some() && observed.phase != PresentationPhase::Idle {
+                ResourceOrigin::Foreign
+            } else {
+                ResourceOrigin::Unknown
+            }
+        } else {
+            ResourceOrigin::Unknown
+        };
+        let recovery = participant.recovery.as_ref();
+        let video_recovery = participant.video_recovery.as_ref();
+        let video = active.kind == Some(MaterialKind::Video);
+        let context = RecoveryContext {
+            material_ready,
+            open_requested: if video {
+                video_recovery.is_some_and(|recovery| {
+                    matches!(recovery.phase, VideoRecoveryPhase::WaitingStatus | VideoRecoveryPhase::WaitingMaterial)
+                })
+            } else {
+                recovery.is_some_and(|recovery| recovery.phase == RecoveryPhase::WaitingMaterial)
+            },
+            failed: if video {
+                video_recovery.is_some_and(|recovery| recovery.phase == VideoRecoveryPhase::Failed)
+            } else {
+                recovery.is_some_and(|recovery| recovery.phase == RecoveryPhase::Failed)
+            },
+            explicit_restore: if video {
+                video_recovery.is_some_and(|recovery| recovery.explicit)
+            } else {
+                recovery.is_some_and(|recovery| recovery.explicit)
+            },
+            attempts: if video {
+                video_recovery.map_or(0, |recovery| recovery.attempts)
+            } else {
+                recovery.map_or(0, |recovery| recovery.open_attempts)
+            },
+            retry_at: if video {
+                video_recovery.and_then(|recovery| recovery.retry_at)
+            } else {
+                recovery.and_then(|recovery| recovery.retry_at)
+            },
+            pending_operation: if video {
+                video_recovery.and_then(|recovery| recovery.operation_id)
+            } else {
+                recovery.and_then(|recovery| recovery.operation_id)
+            },
+            resource_origin,
+            waiting_for_resource_release: recovery.is_some_and(|recovery| recovery.restored)
+                && resource_origin == ResourceOrigin::KnownPrevious,
+        };
+        Some(reconcile(&desired, &observed, &context, now))
     }
 
     /// Назначенный дополнительный источник управления, а не эксклюзивный
@@ -3049,6 +3156,7 @@ impl ShowCoordinator {
                         .is_some_and(|recovery| recovery.restored);
                     participant.session_id = session_id;
                     participant.state_seq = 0;
+                    participant.observation_confirmed = false;
                     participant.pending = None;
                     participant.pending_media.clear();
                     participant.inflight = None;
@@ -3130,6 +3238,11 @@ impl ShowCoordinator {
         } else {
             self.selected_targets.remove(agent_id);
         }
+    }
+
+    pub fn force_reset_participant(&mut self, agent_id: &str) -> StartPlan {
+        self.reset_epoch = self.reset_epoch.saturating_add(1).max(1);
+        self.exclude_participant(agent_id)
     }
 
     /// Точечно исключить Agent из активного показа. Использует существующий
@@ -3246,6 +3359,7 @@ impl ShowCoordinator {
         } else {
             participant.recovery = Some(RecoveryState {
                 phase: RecoveryPhase::WaitingMaterial,
+                explicit: true,
                 ..RecoveryState::new(participant.session_id, active.intent_seq)
             });
         }
@@ -3929,6 +4043,8 @@ impl ShowCoordinator {
         next_operation: &mut dyn FnMut() -> u64
     ) -> NavigationPlan {
         let mut plan = NavigationPlan::default();
+        let runtime_instance = self.runtime_instance;
+        let reset_epoch = self.reset_epoch;
         let trusted = self.authorized.get(agent_id) == Some(&status.session_id);
         self.apply_retired_status(agent_id, status, trusted);
         if let Some(reason) = self.validate_chairman() {
@@ -3938,6 +4054,14 @@ impl ShowCoordinator {
         if active.kind != Some(MaterialKind::Video) {
             return plan;
         }
+        let video_desired = active.participants.get(agent_id).map(|participant| {
+            desired_projection(runtime_instance, reset_epoch, active, participant)
+        });
+        let status_resource_origin = if material_matches(&active.material, status.file.as_ref()) {
+            ResourceOrigin::Desired
+        } else {
+            ResourceOrigin::Unknown
+        };
         let Some(participant) = active.participants.get_mut(agent_id) else { return plan };
         if status.show_id != 0 && status.show_id != participant.show_id {
             return plan;
@@ -3970,11 +4094,15 @@ impl ShowCoordinator {
         if status.state_seq != 0 && participant.state_seq > status.state_seq {
             return plan;
         }
-        participant.complete_presentation(status);
+        participant.complete_presentation_for(
+            status,
+            Some((&active.material.sha256, active.material.size)),
+        );
         participant.session_id = status.session_id;
         participant.state_seq = participant.state_seq.max(status.state_seq);
         participant.phase = status.phase;
         participant.online = status.confirmed;
+        participant.observation_confirmed = status.confirmed;
         participant.actual_show_id = (status.show_id != 0).then_some(status.show_id);
         participant.actual_material = status.file.clone();
         participant.focus = status.focus;
@@ -3994,6 +4122,31 @@ impl ShowCoordinator {
         } else if status.phase == PresentationPhase::Idle {
             participant.video.status = None;
         }
+        let video_recovery_decision = if status.phase == PresentationPhase::Idle
+            && !participant.locally_closed
+            && !active.closing
+        {
+            participant.video_recovery.as_ref().map(|recovery| {
+                let desired = video_desired.clone().expect("video participant checked");
+                let observed = participant.observed_state(true);
+                let context = RecoveryContext {
+                    // Существующий Agent Open повторно проверяет локальный кэш;
+                    // этот путь не создаёт отдельный FileSync или network poll.
+                    material_ready: true,
+                    open_requested: true,
+                    failed: recovery.phase == VideoRecoveryPhase::Failed,
+                    explicit_restore: recovery.explicit,
+                    attempts: recovery.attempts,
+                    retry_at: recovery.retry_at,
+                    pending_operation: recovery.operation_id,
+                    resource_origin: status_resource_origin,
+                    waiting_for_resource_release: false,
+                };
+                reconcile(&desired, &observed, &context, now).decision
+            })
+        } else {
+            None
+        };
         let mut video_open = None;
         let mut video_prepared = None;
         if let Some(recovery) = participant.video_recovery.as_mut() {
@@ -4001,21 +4154,28 @@ impl ShowCoordinator {
             recovery.intent_seq = active.intent_seq;
             match status.phase {
                 PresentationPhase::Idle if !participant.locally_closed && !active.closing => {
-                    let retry_due = recovery.retry_at.is_none_or(|at| now >= at);
-                    if recovery.attempts < MAX_RECOVERY_OPENS && retry_due {
-                        let operation_id = next_operation();
-                        recovery.attempts = recovery.attempts.saturating_add(1);
-                        recovery.phase = VideoRecoveryPhase::Opening;
-                        recovery.operation_id = Some(operation_id);
-                        recovery.retry_at = Some(now + RECOVERY_RETRY_DELAY);
-                        recovery.error = None;
-                        video_open = Some(operation_id);
-                        participant.phase = PresentationPhase::Preparing;
-                    } else if recovery.attempts >= MAX_RECOVERY_OPENS && retry_due {
-                        recovery.phase = VideoRecoveryPhase::Failed;
-                        recovery.error =
-                            Some("VideoRuntime не восстановлен после повторных попыток".into());
-                        participant.error = recovery.error.clone();
+                    match video_recovery_decision {
+                        Some(ReconciliationDecision::OpenMaterial) => {
+                            let operation_id = next_operation();
+                            recovery.attempts = recovery.attempts.saturating_add(1);
+                            recovery.phase = VideoRecoveryPhase::Opening;
+                            recovery.operation_id = Some(operation_id);
+                            recovery.retry_at = Some(now + RECOVERY_RETRY_DELAY);
+                            recovery.error = None;
+                            recovery.explicit = false;
+                            video_open = Some(operation_id);
+                            participant.phase = PresentationPhase::Preparing;
+                        }
+                        Some(ReconciliationDecision::RecoveryFailed) => {
+                            recovery.phase = VideoRecoveryPhase::Failed;
+                            recovery.error =
+                                Some("VideoRuntime не восстановлен после повторных попыток".into());
+                            participant.error = recovery.error.clone();
+                        }
+                        _ => {
+                            recovery.phase = VideoRecoveryPhase::WaitingMaterial;
+                            recovery.operation_id = None;
+                        }
                     }
                 }
                 PresentationPhase::Preparing | PresentationPhase::Starting => {
@@ -4034,6 +4194,7 @@ impl ShowCoordinator {
                 }
                 PresentationPhase::Failed => {
                     recovery.phase = VideoRecoveryPhase::Failed;
+                    recovery.operation_id = None;
                     recovery.error = status.error.clone();
                 }
                 PresentationPhase::Closing => {
@@ -4230,6 +4391,7 @@ impl ShowCoordinator {
         participant.total_slides = None;
         participant.focus = PresentationFocus::NotApplicable;
         participant.state_seq = 0;
+        participant.observation_confirmed = false;
         participant.pending = None;
         participant.inflight = None;
         participant.actual_show_id = None;
@@ -4824,6 +4986,9 @@ impl ShowCoordinator {
 
     pub fn close_active(&mut self) -> StartPlan {
         let mut plan = StartPlan::default();
+        if self.active.is_some() {
+            self.reset_epoch = self.reset_epoch.saturating_add(1).max(1);
+        }
         self.restore_operations.clear();
         self.abort_chairman_control("мероприятие завершается");
         self.cancel_native_actions("show closing", None);
@@ -4903,6 +5068,7 @@ impl ShowCoordinator {
         let Some(active) = self.active.take() else {
             return plan;
         };
+        self.reset_epoch = self.reset_epoch.saturating_add(1).max(1);
         let material = active.material.clone();
         let intent_seq = active.intent_seq.saturating_add(1).max(1);
 
@@ -4999,6 +5165,9 @@ impl ShowCoordinator {
         }
         // Возврат использует тот же RecoveryState и назначенный display_mode.
         begin_return(participant, intent_seq);
+        if let Some(recovery) = participant.recovery.as_mut() {
+            recovery.explicit = true;
+        }
         Ok(NavigationPlan::default())
     }
 
@@ -5106,6 +5275,7 @@ impl ShowCoordinator {
                         participant.inflight = None;
                         participant.error = None;
                     }
+                    recovery.explicit = true;
                     true
                 } else if participant.display_transition.is_some() {
                     true
@@ -5120,6 +5290,9 @@ impl ShowCoordinator {
                             && (participant.actual_show_id != Some(participant.show_id) || !material_ok));
                     if wrong_runtime {
                         begin_return(participant, active.intent_seq);
+                        if let Some(recovery) = participant.recovery.as_mut() {
+                            recovery.explicit = true;
+                        }
                         true
                     } else if participant.phase == PresentationPhase::Shown
                         && participant.actual_display_mode != Some(participant.display_mode)
@@ -5308,13 +5481,14 @@ impl ShowCoordinator {
                 continue;
             }
             if recovery_failed {
-                if let Some(operation) = self.restore_operations.get_mut(agent_id) {
-                    operation.result = RestoreResult {
-                        outcome: RestoreOutcome::Impossible,
-                        detail: "VideoRuntime не удалось восстановить; требуется повторная проверка".into()
-                    };
-                }
-                continue;
+                let active = self.active.as_mut().expect("active checked");
+                let participant = active.participants.get_mut(agent_id).expect("participant checked");
+                participant.video_recovery = Some(VideoRecovery {
+                    phase: VideoRecoveryPhase::WaitingMaterial,
+                    explicit: true,
+                    ..VideoRecovery::new(session_id, active.intent_seq, now)
+                });
+                participant.error = None;
             }
             if recovery_opening {
                 if let Some(operation) = self.restore_operations.get_mut(agent_id) {
@@ -5357,7 +5531,8 @@ impl ShowCoordinator {
                     operation_id: Some(operation_id),
                     attempts: 1,
                     retry_at: Some(now + RECOVERY_RETRY_DELAY),
-                    error: None
+                    error: None,
+                    explicit: false
                 });
                 file = active.material.clone();
                 let show_id = participant.show_id;
@@ -5490,6 +5665,9 @@ impl ShowCoordinator {
                     && (participant.actual_show_id != Some(participant.show_id) || !material_ok));
             if wrong_runtime {
                 begin_return(participant, active.intent_seq);
+                if let Some(recovery) = participant.recovery.as_mut() {
+                    recovery.explicit = true;
+                }
                 if let Some(operation) = self.restore_operations.get_mut(&agent_id) {
                     operation.action_required = true;
                 }
@@ -9303,7 +9481,12 @@ impl ShowCoordinator {
             let closing = active.closing;
             let participant = active.participants.get_mut(agent_id).expect("participant checked");
             if !session_matches(participant, status, trusted_session)
-                || !apply_status(participant, status, active.kind)
+                || !apply_status(
+                    participant,
+                    status,
+                    active.kind,
+                    Some((&active.material.sha256, active.material.size)),
+                )
             {
                 return plan;
             }
@@ -9391,8 +9574,9 @@ impl ShowCoordinator {
         let new_ids = controlled_close.then(|| (next_operation(), next_operation()));
         let mut plan = NavigationPlan::default();
         let active = self.active.as_mut()?;
+        let expected_material = (active.material.sha256.as_str(), active.material.size);
         let participant = active.participants.get_mut(agent_id)?;
-        if !apply_status(participant, status, kind) {
+        if !apply_status(participant, status, kind, Some(expected_material)) {
             return Some(plan);
         }
         if !status.confirmed {
@@ -9562,7 +9746,8 @@ impl ShowCoordinator {
         let mut plan = NavigationPlan::default();
         // Один статус может подтвердить освобождение retired A и одновременно
         // дать фактическое состояние для восстановления активной группы B.
-        let retired_release = matches!(status.phase, PresentationPhase::Idle | PresentationPhase::Failed)
+        let retired_release = status.confirmed
+            && matches!(status.phase, PresentationPhase::Idle | PresentationPhase::Failed)
             && self.retired.contains_key(&(agent_id.to_string(), status.show_id));
         let retired_known = self
             .retired
@@ -9574,6 +9759,8 @@ impl ShowCoordinator {
                     .is_none_or(|file| same_material(&retired.material, Some(file)))
             });
         self.apply_retired_status(agent_id, status, trusted_session);
+        let runtime_instance = self.runtime_instance;
+        let reset_epoch = self.reset_epoch;
         let recovery_click = self.active.as_ref().and_then(|active| {
             active.participants.get(agent_id).and_then(|participant| {
                 if active.kind != Some(MaterialKind::PowerPoint) {
@@ -9590,6 +9777,9 @@ impl ShowCoordinator {
             })
         });
         let Some(active) = self.active.as_mut() else { return plan };
+        let desired_before_status = active.participants.get(agent_id).map(|participant| {
+            desired_projection(runtime_instance, reset_epoch, active, participant)
+        });
         let Some(participant) = active.participants.get_mut(agent_id) else { return plan };
         if !session_matches(participant, status, trusted_session) {
             return plan;
@@ -9613,10 +9803,36 @@ impl ShowCoordinator {
             return plan;
         }
         let actual_kind = status.file.as_ref().and_then(|file| MaterialKind::from_name(&file.name)).or(active.kind);
-        if !apply_status(participant, status, actual_kind) {
+        let expected_material = (active.material.sha256.as_str(), active.material.size);
+        let recovery_open_conflict = status.confirmed
+            && status.phase != PresentationPhase::Idle
+            && !material_matches(&active.material, status.file.as_ref())
+            && participant.show_id == status.show_id
+            && participant.recovery.as_ref().is_some_and(|recovery| {
+                recovery.phase == RecoveryPhase::Opening
+                    && recovery.operation_id == Some(status.operation_id)
+            });
+        if !apply_status(participant, status, actual_kind, Some(expected_material)) {
             return plan;
         }
         if !status.confirmed {
+            return plan;
+        }
+        if recovery_open_conflict {
+            participant.error = Some(
+                "Agent подтвердил другой материал для recovery OperationId; желаемый Open не выполнен".into(),
+            );
+            if let Some(recovery) = participant.recovery.as_mut() {
+                recovery.phase = RecoveryPhase::Failed;
+                recovery.operation_id = None;
+                recovery.retry_at = None;
+                recovery.error = participant.error.clone();
+            }
+            jlog!(
+                "[ShowCoordinator] RECOVERY_MATERIAL_CONFLICT agent={agent_id} show={} operation={}",
+                status.show_id,
+                status.operation_id
+            );
             return plan;
         }
         let restored = participant
@@ -9762,6 +9978,33 @@ impl ShowCoordinator {
             if status.error.is_none()
                 && participant.actual_display_mode != Some(participant.display_mode)
             {
+                let decision = desired_before_status.as_ref().map(|desired| {
+                    let mut observed = participant.observed_state(true);
+                    // Подтверждённый Shown актуального material завершает прежний
+                    // Open; старая navigation bookkeeping не является новой целью.
+                    observed.active_operations.clear();
+                    let recovery = participant.recovery.as_ref();
+                    let context = RecoveryContext {
+                        material_ready: true,
+                        open_requested: false,
+                        failed: false,
+                        explicit_restore: recovery.is_some_and(|recovery| recovery.explicit),
+                        attempts: recovery.map_or(0, |recovery| recovery.open_attempts),
+                        retry_at: None,
+                        pending_operation: None,
+                        resource_origin: ResourceOrigin::Desired,
+                        waiting_for_resource_release: false,
+                    };
+                    reconcile(desired, &observed, &context, now).decision
+                });
+                if decision != Some(ReconciliationDecision::RestoreDisplay) {
+                    participant.error = Some("DisplayMode recovery не подтверждён общей policy".into());
+                    if let Some(recovery) = participant.recovery.as_mut() {
+                        recovery.phase = RecoveryPhase::Failed;
+                        recovery.error = participant.error.clone();
+                    }
+                    return plan;
+                }
                 // Runtime продолжает работать в другом режиме. Передаём
                 // управление существующему DisplayTransition, а не открываем
                 // второй runtime параллельно с recovery.
@@ -9939,14 +10182,23 @@ impl ShowCoordinator {
     }
 
     fn apply_retired_status(&mut self, agent_id: &str, status: &PresentationStatus, trusted_session: bool) {
+        if !status.confirmed {
+            return;
+        }
         let key = (agent_id.to_string(), status.show_id);
         let Some(retired) = self.retired.get_mut(&key) else { return };
         let idle_without_file = status.phase == PresentationPhase::Idle && status.file.is_none() && status.confirmed;
         if !same_material(&retired.material, status.file.as_ref()) && !idle_without_file {
             return;
         }
+        let expected_material = (retired.material.sha256.as_str(), retired.material.size);
         if !session_matches(&mut retired.participant, status, trusted_session)
-            || !apply_status(&mut retired.participant, status, MaterialKind::from_name(&retired.material.name))
+            || !apply_status(
+                &mut retired.participant,
+                status,
+                MaterialKind::from_name(&retired.material.name),
+                Some(expected_material),
+            )
         {
             return;
         }
@@ -10060,7 +10312,13 @@ impl ShowCoordinator {
         let target = active.target_slide.index();
         active.participants.values().filter(|participant| {
             participant.online
-                && participant.recovery.as_ref().is_some_and(|recovery| recovery.phase == RecoveryPhase::WaitingMaterial)
+                && if active.kind == Some(MaterialKind::Video) {
+                    participant.video_recovery.as_ref().is_some_and(|recovery| {
+                        matches!(recovery.phase, VideoRecoveryPhase::WaitingStatus | VideoRecoveryPhase::WaitingMaterial)
+                    })
+                } else {
+                    participant.recovery.as_ref().is_some_and(|recovery| recovery.phase == RecoveryPhase::WaitingMaterial)
+                }
         }).map(|participant| OpenCommand {
             agent_id: participant.agent_id.clone(),
             session_id: participant.session_id,
@@ -10096,8 +10354,58 @@ impl ShowCoordinator {
         next_operation: &mut dyn FnMut() -> u64
     ) -> NavigationPlan {
         let mut plan = NavigationPlan::default();
+        let Some(reconciliation) = self.reconciliation_plan(&request.agent_id, true, now) else {
+            return plan;
+        };
+        let current = self.desired_state(&request.agent_id).is_some_and(|desired| {
+            self.active.as_ref().and_then(|active| active.participants.get(&request.agent_id)).is_some_and(|participant| {
+                let session_authority = self
+                    .authorized
+                    .get(&request.agent_id)
+                    .is_none_or(|session_id| *session_id == participant.session_id);
+                reconciliation.is_current(&desired, &participant.observed_state(session_authority))
+            })
+        });
+        if !current
+            || !reconciliation.permits_open(
+                &request.agent_id,
+                request.session_id,
+                request.show_id,
+                request.intent_seq,
+                &request.file,
+            )
+        {
+            if matches!(
+                reconciliation.decision,
+                ReconciliationDecision::ManualRecoveryRequired | ReconciliationDecision::RecoveryFailed
+            ) {
+                if let Some(participant) = self
+                    .active
+                    .as_mut()
+                    .and_then(|active| active.participants.get_mut(&request.agent_id))
+                {
+                    participant.error = Some(reconciliation.reason.into());
+                    if let Some(recovery) = participant.recovery.as_mut() {
+                        recovery.phase = RecoveryPhase::Failed;
+                        recovery.operation_id = None;
+                        recovery.retry_at = None;
+                        recovery.error = Some(reconciliation.reason.into());
+                    }
+                    if let Some(recovery) = participant.video_recovery.as_mut() {
+                        recovery.phase = VideoRecoveryPhase::Failed;
+                        recovery.operation_id = None;
+                        recovery.retry_at = None;
+                        recovery.error = Some(reconciliation.reason.into());
+                    }
+                }
+            }
+            return plan;
+        }
         let Some(active) = self.active.as_mut() else { return plan };
-        if active.closing || active.intent_seq != request.intent_seq || active.material.sha256 != request.file.sha256 {
+        if active.closing
+            || active.intent_seq != request.intent_seq
+            || !material_matches(&active.material, Some(&request.file))
+        {
             return plan;
         }
         let target = active.target_slide.index();
@@ -10110,24 +10418,32 @@ impl ShowCoordinator {
         {
             return plan;
         }
-        let Some(recovery) = participant.recovery.as_mut() else { return plan };
-        if recovery.phase != RecoveryPhase::WaitingMaterial
-            || recovery.intent_seq != request.intent_seq
-            || recovery.retry_at.is_some_and(|deadline| now < deadline)
-            || recovery.open_attempts >= MAX_RECOVERY_OPENS
-        {
-            if recovery.open_attempts >= MAX_RECOVERY_OPENS {
-                recovery.phase = RecoveryPhase::Failed;
-                recovery.error.get_or_insert_with(|| "исчерпаны попытки автоматического восстановления".into());
-            }
-            return plan;
-        }
         let operation_id = next_operation();
-        recovery.phase = RecoveryPhase::Opening;
-        recovery.operation_id = Some(operation_id);
-        recovery.open_attempts = recovery.open_attempts.saturating_add(1);
-        recovery.retry_at = None;
-        recovery.error = None;
+        if active.kind == Some(MaterialKind::Video) {
+            let Some(recovery) = participant.video_recovery.as_mut() else { return plan };
+            if !matches!(recovery.phase, VideoRecoveryPhase::WaitingStatus | VideoRecoveryPhase::WaitingMaterial)
+                || recovery.intent_seq != request.intent_seq
+            {
+                return plan;
+            }
+            recovery.phase = VideoRecoveryPhase::Opening;
+            recovery.operation_id = Some(operation_id);
+            recovery.attempts = recovery.attempts.saturating_add(1);
+            recovery.retry_at = Some(now + RECOVERY_RETRY_DELAY);
+            recovery.error = None;
+            recovery.explicit = false;
+        } else {
+            let Some(recovery) = participant.recovery.as_mut() else { return plan };
+            if recovery.phase != RecoveryPhase::WaitingMaterial || recovery.intent_seq != request.intent_seq {
+                return plan;
+            }
+            recovery.phase = RecoveryPhase::Opening;
+            recovery.operation_id = Some(operation_id);
+            recovery.open_attempts = recovery.open_attempts.saturating_add(1);
+            recovery.retry_at = None;
+            recovery.error = None;
+            recovery.explicit = false;
+        }
         let mut command = request.clone();
         command.operation_id = operation_id;
         command.slide = target.filter(|_| request.display_mode == DisplayMode::Pse);
@@ -10815,6 +11131,53 @@ fn restore_participant_ready(active: &ActiveShow, participant: &Participant) -> 
         && participant.last_status_error.is_none()
 }
 
+fn desired_projection(
+    runtime_instance: u64,
+    reset_epoch: u64,
+    active: &ActiveShow,
+    participant: &AgentSession,
+) -> DesiredShowState {
+    let animation = if active.kind != Some(MaterialKind::PowerPoint) {
+        AnimationGoal::NotApplicable
+    } else if active.local_ooxml && participant.display_mode == DisplayMode::Native {
+        ooxml_recovery_click(active, participant)
+            .map(AnimationGoal::NativeClick)
+            .unwrap_or(AnimationGoal::Unknown)
+    } else if participant.display_mode == DisplayMode::Native {
+        active
+            .target_click
+            .filter(|_| participant.animation_sync)
+            .map(AnimationGoal::NativeClick)
+            .unwrap_or(AnimationGoal::SlideOnly)
+    } else {
+        // PSE semantic step не восстанавливается автоматическим replay.
+        AnimationGoal::SlideOnly
+    };
+    DesiredShowState {
+        runtime_instance,
+        agent_id: participant.agent_id.clone(),
+        group_id: active.group_id,
+        show_id: participant.show_id,
+        material: active.material.clone(),
+        material_kind: active.kind,
+        position: active.target_slide,
+        semantic_step: (participant.display_mode == DisplayMode::Pse)
+            .then_some(active.target_click)
+            .flatten(),
+        animation,
+        display_mode: participant.display_mode,
+        participates: true,
+        intent: if active.closing { ShowIntent::Close } else { ShowIntent::Open },
+        recovery: if participant.locally_closed && participant.recovery.is_none() {
+            RecoveryPermission::ExplicitOnly
+        } else {
+            RecoveryPermission::Automatic
+        },
+        intent_revision: active.intent_seq,
+        reset_epoch,
+    }
+}
+
 fn begin_return(participant: &mut Participant, intent_seq: u64) {
     if participant.recovery.as_ref().is_some_and(|recovery| recovery.phase != RecoveryPhase::Failed) {
         return;
@@ -11130,6 +11493,7 @@ fn session_matches(participant: &mut Participant, status: &PresentationStatus, t
     }
     participant.session_id = status.session_id;
     participant.state_seq = 0;
+    participant.observation_confirmed = false;
     participant.semantic_clicks.clear();
     participant.pending = None;
     participant.pending_media.clear();
@@ -11156,7 +11520,12 @@ fn update_total(group_total: &mut Option<u32>, kind: Option<MaterialKind>, parti
     }
 }
 
-fn apply_status(participant: &mut Participant, status: &PresentationStatus, kind: Option<MaterialKind>) -> bool {
+fn apply_status(
+    participant: &mut Participant,
+    status: &PresentationStatus,
+    kind: Option<MaterialKind>,
+    expected_material: Option<(&str, u64)>,
+) -> bool {
     if status.state_seq != 0 && participant.state_seq > status.state_seq {
         return false;
     }
@@ -11172,6 +11541,7 @@ fn apply_status(participant: &mut Participant, status: &PresentationStatus, kind
     participant.actual_display_mode =
         (status.phase != PresentationPhase::Idle).then_some(status.display_mode);
     participant.online = status.confirmed;
+    participant.observation_confirmed = status.confirmed;
     let previous_position = participant.current_position;
     participant.current_position = current_position;
     if previous_position != current_position {
@@ -11278,7 +11648,7 @@ fn apply_status(participant: &mut Participant, status: &PresentationStatus, kind
             participant.inflight = None;
         }
     }
-    participant.complete_presentation(status);
+    participant.complete_presentation_for(status, expected_material);
     true
 }
 

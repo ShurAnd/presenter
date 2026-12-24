@@ -219,8 +219,11 @@ outcome не запускает действие повторно. OOXML→Nativ
   без полного clone на участника. Детерминированные A01–A25 и 1/2/10/24/50 simulations используют
   production Coordinator/Runtime/dispatch. Visual Lab `agent-session` добавляет реальный disconnect,
   продолжение работы двух Agent, новую SessionId, Restore и индивидуальный Reset.
-- Границы прежние: общий Runtime и Fleet Controller остаются SPOF; DesiredShowState, unified
-  reconciliation, независимый Emergency Controller и process isolation относятся к №15.7–15.12.
+- В №15.7 добавлены read-only Desired/Observed projections и единый чистый ReconciliationPlan.
+  Recovery Open/Video и Display recovery вызывают общую policy; retries ограничены тремя, heartbeat и
+  state_seq не создают работу. Владельцы ActiveShow/AgentSession и API 1/Protocol 4 сохранены.
+- Границы прежние: общий Runtime и Fleet Controller остаются SPOF; декомпозиция ShowController,
+  независимый Emergency Controller и process isolation относятся к №15.8–15.12.
 
 ## 3. Фактическая архитектура
 

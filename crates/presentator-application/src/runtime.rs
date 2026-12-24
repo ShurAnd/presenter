@@ -1924,12 +1924,16 @@ fn plan_auto_start(
     material_id: u64,
     command_id: CommandId,
 ) -> Result<AutoStartPlan, String> {
+    let show = runtime.show.snapshot();
     let mut targets: Vec<String> = registry
         .agents()
         .iter()
         .filter(|agent| {
-            agent.state == presentator_fleet::registry::AgentConnectionState::Online
-                && runtime.participation.show_enabled(&agent.agent_id)
+            let online = agent.state == presentator_fleet::registry::AgentConnectionState::Online;
+            let existing_offline = show.active().is_some_and(|active| {
+                active.participants.contains_key(&agent.agent_id)
+            });
+            runtime.participation.show_enabled(&agent.agent_id) && (online || existing_offline)
         })
         .map(|agent| agent.agent_id.clone())
         .collect();

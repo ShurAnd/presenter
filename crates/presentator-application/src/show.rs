@@ -673,6 +673,10 @@ impl ShowService {
             .include_participant(seed, display_mode, now)
     }
 
+    pub fn force_reset_participant(&mut self, agent_id: &str, _now: Instant) -> StartPlan {
+        self.mutate().force_reset_participant(agent_id)
+    }
+
     pub fn force_finish_active(&mut self) -> StartPlan {
         self.mutate().force_finish_active()
     }
@@ -1034,6 +1038,10 @@ impl ShowService {
             return Vec::new();
         }
         self.mutate().expire_pending_presentations(now)
+    }
+
+    pub(crate) fn set_runtime_instance(&mut self, generation: u64) {
+        self.mutate().set_runtime_instance(generation);
     }
 
     pub(crate) fn clear_pending_presentations(&mut self) {

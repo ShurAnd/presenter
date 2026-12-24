@@ -2,6 +2,7 @@ use super::super::*;
 use crate::agent_session::{
     AgentSession, PendingPresentationKind, MAX_PENDING_PRESENTATIONS_PER_AGENT,
 };
+use crate::reconciliation::ReconciliationDecision;
 use crate::show_coordinator::{DisplayTransitionPhase, RecoveryPhase};
 use presentator_fleet::protocol::{AgentCapabilities, ChairmanAuthorityState, PresentationStatus};
 use presentator_fleet::registry::{AgentConnectionState, AgentRecord};
@@ -1398,5 +1399,46 @@ fn simulated_agent_sessions_1_2_10_24_50_have_linear_start_and_bounded_lifecycle
         assert!(h.runtime.service.active().is_none(), "count={count}");
         assert_eq!(h.runtime.service.retired().count(), 0, "count={count}");
         assert_eq!(h.runtime.service.pending_presentation_count(), 0, "count={count}");
+    }
+}
+
+
+#[test]
+fn d36_runtime_scale_1_3_10_24_50_heartbeats_form_zero_commands() {
+    for count in [1usize, 3, 10, 24, 50] {
+        let mut h = Harness::new(count);
+        h.start();
+        h.show_all();
+        let opens: Vec<RecordedCommand> = (0..count).map(|index| h.open(index)).collect();
+        h.sink.clear();
+        let mut decisions = 0usize;
+        for round in 0..4u64 {
+            for (index, open) in opens.iter().enumerate() {
+                let status = h.status(open, PresentationPhase::Shown, Some(1));
+                h.observe(index, &status);
+                let agent_id = Harness::agent(index);
+                h.runtime.handle_fleet_event(
+                    &FleetEvent::AgentActivity {
+                        agent_id: agent_id.clone(),
+                        session_id: open.session_id,
+                        heartbeat: true,
+                    },
+                    &h.registry,
+                    h.now + Duration::from_millis(round * 10),
+                );
+                let plan = h.runtime.service.reconciliation_plan(
+                    &agent_id,
+                    true,
+                    h.now + Duration::from_millis(round * 10),
+                ).unwrap();
+                assert_eq!(plan.decision, ReconciliationDecision::AlreadySynchronized);
+                decisions += 1;
+            }
+            h.runtime.tick(h.now + Duration::from_millis(round * 10), &h.registry);
+        }
+        let commands = h.sink.commands().len();
+        assert_eq!(decisions, count * 4);
+        assert_eq!(commands, 0, "count={count}");
+        eprintln!("D36_SCALE agents={count} decisions={decisions} commands={commands}");
     }
 }

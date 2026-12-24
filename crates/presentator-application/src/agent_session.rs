@@ -12,6 +12,10 @@ use presentator_fleet::protocol::{
     FileMeta, MediaObjectStatus, PresentationFocus, PresentationPhase, PresentationStatus,
 };
 
+use crate::reconciliation::{
+    ObservationConfidence, ObservedAgentState, ReconciliationCapabilities,
+};
+
 use super::show_coordinator::media::PendingMediaIntent;
 use super::show_coordinator::{
     same_material, ActiveShow, DisplayTransition, NativeParticipantNavigation, ParticipantSeed,
@@ -74,6 +78,8 @@ pub struct AgentSession {
     /// Управляемый переход Native ↔ PSE конкретного участника.
     pub display_transition: Option<DisplayTransition>,
     pub online: bool,
+    /// Достоверность последнего observation отделена от наличия соединения.
+    pub observation_confirmed: bool,
     pub phase: PresentationPhase,
     pub current_position: Option<ShowPosition>,
     /// 6.7.2: фактический шаг обычных анимаций Native PowerPoint.
@@ -148,6 +154,7 @@ impl AgentSession {
             actual_display_mode: None,
             display_transition: None,
             online: true,
+            observation_confirmed: false,
             phase: PresentationPhase::Preparing,
             current_position: None,
             current_click: None,
@@ -235,7 +242,16 @@ impl AgentSession {
         false
     }
 
+    #[cfg(test)]
     pub(crate) fn complete_presentation(&mut self, status: &PresentationStatus) -> bool {
+        self.complete_presentation_for(status, None)
+    }
+
+    pub(crate) fn complete_presentation_for(
+        &mut self,
+        status: &PresentationStatus,
+        expected_material: Option<(&str, u64)>,
+    ) -> bool {
         if !status.confirmed {
             return false;
         }
@@ -244,6 +260,15 @@ impl AgentSession {
         };
         if pending.session_id != status.session_id || pending.show_id != status.show_id {
             return false;
+        }
+        if let Some((sha256, size)) = expected_material {
+            let material_required = status.phase == PresentationPhase::Shown || status.file.is_some();
+            let material_matches = status.file.as_ref().is_some_and(|file| {
+                file.size == size && file.sha256.eq_ignore_ascii_case(sha256)
+            });
+            if material_required && !material_matches {
+                return false;
+            }
         }
         let completed = match pending.kind {
             PendingPresentationKind::Open => matches!(
@@ -327,6 +352,54 @@ impl AgentSession {
 
     pub(crate) fn pending_presentation_count(&self) -> usize {
         self.pending_presentations.len()
+    }
+
+    pub(crate) fn observed_state(&self, session_authority: bool) -> ObservedAgentState {
+        let confidence = if !self.online {
+            ObservationConfidence::Offline
+        } else if !self.observation_confirmed {
+            ObservationConfidence::Unconfirmed
+        } else {
+            match self.phase {
+                PresentationPhase::Idle => ObservationConfidence::Known,
+                PresentationPhase::Preparing | PresentationPhase::Starting | PresentationPhase::Closing => {
+                    ObservationConfidence::Pending
+                }
+                PresentationPhase::Shown => ObservationConfidence::Confirmed,
+                PresentationPhase::Failed => ObservationConfidence::Failed,
+            }
+        };
+        let mut active_operations = Vec::with_capacity(4 + self.pending_presentations.len());
+        active_operations.extend(self.pending_presentations.keys().copied());
+        active_operations.extend(self.recovery.as_ref().and_then(|recovery| recovery.operation_id));
+        active_operations.extend(self.video_recovery.as_ref().and_then(|recovery| recovery.operation_id));
+        active_operations.extend(self.pending.as_ref().map(|pending| pending.operation_id));
+        active_operations.extend(self.inflight.map(|(operation_id, _)| operation_id));
+        active_operations.sort_unstable();
+        active_operations.dedup();
+        ObservedAgentState {
+            agent_id: self.agent_id.clone(),
+            session_id: self.session_id,
+            session_authority,
+            confidence,
+            show_id: self.actual_show_id,
+            material: self.actual_material.clone(),
+            actual_display_mode: self.actual_display_mode,
+            phase: self.phase,
+            position: self.current_position,
+            native_click: self.current_click,
+            semantic_step: self.current_semantic_step,
+            semantic_animation_running: self.current_semantic_animation_running,
+            video: self.video.status.clone(),
+            last_accepted_state_seq: self.state_seq,
+            active_operations,
+            error: self.last_status_error.clone().or_else(|| self.error.clone()),
+            capabilities: ReconciliationCapabilities {
+                absolute_position: self.slide_sync,
+                absolute_native_click: self.animation_sync && self.absolute_click,
+                display_transition: true,
+            },
+        }
     }
 
     pub fn state(&self, target: impl Into<ShowPosition>) -> SlideSyncState {

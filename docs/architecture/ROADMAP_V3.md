@@ -295,6 +295,16 @@ Visual Lab дополнена сценарием `agent-session`; физичес
 
 ### 15.7 — Desired/Observed reconciliation и Unified Recovery
 
+**Состояние:** реализовано. `reconciliation.rs` содержит read-only Desired/Observed projections и чистый
+`reconcile()`; владельцами остаются ActiveShow/ShowCoordinator и AgentSession. Recovery Open и VideoRecovery
+используют общий план с runtime/session/group/show/material/intent/reset identity; DisplayTransition и
+retired Close сохранены как специализированные исполнители. Один retry budget ограничен тремя попытками,
+ожидание и heartbeat его не расходуют. Добавлены material-scoped completion, защита retired evidence,
+D01–D36, scale dispatch 1/3/10/24/50 и Visual Lab `reconciliation`. Последний использует network disconnect
+с сохранением participation и последующий **restart процесса Agent**, а не сохранение его живого player.
+Физическая приёмка, hung in-process Runtime/COM/WebView и process isolation остаются ограничениями;
+декомпозиция ShowCoordinator относится к №15.8.
+
 - **Цель/границы:** формализовать DesiredShowState/ObservedAgentState/ReconciliationPlan, объединить
   reconnect/Restore/display recovery/video recovery без replay одноразовых действий.
 - **Зависимости:** №15.6.

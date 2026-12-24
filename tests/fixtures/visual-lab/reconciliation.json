@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "suite": "reconciliation",
+  "continue_on_error": false,
+  "scenarios": [
+    {
+      "id": "reconciliation",
+      "steps": [
+        { "id": "ready", "type": "wait_ready" },
+        { "id": "add-pptx", "type": "add_material", "params": { "path": "tests/fixtures/3.0/pptx_5_slides.pptx", "name": "pptx" }, "timeout_ms": 90000 },
+        { "id": "start-pptx", "type": "start", "params": { "material": "pptx" }, "timeout_ms": 90000 },
+        { "id": "pptx-active", "type": "capture", "params": { "name": "pptx-active", "participant": null, "assertion": { "kind": "different", "reference": "assets/background.png", "cover": true, "expected_page": 1 } } },
+        { "id": "next", "type": "next", "timeout_ms": 30000 },
+        { "id": "goto-2", "type": "go_to", "params": { "slide": 2 }, "timeout_ms": 30000 },
+        { "id": "disconnect-first-pse", "type": "disconnect_agent", "params": { "participant": "agent-01", "during": "shown" }, "timeout_ms": 60000, "expect": "Network disconnect; participation remains enabled" },
+        { "id": "healthy-next", "type": "next", "timeout_ms": 30000 },
+        { "id": "healthy-settled", "type": "observe", "params": { "duration_ms": 500 } },
+        { "id": "native-continues", "type": "capture", "params": { "name": "native-continues", "participant": "agent-02", "assertion": { "kind": "different", "reference": "assets/background.png", "cover": true, "expected_page": 3 } } },
+        { "id": "pse-continues", "type": "capture", "params": { "name": "pse-continues", "participant": "agent-03", "assertion": { "kind": "different", "reference": "assets/background.png", "cover": true, "expected_page": 3 } } },
+        { "id": "add-image", "type": "add_material", "params": { "path": "tests/fixtures/3.0/image_1920x1080.png", "name": "image" } },
+        { "id": "start-image", "type": "start", "params": { "material": "image" }, "timeout_ms": 60000 },
+        { "id": "image-native", "type": "capture", "params": { "name": "image-native", "participant": "agent-02", "assertion": { "kind": "reference", "reference": "tests/fixtures/3.0/image_1920x1080.png", "cover": false, "require_full_viewport": true } } },
+        { "id": "image-pse", "type": "capture", "params": { "name": "image-pse", "participant": "agent-03", "assertion": { "kind": "reference", "reference": "tests/fixtures/3.0/image_1920x1080.png", "cover": false, "require_full_viewport": true } } },
+        { "id": "restart-first-pse", "type": "restore_agent_process", "params": { "participant": "agent-01" }, "timeout_ms": 60000, "expect": "Agent 01 process restart with a new session; the old live player is not claimed to survive" },
+        { "id": "restore-first-pse", "type": "restore", "params": { "participant": "agent-01" }, "timeout_ms": 90000 },
+        { "id": "restored-current-image", "type": "capture", "params": { "name": "restored-current-image", "participant": "agent-01", "assertion": { "kind": "reference", "reference": "tests/fixtures/3.0/image_1920x1080.png", "cover": false, "require_full_viewport": true } }, "expect": "Current Image is shown; a late old PPTX Open fails material/ShowId capture assertions" },
+        { "id": "reset-first-pse", "type": "force_reset", "params": { "participant": "agent-01" }, "timeout_ms": 60000 },
+        { "id": "reset-background", "type": "capture", "params": { "name": "reset-background", "participant": "agent-01", "assertion": { "kind": "reference", "reference": "assets/background.png", "cover": true, "expect_released": true } } },
+        { "id": "native-after-reset", "type": "capture", "params": { "name": "native-after-reset", "participant": "agent-02", "assertion": { "kind": "reference", "reference": "tests/fixtures/3.0/image_1920x1080.png", "cover": false, "require_full_viewport": true } } },
+        { "id": "pse-after-reset", "type": "capture", "params": { "name": "pse-after-reset", "participant": "agent-03", "assertion": { "kind": "reference", "reference": "tests/fixtures/3.0/image_1920x1080.png", "cover": false, "require_full_viewport": true } } },
+        { "id": "restore-after-reset", "type": "restore", "params": { "participant": "agent-01" }, "timeout_ms": 90000 },
+        { "id": "restored-after-reset", "type": "capture", "params": { "name": "restored-after-reset", "participant": "agent-01", "assertion": { "kind": "reference", "reference": "tests/fixtures/3.0/image_1920x1080.png", "cover": false, "require_full_viewport": true } } },
+        { "id": "close", "type": "close", "timeout_ms": 60000 },
+        { "id": "final-background", "type": "capture", "params": { "name": "final-background", "participant": null, "assertion": { "kind": "reference", "reference": "assets/background.png", "cover": true, "expect_released": true } } }
+      ]
+    }
+  ]
+}

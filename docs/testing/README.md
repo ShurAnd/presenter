@@ -48,12 +48,13 @@ Fixtures являются входами и не перезаписываютс�
 
 ## Visual Lab automation
 
-`tests/fixtures/visual-lab/` содержит quick/render/lifecycle/full JSON. Запуск:
+`tests/fixtures/visual-lab/` содержит quick/render/lifecycle/full/reconciliation JSON. Запуск:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite quick
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite render
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite lifecycle
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite reconciliation -Configuration Release
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_visual_tests.ps1 -Suite full -Configuration Release
 ```
 

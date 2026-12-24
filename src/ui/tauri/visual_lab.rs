@@ -308,6 +308,11 @@ impl VisualScenarioAdapter {
                     || entry.agent_id.as_ref().is_some_and(|agent_id| {
                         self.expected_agent_ids.contains(agent_id)
                     }))
+                && entry.agent_id.as_ref().is_some_and(|agent_id| {
+                    snapshot.participation.agents.iter().any(|agent| {
+                        &agent.agent_id == agent_id && agent.connected && agent.authorized
+                    })
+                })
         }) {
             if entry.process_state == "failed" {
                 return Err(StepFailure::unknown(format!(
@@ -342,8 +347,16 @@ impl VisualScenarioAdapter {
                 },
             );
         }
-        let expected = if participant.is_some() { 1 } else { self.expected_agents };
-        if expectations.len() != expected {
+        let expected = if participant.is_some() {
+            1
+        } else {
+            self.expected_agent_ids.iter().filter(|agent_id| {
+                snapshot.participation.agents.iter().any(|agent| {
+                    &agent.agent_id == *agent_id && agent.connected && agent.authorized
+                })
+            }).count()
+        };
+        if expectations.is_empty() || expectations.len() != expected {
             let manifest_agents = manifest.participants.iter().map(|entry| {
                 format!("{}:{:?}", entry.participant_id, entry.agent_id)
             }).collect::<Vec<_>>();
@@ -369,8 +382,8 @@ impl VisualScenarioAdapter {
         timeout: Duration,
     ) -> Result<StepEvidence, StepFailure> {
         let expectations = self.render_expectations(participant)?;
-        let expected_count = if participant.is_some() { 1 } else { self.expected_agents };
-        if expectations.len() != expected_count {
+        let expected_count = expectations.len();
+        if expected_count == 0 {
             let participants = self.manifest().map(|manifest| {
                 manifest
                     .participants
@@ -522,36 +535,30 @@ impl VisualScenarioAdapter {
     fn wait_shown(&self, timeout: Duration) -> Result<(), StepFailure> {
         let expected = self.expected_agents;
         let expected_ids = self.expected_agent_ids.clone();
-        self.wait(timeout, "all Agents Shown", move |snapshot| {
-            let agents = snapshot
+        self.wait(timeout, "connected Agents Shown; offline participation preserved", move |snapshot| {
+            let connected = snapshot
                 .participation
                 .agents
                 .iter()
                 .filter(|agent| agent.connected && agent.authorized)
                 .count();
-            let identities_match = expected_ids.len() == expected
-                && expected_ids.iter().all(|agent_id| {
-                    snapshot
-                        .participation
-                        .agents
-                        .iter()
-                        .find(|agent| &agent.agent_id == agent_id)
-                        .is_some_and(|agent| agent.connected && agent.authorized && agent.showing)
-                });
             let active_shown = snapshot.active_show.as_ref().is_some_and(|active| {
                 !active.closing
                     && active.participants.len() == expected
                     && expected_ids.iter().all(|agent_id| {
-                        active.participants.get(agent_id).is_some_and(|participant| {
+                        let Some(participant) = active.participants.get(agent_id) else { return false };
+                        let connected = snapshot.participation.agents.iter().find(|agent| &agent.agent_id == agent_id);
+                        if connected.is_some_and(|agent| agent.connected && agent.authorized) {
                             participant.online
                                 && participant.phase == presentator_api::PresentationPhaseDto::Shown
                                 && participant.show_id.to_u64() != 0
-                        })
+                        } else {
+                            participant.show_id.to_u64() != 0 && !participant.online
+                        }
                     })
             });
             (snapshot.playback.phase == PlaybackPhaseDto::Active
-                && agents == expected
-                && identities_match
+                && connected > 0
                 && active_shown
                 && snapshot
                     .participation
@@ -625,7 +632,6 @@ impl VisualScenarioAdapter {
                 name: Some(material_name.clone()),
             }],
         })?;
-        let expected = self.expected_agents;
         let name_owned = material_name;
         let id = self.wait(
             timeout,
@@ -636,12 +642,14 @@ impl VisualScenarioAdapter {
                     .items
                     .iter()
                     .find(|material| material.name == name_owned)?;
-                let agents_ready = snapshot
+                let connected: Vec<_> = snapshot
                     .participation
                     .agents
                     .iter()
                     .filter(|agent| agent.connected && agent.authorized)
-                    .all(|agent| {
+                    .collect();
+                let agents_ready = !connected.is_empty()
+                    && connected.iter().all(|agent| {
                         material
                             .agents
                             .get(&agent.agent_id)
@@ -649,27 +657,23 @@ impl VisualScenarioAdapter {
                     });
                 (material.status == PreparationStatusDto::Ready
                     && material.sha256.is_some()
-                    && agents_ready
-                    && snapshot
-                        .participation
-                        .agents
-                        .iter()
-                        .filter(|agent| agent.connected && agent.authorized)
-                        .count()
-                        == expected)
+                    && agents_ready)
                     .then(|| material.id.clone())
             },
         )?;
         self.materials.insert(name.into(), id.clone());
-        let kind = self
-            .api
-            .snapshot()
-            .materials
-            .items
-            .into_iter()
-            .find(|material| material.id == id)
-            .map(|material| material.kind)
-            .unwrap_or_default();
+        let snapshot = self.api.snapshot();
+        let material = snapshot.materials.items.iter().find(|material| material.id == id);
+        let ready_agents = snapshot
+            .participation
+            .agents
+            .iter()
+            .filter(|agent| agent.connected && agent.authorized)
+            .filter(|agent| material.is_some_and(|material| {
+                material.agents.get(&agent.agent_id).is_some_and(|ready| ready.ready)
+            }))
+            .count();
+        let kind = material.map(|material| material.kind.clone()).unwrap_or_default();
         let elapsed = started.elapsed().as_millis() as u64;
         match kind.as_str() {
             "image" => self.performance.image_prepare_ms = Some(elapsed),
@@ -677,7 +681,7 @@ impl VisualScenarioAdapter {
             _ => {}
         }
         let mut evidence = StepEvidence {
-            actual: format!("material {name} ready on {expected} Agent"),
+            actual: format!("material {name} ready on {ready_agents} connected Agent"),
             ..Default::default()
         };
         evidence
@@ -1207,7 +1211,7 @@ impl ScenarioControl for VisualScenarioAdapter {
                         None,
                         deadline.saturating_duration_since(Instant::now()),
                     )?;
-                    evidence.actual = format!("{material} Shown with render identity on all Agents");
+                    evidence.actual = format!("{material} Shown with render identity on connected Agents; offline participation preserved");
                     let elapsed = started.elapsed().as_millis() as u64;
                     self.performance.first_quality_frame_ms = Some(elapsed);
                     evidence

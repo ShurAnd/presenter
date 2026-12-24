@@ -48,6 +48,35 @@ Dispatcher не клонирует ShowSnapshot. Групповой Start исп
 Fleet registry и один батч Open: число адресных lookup линейно по участникам, полный clone в цикле
 отсутствует. Потоки/Runtime на Agent не создаются.
 
+## Desired/Observed reconciliation
+
+`ShowCoordinator` через `ActiveShow` остаётся единственным владельцем desired material/position/mode/
+participation. `ActiveShow.intent_seq` меняется только авторизованным намерением; runtime generation и
+монотонный reset epoch входят в identity плана. `AgentSession` остаётся владельцем observed state,
+включая отдельные `online` и `observation_confirmed`: Offline, Unconfirmed, Pending, Failed и Confirmed
+не смешиваются. Unknown position/animation не равны нулю или совпадению.
+
+`reconciliation.rs` содержит read-only `DesiredShowState`/`ObservedAgentState` и чистую `reconcile()`.
+Она возвращает `ReconciliationPlan` с AgentId/SessionId/GroupId/ShowId, material SHA+size, intent revision,
+reset epoch, содержательной observed revision и объяснённым решением. Heartbeat и `state_seq` не входят
+в содержательную revision. Перед recovery Open план повторно вычисляется и сравнивается с запросом;
+старые session/show/material/intent/reset не исполняются. Тот же policy используется VideoRecovery;
+DisplayTransition и retired Close остаются специализированными исполнителями с ownership guards.
+
+Ожидание connection/material/observation/pending/backoff не расходует попытку. Автоматический Open
+использует только существующие `open_attempts`/`attempts`, backoff и лимит 3; второго retry budget и
+постоянного polling loop нет. Terminal `Failed` останавливает автоматический цикл, явный Restore создаёт
+разрешённую новую попытку. Close/ForceReset увеличивают reset boundary; исключённый участник не получает
+план, а явное восстановление участия получает новый ShowId. Неизвестный чужой показ требует ручного
+решения, известный retired resource закрывается через прежний release path.
+
+Material-scoped completion не позволяет чужому SHA завершить desired Open даже при совпавших
+SessionId/ShowId/OperationId. Неподтверждённый retired Idle не изменяет и не удаляет evidence;
+подтверждённый legitimate Idle по-прежнему завершает только соответствующий retired resource.
+D01–D36 проверяют production policy и dispatch, включая 1/3/10/24/50 simulated Agent с нулём команд
+при синхронизированной группе. Durable recovery store и автоматический reopen Operator после перезапуска
+не меняются.
+
 ## PlayerSlot и evidence
 
 `PlayerSlot` (`presentator-engine-api`) владеет решениями Start/Close/Reset и bounded retired
