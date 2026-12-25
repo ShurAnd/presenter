@@ -3,7 +3,7 @@ use crate::agent_session::{
     AgentSession, PendingPresentationKind, MAX_PENDING_PRESENTATIONS_PER_AGENT,
 };
 use crate::reconciliation::ReconciliationDecision;
-use crate::show_coordinator::{DisplayTransitionPhase, RecoveryPhase, SlideSyncState};
+use crate::show_coordinator::{DisplayTransitionPhase, RecoveryPhase, RestoreOutcome, SlideSyncState};
 use presentator_fleet::protocol::{AgentCapabilities, ChairmanAuthorityState, PresentationStatus};
 use presentator_fleet::registry::{AgentConnectionState, AgentRecord};
 use presentator_fleet::FleetEvent;
@@ -2617,4 +2617,441 @@ fn p1581_m13_m14_replacement_and_remove_agent_are_scoped() {
     assert!(removed.h.runtime.service.active().unwrap().participants.get(&Harness::agent(0)).is_none());
     assert_eq!(removed.h.participant(1).phase, PresentationPhase::Shown);
     assert_eq!(removed.h.pending(1), healthy_pending);
+}
+
+
+struct P15821PartialRecovery {
+    scenario: Fix1572Recovery,
+    idle_a: PresentationStatus,
+    idle_b: PresentationStatus,
+    shown_b: PresentationStatus,
+    remaining_show: u64,
+}
+
+fn p15821_partial_recovery(terminal: &str, first_release: &str) -> P15821PartialRecovery {
+    let mut scenario = fix1572_recovery();
+    let (other_show, other_material) = p1581_other_retired(&scenario);
+    let mut shown_b = scenario.live_old.clone();
+    shown_b.show_id = other_show;
+    shown_b.file = Some(other_material);
+    shown_b.phase = PresentationPhase::Shown;
+    shown_b.state_seq = scenario.h.participant(0).state_seq + 1;
+    scenario.h.observe(0, &shown_b);
+    assert_eq!(scenario.h.sink.for_agent("close", &Harness::agent(0)).len(), 2);
+    if terminal == "timeout" {
+        scenario.expire_close();
+    } else {
+        scenario.failed_close();
+    }
+    scenario.h.sink.clear();
+    scenario.h.runtime.restore(
+        Some(&Harness::agent(0)),
+        scenario.h.now,
+        &scenario.h.registry,
+    ).unwrap();
+
+    let mut idle_a = scenario.h.status(&scenario.close, PresentationPhase::Idle, None);
+    idle_a.operation_id = idle_a.operation_id.wrapping_add(1000);
+    let mut idle_b = shown_b.clone();
+    idle_b.phase = PresentationPhase::Idle;
+    idle_b.file = None;
+    idle_b.operation_id = idle_b.operation_id.wrapping_add(2000);
+    idle_b.state_seq += 1;
+    let remaining_show = if first_release == "a" { other_show } else { scenario.old.show_id };
+    let first = if first_release == "a" { idle_a.clone() } else { idle_b.clone() };
+    scenario.h.observe(0, &first);
+    P15821PartialRecovery { scenario, idle_a, idle_b, shown_b, remaining_show }
+}
+
+#[test]
+fn p15821_x01_x03_partial_recovery_close_has_bounded_terminal_outcome() {
+    let mut partial = p15821_partial_recovery("timeout", "a");
+    let started = partial.scenario.h.now;
+    for elapsed in [46, 151, 300] {
+        partial.scenario.h.now = started + Duration::from_secs(elapsed);
+        partial.scenario.h.runtime.tick(partial.scenario.h.now, &partial.scenario.h.registry);
+        let participant = partial.scenario.h.participant(0);
+        let recovery = participant.recovery.as_ref().unwrap();
+        let restore = partial.scenario.h.runtime.service.restore_result(&Harness::agent(0));
+        eprintln!(
+            "P15821 elapsed={elapsed} recovery={:?} restore={:?} deadline={:?} close_operations={:?} pending={} retired={} opens={}",
+            recovery.phase,
+            restore.map(|result| result.outcome),
+            recovery.operation_deadline,
+            recovery.close_operations,
+            partial.scenario.h.pending(0),
+            partial.scenario.h.runtime.service.retired().filter(|retired| retired.participant.agent_id == Harness::agent(0)).count(),
+            partial.scenario.h.sink.for_agent("open", &Harness::agent(0)).len(),
+        );
+    }
+    let recovery = partial.scenario.h.participant(0).recovery.as_ref().unwrap();
+    assert_eq!(recovery.phase, RecoveryPhase::Failed);
+    assert!(recovery.error.as_deref().is_some_and(|error| error.contains("45")));
+    assert_eq!(recovery.close_operations.len(), 1);
+    assert!(recovery.close_operations.contains_key(&partial.remaining_show));
+    assert_eq!(partial.scenario.h.pending(0), 0);
+    assert!(partial.scenario.h.sink.for_agent("open", &Harness::agent(0)).is_empty());
+    assert!(partial.scenario.h.runtime.service.retired().any(|retired| {
+        retired.participant.agent_id == Harness::agent(0)
+            && retired.participant.show_id == partial.remaining_show
+    }));
+    assert_eq!(partial.scenario.h.participant(1).phase, PresentationPhase::Shown);
+}
+
+fn p15821_begin_display_open(h: &mut Harness, desired: DisplayMode) -> RecordedCommand {
+    h.runtime.request_display_mode(&Harness::agent(0), desired, h.now).unwrap();
+    h.runtime.transition_close(&Harness::agent(0), h.now, &h.registry).unwrap();
+    let close = h.sink.for_agent("close", &Harness::agent(0)).last().cloned().unwrap();
+    let idle = h.status(&close, PresentationPhase::Idle, None);
+    h.observe(0, &idle);
+    h.open(0)
+}
+
+#[test]
+fn p15821_x11_x23_foreign_operation_shown_does_not_complete_display_open() {
+    let mut h = Harness::new(1);
+    h.start();
+    h.shown(0);
+    h.sink.clear();
+    let open = p15821_begin_display_open(&mut h, DisplayMode::Native);
+    let mut shown = h.status(&open, PresentationPhase::Shown, Some(1));
+    shown.operation_id = shown.operation_id.wrapping_add(10_000);
+    h.observe(0, &shown);
+    assert_eq!(
+        h.participant(0).display_transition.as_ref().map(|transition| transition.phase),
+        Some(DisplayTransitionPhase::OpeningNew),
+    );
+    assert_eq!(h.pending(0), 1);
+    assert!(h.sink.for_agent("go_to", &Harness::agent(0)).is_empty());
+    assert!(h.sink.for_agent("pse_go_to", &Harness::agent(0)).is_empty());
+}
+
+
+#[test]
+fn p15821_x02_failed_restore_partial_release_is_bounded() {
+    let mut partial = p15821_partial_recovery("failed", "b");
+    let deadline = partial.scenario.h.participant(0).recovery.as_ref().unwrap().operation_deadline;
+    assert!(deadline.is_some());
+    partial.scenario.h.now += Duration::from_secs(46);
+    partial.scenario.h.runtime.tick(partial.scenario.h.now, &partial.scenario.h.registry);
+    let recovery = partial.scenario.h.participant(0).recovery.as_ref().unwrap();
+    assert_eq!(recovery.phase, RecoveryPhase::Failed);
+    assert_eq!(recovery.operation_deadline, None);
+    assert_eq!(recovery.close_operations.len(), 1);
+    assert!(recovery.close_operations.contains_key(&partial.remaining_show));
+    assert_eq!(partial.scenario.h.runtime.service.restore_result(&Harness::agent(0)).map(|result| result.outcome), Some(RestoreOutcome::Impossible));
+    assert!(partial.scenario.h.sink.for_agent("open", &Harness::agent(0)).is_empty());
+}
+
+#[test]
+fn p15821_x04_telemetry_and_each_release_preserve_original_deadline() {
+    let mut scenario = fix1572_recovery();
+    let others: Vec<(u64, FileMeta)> = scenario.h.runtime.service.retired()
+        .filter(|retired| retired.participant.agent_id == Harness::agent(0) && retired.participant.show_id != scenario.old.show_id)
+        .map(|retired| (retired.participant.show_id, retired.material.clone()))
+        .collect();
+    assert_eq!(others.len(), 2);
+    let mut shown = Vec::new();
+    for (show_id, material) in &others {
+        let mut status = scenario.live_old.clone();
+        status.show_id = *show_id;
+        status.file = Some(material.clone());
+        status.phase = PresentationPhase::Shown;
+        status.state_seq = scenario.h.participant(0).state_seq + 1;
+        scenario.h.observe(0, &status);
+        shown.push(status);
+    }
+    scenario.expire_close();
+    scenario.h.sink.clear();
+    scenario.h.runtime.restore(Some(&Harness::agent(0)), scenario.h.now, &scenario.h.registry).unwrap();
+    let mut releases = Vec::new();
+    let mut idle_a = scenario.h.status(&scenario.close, PresentationPhase::Idle, None);
+    idle_a.operation_id = idle_a.operation_id.wrapping_add(1000);
+    releases.push(idle_a.clone());
+    for status in &shown {
+        let mut idle = status.clone();
+        idle.phase = PresentationPhase::Idle;
+        idle.file = None;
+        idle.operation_id = idle.operation_id.wrapping_add(2000);
+        idle.state_seq += 1;
+        releases.push(idle);
+    }
+    scenario.h.observe(0, &releases[0]);
+    let deadline = scenario.h.participant(0).recovery.as_ref().unwrap().operation_deadline.unwrap();
+    for round in 0..3 {
+        scenario.h.observe(0, &idle_a);
+        scenario.h.runtime.handle_fleet_event(&FleetEvent::AgentActivity {
+            agent_id: Harness::agent(0),
+            session_id: scenario.h.participant(0).session_id,
+            heartbeat: true,
+        }, &scenario.h.registry, scenario.h.now + Duration::from_secs(round));
+        scenario.h.runtime.tick(scenario.h.now + Duration::from_secs(round), &scenario.h.registry);
+        assert_eq!(scenario.h.participant(0).recovery.as_ref().unwrap().operation_deadline, Some(deadline));
+    }
+    scenario.h.observe(0, &releases[1]);
+    assert_eq!(scenario.h.participant(0).recovery.as_ref().unwrap().phase, RecoveryPhase::Closing);
+    assert_eq!(scenario.h.participant(0).recovery.as_ref().unwrap().operation_deadline, Some(deadline));
+    assert_eq!(scenario.h.participant(0).recovery.as_ref().unwrap().close_operations.len(), 1);
+    scenario.h.runtime.tick(deadline + Duration::from_secs(1), &scenario.h.registry);
+    assert_eq!(scenario.h.participant(0).recovery.as_ref().unwrap().phase, RecoveryPhase::Failed);
+    assert!(scenario.h.sink.for_agent("open", &Harness::agent(0)).is_empty());
+}
+
+#[test]
+fn p15821_x05_reconnect_after_partial_release_preserves_deadline() {
+    let mut partial = p15821_partial_recovery("timeout", "a");
+    let deadline = partial.scenario.h.participant(0).recovery.as_ref().unwrap().operation_deadline;
+    partial.scenario.h.disconnect(0);
+    let session = partial.scenario.h.reconnect(0);
+    let recovery = partial.scenario.h.participant(0).recovery.as_ref().unwrap();
+    assert_eq!(recovery.phase, RecoveryPhase::Closing);
+    assert_eq!(recovery.operation_deadline, deadline);
+    let mut idle = if partial.remaining_show == partial.shown_b.show_id {
+        partial.idle_b.clone()
+    } else {
+        partial.idle_a.clone()
+    };
+    idle.session_id = session;
+    partial.scenario.h.observe(0, &idle);
+    assert_eq!(partial.scenario.h.participant(0).recovery.as_ref().unwrap().phase, RecoveryPhase::WaitingMaterial);
+    partial.scenario.open_latest();
+    assert_eq!(partial.scenario.h.sink.for_agent("open", &Harness::agent(0)).len(), 1);
+}
+
+#[test]
+fn p15821_x06_late_last_idle_after_timeout_releases_without_new_close() {
+    let mut partial = p15821_partial_recovery("timeout", "a");
+    partial.scenario.h.now += Duration::from_secs(46);
+    partial.scenario.h.runtime.tick(partial.scenario.h.now, &partial.scenario.h.registry);
+    assert_eq!(partial.scenario.h.participant(0).recovery.as_ref().unwrap().phase, RecoveryPhase::Failed);
+    let mut idle = partial.idle_b.clone();
+    idle.operation_id = idle.operation_id.wrapping_add(5000);
+    idle.state_seq += 1;
+    partial.scenario.h.observe(0, &idle);
+    assert_eq!(partial.scenario.h.participant(0).recovery.as_ref().unwrap().phase, RecoveryPhase::WaitingMaterial);
+    assert!(partial.scenario.h.sink.for_agent("close", &Harness::agent(0)).is_empty());
+    partial.scenario.open_latest();
+    assert_eq!(partial.scenario.h.sink.for_agent("open", &Harness::agent(0)).len(), 1);
+    partial.scenario.h.shown(0);
+    assert!(partial.scenario.h.participant(0).recovery.is_none());
+    assert_eq!(partial.scenario.h.pending(0), 0);
+}
+
+#[test]
+fn p15821_x07_repeated_explicit_restore_after_partial_timeout_works() {
+    let mut partial = p15821_partial_recovery("failed", "b");
+    partial.scenario.h.now += Duration::from_secs(46);
+    partial.scenario.h.runtime.tick(partial.scenario.h.now, &partial.scenario.h.registry);
+    partial.scenario.h.runtime.restore(Some(&Harness::agent(0)), partial.scenario.h.now, &partial.scenario.h.registry).unwrap();
+    let recovery = partial.scenario.h.participant(0).recovery.as_ref().unwrap();
+    assert_eq!(recovery.phase, RecoveryPhase::AwaitingStatus);
+    assert_eq!(recovery.operation_deadline, None);
+    assert_eq!(recovery.close_operations.values().copied().collect::<Vec<_>>(), vec![0]);
+    partial.scenario.h.observe(0, &partial.idle_a.clone());
+    partial.scenario.open_latest();
+    assert_eq!(partial.scenario.h.sink.for_agent("open", &Harness::agent(0)).len(), 1);
+}
+
+#[test]
+fn p15821_x08_force_reset_handles_remaining_blocker_only_for_target_agent() {
+    let mut partial = p15821_partial_recovery("timeout", "a");
+    partial.scenario.h.now += Duration::from_secs(46);
+    partial.scenario.h.runtime.tick(partial.scenario.h.now, &partial.scenario.h.registry);
+    partial.scenario.h.sink.clear();
+    partial.scenario.h.runtime.force_reset_agent(&Harness::agent(0), &partial.scenario.h.registry, partial.scenario.h.now).unwrap();
+    let resets = partial.scenario.h.sink.for_agent("reset", &Harness::agent(0));
+    assert!(resets.iter().any(|command| command.show_id == partial.remaining_show));
+    assert!(partial.scenario.h.sink.for_agent("reset", &Harness::agent(1)).is_empty());
+    for reset in resets {
+        let idle = partial.scenario.h.status(&reset, PresentationPhase::Idle, None);
+        partial.scenario.h.observe(0, &idle);
+    }
+    assert!(partial.scenario.h.runtime.service.active().unwrap().participants.get(&Harness::agent(0)).is_none());
+    assert_eq!(partial.scenario.h.pending(0), 0);
+    assert_eq!(partial.scenario.h.participant(1).phase, PresentationPhase::Shown);
+}
+
+#[test]
+fn p15821_x09_shown_remaining_resource_recloses_without_extending_deadline() {
+    let mut partial = p15821_partial_recovery("timeout", "a");
+    let deadline = partial.scenario.h.participant(0).recovery.as_ref().unwrap().operation_deadline;
+    let mut shown = partial.shown_b.clone();
+    shown.state_seq += 1;
+    partial.scenario.h.observe(0, &shown);
+    let closes = partial.scenario.h.sink.for_agent("close", &Harness::agent(0));
+    assert_eq!(closes.len(), 1);
+    assert_eq!(closes[0].show_id, partial.remaining_show);
+    let recovery = partial.scenario.h.participant(0).recovery.as_ref().unwrap();
+    assert_eq!(recovery.operation_deadline, deadline);
+    assert_ne!(recovery.close_operations.get(&partial.remaining_show), Some(&0));
+    assert!(partial.scenario.h.sink.for_agent("open", &Harness::agent(0)).is_empty());
+    partial.scenario.h.runtime.tick(deadline.unwrap() + Duration::from_secs(1), &partial.scenario.h.registry);
+    assert_eq!(partial.scenario.h.participant(0).recovery.as_ref().unwrap().phase, RecoveryPhase::Failed);
+}
+
+#[test]
+fn p15821_manual_retry_after_partial_timeout_keeps_resource_blocker() {
+    let mut partial = p15821_partial_recovery("timeout", "a");
+    partial.scenario.h.now += Duration::from_secs(46);
+    partial.scenario.h.runtime.tick(partial.scenario.h.now, &partial.scenario.h.registry);
+    partial.scenario.h.runtime.synchronize(partial.scenario.h.now, &partial.scenario.h.registry).unwrap();
+    assert_eq!(partial.scenario.h.participant(0).recovery.as_ref().unwrap().phase, RecoveryPhase::AwaitingStatus);
+    assert!(partial.scenario.h.runtime.service.recovery_requests().iter().all(|request| request.agent_id != Harness::agent(0)));
+    partial.scenario.open_latest();
+    assert!(partial.scenario.h.sink.for_agent("open", &Harness::agent(0)).is_empty());
+}
+
+#[test]
+fn p15821_x12_x13_x14_x15_x16_invalid_open_observations_do_not_advance_transition() {
+    for case in ["size", "sha", "missing", "unconfirmed", "stale"] {
+        let mut h = Harness::new(1);
+        h.start();
+        h.shown(0);
+        h.sink.clear();
+        let open = p15821_begin_display_open(&mut h, DisplayMode::Native);
+        let mut shown = h.status(&open, PresentationPhase::Shown, Some(1));
+        match case {
+            "size" => shown.file = Some(FileMeta { size: h.material.size + 1, ..h.material.clone() }),
+            "sha" => shown.file = Some(material("other.pptx")),
+            "missing" => shown.file = None,
+            "unconfirmed" => shown.confirmed = false,
+            "stale" => {
+                let starting = h.status(&open, PresentationPhase::Starting, None);
+                h.observe(0, &starting);
+                shown.state_seq = starting.state_seq - 1;
+            }
+            _ => unreachable!(),
+        }
+        h.observe(0, &shown);
+        assert_eq!(h.participant(0).display_transition.as_ref().map(|transition| transition.phase), Some(DisplayTransitionPhase::OpeningNew), "case={case}");
+        assert_eq!(h.pending(0), 1, "case={case}");
+        assert!(h.sink.for_agent("go_to", &Harness::agent(0)).is_empty(), "case={case}");
+        assert!(h.sink.for_agent("pse_go_to", &Harness::agent(0)).is_empty(), "case={case}");
+    }
+}
+
+#[test]
+fn p15821_x17_stale_failed_does_not_finish_current_display_open() {
+    let mut h = Harness::new(1);
+    h.start();
+    h.shown(0);
+    h.sink.clear();
+    let open = p15821_begin_display_open(&mut h, DisplayMode::Native);
+    let mut failed = h.status(&open, PresentationPhase::Failed, None);
+    failed.operation_id = failed.operation_id.wrapping_add(10_000);
+    failed.error = Some("previous operation failed".into());
+    h.observe(0, &failed);
+    assert_eq!(h.participant(0).display_transition.as_ref().unwrap().phase, DisplayTransitionPhase::OpeningNew);
+    assert_eq!(h.pending(0), 1);
+    let shown = h.status(&open, PresentationPhase::Shown, Some(1));
+    h.observe(0, &shown);
+    assert!(h.participant(0).display_transition.is_none());
+    assert_eq!(h.participant(0).phase, PresentationPhase::Shown);
+    assert_eq!(h.pending(0), 0);
+}
+
+#[test]
+fn p15821_x18_x19_x20_x21_x22_successful_switches_have_no_orphan_or_late_timeout_damage() {
+    for (initial, desired) in [(DisplayMode::Pse, DisplayMode::Native), (DisplayMode::Native, DisplayMode::Pse)] {
+        let mut h = Harness::new(1);
+        h.modes.insert(Harness::agent(0), initial);
+        h.start();
+        h.shown(0);
+        h.sink.clear();
+        let open = p15821_begin_display_open(&mut h, desired);
+        let shown = h.status(&open, PresentationPhase::Shown, Some(1));
+        h.observe(0, &shown);
+        assert!(h.participant(0).display_transition.is_none(), "{initial:?} -> {desired:?}");
+        assert_eq!(h.participant(0).actual_display_mode, Some(desired));
+        assert_eq!(h.participant(0).current_position, Some(ShowPosition::Indexed(1)));
+        assert_eq!(h.pending(0), 0, "{initial:?} -> {desired:?}");
+        let mut duplicate = shown.clone();
+        duplicate.state_seq += 1;
+        h.observe(0, &duplicate);
+        assert!(h.sink.for_agent("open", &Harness::agent(0)).len() == 1);
+        h.runtime.tick(h.now + Duration::from_secs(121), &h.registry);
+        assert_eq!(h.participant(0).phase, PresentationPhase::Shown);
+        assert_eq!(h.participant(0).actual_display_mode, Some(desired));
+        assert!(h.participant(0).error.is_none());
+        assert_eq!(h.pending(0), 0);
+    }
+}
+
+#[test]
+fn p15821_x23_x24_physical_idle_without_file_cancels_only_its_scoped_pending() {
+    let mut closing = Harness::new(1);
+    closing.start();
+    closing.shown(0);
+    closing.sink.clear();
+    closing.runtime.request_display_mode(&Harness::agent(0), DisplayMode::Native, closing.now).unwrap();
+    closing.runtime.transition_close(&Harness::agent(0), closing.now, &closing.registry).unwrap();
+    let close = closing.sink.for_agent("close", &Harness::agent(0)).last().cloned().unwrap();
+    let mut idle = closing.status(&close, PresentationPhase::Idle, None);
+    idle.operation_id = idle.operation_id.wrapping_add(10_000);
+    closing.observe(0, &idle);
+    assert_eq!(closing.participant(0).display_transition.as_ref().unwrap().phase, DisplayTransitionPhase::Failed);
+    assert_eq!(closing.pending(0), 0);
+
+    let mut opening = Harness::new(1);
+    opening.start();
+    opening.shown(0);
+    opening.sink.clear();
+    let open = p15821_begin_display_open(&mut opening, DisplayMode::Native);
+    let other_operation = open.operation_id.wrapping_add(20_000);
+    opening.runtime.service.track_presentation(
+        &Harness::agent(0), open.session_id, open.show_id, other_operation,
+        PendingPresentationKind::Open, opening.now + Duration::from_secs(120),
+    ).unwrap();
+    let mut idle = opening.status(&open, PresentationPhase::Idle, None);
+    idle.operation_id = idle.operation_id.wrapping_add(10_000);
+    opening.observe(0, &idle);
+    assert_eq!(opening.participant(0).display_transition.as_ref().unwrap().phase, DisplayTransitionPhase::Failed);
+    assert_eq!(opening.pending(0), 1);
+    assert!(opening.participant(0).matches_presentation(open.session_id, open.show_id, other_operation));
+    assert!(!opening.participant(0).matches_presentation(open.session_id, open.show_id, open.operation_id));
+}
+
+#[test]
+fn p15821_mode_change_during_opening_finishes_latest_mode_without_orphan() {
+    let mut h = Harness::new(1);
+    h.start();
+    h.shown(0);
+    h.sink.clear();
+    let native_open = p15821_begin_display_open(&mut h, DisplayMode::Native);
+    h.runtime.request_display_mode(&Harness::agent(0), DisplayMode::Pse, h.now).unwrap();
+    let native_shown = h.status(&native_open, PresentationPhase::Shown, Some(1));
+    h.observe(0, &native_shown);
+    assert_eq!(h.participant(0).display_transition.as_ref().unwrap().phase, DisplayTransitionPhase::Preparing);
+    assert_eq!(h.pending(0), 0);
+    h.runtime.transition_close(&Harness::agent(0), h.now, &h.registry).unwrap();
+    let close = h.sink.for_agent("close", &Harness::agent(0)).last().cloned().unwrap();
+    let idle = h.status(&close, PresentationPhase::Idle, None);
+    h.observe(0, &idle);
+    let pse_open = h.open(0);
+    assert_eq!(pse_open.mode, Some(DisplayMode::Pse));
+    let pse_shown = h.status(&pse_open, PresentationPhase::Shown, Some(1));
+    h.observe(0, &pse_shown);
+    assert!(h.participant(0).display_transition.is_none());
+    assert_eq!(h.participant(0).actual_display_mode, Some(DisplayMode::Pse));
+    assert_eq!(h.pending(0), 0);
+}
+
+
+#[test]
+fn p15821_current_navigation_failed_still_fails_display_transition() {
+    let mut h = Harness::new(1);
+    h.start();
+    h.shown(0);
+    h.sink.clear();
+    let open = p15821_begin_display_open(&mut h, DisplayMode::Native);
+    let shown = h.status(&open, PresentationPhase::Shown, Some(2));
+    h.observe(0, &shown);
+    assert_eq!(h.participant(0).display_transition.as_ref().unwrap().phase, DisplayTransitionPhase::Navigating);
+    h.runtime.tick(h.now, &h.registry);
+    let navigation = h.sink.for_agent("go_to", &Harness::agent(0)).last().cloned().unwrap();
+    let mut failed = h.status(&navigation, PresentationPhase::Failed, None);
+    failed.error = Some("navigation failed".into());
+    h.observe(0, &failed);
+    assert_eq!(h.participant(0).display_transition.as_ref().unwrap().phase, DisplayTransitionPhase::Failed);
+    assert_eq!(h.pending(0), 0);
 }

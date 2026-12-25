@@ -384,9 +384,14 @@ pub(super) fn on_status(
     now: Instant,
     next_operation: &mut dyn FnMut() -> u64,
 ) -> Option<NavigationPlan> {
-    let (kind, transition, session_ok) = {
+    let (kind, transition, session_ok, navigation_operation) = {
         let participant = active.participants.get(agent_id)?;
         let transition = participant.display_transition.clone()?;
+        let navigation_operation = participant
+            .pending
+            .as_ref()
+            .map(|pending| pending.operation_id)
+            .or_else(|| participant.inflight.map(|(operation_id, _)| operation_id));
         let relevant = status.show_id == transition.old_show_id
             || (transition.new_show_id != 0 && status.show_id == transition.new_show_id);
         if !relevant {
@@ -398,7 +403,7 @@ pub(super) fn on_status(
             return None;
         }
         let session_ok = participant.session_id == status.session_id;
-        (active.kind, transition, session_ok)
+        (active.kind, transition, session_ok, navigation_operation)
     };
     if !session_ok {
         // Новую сессию ведёт recovery с сохранённым display_mode.
@@ -478,6 +483,8 @@ pub(super) fn on_status(
             DisplayTransitionPhase::Preparing | DisplayTransitionPhase::ClosingOld
         )
     {
+        let close_identity = (transition.phase == DisplayTransitionPhase::ClosingOld)
+            .then_some((transition.old_show_id, transition.close_operation));
         participant.locally_closed = true;
         participant.actual_display_mode = None;
         participant.pending = None;
@@ -487,10 +494,32 @@ pub(super) fn on_status(
         );
         let error = participant.error.clone().expect("error assigned");
         transition.fail(error, now);
+        if let Some((show_id, operation_id)) = close_identity {
+            participant.cancel_presentation(status.session_id, show_id, operation_id);
+        }
         jlog!("[ShowCoordinator] DISPLAY_LOCAL_EXIT agent={agent_id}");
         return Some(plan);
     }
     if status.phase == PresentationPhase::Failed {
+        let operation_matches = match transition.phase {
+            DisplayTransitionPhase::ClosingOld => {
+                status.show_id == transition.old_show_id
+                    && status.operation_id == transition.close_operation
+            }
+            DisplayTransitionPhase::OpeningNew => {
+                status.show_id == transition.new_show_id
+                    && status.operation_id == transition.open_operation
+            }
+            DisplayTransitionPhase::Navigating => {
+                status.show_id == transition.new_show_id
+                    && (status.operation_id == transition.open_operation
+                        || Some(status.operation_id) == navigation_operation)
+            }
+            DisplayTransitionPhase::Preparing | DisplayTransitionPhase::Failed => true,
+        };
+        if !operation_matches {
+            return Some(plan);
+        }
         let error = status
             .error
             .clone()
@@ -500,12 +529,14 @@ pub(super) fn on_status(
         return Some(plan);
     }
     if status.phase == PresentationPhase::Idle && status.show_id == transition.new_show_id {
+        let open_identity = (transition.new_show_id, transition.open_operation);
         participant.locally_closed = true;
         participant.pending = None;
         participant.inflight = None;
         participant.error = Some("Новый runtime закрыт до подтверждения режима".into());
         let error = participant.error.clone().expect("error assigned");
         transition.fail(error, now);
+        participant.cancel_presentation(status.session_id, open_identity.0, open_identity.1);
         return Some(plan);
     }
     if status.phase == PresentationPhase::Shown
@@ -518,6 +549,13 @@ pub(super) fn on_status(
             .unwrap_or_else(|| "показ нового runtime завершился ошибкой".into());
         transition.fail(error.clone(), now);
         participant.error = Some(error);
+        return Some(plan);
+    }
+    if status.phase == PresentationPhase::Shown
+        && status.show_id == transition.new_show_id
+        && transition.phase == DisplayTransitionPhase::OpeningNew
+        && status.operation_id != transition.open_operation
+    {
         return Some(plan);
     }
     if status.phase == PresentationPhase::Shown && status.show_id == transition.new_show_id {

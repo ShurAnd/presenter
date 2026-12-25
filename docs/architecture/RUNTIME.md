@@ -81,10 +81,13 @@ Preparing/Starting, новый state_seq и heartbeat его не продлев
 серия Close при этом не создаются. Подтверждённый legitimate late Idle удаляет своё retired evidence и
 разрешает один Open после освобождения остальных блокирующих ShowId независимо от OperationId. Явный Restore после timeout/Failed сохраняет все известные блокирующие ShowId и разрешает новый retry budget.
 Непосредственный late Idle последнего из них переводит Recovery в WaitingMaterial без обязательного
-промежуточного Shown. Если вместо этого пришёл Shown известного ресурса, Recovery отправляет новый Close
-с новым OperationId и сроком 45 с; нулевой OperationId в recovery map до этого Close обозначает только
-сохранённый блокер. Неизвестный/неподтверждённый Idle не считается release, duplicate после завершения
-не создаёт Open. Duplicate/late ACK завершает запись только при полном session/show/operation совпадении.
+промежуточного Shown. Частичный release после Restore переводит Recovery в Closing с новым сроком 45 с,
+если более раннего deadline нет; heartbeat, duplicate Idle, reconnect и release очередного ресурса его не
+продлевают. Ручной retry с сохранёнными blockers также ждёт observation, а не разрешает Open. Если пришёл
+Shown известного ресурса, Recovery отправляет новый Close с новым OperationId без продления общего срока;
+нулевой OperationId в recovery map до этого Close обозначает только сохранённый блокер.
+Неизвестный/неподтверждённый Idle не считается release, duplicate после завершения не создаёт Open.
+Duplicate/late ACK завершает запись только при полном session/show/operation совпадении.
 
 Snapshots создаются как read-only projections и публикуются через существующий dirty/revision путь.
 Dispatcher не клонирует ShowSnapshot. Групповой Start использует один planning snapshot, один индекс
@@ -104,7 +107,10 @@ budget, не теряя resource blockers. Новый Runtime и второй Co
 подтверждением запрошенного режима и восстановлением актуальной абсолютной цели. Close/Open используют
 прежние 30-секундные deadlines, подготовка — 60 с. Пока Recovery существует, выбор режима применяется его
 Open; при Shown в другом режиме общая policy сначала завершает Recovery и только затем создаёт
-DisplayTransition. Reconnect забирает незавершённый переход в Recovery с `resume_transition`; старые
+DisplayTransition. В `OpeningNew` Shown/Failed завершает текущий Open только при совпадении его
+OperationId; material identity всегда включает SHA-256 и size. Это operation ACK, тогда как подтверждённый
+Idle без FileMeta остаётся physical release evidence и отменяет только pending соответствующего
+session/show/operation. Reconnect забирает незавершённый переход в Recovery с `resume_transition`; старые
 SessionId/ShowId/OperationId не завершают новый player. Close/ForceReset и новый материал отменяют старый
 переход. Автоматический PSE↔Native fallback и повтор одноразовых действий отсутствуют.
 

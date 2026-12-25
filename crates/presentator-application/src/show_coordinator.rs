@@ -10186,7 +10186,7 @@ impl ShowCoordinator {
 }
 
 pub(crate) fn same_material(material: &FileMeta, status_file: Option<&FileMeta>) -> bool {
-    status_file.is_some_and(|file| material.sha256.eq_ignore_ascii_case(&file.sha256))
+    material_matches(material, status_file)
 }
 
 fn session_matches(participant: &mut Participant, status: &PresentationStatus, trusted_session: bool) -> bool {

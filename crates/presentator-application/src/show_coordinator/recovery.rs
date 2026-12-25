@@ -46,7 +46,7 @@ pub struct RecoveryState {
     /// для которого новый Close ещё не отправлен. Это не retry-map RetiredShows.
     pub close_operations: BTreeMap<u64, u64>,
     pub retry_at: Option<Instant>,
-    /// Единый срок конкретного Opening, включая продолжение после reconnect.
+    /// Срок конкретного Opening или общего Closing, сохраняемый после reconnect.
     pub operation_deadline: Option<Instant>,
     /// Ownership conflict не превращается в retryable timeout.
     pub terminal_conflict: bool,
@@ -144,7 +144,15 @@ impl RecoveryState {
 
     /// Ручная синхронизация сохраняет прежний контракт повторного Open.
     pub(super) fn manual_retry(&mut self) {
-        self.phase = RecoveryPhase::WaitingMaterial;
+        let has_known_resources = !self.close_operations.is_empty();
+        for operation_id in self.close_operations.values_mut() {
+            *operation_id = 0;
+        }
+        self.phase = if has_known_resources {
+            RecoveryPhase::AwaitingStatus
+        } else {
+            RecoveryPhase::WaitingMaterial
+        };
         self.open_attempts = 0;
         self.operation_id = None;
         self.retry_at = None;
@@ -254,6 +262,7 @@ pub(super) fn apply_retired_observation(
     active_intent_seq: u64,
     active_closing: bool,
     status: &PresentationStatus,
+    now: Instant,
 ) -> RetiredRecoveryUpdate {
     let Some(observation) = observation else {
         return RetiredRecoveryUpdate::default();
@@ -304,6 +313,7 @@ pub(super) fn apply_retired_observation(
             if !recovery.close_operations.is_empty() {
                 if recovery.phase != RecoveryPhase::Failed {
                     recovery.phase = RecoveryPhase::Closing;
+                    recovery.operation_deadline.get_or_insert(now + RECOVERY_CLOSE_TIMEOUT);
                 }
                 if recovery.operation_id == Some(released_operation) {
                     recovery.operation_id = recovery.close_operations.values().copied()
@@ -441,6 +451,7 @@ pub(super) fn on_status(
             active.intent_seq,
             active.closing,
             status,
+            now,
         );
         if retired_update.handled {
             finish_active = retired_update.released;

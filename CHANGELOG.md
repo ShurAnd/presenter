@@ -12,6 +12,7 @@
 
 - `RecoveryState` и обработка recovery observations выделены в `show_coordinator/recovery.rs`; `DisplayTransition` владеет полным Native↔PSE lifecycle в `display_transition.rs`. `RetiredShows` возвращает типизированное release evidence с ShowId, а решение о recovery transition принимает Recovery; Application Runtime и reconciliation policy остаются единственными в своих границах.
 - Явный Restore после Close timeout/Failed сохраняет все известные блокирующие ShowId. Подтверждённый late Idle теперь освобождает последний ресурс и разрешает ровно один Open актуальной цели без промежуточного Shown; release одного из нескольких ресурсов не разрешает Open, duplicate Idle не создаёт повторных команд. Добавлены P01–P27 через production Harness; API 1, Protocol 4, deadlines 120/45 с и лимит трёх automatic Open сохранены.
+- FIX 15.8.2.1: частичный release после Restore получает ограниченный 45-секундный Closing без продления телеметрией или reconnect; ручной retry сохраняет blockers. DisplayTransition принимает Shown/Failed текущего Open только с его OperationId и полной SHA-256+size identity, а доказанный Idle снимает только scoped pending. Добавлены X01–X24.
 
 ### Декомпозиция retired lifecycle
 
